@@ -2363,6 +2363,71 @@ FAKELAG_ACCOUNT_TIME
 The window, in seconds, over which an account may draw at most
 FAKELAG_BORROW (1 to 3600).
 
+METADATA_MAX_KEYS
+ * Type: integer
+ * Default: 20
+
+How many metadata keys a logged-in account may have of its own.  The
+server where the key is written enforces it; a row arriving from another
+server is applied whatever this says, up to a ceiling of four times the
+holder's cap (never under 80) that only stops a runaway peer.  Three
+kinds of key stand outside every cap: the IRCv3 registry keys (avatar,
+bot, color, display-name, homepage, pronouns and status for users;
+avatar and display-name for channels), the keys synced with user and
+channel modes, and draft/persistence/ keys.  The draft/metadata-2
+capability value advertises this figure plus the keys outside the cap
+that a client may set on itself.
+
+A logged-in user is held to this figure, and so is a connection whose
+SASL has succeeded but which has not finished registering.  An account's
+keys written with no client of it online are held to it too.  Set it
+together with METADATA_MAX_KEYS_CHANNEL and METADATA_MAX_KEYS_UNAUTH:
+both of those follow this setting when unset, so raising it alone raises
+the cap of channels and of unauthenticated users with it.  Do not raise
+it to hundreds of keys until every fork server on the network carries
+the server-to-server metadata catch-up that pages and fingerprints an
+account's rows; the catch-up of earlier builds carries only the newest
+128 rows of an account.
+
+METADATA_MAX_KEYS_CHANNEL
+ * Type: integer
+ * Default: -1
+
+How many metadata keys a channel may have of its own.  -1 follows
+METADATA_MAX_KEYS; 0 or more is the cap.  The same keys stand outside
+the cap as for METADATA_MAX_KEYS.
+
+METADATA_MAX_KEYS_UNAUTH
+ * Type: integer
+ * Default: -1
+
+How many metadata keys a user who is not logged in may have of its own.
+-1 follows METADATA_MAX_KEYS; 0 or more is the cap.  With 0 such a user
+can set only the keys that stand outside every cap: the IRCv3 registry
+keys, the mode-synced keys and draft/persistence/ keys.
+
+METADATA_MAX_SUBS
+ * Type: integer
+ * Default: 50
+
+How many metadata keys a logged-in client may subscribe to (METADATA
+SUB).  It should be at least METADATA_MAX_KEYS plus the keys the client
+follows for other users and channels, or a client cannot subscribe to
+all of its own keys.  Advertised as max-subs in the draft/metadata-2
+capability value.  A server keeps each client's subscriptions in a hash
+set, so a high limit costs little on a key change.
+
+METADATA_MAX_SUBS_UNAUTH
+ * Type: integer
+ * Default: -1
+
+How many metadata keys a connection that is not logged in may subscribe
+to.  -1 follows METADATA_MAX_SUBS; 0 or more is the limit.
+
+These settings are per server.  Fork servers of one network should carry
+the same values: a server with a lower cap refuses writes that a server
+with a higher one accepts.
+
 METADATA_TOMBSTONE_TTL
  * Type: integer
  * Default: 2592000
