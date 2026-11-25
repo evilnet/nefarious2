@@ -50,6 +50,7 @@
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
+#include "metadata.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -867,13 +868,16 @@ multiline_tail_live(struct Client *cptr)
 
 /** Is "BATCH -<ref>" (@a ref, @a len bytes) the end of an open client
  * batch of another kind than draft/multiline?  Such a line is that
- * batch's, never a dead line of multiline's.  The one place another kind
- * (the metadata batch) is added; on this build there is none. */
+ * batch's, never a dead line of multiline's; so is a PRIVMSG or NOTICE
+ * tagged with that reference (multiline_dead_line() asks the same
+ * question of its tag).  The one place another kind is added: the open
+ * metadata batch (evilnet.github.io/metadata-batch, m_metadata.c). */
 static int
 batch_end_of_other_kind(struct Client *cptr, const char *ref, size_t len)
 {
-  (void)cptr; (void)ref; (void)len;
-  return 0;
+  const char *md = metadata_batch_ref(cptr);
+
+  return md[0] && strlen(md) == len && 0 == strncmp(ref, md, len);
 }
 
 int
@@ -892,7 +896,8 @@ multiline_dead_line(struct Client *cptr, const char *cmd, const char *params)
   if (0 == strcmp(cmd, MSG_PRIVATE) || 0 == strcmp(cmd, MSG_NOTICE)) {
     const char *tag = cli_msg_batch_tag(cptr);
 
-    return tag[0] && (!open[0] || 0 != strcmp(tag, open));
+    return tag[0] && (!open[0] || 0 != strcmp(tag, open))
+        && !batch_end_of_other_kind(cptr, tag, strlen(tag));
   }
 
   if (0 == strcmp(cmd, MSG_BATCH_CMD) && params) {
@@ -2800,6 +2805,18 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   }
 }
 
+/** A metadata batch may be opened by @a sptr now: it has
+ * evilnet.github.io/metadata-batch in use (MetadataBatchInUse()) and the
+ * capability is offered now -- its switch on, METADATA_BATCH_MAX_LINES
+ * above 0.  A client without cap-notify keeps its active bit after the
+ * capability is withdrawn; withdrawn means off. */
+static int md_batch_open_allowed(struct Client *sptr)
+{
+  return MetadataBatchInUse(sptr)
+      && feature_bool(FEAT_CAP_evilnet_metadata_batch)
+      && feature_int(FEAT_METADATA_BATCH_MAX_LINES) > 0;
+}
+
 int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Connection *con;
@@ -2807,6 +2824,7 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   char *batch_type = NULL;
   char *target = NULL;
   int is_start;
+  int md_open, md_end;
 
   assert(0 != cptr);
   assert(cptr == sptr);
@@ -2819,14 +2837,24 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * starts one again. */
   if (parc >= 2 && parv[1][0] == '+')
     con_batch_tail(cli_connect(sptr)) = 0;
+  /* evilnet.github.io/metadata-batch (m_metadata.c): the opening of one
+   * the client may open now, or the end of its open one.  A metadata batch
+   * the client may not open is answered as any unknown type is, below. */
+  md_open = parc >= 3 && !EmptyString(parv[1]) && parv[1][0] == '+'
+            && !EmptyString(parv[2])
+            && 0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE)
+            && md_batch_open_allowed(sptr);
+  md_end = parc >= 2 && !EmptyString(parv[1]) && parv[1][0] == '-'
+           && metadata_batch_ref(sptr)[0]
+           && 0 == strcmp(parv[1] + 1, metadata_batch_ref(sptr));
 
   /* Require draft/multiline in use (MultilineInUse: the capability and
-   * batch, which it MUST be negotiated with): it is the only client batch
-   * type accepted.  A client that opens some other type without it (a
+   * batch, which it MUST be negotiated with), or a metadata batch above.
+   * A client that opens some other type without it (a
    * draft/authtoken batch, say) still deserves the answer the
    * client-batch spec asks for, FAIL BATCH UNKNOWN_TYPE, rather than
    * silence; batch ends and malformed starts stay quiet. */
-  if (!MultilineInUse(sptr)) {
+  if (!MultilineInUse(sptr) && !md_open && !md_end) {
     if (parc >= 3 && parv[1][0] == '+' && !EmptyString(parv[2])
         && ircd_strcmp(parv[2], "draft/multiline") != 0)
       send_fail(sptr, "BATCH", "UNKNOWN_TYPE", parv[2], "Unknown batch type");
@@ -2882,8 +2910,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   }
 
   if (is_start) {
-    /* Only support draft/multiline for now */
-    if (ircd_strcmp(batch_type, "draft/multiline") != 0) {
+    /* draft/multiline, and evilnet.github.io/metadata-batch (md_open) */
+    if (!md_open && ircd_strcmp(batch_type, "draft/multiline") != 0) {
       send_fail(sptr, "BATCH", "UNKNOWN_TYPE", batch_type,
                 "Unknown batch type");
       return 0;
@@ -2927,9 +2955,22 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
     con_batch_tail(con) = 0;   /* this opening is the client's next step */
 
+    /* One client batch per connection: a metadata batch discards an open
+     * multiline batch (above), and a multiline batch an open metadata
+     * batch (below). */
+    if (md_open) {
+      metadata_batch_open(sptr, batch_ref, target);
+      return 0;
+    }
+    metadata_batch_discard(sptr);
+
     ml_batch_begin(sptr, batch_ref, target);
   }
   else {
+    /* End of the open metadata batch: apply and answer it */
+    if (md_end)
+      return metadata_batch_close(sptr);
+
     /* End batch.  The end of a batch that is not open never gets here:
      * the parser drops it quietly as a dead line (multiline_dead_line()),
      * its label answered by ACK.  Should one arrive, it is dropped the

@@ -103,7 +103,8 @@ extern void ml_batch_stopped(struct Client *cptr, const char *ref,
  * client uses draft/multiline (or its multiline tail is live) and either
  * a PRIVMSG/NOTICE carries a batch tag naming anything but the open
  * multiline batch, or a BATCH -<ref> does not name the open multiline
- * batch (nor an open batch of another kind).  Pure: changes nothing but
+ * batch -- in both cases unless the reference is an open batch of another
+ * kind (the metadata batch), whose line it is.  Pure: changes nothing but
  * an expired tail. */
 extern int multiline_dead_line(struct Client *cptr, const char *cmd,
                                const char *params);

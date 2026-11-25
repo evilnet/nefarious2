@@ -26,6 +26,7 @@
 #include "parse.h"
 #include "recv_classify.h"
 #include "m_batch.h"
+#include "metadata.h"
 #include "bouncer_session.h"
 #include "capab.h"
 #include "class.h"
@@ -1713,17 +1714,20 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
           /* Only while labeled-response is in use (client_take_label). */
           client_take_label(cptr, tag_name + 6, next_semi - (tag_name + 6));
         }
-        /* Check for batch= tag (draft/multiline) */
+        /* Check for batch= tag (draft/multiline, evilnet.github.io/metadata-batch) */
         else if (strncmp(tag_name, "batch=", 6) == 0) {
-          /* Extract batch ID for multiline message handling -- only
-           * while draft/multiline is in use (it and batch active).  A
-           * client holding draft/multiline without batch is one without
-           * it: its batch= and draft/multiline-concat tags are not read,
-           * and each line goes out as the plain message it is.  Also
-           * while a multiline tail is live (a batch stopped, the
-           * capability dropped since): the lines behind the batch are
-           * still dead lines (multiline_dead_line()). */
-          if (MultilineInUse(cptr) || multiline_tail_live(cptr)) {
+          /* Extract batch ID for client batch handling -- only while a
+           * client batch type is in use: draft/multiline (it and batch
+           * active) or evilnet.github.io/metadata-batch
+           * (MetadataBatchInUse()).  A client holding draft/multiline
+           * without batch is one without it: its batch= and
+           * draft/multiline-concat tags are not read, and each line goes
+           * out as the plain message it is.  Also while a multiline tail
+           * is live (a batch stopped, the capability dropped since): the
+           * lines behind the batch are still dead lines
+           * (multiline_dead_line()). */
+          if (MultilineInUse(cptr) || multiline_tail_live(cptr)
+              || MetadataBatchInUse(cptr)) {
             char *batch_val = tag_name + 6;
             size_t batch_len = next_semi - batch_val;
             if (batch_len >= sizeof(cli_msg_batch_tag(cptr)))

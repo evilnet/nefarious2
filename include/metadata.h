@@ -1030,4 +1030,51 @@ extern struct db_env *metadata_get_env(void);
  */
 extern struct db_cf *metadata_get_bouncer_cf(void);
 
+/* ========== Client metadata batches (m_metadata.c) ========== */
+
+/** The client batch type of docs/specs/metadata-batch.md: a client sends
+ * METADATA SET, SUB and UNSUB lines in it, the server holds them and
+ * applies them in order when it closes, answering in one batch of the
+ * same type. */
+#define METADATA_BATCH_TYPE "evilnet.github.io/metadata-batch"
+
+struct Connection;
+/** A connection's open metadata batch: its reference, target, label, the
+ * held lines, their line and byte counts and when it opened. */
+struct MdBatch;
+
+/** Open a metadata batch on @a sptr's connection (m_batch(), BATCH +):
+ * an open one is discarded first; the label of the BATCH + line is kept
+ * for the answering batch and answers nothing now.  The caller has
+ * checked the capability, the reference and the other batch type.
+ * @param[in] sptr Local client opening it.
+ * @param[in] ref The batch reference (without its '+').
+ * @param[in] target The batch's target: "*", the client's nick or a channel.
+ * @return 1 when opened, 0 when not.
+ */
+extern int metadata_batch_open(struct Client *sptr, const char *ref,
+                               const char *target);
+
+/** A METADATA line tagged with the open batch's reference: held (a copy
+ * of parv[1..]) when it is one the batch can hold.
+ * @return 1 taken, 0 not ours (the ordinary handler goes on with it).
+ */
+extern int metadata_batch_take(struct Client *sptr, int parc, char *parv[]);
+
+/** The reference of @a cptr's open metadata batch, "" when none. */
+extern const char *metadata_batch_ref(struct Client *cptr);
+
+/** BATCH -<ref> of the open metadata batch: apply its lines in order and
+ * answer them in one batch of the same type; the batch is freed.
+ * @return CPTR_KILLED if applying a line exited @a sptr, else 0.
+ */
+extern int metadata_batch_close(struct Client *sptr);
+
+/** Discard @a cptr's open metadata batch silently (nothing sent); frees. */
+extern void metadata_batch_discard(struct Client *cptr);
+
+/** A Connection is freed (list.c): the metadata batch it still had open
+ * goes with it. */
+extern void metadata_batch_free_connection(struct Connection *con);
+
 #endif /* INCLUDED_metadata_h */

@@ -295,6 +295,8 @@ static void dealloc_connection(struct Connection* con)
   batch_hold_free(con);
   /* A client multiline batch still open (its lines; m_batch.c) */
   multiline_free_connection(con);
+  /* A client metadata batch still open (its lines; m_metadata.c) */
+  metadata_batch_free_connection(con);
   /* AUTHENTICATE lines held for a WEBIRC check (m_authenticate.c) */
   authenticate_held_free(con);
   /* Pending partial outbound WS frame (socket is gone with it) */

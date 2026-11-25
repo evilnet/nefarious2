@@ -80,6 +80,7 @@ struct AuthRequest;
 struct MetadataEntry;
 struct MetadataSubSet;
 struct MetadataPrereg;
+struct MdBatch;
 struct SASLSession;
 
 /*
@@ -648,6 +649,9 @@ struct Connection
   time_t              con_batch_minute;   /**< Start of current rate limit window */
   int                 con_batch_count;    /**< Number of batches in current window */
   int                 con_ml_is_notice;    /**< 1=NOTICE batch, 0=PRIVMSG batch, -1=not yet set */
+  /* Client metadata batch state (evilnet.github.io/metadata-batch) */
+  struct MdBatch*     con_md_batch;   /**< The open metadata batch: its reference, target, label and held lines (m_metadata.c); NULL when none.  One client batch per connection: opening a multiline batch discards it, and opening it discards an open multiline batch */
+  time_t              con_md_cooldown_until; /**< Metadata-batch-only cooldown gate: no metadata batch opens before this time */
   /* Current message @batch tag for PRIVMSG interception */
   char                con_msg_batch_tag[65]; /**< @batch tag from current message (IRCv3 allows up to 64 chars) */
   unsigned char       con_msg_concat; /**< draft/multiline-concat tag present */
@@ -947,6 +951,10 @@ struct Client {
 #define cli_batch_count(cli)	con_batch_count(cli_connect(cli))
 /** Get whether batch is NOTICE (1), PRIVMSG (0), or unset (-1). */
 #define cli_ml_is_notice(cli)	con_ml_is_notice(cli_connect(cli))
+/** Get the client's open metadata batch (NULL when none). */
+#define cli_md_batch(cli)	con_md_batch(cli_connect(cli))
+/** Get the time before which the client may open no metadata batch. */
+#define cli_md_cooldown_until(cli) con_md_cooldown_until(cli_connect(cli))
 /** Get current message @batch tag. */
 #define cli_msg_batch_tag(cli)	con_msg_batch_tag(cli_connect(cli))
 /** Get current message concat flag. */
@@ -1388,6 +1396,10 @@ struct Client {
 #define con_batch_count(con)	((con)->con_batch_count)
 /** Get whether batch is NOTICE (1), PRIVMSG (0), or unset (-1). */
 #define con_ml_is_notice(con)	((con)->con_ml_is_notice)
+/** Get the open client metadata batch (NULL when none). */
+#define con_md_batch(con)	((con)->con_md_batch)
+/** Get the time before which no metadata batch may open. */
+#define con_md_cooldown_until(con) ((con)->con_md_cooldown_until)
 /** Get the current message @batch tag. */
 #define con_msg_batch_tag(con)	((con)->con_msg_batch_tag)
 /** Get the current message draft/multiline-concat flag. */

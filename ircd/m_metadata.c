@@ -47,6 +47,7 @@
 #include "ircd_string.h"
 #include "list.h"
 #include "metadata.h"
+#include "metadata_batch.h"
 #include "metadata_lww.h"
 #include "metadata_sync.h"
 #include "msg.h"
@@ -1822,6 +1823,13 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return send_reply(sptr, ERR_UNKNOWNCOMMAND, "METADATA");
   }
 
+  /* A line of the client's open metadata batch (evilnet.github.io/
+   * metadata-batch): held, and applied when the batch closes
+   * (metadata_batch_close()).  Before the rate limit: the batch is the
+   * unit, and its lines are applied below it. */
+  if (cli_msg_batch_tag(sptr)[0] && metadata_batch_take(sptr, parc, parv))
+    return 0;
+
   /* Check rate limiting */
   if (check_metadata_rate_limit(sptr)) {
     send_fail(sptr, "METADATA", "RATE_LIMITED", NULL,
@@ -1867,6 +1875,254 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
               "Unknown subcommand");
     return 0;
   }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Client metadata batches (evilnet.github.io/metadata-batch)              */
+/* ---------------------------------------------------------------------- */
+/*
+ * docs/specs/metadata-batch.md.  BATCH +<ref> evilnet.github.io/metadata-batch
+ * <target> opens one (m_batch()); the METADATA lines tagged @batch=<ref>
+ * are held here, copies of their parameters, and nothing of them is done;
+ * BATCH -<ref> applies them in the order sent, each through the
+ * subcommand function an untagged line reaches (metadata_cmd_set,
+ * metadata_cmd_sub, metadata_cmd_unsub), so each is answered and has the
+ * effect it would have alone -- the notifications included -- and the
+ * replies go out inside one answering batch of the same type.
+ */
+
+/** One held line: a copy of a METADATA line's parameters, as m_metadata()
+ * received them. */
+struct MdBatchLine {
+  struct MdBatchLine *next;
+  enum md_batch_line kind;    /**< MD_BL_SET, MD_BL_SUB or MD_BL_UNSUB */
+  int parc;                   /**< As m_metadata() received it */
+  char **parv;                /**< parv[0] "", parv[1..parc-1] copies, parv[parc] NULL */
+};
+
+struct MdBatch {
+  char ref[sizeof(((struct Connection *)0)->con_ml_batch_id)]; /**< Its reference */
+  char *target;               /**< Its target, as the client gave it */
+  int is_self;                /**< The target is the client itself ("*" or its nick) */
+  char label[sizeof(((struct Connection *)0)->con_label)]; /**< The label of its BATCH + line, "" none */
+  struct MdBatchLine *lines;  /**< The held lines, in the order sent */
+  struct MdBatchLine **tail;  /**< Where the next line goes */
+  int line_count;             /**< Lines held */
+  size_t bytes;               /**< Their size, md_batch_line_bytes() summed */
+  time_t start;               /**< When it opened */
+};
+
+/** @a t names @a sptr itself: "*", or its nick (m_metadata.c resolves
+ * both to the client). */
+static int md_target_is_self(struct Client *sptr, const char *t)
+{
+  return (t[0] == '*' && !t[1]) || 0 == ircd_strcmp(t, cli_name(sptr));
+}
+
+/** A line's target @a t names the batch's: "*" and the client's nick name
+ * the same target; anything else compares as m_metadata.c's lookups do
+ * (ircd_strcmp: channel and nick names case-insensitively). */
+static int md_batch_same_target(struct Client *sptr, const struct MdBatch *b,
+                                const char *t)
+{
+  if (b->is_self && md_target_is_self(sptr, t))
+    return 1;
+  return 0 == ircd_strcmp(b->target, t);
+}
+
+static void md_batch_free(struct MdBatch *b)
+{
+  struct MdBatchLine *l, *next;
+
+  if (!b)
+    return;
+  for (l = b->lines; l; l = next) {
+    next = l->next;
+    MyFree(l);              /* the line, its parv and its strings: one block */
+  }
+  MyFree(b->target);
+  MyFree(b);
+}
+
+int metadata_batch_open(struct Client *sptr, const char *ref,
+                        const char *target)
+{
+  struct MdBatch *b;
+
+  if (!sptr || !MyConnect(sptr) || EmptyString(ref) || EmptyString(target))
+    return 0;
+  /* A client that opens another while one is open: the open one goes,
+   * nothing of it applied. */
+  metadata_batch_discard(sptr);
+
+  b = (struct MdBatch *)MyCalloc(1, sizeof(*b));
+  ircd_strncpy(b->ref, ref, sizeof(b->ref));
+  DupString(b->target, target);
+  b->is_self = md_target_is_self(sptr, target);
+  b->tail = &b->lines;
+  b->start = CurrentTime;
+  /* labeled-response: the label goes on the answering batch's BATCH +
+   * line when the batch closes (metadata_batch_close()); this line
+   * answers nothing now, not even by ACK (multiline's con_ml_label, the
+   * model). */
+  if (cli_label(sptr)[0]) {
+    ircd_strncpy(b->label, cli_label(sptr), sizeof(b->label));
+    cli_label_responded(sptr) = 1;
+  }
+  cli_md_batch(sptr) = b;
+  return 1;
+}
+
+int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
+{
+  struct MdBatch *b;
+  struct MdBatchLine *l;
+  enum md_batch_line kind;
+  size_t need;
+  char *p;
+  int i;
+
+  if (!sptr || !MyConnect(sptr) || !(b = cli_md_batch(sptr)))
+    return 0;
+  if (strcmp(cli_msg_batch_tag(sptr), b->ref) != 0)
+    return 0;
+
+  kind = md_batch_classify(parc, parv, b->is_self,
+                           parc >= 2 && parv[1]
+                           && md_batch_same_target(sptr, b, parv[1]));
+  /* Task C4: a line the batch cannot hold will fail the whole batch.
+   * Until then it is not taken, and the ordinary handler runs it. */
+  if (kind != MD_BL_SET && kind != MD_BL_SUB && kind != MD_BL_UNSUB)
+    return 0;
+
+  /* The parameters point into the read buffer: copy them, the parv array
+   * and the strings in one block after the line. */
+  need = sizeof(*l) + (size_t)(parc + 1) * sizeof(char *) + 1;
+  for (i = 1; i < parc; i++)
+    need += (parv[i] ? strlen(parv[i]) : 0) + 1;
+  l = (struct MdBatchLine *)MyMalloc(need);
+  l->next = NULL;
+  l->kind = kind;
+  l->parc = parc;
+  l->parv = (char **)(l + 1);
+  p = (char *)(l->parv + parc + 1);
+  *p = '\0';
+  l->parv[0] = p++;
+  for (i = 1; i < parc; i++) {
+    size_t n = parv[i] ? strlen(parv[i]) : 0;
+
+    memcpy(p, parv[i] ? parv[i] : "", n);
+    p[n] = '\0';
+    l->parv[i] = p;
+    p += n + 1;
+  }
+  l->parv[parc] = NULL;
+
+  *b->tail = l;
+  b->tail = &l->next;
+  b->line_count++;
+  b->bytes += md_batch_line_bytes(parc, parv);
+  /* Held: it answers nothing now, not even by ACK (its replies go in the
+   * answering batch). */
+  cli_label_responded(sptr) = 1;
+  return 1;
+}
+
+const char *metadata_batch_ref(struct Client *cptr)
+{
+  struct MdBatch *b;
+
+  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
+    return "";
+  return b->ref;
+}
+
+int metadata_batch_close(struct Client *sptr)
+{
+  struct Connection *con;
+  struct MdBatch *b;
+  struct MdBatchLine *l;
+  char type[sizeof(METADATA_BATCH_TYPE) + 1 + CHANNELLEN + 1];
+  int rc = 0;
+
+  if (!sptr || !MyConnect(sptr) || !(b = cli_md_batch(sptr)))
+    return 0;
+  con = cli_connect(sptr);
+  /* Detached before anything is applied: nothing a line does can reach
+   * the batch, free it or add to it. */
+  con_md_batch(con) = NULL;
+
+  /* The answer is the batch's: it carries the label of its BATCH + line,
+   * never one this BATCH - line may have sent (the specification,
+   * "Labeled response"). */
+  ircd_strncpy(cli_label(sptr), b->label, sizeof(con->con_label));
+  cli_label_responded(sptr) = 0;
+  ircd_snprintf(0, type, sizeof(type), "%s %s", METADATA_BATCH_TYPE, b->target);
+  if (send_batch_start(sptr, type))
+    /* The answering batch is this line's answer, as a labeled-response
+     * batch is a labeled line's: every reply of the lines goes in it, the
+     * standard replies (send_fail()) included, which join only the
+     * answer's batch. */
+    cli_labeled_batch(sptr) = con->con_batch_depth;
+  /* The label is on the BATCH + line or nowhere: no reply inside the
+   * batch carries it, and nothing is ACKed after. */
+  cli_label(sptr)[0] = '\0';
+  cli_label_responded(sptr) = 0;
+
+  /* Each line as if sent alone, now, below the rate limit (m_metadata():
+   * the batch is the unit), in the order sent.  A line that fails does
+   * not stop the next. */
+  for (l = b->lines; l; l = l->next) {
+    switch (l->kind) {
+    case MD_BL_SET:
+      rc = metadata_cmd_set(sptr, l->parc, l->parv);
+      break;
+    case MD_BL_SUB:
+      rc = metadata_cmd_sub(sptr, l->parc, l->parv);
+      break;
+    case MD_BL_UNSUB:
+      rc = metadata_cmd_unsub(sptr, l->parc, l->parv);
+      break;
+    default:
+      break;
+    }
+    if (rc == CPTR_KILLED)
+      break;            /* sptr is gone: touch nothing of it */
+    if (IsDead(sptr))
+      break;            /* exiting: nothing more to apply or tell */
+  }
+
+  if (rc != CPTR_KILLED) {
+    /* Synchronization after subscribing (the specification's section of
+     * that name): draft/metadata-2 leaves it optional and nothing is sent
+     * after a 770 today.  When draft/metadata-3's mandatory one is
+     * implemented, it goes here -- once for the whole batch, covering
+     * every key the batch newly subscribed, after the last reply and
+     * inside the answering batch -- never in the per-line replay above. */
+    send_batch_end(sptr);
+  }
+  md_batch_free(b);
+  return rc == CPTR_KILLED ? CPTR_KILLED : 0;
+}
+
+void metadata_batch_discard(struct Client *cptr)
+{
+  struct MdBatch *b;
+
+  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
+    return;
+  cli_md_batch(cptr) = NULL;
+  md_batch_free(b);
+}
+
+void metadata_batch_free_connection(struct Connection *con)
+{
+  struct MdBatch *b;
+
+  if (!con || !(b = con_md_batch(con)))
+    return;
+  con_md_batch(con) = NULL;
+  md_batch_free(b);
 }
 
 /** ms_metadata - Handle METADATA command from server.
