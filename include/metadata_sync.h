@@ -223,6 +223,37 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
                                char scope, char *accounts[], int n);
 
+/** Most rows (live rows and deletion markers) one page of a pull answer
+ * in the fingerprinted form sends for one account. */
+#define MDSYNC_PAGE_ROWS 128
+
+/** Answer a hop-local "MD ?" pull request in the fingerprinted form from
+ * @a link, item by item (ship 1 answers it beside the form of bare names,
+ * mdsync_answer_pull()).  A
+ * fingerprint item: when this server's fingerprint of the account
+ * (metadata_account_fingerprint()) equals the asker's, no rows; otherwise
+ * the account's first page.  A continuation item: the page after its key.
+ * A page is up to MDSYNC_PAGE_ROWS replicable rows in store key order, each
+ * sent via metadata_emit_versioned(&me, link, NULL, ...); a page that did
+ * not reach the end is followed by "MD + seq account last-key-sent".  When
+ * @a scope is 'A', a fingerprint item is followed by up to 256 of the
+ * account's newest-by-timestamp read markers as "MR account target ts"
+ * (the channel's canonical spelling when the target names a live channel).
+ * Finishes with "MD . seq" whatever else was sent; then pulls back, rows
+ * only and in the form of bare names, each account whose CLEAR floor is in
+ * force.  A no-op when @a link is not IRCv3-aware.
+ * @param[in] link The server that asked (every line goes only to it).
+ * @param[in] seq The request's sequence number, echoed back in "MD +" and
+ *            "MD .".
+ * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
+ * @param[in] items The request's items (md_pull_parse_items()).
+ * @param[in] n Number of entries in @a items.
+ */
+extern void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
+                                     char scope,
+                                     const struct md_pull_item items[],
+                                     int n);
+
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
  * fits our buffer, and a key count under the target holder's ceiling,

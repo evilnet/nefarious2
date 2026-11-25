@@ -887,6 +887,182 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
 }
 
 
+/** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
+ * "MR account target ts" (the channel's canonical spelling when the target
+ * names a live channel). */
+static void mdsync_send_markers(struct Client *link, const char *account)
+{
+  /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
+   * mdsync_marker)) is too much to put on the stack. */
+  struct mdsync_marker_arg *ma =
+    (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
+  int j;
+
+  if (!ma)
+    return;
+  ma->link = link;
+  ma->account = account;
+  ma->count = 0;
+  ma->capped = 0;
+
+  metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
+
+  for (j = 0; j < ma->count; j++) {
+    struct Channel *chptr = FindChannel(ma->markers[j].target);
+    const char *display = chptr ? chptr->chname : ma->markers[j].target;
+
+    sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
+                 account, display, ma->markers[j].ts);
+  }
+  MyFree(ma);
+}
+
+/** One page of a pull answer for one account, as its walk fills it. */
+struct mdsync_page {
+  struct Client *link;
+  const char *account;   /**< as the asker named it; the row lines carry it */
+  int sent;              /**< replicable rows sent, 0..MDSYNC_PAGE_ROWS */
+  int more;              /**< a replicable row follows the last one sent */
+  char last[160];        /**< key of the last row sent (the walk's own key
+                          *   buffer is 160 bytes, so a key always fits) */
+};
+
+/** metadata_account_foreach_version_from callback: send each replicable row
+ * (live or deletion marker) until the page is full, then stop on the next
+ * replicable row without sending it -- that look-ahead row is how the page
+ * knows more remain without a 129th row on the wire. */
+static int mdsync_page_cb(const char *key, const struct md_version *v,
+                          void *arg)
+{
+  struct mdsync_page *pg = (struct mdsync_page *)arg;
+
+  /* An internal key (last_present: this server's own observation, a TTL
+   * row; a key the wire validator refuses, such as the CLEAR floor) stays
+   * here: never sent, and it takes no place on the page. */
+  if (!md_key_replicable(key))
+    return 0;
+  if (pg->sent >= MDSYNC_PAGE_ROWS) {
+    pg->more = 1;
+    return 1;
+  }
+  metadata_emit_versioned(&me, pg->link, NULL, pg->account, key, v);
+  ircd_strncpy(pg->last, key, sizeof(pg->last));
+  pg->sent++;
+  return 0;
+}
+
+/** Answer one item of a pull request: a fingerprint item gets nothing when
+ * this server's fingerprint of the account equals the asker's, else the
+ * account's first page; a continuation item gets the page after its key.
+ * A page that did not reach the end is followed by "MD + seq acct key".
+ * Scope 'A' adds the read markers after a fingerprint item's rows (in step
+ * or not), never after a continuation. */
+static void mdsync_answer_item(struct Client *link, unsigned long seq,
+                               char scope, const struct md_pull_item *it)
+{
+  struct mdsync_page pg;
+  int in_step = 0;
+
+  /* Without a store this server holds no rows: markers only, as before. */
+  if (!metadata_lmdb_is_available())
+    goto markers;
+
+  if (!it->after) {
+    struct md_fp ours;
+
+    /* A capped walk leaves ours unknown, which equals nothing: pages.  A
+     * store error is answered the same way (logged): sending the first
+     * page costs rows, while calling the account in step on a fingerprint
+     * we could not compute would leave the asker missing whatever it
+     * lacks until the account's next pull. */
+    if (metadata_account_fingerprint(it->account, &ours) < 0)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "mdsync_answer_pull: store error fingerprinting account %s "
+                "pulled by %C - answering with its first page",
+                it->account, link);
+    else
+      in_step = md_fp_equal(&ours, &it->fp);
+  }
+  if (in_step)
+    goto markers;
+
+  memset(&pg, 0, sizeof(pg));
+  pg.link = link;
+  pg.account = it->account;
+
+  /* Pages are cut by key, so a key holding both a live row and a deletion
+   * marker (an anomaly; visited live half first) loses its marker half
+   * when a page ends on its live half. */
+  if (metadata_account_foreach_version_from(it->account, it->after,
+                                            mdsync_page_cb, &pg) < 0) {
+    /* A store error is not the end of the rows.  With rows sent, "MD +"
+     * names the last one, so the asker asks on from there (each such page
+     * moves past at least one row: no loop).  With none sent there is no
+     * key to name; the asker learns nothing new and asks again on the
+     * account's next pull. */
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync_answer_pull: store error walking account %s after %s "
+              "for %C, %d row(s) sent%s",
+              it->account, it->after ? it->after : "(start)", link,
+              pg.sent, pg.sent ? " - asking it to continue" : "");
+    if (pg.sent)
+      pg.more = 1;
+  }
+  if (pg.more)
+    sendcmdto_one(&me, CMD_METADATA, link, "+ %lu %s %s",
+                  seq, it->account, pg.last);
+
+markers:
+  if (scope == 'A' && !it->after)
+    mdsync_send_markers(link, it->account);
+}
+
+void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
+                              char scope, const struct md_pull_item items[],
+                              int n)
+{
+  int i;
+
+  if (!link || !items || n <= 0)
+    return;
+
+  /* metadata_emit_versioned's single-target path already screens for
+   * IsIRCv3Aware (see mdsync_send_line), but the MR lines, "MD +" and the
+   * closing "MD . seq" below go straight through sendcmdto_one and
+   * never pass through it -- this blanket guard is what keeps every
+   * form in this reply off a link that cannot parse any of it. */
+  if (!IsIRCv3Aware(link))
+    return;
+
+  for (i = 0; i < n; i++)
+    mdsync_answer_item(link, seq, scope, &items[i]);
+
+  sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
+
+  /* Review b4: the CLEAR floor converts only stale rows that reach this
+   * server, and pulls flow one way -- a peer pulling an account we
+   * cleared learns our rows, but the stale ones it holds (written before
+   * the CLEAR, during a split) never come here.  For an account whose
+   * floor is in force, pull it back from the asking link, rows only: its
+   * stale rows arrive, are converted (ms_metadata_stamped()) and their
+   * tombstones go back.  Deduplicated per link by the pull back's own
+   * ring (mdsync_pullback_due), so two servers that both hold floors for
+   * the account exchange at most one pull back each way per window, while
+   * the ring holds them.  A peer
+   * without this answers the pull as any other. */
+  for (i = 0; i < n; i++) {
+    const char *one[1];
+
+    if (!metadata_account_floor_in_force(items[i].account)
+        || !mdsync_pullback_due(link, items[i].account))
+      continue;
+    one[0] = items[i].account;
+    /* Ship 1: this server asks in the names form, as every fork server
+     * still answers it. */
+    mdsync_send_pull(link, 0, 'R', one, 1);
+  }
+}
+
 /** Size of the pull dedup table (W4 plan Bounds: "a 4096-entry table; a
  * full table is cleared"), one entry per (link, account).
  * Open-addressed, no per-entry deletion: a full table (every slot holds
