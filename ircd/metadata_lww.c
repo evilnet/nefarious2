@@ -7,11 +7,11 @@
  * any later version.
  *
  * See include/metadata_lww.h.  Keep this file free of ircd headers: it
- * is compiled standalone for the cmocka suite.  No allocation; no
- * <stdio.h>/<stdlib.h> -- every integer is parsed and formatted by hand
- * so the only headers pulled in are <string.h> (for the handful of
- * byte-level helpers below) plus the <stdint.h>/<stddef.h> the header
- * already brings in.
+ * is compiled standalone for the cmocka suite.  No allocation.  The
+ * wire integers are parsed and formatted by hand, but for md_fp_format:
+ * <stdio.h> is here only for its snprintf.  The other headers are
+ * <string.h> (the byte-level helpers below) plus the
+ * <stdint.h>/<stddef.h> the header already brings in.
  */
 #include "metadata_lww.h"
 
@@ -728,6 +728,110 @@ int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
   }
 
   *seq = (unsigned long)useq;
+  *scope = parv[3][0];
+  return count;
+}
+
+/* ------------------------------------------------------------------ */
+/* PULL parameter parsing: the fingerprinted form                      */
+/* ------------------------------------------------------------------ */
+
+static int md_pull_seq(char *parv[], unsigned long *seq)
+{
+  uint64_t useq;
+
+  if (!parv[2] ||
+      0 != md_parse_uint_field(parv[2], strlen(parv[2]), (uint64_t)~(uint64_t)0,
+                               &useq))
+    return -1;
+  *seq = (unsigned long)useq;
+  return 0;
+}
+
+int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
+                        char *scope, struct md_pull_item items[], int max)
+{
+  unsigned long useq;
+  char *p, *start;
+  int count = 0;
+  int cont = 0;
+
+  if (!parv || parc < 5 || !seq || !scope || !items)
+    return -1;
+  if (max > MD_PULL_MAX_ACCOUNTS)
+    max = MD_PULL_MAX_ACCOUNTS;
+
+  if (md_pull_seq(parv, &useq) != 0)
+    return -1;
+
+  /* Check [0] before ever indexing [1]: an empty scope token is a
+   * 1-byte buffer. */
+  if (!parv[3] || parv[3][0] == '\0')
+    return -1;
+  if ((parv[3][0] != 'A' && parv[3][0] != 'R') || parv[3][1] != '\0')
+    return -1;
+
+  if (!parv[4] || parv[4][0] == '\0')
+    return -1;
+
+  start = parv[4];
+  for (;;) {
+    char *eq = NULL;
+    struct md_pull_item *it;
+
+    for (p = start; *p && *p != ','; p++) {
+      if (*p == '=') {
+        eq = p;
+        break;
+      }
+    }
+    /* No '=' in the item: malformed (also an empty item). */
+    if (!eq || eq == start || (size_t)(eq - start) > 15)
+      return -1;
+    if (count >= max)
+      return -1;
+    it = &items[count];
+    it->account = start;
+    it->after = NULL;
+    md_fp_init(&it->fp);
+
+    if (eq[1] == '+') {
+      /* A continuation: the key is the rest of the field. */
+      if (parv[3][0] == 'A' || eq[2] == '\0' ||
+          !md_wire_key_valid(eq + 2))
+        return -1;
+      cont = 1;
+      it->after = eq + 2;
+      count++;
+      *eq = '\0';
+      break;
+    }
+
+    /* A fingerprint runs to the next ',' or the end. */
+    for (p = eq + 1; *p && *p != ','; p++)
+      ;
+    {
+      char save = *p;
+
+      *p = '\0';
+      if (md_fp_parse(eq + 1, &it->fp) != 0) {
+        *p = save;
+        return -1;
+      }
+      *p = save;
+    }
+    *eq = '\0';
+    count++;
+    if (*p == '\0')
+      break;
+    *p = '\0';
+    start = p + 1;
+  }
+
+  if (cont && count != 1)
+    return -1;
+
+  *seq = useq;
   *scope = parv[3][0];
   return count;
 }

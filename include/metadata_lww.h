@@ -497,4 +497,42 @@ extern int md_fp_format(char *buf, size_t len, const struct md_fp *fp);
  * @return 0 on success, -1 if malformed. */
 extern int md_fp_parse(const char *text, struct md_fp *out);
 
+/** At most this many accounts in one pull request of the fingerprinted
+ * form (md_pull_parse_items()). */
+#define MD_PULL_MAX_ACCOUNTS 8
+
+/** One account asked for in an "MD ?" request. */
+struct md_pull_item {
+  const char *account;   /**< Into parv[4]. */
+  struct md_fp fp;       /**< What the asker holds; meaningful when @a after is NULL. */
+  const char *after;     /**< NULL, or the key to continue after (into parv[4]). */
+};
+
+/** Parse an MD PULL request's trailing parameters in the fingerprinted
+ * form: parv[2] a decimal sequence number, parv[3] exactly "A" or "R" (the
+ * pull scope), and parv[4] a comma-separated list of 1..@a max (at most
+ * MD_PULL_MAX_ACCOUNTS) items, each "<account>=<fp>" (an md_fp_parse text)
+ * or "<account>=+<key>" (a continuation: rows after <key>).  An account is
+ * 1-15 bytes; an item without '=' is malformed.  A continuation must be
+ * the only item and needs scope "R"; its key runs to the end of parv[4]
+ * (commas included) and must pass md_wire_key_valid.  The form of bare
+ * names is md_pull_parse()'s.
+ *
+ * @a parv[4] is cut in place: the commas and the '=' of each item are
+ * overwritten with NUL, and the items point into it.  @a seq and
+ * @a scope are written only when the whole request parses.  On a
+ * failure @a items and @a parv[4] may already have been written: both
+ * are undefined after it, and the caller must ignore them.
+ *
+ * @param[in]  parc   Must be at least 5.
+ * @param[out] seq    The parsed sequence number.
+ * @param[out] scope  'A' or 'R'.
+ * @param[out] items  Filled with the parsed items.
+ * @param[in]  max    Capacity of @a items.
+ * @return the number of items on success, or -1 if anything is malformed.
+ */
+extern int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
+                               char *scope, struct md_pull_item items[],
+                               int max);
+
 #endif /* INCLUDED_metadata_lww_h */
