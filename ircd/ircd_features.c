@@ -836,6 +836,7 @@ feature_notify_multiline(void)
 void
 feature_notify_metadata_batch_capvalue(void)
 {
+  static int offered = 1;   /* what clients were last told */
   char val[64];
   int lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
   int bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
@@ -844,10 +845,20 @@ feature_notify_metadata_batch_capvalue(void)
                 lines < 0 ? 0 : lines, bytes < 0 ? 0 : bytes);
   cap_set_value(CAP_EVILNET_METADATA_BATCH, val);
 
-  if (feature_bool(FEAT_CAP_evilnet_metadata_batch) && lines > 0)
+  /* A withdrawn capability stays silent: a DEL only on the change from
+   * offered to withdrawn, a NEW whenever it is offered (a new value, or
+   * its return).  cap_announced (m_cap.c) is not the memory for this: a
+   * NEW does not set it again, only a CAP LS that lists the capability
+   * does, so after DEL then NEW with no LS between, the next DEL would be
+   * thought unneeded.  The switch's own hook is this function, so one
+   * change is announced once. */
+  if (feature_bool(FEAT_CAP_evilnet_metadata_batch) && lines > 0) {
     send_cap_notify("evilnet.github.io/metadata-batch", 1, val);
-  else
+    offered = 1;
+  } else if (offered) {
     send_cap_notify("evilnet.github.io/metadata-batch", 0, NULL);
+    offered = 0;
+  }
 }
 
 /** Notify clients with cap-notify of chathistory parameter changes.
