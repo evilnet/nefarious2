@@ -573,8 +573,8 @@ extern void metadata_channel_foreach_version(struct Channel *chptr,
                                                        void *arg),
                                              void *arg);
 
-/** Whether @a key counts toward METADATA_MAX_KEYS on a target (owner,
- * 2026-11-24).  The cap is for a target's own keys: a server-managed key
+/** Whether @a key counts toward a target's key cap (metadata_key_cap())
+ * (owner, 2026-11-24).  The cap is for a target's own keys: a server-managed key
  * (draft/persistence/...), a mode-synced key on a user (umode.*,
  * chathistory.nostorage, chathistory.pm), and a key in the IRCv3 metadata
  * registry (ircv3.net/registry, its user or channel list) stand outside it.

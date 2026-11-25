@@ -82,7 +82,7 @@ enum md_prereg_verdict {
   MD_PREREG_SUPERSEDED,   /**< the account's row is newer than the SET (a
                            *   write made after it): the row stands */
   MD_PREREG_LIMIT_KEYS,   /**< a new key the account has no room for
-                           *   (METADATA_MAX_KEYS): refused, reported */
+                           *   (the @a max_keys passed): refused, reported */
   MD_PREREG_LIMIT_VALUE,  /**< the value is over METADATA_MAX_VALUE_BYTES
                            *   (lowered by a rehash since the SET): refused,
                            *   reported */
@@ -114,7 +114,8 @@ extern int md_prereg_should_merge(int logged_in, int metadata_aware);
  *   default mode, a tombstone turns the mode off), so a delete of it with
  *   no row changes what the account's connections are: APPLY.
  * @param[in,out] user_keys The account's user-managed key count.
- * @param[in] max_keys METADATA_MAX_KEYS (negative: 0).
+ * @param[in] max_keys The account's key cap (metadata_key_cap() of the
+ *   holder the client registered as; negative: 0).
  * @param[in] max_value_bytes METADATA_MAX_VALUE_BYTES.
  * @return the verdict (never MD_PREREG_ERROR). */
 extern enum md_prereg_verdict md_prereg_decide(const struct md_version *stored,
@@ -170,7 +171,8 @@ struct md_prereg_ops {
  * CLEAR stands.
  * @param[in] list The writes.
  * @param[in] user_keys The account's user-managed key count.
- * @param[in] max_keys METADATA_MAX_KEYS (INT_MAX: no cap to apply).
+ * @param[in] max_keys The key cap of the holder the client registered as
+ *   (metadata_key_cap(); INT_MAX: no cap to apply).
  * @param[in] max_value_bytes METADATA_MAX_VALUE_BYTES.
  * @param[in] ops The outward calls.
  * @param[in] ctx Passed to every call.
@@ -182,8 +184,8 @@ extern int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
 /** Whether one more note fits: a new note for @a key (one not noted yet;
  * a key already noted is replaced, which may move it from sets to deletes)
  * is refused when the notes of its kind -- sets, or deletes -- already
- * number @a max_keys.  The account never holds more than METADATA_MAX_KEYS
- * user keys, so no more sets or deletes than that can matter; the bound on
+ * number @a max_keys.  The connection never holds more user keys than its
+ * cap, so no more sets or deletes than that can matter; the bound on
  * what a registering client can make us keep.  A CLEAR is not counted:
  * there is never more than one (md_prereg_note_clear()).
  * @param[in] list The notes.
@@ -191,7 +193,8 @@ extern int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
  * @param[in] is_delete Non-zero for a delete.
  * A key outside the cap (@a counts says so) always fits, and its notes are
  * not counted: those keys are a fixed few, each noted once.
- * @param[in] max_keys METADATA_MAX_KEYS (negative: 0).
+ * @param[in] max_keys The key cap of what the connection is now
+ *   (metadata_key_cap() of metadata_holder_of(); negative: 0).
  * @param[in] counts Whether a key counts toward the cap; NULL: every key.
  * @return non-zero if it fits. */
 extern int md_prereg_fits(const struct MetadataPrereg *list, const char *key,

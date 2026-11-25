@@ -875,15 +875,29 @@ static int metadata_check_account_limits(const char *account_name,
   return limit_rc;
 }
 
-/** Render a metadata_check_limits()/metadata_check_account_limits()
- * failure code as the oper-facing reason mdsync_limit_notice() logs and
- * notices (W4 plan 1.8's three wire-table strings, the last two with
- * the live limit substituted in).  @a who is the holder of the target
- * the check was made for (metadata_target_holder()): its cap and ceiling
- * are the figures told. */
+/** The setting that holds @a who's key cap (metadata_key_cap()). */
+static const char *metadata_key_cap_setting(enum md_holder who)
+{
+  switch (who) {
+  case MD_HOLDER_CHANNEL:
+    return "METADATA_MAX_KEYS_CHANNEL";
+  case MD_HOLDER_UNAUTH:
+    return "METADATA_MAX_KEYS_UNAUTH";
+  default:
+    return "METADATA_MAX_KEYS";
+  }
+}
+
+/** Render a metadata_check_limits()/metadata_check_account_limits()/
+ * metadata_check_received() failure code as the oper-facing reason
+ * mdsync_limit_notice() logs and notices, with the live figures.
+ * @a who is the holder of the target the check was made for
+ * (metadata_target_holder()): a key count names that holder's setting
+ * and its figure here (a setting of -1 shows the figure it follows), and
+ * a ceiling shows how it follows from that setting. */
 static const char *metadata_limit_why(int limit_rc, enum md_holder who)
 {
-  static char buf[64];
+  static char buf[128];
 
   switch (limit_rc) {
   case METADATA_LIMIT_UTF8:
@@ -894,18 +908,17 @@ static const char *metadata_limit_why(int limit_rc, enum md_holder who)
     return buf;
   case METADATA_LIMIT_KEYS:
     ircd_snprintf(0, buf, sizeof(buf), "key count at %s %d",
-                  who == MD_HOLDER_CHANNEL ? "METADATA_MAX_KEYS_CHANNEL"
-                  : who == MD_HOLDER_UNAUTH ? "METADATA_MAX_KEYS_UNAUTH"
-                  : "METADATA_MAX_KEYS",
-                  metadata_key_cap(who));
+                  metadata_key_cap_setting(who), metadata_key_cap(who));
     return buf;
   case METADATA_CEILING_VALUE:
     ircd_snprintf(0, buf, sizeof(buf), "value over %d bytes",
                   METADATA_VALUE_LEN - 1);
     return buf;
   case METADATA_CEILING_KEYS:
-    ircd_snprintf(0, buf, sizeof(buf), "key count at the ceiling %d",
-                  metadata_key_ceiling(who));
+    ircd_snprintf(0, buf, sizeof(buf),
+                  "key count at the ceiling %d (4 x %s %d, never under 80)",
+                  metadata_key_ceiling(who), metadata_key_cap_setting(who),
+                  metadata_key_cap(who));
     return buf;
   default:
     return "over this server's METADATA limits";
@@ -1532,7 +1545,15 @@ static int metadata_cmd_sub(struct Client *sptr, int parc, char *parv[])
       continue;
     }
 
-    /* Check if already at limit */
+    /* A key already held is confirmed again and takes no room: a
+     * client at its limit may repeat one (a revived session keeps the
+     * previous connection's subscriptions, and its client subscribes
+     * again) without losing the rest of the line. */
+    if (metadata_sub_check(sptr, key)) {
+      send_reply(sptr, RPL_METADATASUBOK, key);
+      continue;
+    }
+
     if (metadata_sub_count(sptr) >= max_subs) {
       send_fail(sptr, "METADATA", "TOO_MANY_SUBS", key,
                 "Maximum number of subscriptions reached");

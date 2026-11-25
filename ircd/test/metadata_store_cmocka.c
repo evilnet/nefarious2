@@ -72,6 +72,7 @@ static int stale_after;           /**< STALE_AFTER */
 static int max_forward;           /**< HLC_MAX_FORWARD_MS */
 static int max_keys = 20;         /**< METADATA_MAX_KEYS */
 static int max_keys_unauth = -1;  /**< METADATA_MAX_KEYS_UNAUTH */
+static int max_keys_channel = -1; /**< METADATA_MAX_KEYS_CHANNEL */
 
 int feature_int(enum Feature feat)
 {
@@ -80,7 +81,7 @@ int feature_int(enum Feature feat)
   case FEAT_METADATA_TOMBSTONE_TTL: return tombstone_ttl;
   case FEAT_METADATA_MAX_KEYS:      return max_keys;
   case FEAT_METADATA_MAX_KEYS_UNAUTH: return max_keys_unauth;
-  case FEAT_METADATA_MAX_KEYS_CHANNEL:
+  case FEAT_METADATA_MAX_KEYS_CHANNEL: return max_keys_channel;
   case FEAT_METADATA_MAX_SUBS_UNAUTH: return -1;
   case FEAT_HLC_MAX_FORWARD_MS:     return max_forward;
   default:                          return 0;
@@ -209,6 +210,7 @@ static int setup(void **state)
   max_forward = 0;    /* unbounded, as crdt_hlc reads 0 */
   max_keys = 20;
   max_keys_unauth = -1;
+  max_keys_channel = -1;
   env = NULL;
   assert_int_equal(metadata_lmdb_init("unused"), 0);
   assert_non_null(env);
@@ -735,6 +737,37 @@ static void the_notes_kept_are_bounded_by_the_connections_cap_now(void **state)
   }
   assert_int_equal(metadata_prereg_record(c, "k6", "v", 0, &st), -2);
   drop_registering(c);
+}
+
+/** A peer's row is held to the ceiling of its target's holder: four
+ * times that holder's own cap, never under 80, whatever the other
+ * holders' caps are. */
+static void each_holders_ceiling_is_four_times_its_cap_never_under_80(void **state)
+{
+  (void)state;
+  max_keys = 500;
+  max_keys_channel = 30;
+  max_keys_unauth = 21;
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_ACCOUNT), 2000);
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_CHANNEL), 120);
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_UNAUTH), 84);
+
+  /* Caps under 20 (0 among them): the floor, 80. */
+  max_keys_channel = 1;
+  max_keys_unauth = 0;
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_ACCOUNT), 2000);
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_CHANNEL), 80);
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_UNAUTH), 80);
+
+  max_keys = 19;
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_ACCOUNT), 80);
+
+  /* -1 follows METADATA_MAX_KEYS, the ceiling with it. */
+  max_keys = 100;
+  max_keys_channel = -1;
+  max_keys_unauth = -1;
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_CHANNEL), 400);
+  assert_int_equal(metadata_key_ceiling(MD_HOLDER_UNAUTH), 400);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1454,7 +1487,7 @@ static void many_subscriptions_add_and_remove(void **state)
 /* each subscribed to 550 keys, one key change checked against all of   */
 /* them.  The key is subscribed by none: a list is walked whole each   */
 /* time.  1000 us per round or more called for a set: the list measured */
-/* 2.2-3.7 ms, the set some 20-40 us.  The case asserts only answers.  */
+/* 2.2-3.7 ms, the set 18-50 us.  The case asserts only answers.        */
 /* ------------------------------------------------------------------ */
 
 #define WALK_CLIENTS 300
@@ -1535,6 +1568,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_registering_connection_has_an_account_once_sasl_succeeded, setup, teardown),
     cmocka_unit_test_setup_teardown(a_sasl_identity_without_the_completed_login_is_not_an_account, setup, teardown),
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
+    cmocka_unit_test_setup_teardown(each_holders_ceiling_is_four_times_its_cap_never_under_80, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),

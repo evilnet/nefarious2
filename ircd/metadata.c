@@ -2170,7 +2170,7 @@ static int metadata_mode_sync_index(const char *key)
 
 /** The IRCv3 metadata key registry (https://ircv3.net/registry, as of
  * 2026-11-24): its user keys and its channel keys.  Keys outside
- * METADATA_MAX_KEYS (owner, 2026-11-24).  A key registered later counts
+ * every key cap (owner, 2026-11-24).  A key registered later counts
  * toward the cap until it is added here. */
 static const char *const metadata_registry_user_keys[] = {
   "avatar", "bot", "color", "display-name", "homepage", "pronouns", "status",

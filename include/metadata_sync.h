@@ -219,8 +219,10 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
                                char scope, char *accounts[], int n);
 
-/** Notice an MD write that exceeded this server's own METADATA limits
- * (FEAT_METADATA_MAX_KEYS / FEAT_METADATA_MAX_VALUE_BYTES) on receipt
+/** Notice an MD write that exceeded this server's METADATA limits for a
+ * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
+ * fits our buffer, and a key count under the target holder's ceiling,
+ * metadata_key_ceiling()) on receipt
  * from a server link -- relayed unapplied rather than enforced
  * sender-side (W4 plan 1.8: "every form" of the MD wire table obeys
  * this same rule).  Always logs L_WARNING; throttles the oper-visible
@@ -232,11 +234,11 @@ extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
  * @param[in] target The MD target token as it appeared on the wire
  *            (a nick, #channel, *account, !sessid or =account).
  * @param[in] key The metadata key.
- * @param[in] why One of "value is not UTF-8", "value over
- *            METADATA_MAX_VALUE_BYTES %d" or "key count at
- *            METADATA_MAX_KEYS %d" (_CHANNEL / _UNAUTH for those
- *            holders), the latter two already formatted with the live
- *            limit by the caller.
+ * @param[in] why The reason, formatted with the live figures by the
+ *            caller (m_metadata.c metadata_limit_why()): "value is not
+ *            UTF-8", "value over <n> bytes", or "key count at the ceiling
+ *            <n> (4 x <setting> <cap>, never under 80)", the setting being
+ *            the target holder's METADATA_MAX_KEYS, _CHANNEL or _UNAUTH.
  */
 /** Log a "!sessid" row from @a link that this server could not apply:
  * the id names @a qualified clients with no account here (out of @a
