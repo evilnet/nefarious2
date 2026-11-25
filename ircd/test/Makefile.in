@@ -85,6 +85,7 @@ CMOCKA_TESTPROGS = \
 	bouncer_transplant_cmocka \
 	sessid_index_cmocka \
 	metadata_lww_cmocka \
+	metadata_batch_cmocka \
 	metadata_prereg_cmocka \
 	metadata_store_cmocka \
 	stale_cmocka \
@@ -212,6 +213,7 @@ DEP_SRC = \
 	bouncer_transplant_cmocka.c \
 	sessid_index_cmocka.c \
 	metadata_lww_cmocka.c \
+	metadata_batch_cmocka.c \
 	metadata_prereg_cmocka.c \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
@@ -1473,6 +1475,14 @@ metadata_lww_test.o: ../metadata_lww.c ../../include/metadata_lww.h
 METADATA_LWW_CMOCKA_OBJS = metadata_lww_cmocka.o metadata_lww_test.o
 metadata_lww_cmocka: $(METADATA_LWW_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(METADATA_LWW_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# metadata_batch tests - the module is pure (no ircd deps)
+metadata_batch_test.o: ../metadata_batch.c ../../include/metadata_batch.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../metadata_batch.c
+
+METADATA_BATCH_CMOCKA_OBJS = metadata_batch_cmocka.o metadata_batch_test.o
+metadata_batch_cmocka: $(METADATA_BATCH_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(METADATA_BATCH_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # metadata_prereg tests - the before-connect merge rule; pure, on top of
 # the pure LWW rule

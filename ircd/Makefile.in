@@ -249,6 +249,7 @@ IRCD_SRC = \
 	webpush_line.c \
 	metadata.c \
 	metadata_lww.c \
+	metadata_batch.c \
 	stale.c \
 	metadata_prereg.c \
 	metadata_sync.c \

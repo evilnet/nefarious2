@@ -1,0 +1,52 @@
+/*
+ * IRC - Internet Relay Chat, ircd/metadata_batch.c
+ *
+ * The pure decisions of the metadata-batch client batch type; see
+ * include/metadata_batch.h.  No ircd dependencies.
+ */
+#include <stddef.h>
+#include <string.h>
+
+#include "../include/metadata_batch.h"
+
+/* Case-insensitive ASCII compare of @a s against upper-case @a want. */
+static int sub_is(const char *s, const char *want)
+{
+  for (; *want; s++, want++) {
+    char c = *s;
+    if (c >= 'a' && c <= 'z')
+      c = (char)(c - 'a' + 'A');
+    if (c != *want)
+      return 0;
+  }
+  return *s == '\0';
+}
+
+enum md_batch_line md_batch_classify(int parc, char *const parv[],
+                                     int batch_is_self, int same_target)
+{
+  if (parc < 3 || !parv[2])
+    return MD_BL_INVALID;
+  if (sub_is(parv[2], "SET"))
+    return same_target ? MD_BL_SET : MD_BL_BAD_TARGET;
+  if (sub_is(parv[2], "SUB"))
+    return (batch_is_self && same_target) ? MD_BL_SUB : MD_BL_BAD_TARGET;
+  if (sub_is(parv[2], "UNSUB"))
+    return (batch_is_self && same_target) ? MD_BL_UNSUB : MD_BL_BAD_TARGET;
+  return MD_BL_INVALID;
+}
+
+size_t md_batch_line_bytes(int parc, char *const parv[])
+{
+  size_t n = 8; /* "METADATA" */
+  int i;
+
+  for (i = 1; i < parc; i++)
+    n += 1 + (parv[i] ? strlen(parv[i]) : 0);
+  return n;
+}
+
+int md_batch_cooldown(size_t total_bytes)
+{
+  return MD_BATCH_FLAT_CHARGE + (int)(total_bytes / 1024);
+}
