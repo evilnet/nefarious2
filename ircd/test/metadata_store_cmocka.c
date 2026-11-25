@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <cmocka.h>
 
 #include "channel.h"
@@ -1283,6 +1284,208 @@ static void a_strangers_walk_passes_the_private_rows(void **state)
   assert_int_equal(steps, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* A client's subscriptions: what METADATA SUB / UNSUB / SUBS and the  */
+/* notify path see (pinned before the list became a set, Task A4)      */
+/* ------------------------------------------------------------------ */
+
+/** The listing as METADATA SUBS walks it, keys joined by spaces. */
+static void subs_listed(struct Client *c, char *buf, size_t len)
+{
+  struct MetadataSub *s;
+
+  buf[0] = '\0';
+  for (s = metadata_sub_list(c); s; s = s->next) {
+    if (buf[0])
+      strncat(buf, " ", len - strlen(buf) - 1);
+    strncat(buf, s->key, len - strlen(buf) - 1);
+  }
+}
+
+/* Adding a key twice (in any case) keeps one entry, spelled as first
+ * added; a check matches in any case. */
+static void a_subscription_is_kept_once(void **state)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+  char buf[128];
+
+  (void)state;
+  assert_non_null(c);
+  assert_int_equal(metadata_sub_count(c), 0);
+  assert_null(metadata_sub_list(c));
+  assert_int_equal(metadata_sub_check(c, "avatar"), 0);
+  assert_int_equal(metadata_sub_add(c, "avatar"), 0);
+  assert_int_equal(metadata_sub_add(c, "Display-Name"), 0);
+  assert_int_equal(metadata_sub_add(c, "AVATAR"), 0);
+  assert_int_equal(metadata_sub_add(c, "display-name"), 0);
+  assert_int_equal(metadata_sub_count(c), 2);
+  assert_int_equal(metadata_sub_check(c, "Avatar"), 1);
+  assert_int_equal(metadata_sub_check(c, "DISPLAY-NAME"), 1);
+  assert_int_equal(metadata_sub_check(c, "avatars"), 0);
+  assert_int_equal(metadata_sub_check(c, "avata"), 0);
+  subs_listed(c, buf, sizeof(buf));
+  assert_string_equal(buf, "Display-Name avatar");
+  /* No client, no key. */
+  assert_int_equal(metadata_sub_add(NULL, "x"), -1);
+  assert_int_equal(metadata_sub_add(c, NULL), -1);
+  assert_int_equal(metadata_sub_check(NULL, "avatar"), 0);
+  assert_int_equal(metadata_sub_check(c, NULL), 0);
+  assert_int_equal(metadata_sub_del(NULL, "avatar"), -1);
+  assert_int_equal(metadata_sub_del(c, NULL), -1);
+  assert_int_equal(metadata_sub_count(NULL), 0);
+  assert_null(metadata_sub_list(NULL));
+  metadata_sub_free(c);
+  assert_null(metadata_sub_list(c));
+  assert_int_equal(metadata_sub_count(c), 0);
+  free(c);
+}
+
+/* METADATA SUBS lists newest first; a repeated SUB does not move a key;
+ * UNSUB takes it out of the listing and a fresh SUB puts it first. */
+static void subs_lists_newest_first(void **state)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+  char buf[128];
+
+  (void)state;
+  assert_non_null(c);
+  assert_int_equal(metadata_sub_add(c, "k1"), 0);
+  assert_int_equal(metadata_sub_add(c, "k2"), 0);
+  assert_int_equal(metadata_sub_add(c, "k3"), 0);
+  assert_int_equal(metadata_sub_add(c, "k4"), 0);
+  assert_int_equal(metadata_sub_add(c, "k5"), 0);
+  assert_int_equal(metadata_sub_add(c, "k3"), 0);
+  subs_listed(c, buf, sizeof(buf));
+  assert_string_equal(buf, "k5 k4 k3 k2 k1");
+  assert_int_equal(metadata_sub_del(c, "K3"), 0);
+  assert_int_equal(metadata_sub_del(c, "k3"), -1);
+  assert_int_equal(metadata_sub_check(c, "k3"), 0);
+  assert_int_equal(metadata_sub_count(c), 4);
+  subs_listed(c, buf, sizeof(buf));
+  assert_string_equal(buf, "k5 k4 k2 k1");
+  assert_int_equal(metadata_sub_del(c, "k5"), 0);   /* the newest */
+  assert_int_equal(metadata_sub_del(c, "k1"), 0);   /* the oldest */
+  subs_listed(c, buf, sizeof(buf));
+  assert_string_equal(buf, "k4 k2");
+  assert_int_equal(metadata_sub_add(c, "k3"), 0);
+  subs_listed(c, buf, sizeof(buf));
+  assert_string_equal(buf, "k3 k4 k2");
+  assert_int_equal(metadata_sub_del(c, "k4"), 0);
+  assert_int_equal(metadata_sub_del(c, "k2"), 0);
+  assert_int_equal(metadata_sub_del(c, "k3"), 0);
+  assert_int_equal(metadata_sub_count(c), 0);
+  assert_null(metadata_sub_list(c));
+  assert_int_equal(metadata_sub_del(c, "k3"), -1);
+  /* Empty again, it takes keys again. */
+  assert_int_equal(metadata_sub_add(c, "k6"), 0);
+  assert_int_equal(metadata_sub_check(c, "k6"), 1);
+  metadata_sub_free(c);
+  free(c);
+}
+
+/* Many keys: half taken out (every other one, so removals land all over
+ * any table), the rest still found, the listing still newest first. */
+static void many_subscriptions_add_and_remove(void **state)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+  struct MetadataSub *s;
+  char key[METADATA_KEY_LEN];
+  int i, n;
+
+  (void)state;
+  assert_non_null(c);
+  for (i = 0; i < 1000; i++) {
+    snprintf(key, sizeof(key), "seance/s%04d", i);
+    assert_int_equal(metadata_sub_add(c, key), 0);
+  }
+  assert_int_equal(metadata_sub_count(c), 1000);
+  for (i = 0; i < 1000; i += 2) {
+    snprintf(key, sizeof(key), "seance/s%04d", i);
+    assert_int_equal(metadata_sub_del(c, key), 0);
+  }
+  assert_int_equal(metadata_sub_count(c), 500);
+  for (i = 0; i < 1000; i++) {
+    snprintf(key, sizeof(key), "SEANCE/S%04d", i);
+    assert_int_equal(metadata_sub_check(c, key), i % 2);
+  }
+  /* Listing: s0999, s0997, ... s0001. */
+  for (s = metadata_sub_list(c), i = 999, n = 0; s; s = s->next, i -= 2, n++) {
+    snprintf(key, sizeof(key), "seance/s%04d", i);
+    assert_string_equal(s->key, key);
+  }
+  assert_int_equal(n, 500);
+  /* Put the removed ones back: now 1000 again, all found. */
+  for (i = 0; i < 1000; i += 2) {
+    snprintf(key, sizeof(key), "seance/s%04d", i);
+    assert_int_equal(metadata_sub_add(c, key), 0);
+  }
+  assert_int_equal(metadata_sub_count(c), 1000);
+  for (i = 0; i < 1000; i++) {
+    snprintf(key, sizeof(key), "seance/s%04d", i);
+    assert_int_equal(metadata_sub_check(c, key), 1);
+  }
+  metadata_sub_free(c);
+  assert_null(metadata_sub_list(c));
+  assert_int_equal(metadata_sub_count(c), 0);
+  assert_int_equal(metadata_sub_check(c, "seance/s0001"), 0);
+  metadata_sub_free(c);                 /* twice is harmless */
+  free(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* The subscription walk at the intended scale (Task A4): 300 clients   */
+/* each subscribed to 550 keys, one key change checked against all of   */
+/* them.  The key is subscribed by none: a list is walked whole each   */
+/* time.  1000 us per round or more called for a set: the list measured */
+/* 2.2-3.7 ms, the set some 20-40 us.  The case asserts only answers.  */
+/* ------------------------------------------------------------------ */
+
+#define WALK_CLIENTS 300
+#define WALK_SUBS    550
+#define WALK_ROUNDS  100
+
+static void sub_walk_timing(void **state)
+{
+  struct Client **cl;
+  struct timespec t0, t1;
+  char key[METADATA_KEY_LEN];
+  double us;
+  int i, j, r, hits = 0;
+
+  (void)state;
+  cl = calloc(WALK_CLIENTS, sizeof(*cl));
+  assert_non_null(cl);
+  /* The sub functions touch only the client's own list. */
+  for (i = 0; i < WALK_CLIENTS; i++) {
+    cl[i] = calloc(1, sizeof(*cl[i]));
+    assert_non_null(cl[i]);
+    for (j = 0; j < WALK_SUBS; j++) {
+      snprintf(key, sizeof(key), "seance/s%03d", j);
+      assert_int_equal(metadata_sub_add(cl[i], key), 0);
+    }
+  }
+  assert_int_equal(metadata_sub_count(cl[0]), WALK_SUBS);
+
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (r = 0; r < WALK_ROUNDS; r++)
+    for (i = 0; i < WALK_CLIENTS; i++)
+      hits += metadata_sub_check(cl[i], "avatar");
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+
+  us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6
+        + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3) / WALK_ROUNDS;
+  print_message("sub_walk_timing: %d clients x %d subscriptions, a miss: "
+                "%.1f us per round (mean of %d)\n",
+                WALK_CLIENTS, WALK_SUBS, us, WALK_ROUNDS);
+  assert_int_equal(hits, 0);
+
+  for (i = 0; i < WALK_CLIENTS; i++) {
+    metadata_sub_free(cl[i]);
+    free(cl[i]);
+  }
+  free(cl);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1329,6 +1532,10 @@ int main(void)
     cmocka_unit_test(who_may_write),
     cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_strangers_walk_passes_the_private_rows, setup, teardown),
+    cmocka_unit_test(a_subscription_is_kept_once),
+    cmocka_unit_test(subs_lists_newest_first),
+    cmocka_unit_test(many_subscriptions_add_and_remove),
+    cmocka_unit_test(sub_walk_timing),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

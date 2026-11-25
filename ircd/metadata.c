@@ -3885,6 +3885,84 @@ void metadata_free_channel(struct Channel *chptr)
 
 /* ========== Subscription functions ========== */
 
+/* A client's subscriptions are a set: an open-addressed table (linear
+ * probing, no tombstones -- a removal shifts the run behind it back) over
+ * the entries, which also form a doubly linked listing, newest first, the
+ * order METADATA SUBS has always shown.  A key change asks every local
+ * metadata-aware client whether it follows the key; with up to
+ * METADATA_MAX_SUBS (hundreds) keys each, a list walk there measured
+ * 2.2-3.7 ms per change at 300 clients x 550 keys (Task A4).
+ *
+ * Keys match as ircd_strcmp() matches them (case-insensitively, by
+ * ToLower), so the hash is over the ToLower-folded key. */
+
+/** Slots of a client's table on its first subscription. */
+#define SUB_SLOTS_MIN 16
+
+/** A client's subscriptions (cli_metadatasub); NULL while it has none. */
+struct MetadataSubSet {
+  struct MetadataSub *head;     /**< Listing, newest first */
+  struct MetadataSub **slots;   /**< Table; NULL is an empty slot */
+  unsigned int mask;            /**< Table size - 1 (a power of two) */
+  unsigned int count;           /**< Entries */
+};
+
+/** Hash of a key, folded as ircd_strcmp() folds it (FNV-1a). */
+static unsigned int sub_hash(const char *key)
+{
+  unsigned int h = 2166136261u;
+
+  for (; *key; key++) {
+    h ^= (unsigned char)ToLower(*key);
+    h *= 16777619u;
+  }
+  return h;
+}
+
+/** The slot holding @a key, or the empty slot that ends its run. */
+static unsigned int sub_find(const struct MetadataSubSet *set,
+                             const char *key, unsigned int h)
+{
+  unsigned int i = h & set->mask;
+  struct MetadataSub *sub;
+
+  while ((sub = set->slots[i])) {
+    if (sub->hash == h && ircd_strcmp(sub->key, key) == 0)
+      break;
+    i = (i + 1) & set->mask;
+  }
+  return i;
+}
+
+/** Put @a sub in the first empty slot of its run. */
+static void sub_place(struct MetadataSub **slots, unsigned int mask,
+                      struct MetadataSub *sub)
+{
+  unsigned int i = sub->hash & mask;
+
+  while (slots[i])
+    i = (i + 1) & mask;
+  slots[i] = sub;
+}
+
+/** Double the table. */
+static int sub_grow(struct MetadataSubSet *set)
+{
+  unsigned int mask = set->mask * 2 + 1;
+  struct MetadataSub **slots;
+  struct MetadataSub *sub;
+
+  slots = (struct MetadataSub **)MyCalloc(mask + 1, sizeof(*slots));
+  if (!slots)
+    return -1;
+  for (sub = set->head; sub; sub = sub->next)
+    sub_place(slots, mask, sub);
+  MyFree(set->slots);
+  set->slots = slots;
+  set->mask = mask;
+  return 0;
+}
+
 /** Create a new subscription entry. */
 static struct MetadataSub *create_sub(const char *key)
 {
@@ -3897,35 +3975,63 @@ static struct MetadataSub *create_sub(const char *key)
   ircd_strncpy(sub->key, key, METADATA_KEY_LEN);
   sub->key[METADATA_KEY_LEN - 1] = '\0';  /* redundant: strlcpy already NUL-terminates within bounds */
   sub->next = NULL;
+  sub->prev = NULL;
+  /* The spelling kept (truncated as stored) places the entry. */
+  sub->hash = sub_hash(sub->key);
 
   return sub;
 }
 
 /** Add a subscription for a client.
+ * The cap is the caller's (METADATA SUB checks metadata_sub_cap()).
  * @param[in] cptr Client subscribing.
  * @param[in] key Key to subscribe to.
- * @return 0 on success, -1 if limit reached or already subscribed.
+ * @return 0 on success or if already subscribed, -1 on a bad argument
+ * or no memory.
  */
 int metadata_sub_add(struct Client *cptr, const char *key)
 {
+  struct MetadataSubSet *set;
   struct MetadataSub *sub;
 
   if (!cptr || !key)
     return -1;
 
-  /* Check if already subscribed */
-  for (sub = cli_metadatasub(cptr); sub; sub = sub->next) {
-    if (ircd_strcmp(sub->key, key) == 0)
-      return 0;  /* Already subscribed, success */
+  set = cli_metadatasub(cptr);
+  if (set && set->slots[sub_find(set, key, sub_hash(key))])
+    return 0;  /* Already subscribed, success */
+
+  if (!set) {
+    set = (struct MetadataSubSet *)MyCalloc(1, sizeof(*set));
+    if (!set)
+      return -1;
+    set->slots = (struct MetadataSub **)MyCalloc(SUB_SLOTS_MIN,
+                                                 sizeof(*set->slots));
+    if (!set->slots) {
+      MyFree(set);
+      return -1;
+    }
+    set->mask = SUB_SLOTS_MIN - 1;
+    cli_metadatasub(cptr) = set;
+  } else if ((set->count + 1) * 4 > (set->mask + 1) * 3) {
+    /* At most three quarters full: a run always ends. */
+    if (sub_grow(set))
+      return -1;
   }
 
-  /* Create new subscription */
   sub = create_sub(key);
-  if (!sub)
+  if (!sub) {
+    if (!set->count)
+      metadata_sub_free(cptr);
     return -1;
+  }
 
-  sub->next = cli_metadatasub(cptr);
-  cli_metadatasub(cptr) = sub;
+  sub_place(set->slots, set->mask, sub);
+  sub->next = set->head;
+  if (set->head)
+    set->head->prev = sub;
+  set->head = sub;
+  set->count++;
 
   return 0;
 }
@@ -3937,23 +4043,41 @@ int metadata_sub_add(struct Client *cptr, const char *key)
  */
 int metadata_sub_del(struct Client *cptr, const char *key)
 {
-  struct MetadataSub *sub, *prev = NULL;
+  struct MetadataSubSet *set;
+  struct MetadataSub *sub;
+  unsigned int i, j, k;
 
-  if (!cptr || !key)
+  if (!cptr || !key || !(set = cli_metadatasub(cptr)))
     return -1;
 
-  for (sub = cli_metadatasub(cptr); sub; prev = sub, sub = sub->next) {
-    if (ircd_strcmp(sub->key, key) == 0) {
-      if (prev)
-        prev->next = sub->next;
-      else
-        cli_metadatasub(cptr) = sub->next;
-      MyFree(sub);
-      return 0;
+  i = sub_find(set, key, sub_hash(key));
+  if (!(sub = set->slots[i]))
+    return -1;  /* Not found */
+
+  if (sub->prev)
+    sub->prev->next = sub->next;
+  else
+    set->head = sub->next;
+  if (sub->next)
+    sub->next->prev = sub->prev;
+
+  /* Close the hole: an entry further along the run moves back into it
+   * unless its home slot lies cyclically in (hole, entry]. */
+  set->slots[i] = NULL;
+  for (j = (i + 1) & set->mask; set->slots[j]; j = (j + 1) & set->mask) {
+    k = set->slots[j]->hash & set->mask;
+    if ((j > i) ? (k <= i || k > j) : (k <= i && k > j)) {
+      set->slots[i] = set->slots[j];
+      set->slots[j] = NULL;
+      i = j;
     }
   }
 
-  return -1;  /* Not found */
+  MyFree(sub);
+  if (!--set->count)
+    metadata_sub_free(cptr);
+
+  return 0;
 }
 
 /** Check if a client is subscribed to a key.
@@ -3963,28 +4087,23 @@ int metadata_sub_del(struct Client *cptr, const char *key)
  */
 int metadata_sub_check(struct Client *cptr, const char *key)
 {
-  struct MetadataSub *sub;
+  struct MetadataSubSet *set;
 
-  if (!cptr || !key)
+  if (!cptr || !key || !(set = cli_metadatasub(cptr)))
     return 0;
 
-  for (sub = cli_metadatasub(cptr); sub; sub = sub->next) {
-    if (ircd_strcmp(sub->key, key) == 0)
-      return 1;
-  }
-
-  return 0;
+  return set->slots[sub_find(set, key, sub_hash(key))] != NULL;
 }
 
 /** List subscriptions for a client.
  * @param[in] cptr Client to list.
- * @return Head of subscription list.
+ * @return Head of the listing (newest first; follow MetadataSub::next).
  */
 struct MetadataSub *metadata_sub_list(struct Client *cptr)
 {
-  if (!cptr)
+  if (!cptr || !cli_metadatasub(cptr))
     return NULL;
-  return cli_metadatasub(cptr);
+  return cli_metadatasub(cptr)->head;
 }
 
 /** Count subscriptions for a client.
@@ -3993,16 +4112,9 @@ struct MetadataSub *metadata_sub_list(struct Client *cptr)
  */
 int metadata_sub_count(struct Client *cptr)
 {
-  struct MetadataSub *sub;
-  int count = 0;
-
-  if (!cptr)
+  if (!cptr || !cli_metadatasub(cptr))
     return 0;
-
-  for (sub = cli_metadatasub(cptr); sub; sub = sub->next)
-    count++;
-
-  return count;
+  return (int)cli_metadatasub(cptr)->count;
 }
 
 /** Free all subscriptions for a client.
@@ -4010,15 +4122,18 @@ int metadata_sub_count(struct Client *cptr)
  */
 void metadata_sub_free(struct Client *cptr)
 {
+  struct MetadataSubSet *set;
   struct MetadataSub *sub, *next;
 
-  if (!cptr)
+  if (!cptr || !(set = cli_metadatasub(cptr)))
     return;
 
-  for (sub = cli_metadatasub(cptr); sub; sub = next) {
+  for (sub = set->head; sub; sub = next) {
     next = sub->next;
     MyFree(sub);
   }
+  MyFree(set->slots);
+  MyFree(set);
 
   cli_metadatasub(cptr) = NULL;
 }

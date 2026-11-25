@@ -105,10 +105,13 @@ struct MetadataEntry {
 typedef char metadata_prereg_key_len_check[(MD_PREREG_KEY_LEN == METADATA_KEY_LEN) ? 1 : -1];
 typedef char metadata_prereg_value_len_check[(MD_PREREG_VALUE_LEN == METADATA_VALUE_LEN) ? 1 : -1];
 
-/** Metadata subscription for a client */
+/** Metadata subscription for a client: one key of its set
+ * (metadata_sub_list() gives the listing, newest first). */
 struct MetadataSub {
   char key[METADATA_KEY_LEN];           /**< Key being subscribed to */
-  struct MetadataSub *next;             /**< Next subscription in list */
+  struct MetadataSub *next;             /**< Next (older) subscription in the listing */
+  struct MetadataSub *prev;             /**< Previous (newer) one; NULL at the head */
+  unsigned int hash;                    /**< Hash of the case-folded key */
 };
 
 /** Shutdown the metadata subsystem */
@@ -704,7 +707,8 @@ extern void metadata_free_channel(struct Channel *chptr);
 /** Add a subscription for a client.
  * @param[in] cptr Client subscribing.
  * @param[in] key Key to subscribe to.
- * @return 0 on success, -1 if limit reached.
+ * @return 0 on success or if already subscribed, -1 on a bad argument or
+ * no memory (the cap is the caller's: metadata_sub_cap()).
  */
 extern int metadata_sub_add(struct Client *cptr, const char *key);
 
@@ -724,7 +728,7 @@ extern int metadata_sub_check(struct Client *cptr, const char *key);
 
 /** List subscriptions for a client.
  * @param[in] cptr Client to list.
- * @return Head of subscription list.
+ * @return Head of the listing, newest first (follow MetadataSub::next).
  */
 extern struct MetadataSub *metadata_sub_list(struct Client *cptr);
 

@@ -75,7 +75,7 @@ struct hostent;
 struct Privs;
 struct AuthRequest;
 struct MetadataEntry;
-struct MetadataSub;
+struct MetadataSubSet;
 struct MetadataPrereg;
 struct SASLSession;
 
@@ -759,7 +759,7 @@ struct Client {
 
   /* IRCv3 Metadata */
   struct MetadataEntry* cli_metadata;    /**< Client metadata key-value pairs */
-  struct MetadataSub*   cli_metadatasub; /**< Client metadata subscriptions */
+  struct MetadataSubSet* cli_metadatasub; /**< Client metadata subscriptions (metadata.c) */
   struct MetadataPrereg* cli_metadata_prereg; /**< Before-connect writes to itself, until registration ends (metadata.h) */
   time_t                cli_metadata_lastcmd;  /**< Time of last metadata command */
   int                   cli_metadata_cmdcnt;   /**< Metadata commands this second */
