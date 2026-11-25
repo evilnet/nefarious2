@@ -2370,11 +2370,12 @@ METADATA_MAX_KEYS
 How many metadata keys a logged-in account may have of its own.  The
 server where the key is written enforces it; a row arriving from another
 server is applied whatever this says, up to a ceiling of four times the
-holder's cap (never under 80) that only stops a runaway peer.  Three
-kinds of key stand outside every cap: the IRCv3 registry keys (avatar,
-bot, color, display-name, homepage, pronouns and status for users;
-avatar and display-name for channels), the keys synced with user and
-channel modes, and draft/persistence/ keys.  The draft/metadata-2
+holder's cap (never under 80) that only stops a runaway peer.  Some keys
+stand outside the cap.  A user's are the IRCv3 registry keys (avatar,
+bot, color, display-name, homepage, pronouns and status), the keys
+synced with user modes (umode.*, chathistory.nostorage and
+chathistory.pm) and draft/persistence/ keys.  A channel's are avatar,
+display-name and draft/persistence/ keys.  The draft/metadata-2
 capability value advertises this figure plus the keys outside the cap
 that a client may set on itself.
 
@@ -2394,8 +2395,8 @@ METADATA_MAX_KEYS_CHANNEL
  * Default: -1
 
 How many metadata keys a channel may have of its own.  -1 follows
-METADATA_MAX_KEYS; 0 or more is the cap.  The same keys stand outside
-the cap as for METADATA_MAX_KEYS.
+METADATA_MAX_KEYS; 0 or more is the cap.  Only avatar, display-name and
+draft/persistence/ keys stand outside it.
 
 METADATA_MAX_KEYS_UNAUTH
  * Type: integer
@@ -2403,8 +2404,9 @@ METADATA_MAX_KEYS_UNAUTH
 
 How many metadata keys a user who is not logged in may have of its own.
 -1 follows METADATA_MAX_KEYS; 0 or more is the cap.  With 0 such a user
-can set only the keys that stand outside every cap: the IRCv3 registry
-keys, the mode-synced keys and draft/persistence/ keys.
+can set only the keys that stand outside a user's cap: the IRCv3
+registry user keys, the keys synced with user modes and
+draft/persistence/ keys.
 
 METADATA_MAX_SUBS
  * Type: integer
