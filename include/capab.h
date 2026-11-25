@@ -103,6 +103,7 @@ enum Capab {
   _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", 0),
   _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", 0),
   _CAP(DRAFT_METADATA2, 0, "draft/metadata-2", 0),
+  _CAP(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", 0),
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", 0),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", 0),
   _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", 0),
@@ -222,6 +223,7 @@ extern void feature_notify_accountreg_capvalue(void);
  * (as metadata_max_keys_total() counts it) and METADATA_MAX_VALUE_BYTES.
  * Defined in m_metadata.c. */
 extern void feature_notify_metadata_capvalue(void);
+extern void feature_notify_metadata_batch_capvalue(void);
 extern void feature_notify_cap_accountreg(void);
 
 /* CAP notify batching for rehash - aggregates multiple CAP NEW/DEL into single messages */

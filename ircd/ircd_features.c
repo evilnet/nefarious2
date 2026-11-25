@@ -829,6 +829,27 @@ feature_notify_multiline(void)
             valbuf);
 }
 
+/** evilnet.github.io/metadata-batch: its value follows the two limits and
+ * the capability follows its switch and METADATA_BATCH_MAX_LINES (0
+ * withdraws it, as cap_offered_at() has it).  Called from each of the
+ * three settings, and once at boot (ircd.c) for the configured values. */
+void
+feature_notify_metadata_batch_capvalue(void)
+{
+  char val[64];
+  int lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
+  int bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
+
+  ircd_snprintf(0, val, sizeof(val), "max-lines=%d,max-bytes=%d",
+                lines < 0 ? 0 : lines, bytes < 0 ? 0 : bytes);
+  cap_set_value(CAP_EVILNET_METADATA_BATCH, val);
+
+  if (feature_bool(FEAT_CAP_evilnet_metadata_batch) && lines > 0)
+    send_cap_notify("evilnet.github.io/metadata-batch", 1, val);
+  else
+    send_cap_notify("evilnet.github.io/metadata-batch", 0, NULL);
+}
+
 /** Notify clients with cap-notify of chathistory parameter changes.
  * Called when CHATHISTORY_MAX, CHATHISTORY_RETENTION, or CHATHISTORY_PRIVATE
  * is modified. Sends CAP NEW draft/chathistory=limit=X,retention=Xd[,pm].
@@ -1491,6 +1512,9 @@ static struct FeatureDesc {
   F_I(METADATA_MAX_SUBS, 0, 50, feature_notify_metadata_capvalue),
   F_I(METADATA_MAX_SUBS_UNAUTH, 0, -1, 0),  /* Subscriptions of a connection not logged in; -1 follows METADATA_MAX_SUBS */
   F_I(METADATA_RATE_LIMIT, 0, 10, 0),
+  F_B(CAP_evilnet_metadata_batch, 0, 1, feature_notify_metadata_batch_capvalue),  /* evilnet.github.io/metadata-batch */
+  F_I(METADATA_BATCH_MAX_LINES, 0, 100, feature_notify_metadata_batch_capvalue),  /* METADATA lines one batch may hold; the cap's max-lines. 0 withdraws the capability */
+  F_I(METADATA_BATCH_MAX_BYTES, 0, 32768, feature_notify_metadata_batch_capvalue),  /* bytes of those lines one batch may hold; the cap's max-bytes */
   F_I(REDACT_WINDOW, 0, 300, 0),
   F_I(REDACT_OPER_WINDOW, 0, 0, 0),
   F_B(REDACT_CHANOP_OTHERS, 0, 1, 0),

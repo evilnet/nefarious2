@@ -540,6 +540,7 @@ static struct capabilities capab_list[] = {
   _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", FEAT_CAP_draft_channel_rename),
   _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", FEAT_CAP_evilnet_channel_relocate),
   _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=34,max-value-bytes=300"),  /* the defaults; feature_notify_metadata_capvalue() replaces it from the settings at boot */
+  _CAP_V(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", FEAT_CAP_evilnet_metadata_batch, "max-lines=100,max-bytes=32768"),  /* the defaults; feature_notify_metadata_batch_capvalue() replaces it from the settings at boot */
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", FEAT_CAP_draft_webpush),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", FEAT_CAP_draft_authtoken),
   _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", FEAT_CAP_evilnet_persistence),
@@ -759,6 +760,8 @@ static void cap_reply(struct Client *sptr, char lines[][BUFSIZE], int n)
  * - draft/authtoken: a service, since without one there is nothing to
  *   negotiate (registration-burst SERVICELIST, TOKEN NEW/DEL); the TOKEN
  *   command itself never needs the cap;
+ * - evilnet.github.io/metadata-batch: METADATA_BATCH_MAX_LINES above 0 (0
+ *   withdraws it);
  * - draft/webpush: libkc's HTTP transport, which delivers the pushes and
  *   is set up only at boot (switching the feature on later cannot
  *   start it);
@@ -781,6 +784,8 @@ cap_offered_at(const struct capabilities *cap, unsigned short version)
     available = authtoken_service_count() != 0;
   else if (cap->cap == CAP_DRAFT_WEBPUSH)
     available = kc_transport_ready;   /* no delivery without libkc */
+  else if (cap->cap == CAP_EVILNET_METADATA_BATCH)
+    available = feature_int(FEAT_METADATA_BATCH_MAX_LINES) > 0; /* 0 lines withdraws it */
 #ifdef USE_SSL
   else if (cap->cap == CAP_STS)
     min_version = CAP_VERSION_302;

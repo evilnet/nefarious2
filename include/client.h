@@ -2135,6 +2135,11 @@ struct Client {
  * batches and is sent them (draft/multiline requires batch). */
 #define MultilineInUse(cli) \
   (CapOwnHas((cli), CAP_DRAFT_MULTILINE) && CapOwnHas((cli), CAP_BATCH))
+/** evilnet.github.io/metadata-batch is in use on this connection: it may
+ * send metadata batches.  Asks MetadataAware(), not a metadata capability
+ * of its own (include/metadata.h). */
+#define MetadataBatchInUse(cli) \
+  (CapOwnHas((cli), CAP_EVILNET_METADATA_BATCH) && MetadataAware(cli))
 /** draft/event-playback is in use on this connection: its history
  * batches carry the stored events (JOIN, PART, ...); draft/event-playback
  * requires batch. */

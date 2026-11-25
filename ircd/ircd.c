@@ -1382,6 +1382,7 @@ int main(int argc, char **argv) {
   /* draft/metadata-2's limits, from the settings (the compiled-in value
    * is the defaults'); their feature hooks keep it in step after. */
   feature_notify_metadata_capvalue();
+  feature_notify_metadata_batch_capvalue();
   /* While PERSISTENCE_DRAFT_EXTRAS keeps the old names working,
    * draft/persistence keeps the value too: clients written against them
    * read attach-cursor there (feature_notify_persistence_draft_extras()). */
