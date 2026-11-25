@@ -686,11 +686,27 @@ static void a_registering_connection_has_an_account_once_sasl_succeeded(void **s
   (void)state;
   assert_int_equal(metadata_holder_of(c), MD_HOLDER_UNAUTH);
   strcpy(cli_saslaccount(c), "gus");
+  SetSASLComplete(c);
   assert_int_equal(metadata_holder_of(c), MD_HOLDER_ACCOUNT);
   /* Registered, the login is what registration applied (the account it
    * carries), not a name left from the exchange. */
   cli_status(c) = STAT_USER;
   assert_int_equal(metadata_holder_of(c), MD_HOLDER_UNAUTH);
+  drop_registering(c);
+}
+
+static void a_sasl_identity_without_the_completed_login_is_not_an_account(void **state)
+{
+  struct Client *c = new_registering();
+
+  (void)state;
+  /* The name is set while the exchange runs; registration applies it only
+   * once the login is complete (auth_complete_sasl()). */
+  strcpy(cli_saslaccount(c), "gus");
+  assert_false(IsSASLComplete(c));
+  assert_int_equal(metadata_holder_of(c), MD_HOLDER_UNAUTH);
+  SetSASLComplete(c);
+  assert_int_equal(metadata_holder_of(c), MD_HOLDER_ACCOUNT);
   drop_registering(c);
 }
 
@@ -712,6 +728,7 @@ static void the_notes_kept_are_bounded_by_the_connections_cap_now(void **state)
   assert_int_equal(metadata_prereg_record(c, "avatar", "v", 0, &st), 0);
   /* SASL succeeded: the account's five. */
   strcpy(cli_saslaccount(c), "gus");
+  SetSASLComplete(c);
   for (i = 2; i <= 5; i++) {
     snprintf(key, sizeof(key), "k%d", i);
     assert_int_equal(metadata_prereg_record(c, key, "v", 0, &st), 0);
@@ -1516,6 +1533,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_channel_counts_by_the_channel_list, setup, teardown),
     cmocka_unit_test(the_advertised_total),
     cmocka_unit_test_setup_teardown(a_registering_connection_has_an_account_once_sasl_succeeded, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_sasl_identity_without_the_completed_login_is_not_an_account, setup, teardown),
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),

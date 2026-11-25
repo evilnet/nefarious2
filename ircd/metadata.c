@@ -2235,8 +2235,10 @@ enum md_holder metadata_holder_of(const struct Client *cptr)
   if (IsAccount(cptr) && account && *account)
     return MD_HOLDER_ACCOUNT;
   /* A connection of ours still registering has an account once SASL has
-   * succeeded: registration applies that login (auth_complete_sasl()). */
-  if (MyConnect(cptr) && !IsRegistered(cptr) && cli_saslaccount(cptr)[0])
+   * succeeded: registration applies that login (auth_complete_sasl()),
+   * and only a completed one, not a name set while the exchange runs. */
+  if (MyConnect(cptr) && !IsRegistered(cptr) && IsSASLComplete(cptr)
+      && cli_saslaccount(cptr)[0])
     return MD_HOLDER_ACCOUNT;
   return MD_HOLDER_UNAUTH;
 }
