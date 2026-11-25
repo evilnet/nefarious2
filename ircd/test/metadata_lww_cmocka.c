@@ -1289,6 +1289,149 @@ static void test_limit_resolve_negative_base_is_zero(void **state)
   assert_int_equal(md_limit_resolve(-1, -5), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Account fingerprint (md_fp)                                         */
+/* ------------------------------------------------------------------ */
+
+static void fp_row1(struct md_fp *fp)
+{
+  struct md_version v;
+  memset(&v, 0, sizeof(v));
+  v.st.ms = 1795000000000ULL; v.st.logical = 0; v.st.node = 1;
+  v.vis = 1; v.value = "dark"; v.vlen = 4;
+  md_fp_add(fp, "seance/theme", &v);
+}
+
+static void fp_row2(struct md_fp *fp)
+{
+  struct md_version v;
+  memset(&v, 0, sizeof(v));
+  v.st.ms = 1795000000001ULL; v.st.logical = 2; v.st.node = 3;
+  v.tombstone = 1;
+  md_fp_add(fp, "seance/old", &v);
+}
+
+static void fp_row3(struct md_fp *fp)
+{
+  struct md_version v;
+  memset(&v, 0, sizeof(v));
+  v.vis = 0; v.value = "https://example.org/a.png"; v.vlen = 25;
+  md_fp_add(fp, "avatar", &v);
+}
+
+static void fp_text(const struct md_fp *fp, const char *want)
+{
+  char buf[MD_FP_BUFSIZE];
+  assert_true(md_fp_format(buf, sizeof(buf), fp) > 0);
+  assert_string_equal(buf, want);
+}
+
+static void test_fp_empty(void **state)
+{
+  struct md_fp fp;
+  (void)state;
+  md_fp_init(&fp);
+  fp_text(&fp, "0.0000000000000000");
+}
+
+static void test_fp_vectors(void **state)
+{
+  struct md_fp fp;
+  (void)state;
+  md_fp_init(&fp);
+  fp_row1(&fp);
+  fp_text(&fp, "1.d5b15c998cb72163");
+  fp_row2(&fp);
+  fp_text(&fp, "2.bcff924e82b14471");
+  fp_row3(&fp);
+  fp_text(&fp, "3.85478f32340baf25");
+}
+
+static void test_fp_order_free(void **state)
+{
+  struct md_fp fp;
+  (void)state;
+  md_fp_init(&fp);
+  fp_row3(&fp);
+  fp_row2(&fp);
+  fp_row1(&fp);
+  fp_text(&fp, "3.85478f32340baf25");
+}
+
+static void test_fp_value_counts(void **state)
+{
+  struct md_fp a, b;
+  struct md_version v;
+  (void)state;
+  md_fp_init(&a);
+  md_fp_init(&b);
+  memset(&v, 0, sizeof(v));
+  v.value = "x"; v.vlen = 1;
+  md_fp_add(&a, "k", &v);
+  v.value = "y";
+  md_fp_add(&b, "k", &v);
+  assert_int_equal(md_fp_equal(&a, &b), 0);
+  assert_int_equal(md_fp_equal(&a, &a), 1);
+}
+
+static void test_fp_marker_differs_from_live(void **state)
+{
+  struct md_fp a, b;
+  struct md_version v;
+  (void)state;
+  md_fp_init(&a);
+  md_fp_init(&b);
+  memset(&v, 0, sizeof(v));
+  v.st.ms = 5;
+  md_fp_add(&a, "k", &v);
+  v.tombstone = 1;
+  md_fp_add(&b, "k", &v);
+  assert_int_equal(md_fp_equal(&a, &b), 0);
+}
+
+static void test_fp_unknown_never_equal(void **state)
+{
+  struct md_fp a;
+  (void)state;
+  md_fp_init(&a);
+  assert_int_equal(md_fp_equal(&a, &a), 1);
+  md_fp_mark_unknown(&a);
+  assert_int_equal(md_fp_equal(&a, &a), 0);
+}
+
+static void test_fp_parse_roundtrip(void **state)
+{
+  struct md_fp fp, out;
+  char buf[MD_FP_BUFSIZE];
+  (void)state;
+  md_fp_init(&fp);
+  fp_row1(&fp);
+  fp_row2(&fp);
+  fp_row3(&fp);
+  assert_true(md_fp_format(buf, sizeof(buf), &fp) > 0);
+  assert_int_equal(md_fp_parse(buf, &out), 0);
+  assert_int_equal(md_fp_equal(&fp, &out), 1);
+  assert_int_equal(out.rows, 3);
+  assert_int_equal(md_fp_parse("0.0000000000000000", &out), 0);
+  assert_int_equal(out.rows, 0);
+}
+
+static void test_fp_parse_rejects(void **state)
+{
+  static const char *bad[] = {
+    "", "1", "1.", "1.xyz", "1.0123", "-1.0000000000000000",
+    "1.00000000000000000", "1.000000000000000G", ".0000000000000000",
+    "1.0000000000000000x", "1.ABCDEF0123456789", "99999999999.0000000000000000",
+    NULL
+  };
+  struct md_fp out;
+  int i;
+  (void)state;
+  for (i = 0; bad[i]; i++)
+    assert_int_equal(md_fp_parse(bad[i], &out), -1);
+  assert_int_equal(md_fp_parse(NULL, &out), -1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1346,6 +1489,14 @@ int main(void)
     cmocka_unit_test(test_limit_resolve_follows_when_unset),
     cmocka_unit_test(test_limit_resolve_own_value_wins),
     cmocka_unit_test(test_limit_resolve_negative_base_is_zero),
+    cmocka_unit_test(test_fp_empty),
+    cmocka_unit_test(test_fp_vectors),
+    cmocka_unit_test(test_fp_order_free),
+    cmocka_unit_test(test_fp_value_counts),
+    cmocka_unit_test(test_fp_marker_differs_from_live),
+    cmocka_unit_test(test_fp_unknown_never_equal),
+    cmocka_unit_test(test_fp_parse_roundtrip),
+    cmocka_unit_test(test_fp_parse_rejects),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

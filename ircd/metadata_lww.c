@@ -15,6 +15,7 @@
  */
 #include "metadata_lww.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -825,4 +826,116 @@ int md_limit_resolve(int own, int base)
   if (own < 0)
     return base < 0 ? 0 : base;
   return own;
+}
+
+/* ------------------------------------------------------------------ */
+/* Account fingerprint                                                 */
+/* ------------------------------------------------------------------ */
+
+#define MD_FNV_OFFSET 0xcbf29ce484222325ULL
+#define MD_FNV_PRIME  0x100000001b3ULL
+
+static uint64_t md_fnv(uint64_t h, const void *data, size_t len)
+{
+  const unsigned char *p = data;
+  size_t i;
+
+  for (i = 0; i < len; i++) {
+    h ^= p[i];
+    h *= MD_FNV_PRIME;
+  }
+  return h;
+}
+
+void md_fp_init(struct md_fp *fp)
+{
+  fp->rows = 0;
+  fp->sum = 0;
+  fp->unknown = 0;
+}
+
+void md_fp_add(struct md_fp *fp, const char *key, const struct md_version *v)
+{
+  char stamp[MD_STAMP_BUFSIZE];
+  char letter;
+  static const char zero = '\0';
+  uint64_t h = MD_FNV_OFFSET;
+
+  if (md_stamp_format(stamp, sizeof(stamp), &v->st) < 0)
+    stamp[0] = '\0';  /* unreachable: MD_STAMP_BUFSIZE fits any stamp */
+  letter = v->tombstone ? 'D' : (v->vis ? 'P' : '*');
+
+  h = md_fnv(h, key, strlen(key));
+  h = md_fnv(h, &zero, 1);
+  h = md_fnv(h, stamp, strlen(stamp));
+  h = md_fnv(h, &zero, 1);
+  h = md_fnv(h, &letter, 1);
+  h = md_fnv(h, &zero, 1);
+  if (!v->tombstone && v->value && v->vlen)
+    h = md_fnv(h, v->value, v->vlen);
+
+  fp->rows++;
+  fp->sum += h;
+}
+
+void md_fp_mark_unknown(struct md_fp *fp)
+{
+  fp->unknown = 1;
+}
+
+int md_fp_equal(const struct md_fp *a, const struct md_fp *b)
+{
+  if (a->unknown || b->unknown)
+    return 0;
+  return a->rows == b->rows && a->sum == b->sum;
+}
+
+int md_fp_format(char *buf, size_t len, const struct md_fp *fp)
+{
+  char tmp[MD_FP_BUFSIZE];
+  int n;
+
+  if (!buf || !fp || fp->unknown)
+    return -1;
+  n = snprintf(tmp, sizeof(tmp), "%lu.%016llx", (unsigned long)fp->rows,
+               (unsigned long long)fp->sum);
+  if (n < 0 || (size_t)n + 1 > len)
+    return -1;
+  memcpy(buf, tmp, (size_t)n + 1);
+  return n;
+}
+
+int md_fp_parse(const char *text, struct md_fp *out)
+{
+  uint64_t rows = 0, sum = 0;
+  size_t i = 0, d = 0;
+
+  if (!text || !out)
+    return -1;
+  while (text[i] >= '0' && text[i] <= '9') {
+    rows = rows * 10 + (uint64_t)(text[i] - '0');
+    if (rows > UINT32_MAX || ++d > 10)
+      return -1;
+    i++;
+  }
+  if (d == 0 || text[i] != '.')
+    return -1;
+  i++;
+  for (d = 0; d < 16; d++, i++) {
+    char c = text[i];
+    unsigned dv;
+    if (c >= '0' && c <= '9')
+      dv = (unsigned)(c - '0');
+    else if (c >= 'a' && c <= 'f')
+      dv = (unsigned)(c - 'a') + 10;
+    else
+      return -1;
+    sum = (sum << 4) | dv;
+  }
+  if (text[i] != '\0')
+    return -1;
+  out->rows = (uint32_t)rows;
+  out->sum = sum;
+  out->unknown = 0;
+  return 0;
 }

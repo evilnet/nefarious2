@@ -455,4 +455,46 @@ extern int md_key_replicable(const char *key);
  */
 extern int md_limit_resolve(int own, int base);
 
+/** An order-free fingerprint of one account's metadata rows: how many rows
+ * and the sum (mod 2^64) of a 64-bit hash of each.  Two servers holding the
+ * same rows get the same fingerprint whatever order they walk them in, so a
+ * pull can say "this is what I have" and be answered with nothing when that
+ * is already everything.  @a unknown is set for a walk that was capped: a
+ * partial sum says nothing, and such a fingerprint never equals another. */
+struct md_fp {
+  uint32_t rows;
+  uint64_t sum;
+  int unknown;
+};
+
+/** Buffer big enough for md_fp_format() of any fingerprint. */
+#define MD_FP_BUFSIZE 32
+
+/** Start @a fp empty (no rows, sum 0, known). */
+extern void md_fp_init(struct md_fp *fp);
+
+/** Add one row to @a fp.  The row hash is FNV-1a 64 over @a key, a 0 byte,
+ * the stamp text (md_stamp_format), a 0 byte, one letter (`*` public, `P`
+ * private, `D` a deletion marker), a 0 byte, then the value bytes (none for
+ * a marker).  @a key is the key bytes the store keys the row by (folded). */
+extern void md_fp_add(struct md_fp *fp, const char *key,
+                      const struct md_version *v);
+
+/** Mark @a fp unknown: the walk that fed it was capped. */
+extern void md_fp_mark_unknown(struct md_fp *fp);
+
+/** @return 1 if both are known and have the same row count and sum, else
+ * 0 (so 0 whenever either is unknown). */
+extern int md_fp_equal(const struct md_fp *a, const struct md_fp *b);
+
+/** Format @a fp as "<rows>.<16 lowercase hex digits of sum>" into @a buf
+ * (capacity @a len).  @return characters written, or -1 if @a buf is too
+ * small, an argument is NULL, or @a fp is unknown (it has no wire text). */
+extern int md_fp_format(char *buf, size_t len, const struct md_fp *fp);
+
+/** Parse the text md_fp_format() writes: decimal rows (digits only, fits
+ * uint32_t), '.', exactly 16 lowercase hex digits, nothing after.
+ * @return 0 on success, -1 if malformed. */
+extern int md_fp_parse(const char *text, struct md_fp *out);
+
 #endif /* INCLUDED_metadata_lww_h */
