@@ -1073,11 +1073,21 @@ struct mdwalk_cur {
   struct db_iter *it;
   int live;              /**< value rows (1) or tombstone clock rows (0) */
   int has;               /**< positioned at a row to visit */
+  int err;               /**< a store error stopped the iterator: not the end */
   char key[160];         /**< draft/persistence/... keys run up to 127 bytes */
   size_t klen;
   struct md_version v;
   char valbuf[METADATA_VALUE_LEN];
 };
+
+/** Step @a c's iterator; anything but a row or the true end is an error. */
+static void mdwalk_step(struct mdwalk_cur *c)
+{
+  int rc = db_iter_next(c->it);
+
+  if (rc != DB_OK && rc != DB_NOTFOUND)
+    c->err = 1;
+}
 
 /** Position @a c at the first row from its iterator's current place on that
  * is one to visit, passing over the rest (expired, undecodable, live clock
@@ -1086,7 +1096,7 @@ static void mdwalk_settle(struct mdwalk_cur *c, const char *account,
                           const char *prefix, int prefixlen)
 {
   c->has = 0;
-  for (; db_iter_valid(c->it); db_iter_next(c->it)) {
+  for (; !c->err && db_iter_valid(c->it); mdwalk_step(c)) {
     size_t klen, cvlen;
     const void *kbuf = db_iter_key(c->it, &klen);
     size_t kpartlen;
@@ -1151,17 +1161,23 @@ static int mdwalk_open(struct mdwalk_cur *c, struct db_cf *cf, int live,
                        const char *account, const char *prefix, int prefixlen,
                        const char *seekkey, int seeklen, int has_after)
 {
+  int rc;
+
   c->live = live;
   c->has = 0;
+  c->err = 0;
   c->it = db_iter_open(metadata_db_env, cf, /*snap=*/NULL);
   if (!c->it)
     return -1;
-  if (db_iter_seek(c->it, seekkey, (size_t)seeklen) != DB_OK)
-    return 0;   /* nothing at or past it */
+  rc = db_iter_seek(c->it, seekkey, (size_t)seeklen);
+  if (rc == DB_NOTFOUND)
+    return 0;   /* nothing at or past it: the true end */
+  if (rc != DB_OK)
+    return -1;  /* a store error is not the end of the rows */
   mdwalk_settle(c, account, prefix, prefixlen);
   if (has_after && c->has && c->klen == (size_t)(seeklen - prefixlen)
       && memcmp(c->key, seekkey + prefixlen, c->klen) == 0) {
-    db_iter_next(c->it);   /* strictly after: skip the row at the key */
+    mdwalk_step(c);   /* strictly after: skip the row at the key */
     mdwalk_settle(c, account, prefix, prefixlen);
   }
   return 0;
@@ -1231,6 +1247,8 @@ int metadata_account_foreach_version_from(const char *account, const char *after
   for (;;) {
     struct mdwalk_cur *c;
 
+    if (cur[0].err || cur[1].err)
+      break;
     if (cur[0].has && cur[1].has)
       c = mdwalk_cmp(&cur[0], &cur[1]) <= 0 ? &cur[0] : &cur[1];
     else if (cur[0].has)
@@ -1243,10 +1261,11 @@ int metadata_account_foreach_version_from(const char *account, const char *after
     visited++;
     if (cb(c->key, &c->v, arg) != 0)
       break;
-    db_iter_next(c->it);
+    mdwalk_step(c);
     mdwalk_settle(c, account, prefix, prefixlen);
   }
-  ret = visited;
+  /* A store error ended an iterator early: the walk is cut short, say so. */
+  ret = (cur[0].err || cur[1].err) ? -1 : visited;
 out:
   if (cur[0].it)
     db_iter_close(cur[0].it);

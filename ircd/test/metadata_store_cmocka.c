@@ -1326,6 +1326,38 @@ static void the_whole_walk_is_live_rows_then_markers(void **state)
   }
 }
 
+/* A store error is an error, never the end of the rows. */
+static void a_store_error_in_a_walk_is_an_error(void **state)
+{
+  struct walk_seen w;
+  struct md_fp fp;
+
+  (void)state;
+  walk_seed();
+
+  fake_db_fail_next_seek();           /* the seek itself */
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wa", NULL, walk_cb, &w), -1);
+  assert_int_equal(w.n, 0);
+  fake_db_fail_next_seek();
+  assert_int_equal(metadata_account_fingerprint("wa", &fp), -1);
+  assert_int_equal(fp.unknown, 1);
+
+  fake_db_fail_step_at(2);            /* a step, after rows were handed over */
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wa", NULL, walk_cb, &w), -1);
+  assert_true(w.n >= 1);
+  fake_db_fail_step_at(2);
+  assert_int_equal(metadata_account_fingerprint("wa", &fp), -1);
+  assert_int_equal(fp.unknown, 1);
+
+  /* and it is one-shot: the same walk now runs to its true end */
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wa", NULL, walk_cb, &w), 5);
+  assert_int_equal(metadata_account_fingerprint("wa", &fp), 0);
+  assert_int_equal(fp.unknown, 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* Who may view and who may write an entry (owner, 2026-11-30)         */
 /* ------------------------------------------------------------------ */
@@ -1959,6 +1991,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(walk_from_resumes_after_key, setup, teardown),
     cmocka_unit_test_setup_teardown(walk_from_null_is_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(the_whole_walk_is_live_rows_then_markers, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_error_in_a_walk_is_an_error, setup, teardown),
     cmocka_unit_test(who_may_view),
     cmocka_unit_test(who_may_write),
     cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),

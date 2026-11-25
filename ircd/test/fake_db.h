@@ -48,6 +48,12 @@ extern void fake_db_fail_next_iter_open(struct db_env *env);
  * the next one; 0 cancels).  One-shot. */
 extern void fake_db_fail_get_at(struct db_env *env, unsigned int n);
 
+/** The next db_iter_seek fails (DB_ERR_OTHER, iterator invalid).  One-shot. */
+extern void fake_db_fail_next_seek(void);
+
+/** The @a n'th db_iter_next from now fails likewise (0 clears).  One-shot. */
+extern void fake_db_fail_step_at(unsigned int n);
+
 /** Number of db_iter_open + db_iter_open_bounded calls made on @a cf
  * since it was opened. */
 extern unsigned int fake_db_iter_opens(const struct db_cf *cf);

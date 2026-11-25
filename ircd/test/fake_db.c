@@ -669,6 +669,14 @@ void db_iter_close(struct db_iter *it)
   free(it);
 }
 
+/* Test-only iterator failures, one-shot, as a real store error shows:
+ * DB_ERR_OTHER and the iterator no longer valid (db_rocksdb.c iter_observe). */
+static int fail_seek_pending;
+static unsigned int fail_step_in;   /* the Nth db_iter_next from now; 0 = off */
+
+void fake_db_fail_next_seek(void) { fail_seek_pending = 1; }
+void fake_db_fail_step_at(unsigned int n) { fail_step_in = n; }
+
 /* Bounded iterators are pre-filtered to their range at open (see
  * iter_from_range), so a plain lower_bound search within the already-
  * filtered snapshot gives the same "a seek below lower lands on
@@ -679,6 +687,11 @@ int db_iter_seek(struct db_iter *it, const void *key, size_t klen)
   size_t lo, hi;
   if (!it)
     return DB_ERR_OTHER;
+  if (fail_seek_pending) {
+    fail_seek_pending = 0;
+    it->positioned = 0;
+    return DB_ERR_OTHER;
+  }
   lo = 0;
   hi = it->n;
   while (lo < hi) {
@@ -716,6 +729,10 @@ int db_iter_next(struct db_iter *it)
 {
   if (!it)
     return DB_ERR_OTHER;
+  if (fail_step_in && --fail_step_in == 0) {
+    it->positioned = 0;
+    return DB_ERR_OTHER;
+  }
   if (it->pos < it->n)
     it->pos++;
   return iter_settle_fwd(it);
