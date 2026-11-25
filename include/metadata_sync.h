@@ -234,8 +234,9 @@ extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
  * @param[in] key The metadata key.
  * @param[in] why One of "value is not UTF-8", "value over
  *            METADATA_MAX_VALUE_BYTES %d" or "key count at
- *            METADATA_MAX_KEYS %d", the latter two already formatted
- *            with the live limit by the caller.
+ *            METADATA_MAX_KEYS %d" (_CHANNEL / _UNAUTH for those
+ *            holders), the latter two already formatted with the live
+ *            limit by the caller.
  */
 /** Log a "!sessid" row from @a link that this server could not apply:
  * the id names @a qualified clients with no account here (out of @a

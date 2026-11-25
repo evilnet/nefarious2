@@ -69,15 +69,17 @@ static int cache_ttl;             /**< METADATA_CACHE_TTL */
 static int tombstone_ttl;         /**< METADATA_TOMBSTONE_TTL */
 static int stale_after;           /**< STALE_AFTER */
 static int max_forward;           /**< HLC_MAX_FORWARD_MS */
+static int max_keys = 20;         /**< METADATA_MAX_KEYS */
+static int max_keys_unauth = -1;  /**< METADATA_MAX_KEYS_UNAUTH */
 
 int feature_int(enum Feature feat)
 {
   switch (feat) {
   case FEAT_METADATA_CACHE_TTL:     return cache_ttl;
   case FEAT_METADATA_TOMBSTONE_TTL: return tombstone_ttl;
-  case FEAT_METADATA_MAX_KEYS:      return 20;
+  case FEAT_METADATA_MAX_KEYS:      return max_keys;
+  case FEAT_METADATA_MAX_KEYS_UNAUTH: return max_keys_unauth;
   case FEAT_METADATA_MAX_KEYS_CHANNEL:
-  case FEAT_METADATA_MAX_KEYS_UNAUTH:
   case FEAT_METADATA_MAX_SUBS_UNAUTH: return -1;
   case FEAT_HLC_MAX_FORWARD_MS:     return max_forward;
   default:                          return 0;
@@ -204,6 +206,8 @@ static int setup(void **state)
   stale_after = 60;   /* the smallest limit; the cases below that need
                        * another set it */
   max_forward = 0;    /* unbounded, as crdt_hlc reads 0 */
+  max_keys = 20;
+  max_keys_unauth = -1;
   env = NULL;
   assert_int_equal(metadata_lmdb_init("unused"), 0);
   assert_non_null(env);
@@ -645,6 +649,74 @@ static void the_advertised_total(void **state)
 {
   (void)state;
   assert_int_equal(metadata_max_keys_total(), 34);
+}
+
+/* ------------------------------------------------------------------ */
+/* Whose cap a registering connection meets (split limits, Task A2):   */
+/* an account's once SASL has succeeded, before registration applies   */
+/* the login; until then an unauthenticated user's                     */
+/* ------------------------------------------------------------------ */
+
+/** A connection of ours still registering, not logged in. */
+static struct Client *new_registering(void)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+  struct Connection *con = calloc(1, sizeof(*con));
+
+  assert_non_null(c);
+  assert_non_null(con);
+  cli_connect(c) = con;
+  con_client(con) = c;
+  cli_status(c) = STAT_UNKNOWN;
+  return c;
+}
+
+static void drop_registering(struct Client *c)
+{
+  metadata_prereg_free(c);
+  free(cli_connect(c));
+  free(c);
+}
+
+static void a_registering_connection_has_an_account_once_sasl_succeeded(void **state)
+{
+  struct Client *c = new_registering();
+
+  (void)state;
+  assert_int_equal(metadata_holder_of(c), MD_HOLDER_UNAUTH);
+  strcpy(cli_saslaccount(c), "gus");
+  assert_int_equal(metadata_holder_of(c), MD_HOLDER_ACCOUNT);
+  /* Registered, the login is what registration applied (the account it
+   * carries), not a name left from the exchange. */
+  cli_status(c) = STAT_USER;
+  assert_int_equal(metadata_holder_of(c), MD_HOLDER_UNAUTH);
+  drop_registering(c);
+}
+
+static void the_notes_kept_are_bounded_by_the_connections_cap_now(void **state)
+{
+  struct Client *c = new_registering();
+  struct md_stamp st;
+  char key[8];
+  int i;
+
+  (void)state;
+  memset(&st, 0, sizeof(st));
+  st.ms = 1;
+  max_keys = 5;
+  max_keys_unauth = 1;
+  /* Not logged in: one key of its own; a registry key stands outside. */
+  assert_int_equal(metadata_prereg_record(c, "k1", "v", 0, &st), 0);
+  assert_int_equal(metadata_prereg_record(c, "k2", "v", 0, &st), -2);
+  assert_int_equal(metadata_prereg_record(c, "avatar", "v", 0, &st), 0);
+  /* SASL succeeded: the account's five. */
+  strcpy(cli_saslaccount(c), "gus");
+  for (i = 2; i <= 5; i++) {
+    snprintf(key, sizeof(key), "k%d", i);
+    assert_int_equal(metadata_prereg_record(c, key, "v", 0, &st), 0);
+  }
+  assert_int_equal(metadata_prereg_record(c, "k6", "v", 0, &st), -2);
+  drop_registering(c);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1240,6 +1312,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_cap_counts_an_accounts_own_keys, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_counts_by_the_channel_list, setup, teardown),
     cmocka_unit_test(the_advertised_total),
+    cmocka_unit_test_setup_teardown(a_registering_connection_has_an_account_once_sasl_succeeded, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),

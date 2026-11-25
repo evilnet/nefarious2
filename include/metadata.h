@@ -344,8 +344,10 @@ extern int metadata_registration_check(struct Client *cptr, int path);
 /** Note a before-connect write of @a cptr (a client of ours still
  * registering) to itself: the last write per key is kept, with @a st, the
  * time its SET was accepted, until registration ends
- * (cli_metadata_prereg).  Sets and deletes are each capped at
- * METADATA_MAX_KEYS (md_prereg_fits()): an account never holds more user
+ * (cli_metadata_prereg).  Sets and deletes are each capped at the key cap
+ * of what the connection is at that moment (metadata_key_cap() of
+ * metadata_holder_of(): an account's once SASL has succeeded, else an
+ * unauthenticated user's; md_prereg_fits()): it never holds more user
  * keys than that, so no more of either can matter.
  * @return 0, -1 on allocation failure, -2 when the note is over its cap
  *   (the SET is to be refused: LIMIT_REACHED). */
@@ -580,7 +582,8 @@ extern void metadata_channel_foreach_version(struct Channel *chptr,
 extern int metadata_key_counts(const char *key, int is_channel);
 
 /** The draft/metadata-2 max-keys value: "the maximum number of keys a
- * client is allowed to set on its own nickname" -- METADATA_MAX_KEYS plus
+ * client is allowed to set on its own nickname" -- an account's cap
+ * (metadata_key_cap(MD_HOLDER_ACCOUNT), METADATA_MAX_KEYS) plus
  * every key outside the cap a client may set on itself (the registry's
  * user keys and the mode-synced keys that are not server-managed). */
 extern int metadata_max_keys_total(void);
@@ -613,7 +616,9 @@ extern int metadata_key_cap(enum md_holder who);
 extern int metadata_sub_cap(int logged_in);
 
 /** The holder kind of a client: MD_HOLDER_ACCOUNT when it is logged in
- * with a non-empty account, else MD_HOLDER_UNAUTH. */
+ * with a non-empty account -- or, a connection of ours still registering,
+ * once SASL has succeeded (cli_saslaccount(), the login registration
+ * applies) -- else MD_HOLDER_UNAUTH. */
 extern enum md_holder metadata_holder_of(const struct Client *cptr);
 
 /** Check if a viewer can see a metadata entry.

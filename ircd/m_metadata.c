@@ -707,16 +707,17 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
 /** See include/capab.h.  max-keys is "the maximum number of keys a client
  * is allowed to set on its own nickname": the cap and the keys outside it
  * a client may set on itself (metadata_max_keys_total()).  Channels have
- * no advertised limit. */
+ * no advertised limit.  Both figures are a logged-in user's: the value is
+ * one for every connection, and the limits of a connection not logged in
+ * (METADATA_MAX_KEYS_UNAUTH, METADATA_MAX_SUBS_UNAUTH) are not told. */
 void feature_notify_metadata_capvalue(void)
 {
   char val[128];
-  int subs = feature_int(FEAT_METADATA_MAX_SUBS);
   int bytes = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
 
   ircd_snprintf(0, val, sizeof(val),
                 "before-connect,max-subs=%d,max-keys=%d,max-value-bytes=%d",
-                subs < 0 ? 0 : subs, metadata_max_keys_total(),
+                metadata_sub_cap(1), metadata_max_keys_total(),
                 bytes < 0 ? 0 : bytes);
   cap_set_value(CAP_DRAFT_METADATA2, val);
   if (feature_bool(FEAT_CAP_draft_metadata_2))
@@ -728,10 +729,24 @@ enum {
   METADATA_LIMIT_OK    = 0,
   METADATA_LIMIT_UTF8  = -1,   /* value is not valid UTF-8 */
   METADATA_LIMIT_VALUE = -2,   /* value longer than FEAT_METADATA_MAX_VALUE_BYTES */
-  METADATA_LIMIT_KEYS  = -3,   /* new key would exceed FEAT_METADATA_MAX_KEYS */
+  METADATA_LIMIT_KEYS  = -3,   /* new key would exceed the holder's cap (metadata_key_cap) */
   METADATA_CEILING_VALUE = -4, /* received value over what a row can hold */
   METADATA_CEILING_KEYS  = -5  /* received new key past the key ceiling */
 };
+
+/** Whose key cap a target meets: a channel's; a user's by whether it is
+ * logged in (metadata_holder_of()); with neither, a stored account's rows
+ * written with no client of it at hand (the oper "*account" form, a
+ * peer's "=account" row). */
+static enum md_holder metadata_target_holder(struct Client *target_client,
+                                             int is_channel)
+{
+  if (is_channel)
+    return MD_HOLDER_CHANNEL;
+  if (target_client)
+    return metadata_holder_of(target_client);
+  return MD_HOLDER_ACCOUNT;
+}
 
 
 /* Validate a metadata write against the configured limits.  Returns
@@ -742,21 +757,22 @@ enum {
  * metadata_count_client()'s budget, and gating them here would let a
  * user's vanity-key count block bouncer/persistence S2S sync.
  * Negative feature values are clamped to 0 (fail closed) rather than
- * sign-converting into "unlimited" in the size_t comparison. */
+ * sign-converting into "unlimited" in the size_t comparison (the key cap
+ * is the target holder's, metadata_key_cap(), which reads a negative
+ * setting as 0). */
 static int metadata_check_limits(struct Client *target_client,
                                  struct Channel *target_channel,
                                  int is_channel,
                                  const char *key, const char *value)
 {
-  int max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
+  int max_keys = metadata_key_cap(metadata_target_holder(target_client,
+                                                         is_channel));
   int max_value_bytes = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
 
   if (!value)
     return METADATA_LIMIT_OK;
   if (metadata_key_is_server_managed(key))
     return METADATA_LIMIT_OK;
-  if (max_keys < 0)
-    max_keys = 0;
   if (max_value_bytes < 0)
     max_value_bytes = 0;
 
@@ -795,10 +811,8 @@ static int metadata_check_received(struct Client *target_client,
                                    int is_channel, const char *account_name,
                                    const char *key, const char *value)
 {
-  int ceiling = metadata_key_ceiling(is_channel ? MD_HOLDER_CHANNEL
-                                     : target_client
-                                       ? metadata_holder_of(target_client)
-                                       : MD_HOLDER_ACCOUNT);
+  int ceiling = metadata_key_ceiling(metadata_target_holder(target_client,
+                                                            is_channel));
 
   if (!value || metadata_key_is_server_managed(key))
     return METADATA_LIMIT_OK;
@@ -828,7 +842,8 @@ static int metadata_check_received(struct Client *target_client,
 }
 
 /** Check metadata_check_limits() (UTF-8 + length) plus @a account_name's
- * persisted key count against FEAT_METADATA_MAX_KEYS, for a write that
+ * persisted key count against an account's cap (metadata_key_cap()
+ * MD_HOLDER_ACCOUNT), for a write that
  * has no live local Client to check the key budget against directly --
  * the offline-account oper write (this file's "*account" SET branch).
  * A peer's row is checked by metadata_check_received() instead.  Updates to an existing key are always allowed at cap,
@@ -841,10 +856,8 @@ static int metadata_check_account_limits(const char *account_name,
 
   if (limit_rc == METADATA_LIMIT_OK && metadata_key_counts(key, 0)) {
     char scratch[METADATA_VALUE_LEN];
-    int max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
+    int max_keys = metadata_key_cap(MD_HOLDER_ACCOUNT);
 
-    if (max_keys < 0)
-      max_keys = 0;
     if (metadata_account_get(account_name, key, scratch) != 0
         && metadata_account_count_keys(account_name, max_keys) >= max_keys)
       limit_rc = METADATA_LIMIT_KEYS;
@@ -855,8 +868,10 @@ static int metadata_check_account_limits(const char *account_name,
 /** Render a metadata_check_limits()/metadata_check_account_limits()
  * failure code as the oper-facing reason mdsync_limit_notice() logs and
  * notices (W4 plan 1.8's three wire-table strings, the last two with
- * the live limit substituted in). */
-static const char *metadata_limit_why(int limit_rc)
+ * the live limit substituted in).  @a who is the holder of the target
+ * the check was made for (metadata_target_holder()): its cap and ceiling
+ * are the figures told. */
+static const char *metadata_limit_why(int limit_rc, enum md_holder who)
 {
   static char buf[64];
 
@@ -868,8 +883,11 @@ static const char *metadata_limit_why(int limit_rc)
                   feature_int(FEAT_METADATA_MAX_VALUE_BYTES));
     return buf;
   case METADATA_LIMIT_KEYS:
-    ircd_snprintf(0, buf, sizeof(buf), "key count at METADATA_MAX_KEYS %d",
-                  feature_int(FEAT_METADATA_MAX_KEYS));
+    ircd_snprintf(0, buf, sizeof(buf), "key count at %s %d",
+                  who == MD_HOLDER_CHANNEL ? "METADATA_MAX_KEYS_CHANNEL"
+                  : who == MD_HOLDER_UNAUTH ? "METADATA_MAX_KEYS_UNAUTH"
+                  : "METADATA_MAX_KEYS",
+                  metadata_key_cap(who));
     return buf;
   case METADATA_CEILING_VALUE:
     ircd_snprintf(0, buf, sizeof(buf), "value over %d bytes",
@@ -877,7 +895,7 @@ static const char *metadata_limit_why(int limit_rc)
     return buf;
   case METADATA_CEILING_KEYS:
     ircd_snprintf(0, buf, sizeof(buf), "key count at the ceiling %d",
-                  metadata_key_ceiling(MD_HOLDER_ACCOUNT));
+                  metadata_key_ceiling(who));
     return buf;
   default:
     return "over this server's METADATA limits";
@@ -1491,7 +1509,9 @@ static int metadata_cmd_sub(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  max_subs = feature_int(FEAT_METADATA_MAX_SUBS);
+  /* The connection's own limit: METADATA_MAX_SUBS_UNAUTH while it is not
+   * logged in (before registration: until SASL has succeeded). */
+  max_subs = metadata_sub_cap(metadata_holder_of(sptr) == MD_HOLDER_ACCOUNT);
 
   for (i = 3; i < parc; i++) {
     const char *key = parv[i];
@@ -1936,7 +1956,9 @@ static int ms_metadata_session(struct Client *cptr, struct Client *sptr,
       limit_rc = metadata_check_received(only, NULL, 0, NULL, key, value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
-      mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
+      mdsync_limit_notice(cptr, target, key,
+                          metadata_limit_why(limit_rc,
+                                             metadata_target_holder(only, 0)));
     } else {
       /* A delete line carries no visibility: told as the entry it
        * removes was visible, and to nobody when there was none. */
@@ -2241,7 +2263,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
                                            wire_key, chunk->value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
-      mdsync_limit_notice(cptr, target, wire_key, metadata_limit_why(limit_rc));
+      mdsync_limit_notice(cptr, target, wire_key,
+                          metadata_limit_why(limit_rc, MD_HOLDER_ACCOUNT));
       metadata_emit_versioned(sptr, NULL, cptr, account_name, wire_key, &in);
       return 0;
     }
@@ -2390,7 +2413,8 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
                                            chunk->value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
-      mdsync_limit_notice(cptr, target, wire_key, metadata_limit_why(limit_rc));
+      mdsync_limit_notice(cptr, target, wire_key,
+                          metadata_limit_why(limit_rc, MD_HOLDER_CHANNEL));
       metadata_emit_channel_versioned(sptr, NULL, cptr, chptr->chname,
                                       wire_key, &in);
       return 0;
@@ -2502,7 +2526,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
                                          value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
-      mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
+      mdsync_limit_notice(cptr, target, key,
+                          metadata_limit_why(limit_rc, MD_HOLDER_ACCOUNT));
     } else {
       /* A delete line carries no visibility: told as the entry it
        * removes (the stored row) was visible, and to nobody when there
@@ -2555,7 +2580,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
       /* Not relayed: a stamp-0 row this server cannot hold is of no use
        * to anyone (the stamped forms relay a refused row). */
       if (limit_rc != METADATA_LIMIT_OK) {
-        mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
+        mdsync_limit_notice(cptr, target, key,
+                            metadata_limit_why(limit_rc, MD_HOLDER_CHANNEL));
         return 0;
       }
     }
@@ -2633,7 +2659,10 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
                                          is_channel, NULL, key, value);
 
     if (limit_rc != METADATA_LIMIT_OK) {
-      mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
+      mdsync_limit_notice(cptr, target, key,
+                          metadata_limit_why(limit_rc,
+                                             metadata_target_holder(target_client,
+                                                                    is_channel)));
     } else {
       /* A delete line carries no visibility: told as the entry it
        * removes was visible, and to nobody when there was none. */

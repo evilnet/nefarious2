@@ -2234,6 +2234,10 @@ enum md_holder metadata_holder_of(const struct Client *cptr)
 
   if (IsAccount(cptr) && account && *account)
     return MD_HOLDER_ACCOUNT;
+  /* A connection of ours still registering has an account once SASL has
+   * succeeded: registration applies that login (auth_complete_sasl()). */
+  if (MyConnect(cptr) && !IsRegistered(cptr) && cli_saslaccount(cptr)[0])
+    return MD_HOLDER_ACCOUNT;
   return MD_HOLDER_UNAUTH;
 }
 
@@ -2250,11 +2254,9 @@ int metadata_key_ceiling(enum md_holder who)
 /** See include/metadata.h. */
 int metadata_max_keys_total(void)
 {
-  int total = feature_int(FEAT_METADATA_MAX_KEYS);
+  int total = metadata_key_cap(MD_HOLDER_ACCOUNT);
   int i;
 
-  if (total < 0)
-    total = 0;
   for (i = 0; metadata_registry_user_keys[i]; i++)
     total++;
   /* draft/persistence/hold is mode-synced but the server's: a client
@@ -2677,10 +2679,12 @@ int metadata_prereg_record(struct Client *cptr, const char *key,
     return -1;
 
   /* The bound on what a registering client can make us keep, of its own
-   * (not the in-memory key count's): METADATA_MAX_KEYS sets and as many
-   * deletes -- an account holds no more user keys than that. */
+   * (not the in-memory key count's): the cap of what the connection is
+   * now (an account's once SASL has succeeded, metadata_holder_of()) in
+   * sets and as many deletes -- it holds no more user keys than that. */
   if (!md_prereg_fits(cli_metadata_prereg(cptr), key, value == NULL,
-                      feature_int(FEAT_METADATA_MAX_KEYS), prereg_key_counts))
+                      metadata_key_cap(metadata_holder_of(cptr)),
+                      prereg_key_counts))
     return -2;
 
   for (w = cli_metadata_prereg(cptr); w; prev = w, w = w->next) {
@@ -3194,11 +3198,12 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
     max_value = 0;
 
   /* The account's key budget as a SET after login would meet it: the
-   * client's list is the account's rows here.  With no store the list
+   * client's list is the account's rows here, the cap the one of what it
+   * registered as (logged in: an account's).  With no store the list
    * still holds what the client set (metadata_load_account() loads
    * nothing), already within the cap: no cap to apply again. */
   md_prereg_merge(list, metadata_count_client(cptr),
-                  store ? feature_int(FEAT_METADATA_MAX_KEYS) : INT_MAX,
+                  store ? metadata_key_cap(metadata_holder_of(cptr)) : INT_MAX,
                   (size_t)max_value, store ? &store_ops : &nostore_ops, &c);
   prereg_list_free(list);
 
