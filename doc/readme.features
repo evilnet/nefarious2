@@ -2375,7 +2375,8 @@ stand outside the cap.  A user's are the IRCv3 registry keys (avatar,
 bot, color, display-name, homepage, pronouns and status), the keys
 synced with user modes (umode.*, chathistory.nostorage and
 chathistory.pm) and draft/persistence/ keys.  A channel's are avatar,
-display-name and draft/persistence/ keys.  The draft/metadata-2
+display-name and draft/persistence/ keys.  The server writes the
+draft/persistence/ keys; a client cannot set them.  The draft/metadata-2
 capability value advertises this figure plus the keys outside the cap
 that a client may set on itself.
 
@@ -2396,7 +2397,7 @@ METADATA_MAX_KEYS_CHANNEL
 
 How many metadata keys a channel may have of its own.  -1 follows
 METADATA_MAX_KEYS; 0 or more is the cap.  Only avatar, display-name and
-draft/persistence/ keys stand outside it.
+draft/persistence/ keys (written by the server) stand outside it.
 
 METADATA_MAX_KEYS_UNAUTH
  * Type: integer
@@ -2404,9 +2405,9 @@ METADATA_MAX_KEYS_UNAUTH
 
 How many metadata keys a user who is not logged in may have of its own.
 -1 follows METADATA_MAX_KEYS; 0 or more is the cap.  With 0 such a user
-can set only the keys that stand outside a user's cap: the IRCv3
-registry user keys, the keys synced with user modes and
-draft/persistence/ keys.
+can set only the IRCv3 registry user keys and the keys synced with user
+modes.  Its draft/persistence/ keys also stand outside the cap, but the
+server writes them, not the client.
 
 METADATA_MAX_SUBS
  * Type: integer
@@ -2417,7 +2418,10 @@ SUB).  It should be at least METADATA_MAX_KEYS plus the keys the client
 follows for other users and channels, or a client cannot subscribe to
 all of its own keys.  Advertised as max-subs in the draft/metadata-2
 capability value.  A server keeps each client's subscriptions in a hash
-set, so a high limit costs little on a key change.
+set, so a high limit costs little on a key change.  Each subscription
+takes about 100 bytes of memory, about 60 KB for a connection at 550 and
+18 MB for 300 such connections, which is the reason to give connections
+that are not logged in a lower limit with METADATA_MAX_SUBS_UNAUTH.
 
 METADATA_MAX_SUBS_UNAUTH
  * Type: integer
@@ -2428,7 +2432,11 @@ to.  -1 follows METADATA_MAX_SUBS; 0 or more is the limit.
 
 These settings are per server.  Fork servers of one network should carry
 the same values: a server with a lower cap refuses writes that a server
-with a higher one accepts.
+with a higher one accepts.  Nothing is trimmed when a cap is lowered or
+a user moves to a lower one by logging out: the keys and subscriptions
+already held stay, the caps gate only new SETs and SUBs, and a row from
+another server that would take its target past this server's ceiling is
+refused here and logged.
 
 METADATA_TOMBSTONE_TTL
  * Type: integer
