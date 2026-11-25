@@ -1268,6 +1268,27 @@ static void test_notify_vis(void **state)
   assert_int_equal(0, md_notify_vis(&priv, &set, 0));    /* a live write: its own */
 }
 
+/* md_limit_resolve(): a holder's own setting wins; unset (negative) follows
+ * the setting it is split from; a negative base reads as 0. */
+static void test_limit_resolve_follows_when_unset(void **state)
+{
+  (void)state;
+  assert_int_equal(md_limit_resolve(-1, 20), 20);
+}
+
+static void test_limit_resolve_own_value_wins(void **state)
+{
+  (void)state;
+  assert_int_equal(md_limit_resolve(0, 20), 0);
+  assert_int_equal(md_limit_resolve(500, 20), 500);
+}
+
+static void test_limit_resolve_negative_base_is_zero(void **state)
+{
+  (void)state;
+  assert_int_equal(md_limit_resolve(-1, -5), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1322,6 +1343,9 @@ int main(void)
     cmocka_unit_test(test_topn_insert_ascending_walk),
     cmocka_unit_test(test_topn_insert_rejects_bad_args),
     cmocka_unit_test(test_key_replicable),
+    cmocka_unit_test(test_limit_resolve_follows_when_unset),
+    cmocka_unit_test(test_limit_resolve_own_value_wins),
+    cmocka_unit_test(test_limit_resolve_negative_base_is_zero),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

@@ -815,3 +815,14 @@ int md_key_replicable(const char *key)
     return 0;
   return 1;
 }
+
+/* ------------------------------------------------------------------ */
+/* Split limits                                                        */
+/* ------------------------------------------------------------------ */
+
+int md_limit_resolve(int own, int base)
+{
+  if (own < 0)
+    return base < 0 ? 0 : base;
+  return own;
+}

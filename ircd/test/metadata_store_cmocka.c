@@ -76,6 +76,9 @@ int feature_int(enum Feature feat)
   case FEAT_METADATA_CACHE_TTL:     return cache_ttl;
   case FEAT_METADATA_TOMBSTONE_TTL: return tombstone_ttl;
   case FEAT_METADATA_MAX_KEYS:      return 20;
+  case FEAT_METADATA_MAX_KEYS_CHANNEL:
+  case FEAT_METADATA_MAX_KEYS_UNAUTH:
+  case FEAT_METADATA_MAX_SUBS_UNAUTH: return -1;
   case FEAT_HLC_MAX_FORWARD_MS:     return max_forward;
   default:                          return 0;
   }

@@ -2203,9 +2203,44 @@ int metadata_key_counts(const char *key, int is_channel)
 }
 
 /** See include/metadata.h. */
-int metadata_key_ceiling(void)
+int metadata_key_cap(enum md_holder who)
 {
-  int max_keys = feature_int(FEAT_METADATA_MAX_KEYS);
+  int base = feature_int(FEAT_METADATA_MAX_KEYS);
+
+  switch (who) {
+  case MD_HOLDER_CHANNEL:
+    return md_limit_resolve(feature_int(FEAT_METADATA_MAX_KEYS_CHANNEL), base);
+  case MD_HOLDER_UNAUTH:
+    return md_limit_resolve(feature_int(FEAT_METADATA_MAX_KEYS_UNAUTH), base);
+  default:
+    return md_limit_resolve(-1, base);
+  }
+}
+
+/** See include/metadata.h. */
+int metadata_sub_cap(int logged_in)
+{
+  int base = feature_int(FEAT_METADATA_MAX_SUBS);
+
+  if (logged_in)
+    return md_limit_resolve(-1, base);
+  return md_limit_resolve(feature_int(FEAT_METADATA_MAX_SUBS_UNAUTH), base);
+}
+
+/** See include/metadata.h. */
+enum md_holder metadata_holder_of(const struct Client *cptr)
+{
+  const char *account = cli_account(cptr);
+
+  if (IsAccount(cptr) && account && *account)
+    return MD_HOLDER_ACCOUNT;
+  return MD_HOLDER_UNAUTH;
+}
+
+/** See include/metadata.h. */
+int metadata_key_ceiling(enum md_holder who)
+{
+  int max_keys = metadata_key_cap(who);
 
   if (max_keys < 20)
     max_keys = 20;
@@ -3505,7 +3540,7 @@ static int chan_dead_put(struct Channel *chptr, const char *key,
   for (e = chptr->metadata_dead; e; e = e->next)
     if (md_key_replicable(e->key))
       n++;
-  while (n > metadata_key_ceiling()) {
+  while (n > metadata_key_ceiling(MD_HOLDER_CHANNEL)) {
     struct MetadataEntry *old = NULL, *p;
 
     for (p = chptr->metadata_dead; p; p = p->next)

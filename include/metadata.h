@@ -585,16 +585,36 @@ extern int metadata_key_counts(const char *key, int is_channel);
  * user keys and the mode-synced keys that are not server-managed). */
 extern int metadata_max_keys_total(void);
 
+/** Who holds a metadata target, as far as the limits go. */
+enum md_holder {
+  MD_HOLDER_ACCOUNT,   /**< a logged-in user (or a stored account's rows) */
+  MD_HOLDER_CHANNEL,   /**< a channel */
+  MD_HOLDER_UNAUTH     /**< a user not logged in */
+};
+
 /** The most keys that count toward the cap a server keeps for one target
- * it did not write: four times METADATA_MAX_KEYS, and never under four
- * times its default (20).  The cap itself is the writing server's (owner,
+ * it did not write: four times the holder's cap (metadata_key_cap()), and
+ * never under four times 20 (80).  The cap itself is the writing server's (owner,
  * 2026-11-24): a server applies a peer's row whatever its own cap says,
  * or a server with a lower cap -- or both halves of a split filling the
  * last places with different keys -- would hold another set of keys than
  * its peers for good, which no pull can repair.  The ceiling only stops a
  * runaway peer.  A channel's tombstones are held to it too (the oldest
  * goes past it). */
-extern int metadata_key_ceiling(void);
+extern int metadata_key_ceiling(enum md_holder who);
+
+/** The most keys that count toward the cap a holder may set: its own
+ * setting (METADATA_MAX_KEYS_CHANNEL, METADATA_MAX_KEYS_UNAUTH) or, when
+ * that is unset (-1), METADATA_MAX_KEYS.  A negative result reads as 0. */
+extern int metadata_key_cap(enum md_holder who);
+
+/** The most subscriptions a connection may hold: METADATA_MAX_SUBS, or
+ * METADATA_MAX_SUBS_UNAUTH when not logged in and that is set. */
+extern int metadata_sub_cap(int logged_in);
+
+/** The holder kind of a client: MD_HOLDER_ACCOUNT when it is logged in
+ * with a non-empty account, else MD_HOLDER_UNAUTH. */
+extern enum md_holder metadata_holder_of(const struct Client *cptr);
 
 /** Check if a viewer can see a metadata entry.
  * @param[in] viewer Client viewing the metadata.

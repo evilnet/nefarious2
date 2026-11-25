@@ -447,4 +447,12 @@ extern int md_topn_insert(struct md_stamp *kept, int *slot, int *count,
  */
 extern int md_key_replicable(const char *key);
 
+/** The limit a holder gets: its own setting, or the setting it is split
+ * from when its own is unset.
+ * @param[in] own The holder's own setting (negative: unset, follows).
+ * @param[in] base The setting it follows (negative reads as 0).
+ * @return @a base when @a own is negative, else @a own.
+ */
+extern int md_limit_resolve(int own, int base);
+
 #endif /* INCLUDED_metadata_lww_h */

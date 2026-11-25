@@ -795,7 +795,10 @@ static int metadata_check_received(struct Client *target_client,
                                    int is_channel, const char *account_name,
                                    const char *key, const char *value)
 {
-  int ceiling = metadata_key_ceiling();
+  int ceiling = metadata_key_ceiling(is_channel ? MD_HOLDER_CHANNEL
+                                     : target_client
+                                       ? metadata_holder_of(target_client)
+                                       : MD_HOLDER_ACCOUNT);
 
   if (!value || metadata_key_is_server_managed(key))
     return METADATA_LIMIT_OK;
@@ -874,7 +877,7 @@ static const char *metadata_limit_why(int limit_rc)
     return buf;
   case METADATA_CEILING_KEYS:
     ircd_snprintf(0, buf, sizeof(buf), "key count at the ceiling %d",
-                  metadata_key_ceiling());
+                  metadata_key_ceiling(MD_HOLDER_ACCOUNT));
     return buf;
   default:
     return "over this server's METADATA limits";
