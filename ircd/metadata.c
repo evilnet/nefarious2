@@ -1066,6 +1066,235 @@ int metadata_account_foreach_version(const char *account,
   return visited;
 }
 
+/** One side of a row walk: an iterator over the value rows (live) or the
+ * clock rows (tombstones) of one account, positioned at its next row to
+ * visit.  The key is the bytes after the "account\0" prefix, as stored. */
+struct mdwalk_cur {
+  struct db_iter *it;
+  int live;              /**< value rows (1) or tombstone clock rows (0) */
+  int has;               /**< positioned at a row to visit */
+  char key[160];         /**< draft/persistence/... keys run up to 127 bytes */
+  size_t klen;
+  struct md_version v;
+  char valbuf[METADATA_VALUE_LEN];
+};
+
+/** Position @a c at the first row from its iterator's current place on that
+ * is one to visit, passing over the rest (expired, undecodable, live clock
+ * rows, oversize keys).  Clears c->has at the end of the account's rows. */
+static void mdwalk_settle(struct mdwalk_cur *c, const char *account,
+                          const char *prefix, int prefixlen)
+{
+  c->has = 0;
+  for (; db_iter_valid(c->it); db_iter_next(c->it)) {
+    size_t klen, cvlen;
+    const void *kbuf = db_iter_key(c->it, &klen);
+    size_t kpartlen;
+
+    if (klen < (size_t)prefixlen || memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
+      return;
+
+    kpartlen = klen - (size_t)prefixlen;
+    if (kpartlen >= sizeof(c->key))
+      continue;   /* defensive only: the wire codec caps keys at 127 bytes */
+
+    if (c->live) {
+      int vis = METADATA_VIS_PUBLIC;
+      struct md_stamp st;
+      struct md_stamp unstamped = { 0, 0, 0 };
+      int tombstone = 0;
+
+      memcpy(c->key, (const char *)kbuf + prefixlen, kpartlen);
+      c->key[kpartlen] = '\0';
+      if (metadata_account_get_vis(account, c->key, c->valbuf,
+                                   sizeof(c->valbuf), &vis) != 0)
+        continue;   /* expired TTL row or decode error -- nothing to visit */
+
+      /* clock_rc == 0 && !tombstone: a normal stamped live row.  Anything
+       * else (no clock row -- legacy/unstamped; or a tombstone clock row
+       * somehow paired with a live value row -- an anomaly atomic writes
+       * should prevent) defaults to the unstamped 0.0.0 stamp rather than
+       * trusting a reading that doesn't agree with the value row. */
+      c->v.st = (metadata_clock_get(account, c->key, &st, &tombstone) == 0
+                 && !tombstone) ? st : unstamped;
+      c->v.tombstone = 0;
+      c->v.vis = vis;
+      c->v.value = c->valbuf;
+      c->v.vlen = strlen(c->valbuf);
+    } else {
+      const void *cvbuf = db_iter_value(c->it, &cvlen);
+      struct md_stamp st;
+      int tombstone = 0;
+
+      if (md_clock_decode((const char *)cvbuf, cvlen, &st, &tombstone) != 0)
+        continue;
+      if (!tombstone)
+        continue;   /* a live clock row is visited with its value row */
+      memcpy(c->key, (const char *)kbuf + prefixlen, kpartlen);
+      c->key[kpartlen] = '\0';
+      c->v.st = st;
+      c->v.tombstone = 1;
+      c->v.vis = METADATA_VIS_PUBLIC;
+      c->v.value = NULL;
+      c->v.vlen = 0;
+    }
+    c->klen = kpartlen;
+    c->has = 1;
+    return;
+  }
+}
+
+/** Open @a c on column family @a cf and position it at the first row to
+ * visit strictly after @a seekkey (the prefix alone: from the first row).
+ * @return 0, or -1 if the iterator cannot be opened. */
+static int mdwalk_open(struct mdwalk_cur *c, struct db_cf *cf, int live,
+                       const char *account, const char *prefix, int prefixlen,
+                       const char *seekkey, int seeklen, int has_after)
+{
+  c->live = live;
+  c->has = 0;
+  c->it = db_iter_open(metadata_db_env, cf, /*snap=*/NULL);
+  if (!c->it)
+    return -1;
+  if (db_iter_seek(c->it, seekkey, (size_t)seeklen) != DB_OK)
+    return 0;   /* nothing at or past it */
+  mdwalk_settle(c, account, prefix, prefixlen);
+  if (has_after && c->has && c->klen == (size_t)(seeklen - prefixlen)
+      && memcmp(c->key, seekkey + prefixlen, c->klen) == 0) {
+    db_iter_next(c->it);   /* strictly after: skip the row at the key */
+    mdwalk_settle(c, account, prefix, prefixlen);
+  }
+  return 0;
+}
+
+/** Order of two walk positions: the key bytes (the store's own order). */
+static int mdwalk_cmp(const struct mdwalk_cur *a, const struct mdwalk_cur *b)
+{
+  size_t n = a->klen < b->klen ? a->klen : b->klen;
+  int r = memcmp(a->key, b->key, n);
+
+  if (r)
+    return r;
+  return a->klen < b->klen ? -1 : a->klen > b->klen ? 1 : 0;
+}
+
+/** Visit every live row and every tombstone stored for @a account, in store
+ * key order, starting strictly after @a after (NULL: the first row).  The
+ * live rows are in metadata_cf (every live row, whether stamped or not);
+ * the tombstones, which have no value row, in metadata_clock_cf: the two
+ * are walked together, the lower key first (a live row before a marker of
+ * the same key, an anomaly).  Unlike metadata_account_list, a key of any
+ * length is visited.
+ * @return the number of rows visited, or -1 on error.
+ */
+int metadata_account_foreach_version_from(const char *account, const char *after,
+                     int (*cb)(const char *key, const struct md_version *v, void *arg),
+                     void *arg)
+{
+  struct mdwalk_cur *cur;   /* [0] live rows, [1] tombstones; heap: valbuf */
+  char seekkey[CHANNELLEN + 2 + 160];
+  char prefix[CHANNELLEN + 2];
+  int prefixlen, seeklen;
+  int visited = 0;
+  int ret = -1;
+
+  if (!metadata_lmdb_available || !account || !cb)
+    return -1;
+
+  prefixlen = strlen(account);
+  if (prefixlen > CHANNELLEN)
+    return -1;
+  db_casefold_bytes(prefix, account, prefixlen);
+  prefix[prefixlen++] = KEY_SEP;
+  memcpy(seekkey, prefix, (size_t)prefixlen);
+  seeklen = prefixlen;
+  if (after) {
+    size_t alen = strlen(after);
+
+    if (alen >= sizeof(cur->key))
+      return -1;   /* no stored key is this long */
+    db_casefold_bytes(seekkey + seeklen, after, alen);
+    seeklen += (int)alen;
+  }
+
+  cur = calloc(2, sizeof(*cur));
+  if (!cur)
+    return -1;
+
+  if (mdwalk_open(&cur[0], metadata_cf, 1, account, prefix, prefixlen,
+                  seekkey, seeklen, after != NULL) != 0)
+    goto out;
+  if (mdwalk_open(&cur[1], metadata_clock_cf, 0, account, prefix, prefixlen,
+                  seekkey, seeklen, after != NULL) != 0)
+    goto out;
+
+  for (;;) {
+    struct mdwalk_cur *c;
+
+    if (cur[0].has && cur[1].has)
+      c = mdwalk_cmp(&cur[0], &cur[1]) <= 0 ? &cur[0] : &cur[1];
+    else if (cur[0].has)
+      c = &cur[0];
+    else if (cur[1].has)
+      c = &cur[1];
+    else
+      break;
+
+    visited++;
+    if (cb(c->key, &c->v, arg) != 0)
+      break;
+    db_iter_next(c->it);
+    mdwalk_settle(c, account, prefix, prefixlen);
+  }
+  ret = visited;
+out:
+  if (cur[0].it)
+    db_iter_close(cur[0].it);
+  if (cur[1].it)
+    db_iter_close(cur[1].it);
+  free(cur);
+  return ret;
+}
+
+/** metadata_account_fingerprint's walk: rows added, the bound watched. */
+struct mdfp_walk {
+  struct md_fp *fp;
+  int visited;
+};
+
+static int mdfp_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct mdfp_walk *w = arg;
+
+  if (++w->visited > MDSYNC_FP_MAX_VISIT) {
+    md_fp_mark_unknown(w->fp);
+    return 1;
+  }
+  if (md_key_replicable(key))   /* as the pull answer: internal rows stay here */
+    md_fp_add(w->fp, key, v);
+  return 0;
+}
+
+/** Fingerprint @a account's replicable rows, live and deletion markers.
+ * @return 0 (@a out is the fingerprint, unknown if the walk was capped at
+ * MDSYNC_FP_MAX_VISIT rows), or -1 on a store error (@a out unknown).
+ */
+int metadata_account_fingerprint(const char *account, struct md_fp *out)
+{
+  struct mdfp_walk w;
+
+  if (!out)
+    return -1;
+  md_fp_init(out);
+  w.fp = out;
+  w.visited = 0;
+  if (metadata_account_foreach_version_from(account, NULL, mdfp_cb, &w) < 0) {
+    md_fp_mark_unknown(out);
+    return -1;
+  }
+  return 0;
+}
+
 /*
  * Read Marker API (IRCv3 draft/read-marker)
  *
@@ -1814,6 +2043,8 @@ int metadata_account_put_versioned(const char *account, const char *key, const c
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
 int metadata_account_foreach_version(const char *account, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }
+int metadata_account_foreach_version_from(const char *account, const char *after, int (*cb)(const char *key, const struct md_version *v, void *arg), void *arg) { (void)account; (void)after; (void)cb; (void)arg; return -1; }
+int metadata_account_fingerprint(const char *account, struct md_fp *out) { (void)account; if (out) { md_fp_init(out); md_fp_mark_unknown(out); } return -1; }
 int metadata_readmarker_get(const char *account, const char *target, char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp) { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_foreach(const char *account, int (*cb)(const char *target, const char *ts, void *arg), void *arg) { (void)account; (void)cb; (void)arg; return -1; }

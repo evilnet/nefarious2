@@ -1138,6 +1138,195 @@ static void a_channels_tombstones_are_bounded(void **state)
 }
 
 /* ------------------------------------------------------------------ */
+/* metadata_account_fingerprint / metadata_account_foreach_version_from */
+/* ------------------------------------------------------------------ */
+
+static void fp_put(const char *account, const char *key, const char *value,
+                   uint64_t ms)
+{
+  struct md_stamp st;
+
+  memset(&st, 0, sizeof(st));
+  st.ms = ms;
+  st.node = 2;
+  assert_int_equal(metadata_account_put_versioned(account, key, value, 0, &st), 0);
+}
+
+static void fp_of(const char *account, struct md_fp *fp)
+{
+  assert_int_equal(metadata_account_fingerprint(account, fp), 0);
+}
+
+static void fingerprint_same_rows_any_write_order(void **state)
+{
+  struct md_fp a, b;
+
+  (void)state;
+  fp_put("fa", "k1", "v1", 100);
+  fp_put("fa", "k2", "v2", 200);
+  fp_put("fa", "k3", "v3", 300);
+  fp_put("fb", "k3", "v3", 300);
+  fp_put("fb", "k1", "v1", 100);
+  fp_put("fb", "k2", "v2", 200);
+  fp_of("fa", &a);
+  fp_of("fb", &b);
+  assert_int_equal(a.rows, 3);
+  assert_int_equal(md_fp_equal(&a, &b), 1);
+}
+
+static void fingerprint_sees_a_delete(void **state)
+{
+  struct md_fp a, b;
+
+  (void)state;
+  fp_put("fa", "k1", "v1", 100);
+  fp_put("fa", "k2", "v2", 200);
+  fp_put("fb", "k1", "v1", 100);
+  fp_put("fb", "k2", "v2", 200);
+  fp_put("fa", "k2", NULL, 300);
+  fp_of("fa", &a);
+  fp_of("fb", &b);
+  assert_int_equal(md_fp_equal(&a, &b), 0);
+  fp_put("fb", "k2", NULL, 300);
+  fp_of("fb", &b);
+  assert_int_equal(a.rows, 2);        /* the marker is a row */
+  assert_int_equal(md_fp_equal(&a, &b), 1);
+}
+
+static void fingerprint_skips_internal_keys(void **state)
+{
+  struct md_fp a, b;
+
+  (void)state;
+  fp_put("fa", "k1", "v1", 100);
+  fp_put("fb", "k1", "v1", 100);
+  fp_put("fa", "last_present", "T1700000000|x", 150);
+  fp_of("fa", &a);
+  fp_of("fb", &b);
+  assert_int_equal(a.rows, 1);
+  assert_int_equal(md_fp_equal(&a, &b), 1);
+}
+
+static void fingerprint_capped_walk_is_unknown(void **state)
+{
+  struct md_fp a, b;
+  char key[16];
+  int i;
+
+  (void)state;
+  /* put_versioned sits below the per-account key cap, so no stub is raised. */
+  for (i = 0; i < MDSYNC_FP_MAX_VISIT; i++) {
+    snprintf(key, sizeof(key), "k%05d", i);
+    fp_put("fa", key, "v", 100);
+  }
+  fp_of("fa", &a);                    /* exactly the bound: still known */
+  assert_int_equal(a.unknown, 0);
+  assert_int_equal(a.rows, MDSYNC_FP_MAX_VISIT);
+  fp_put("fa", "zlast", "v", 100);
+  fp_of("fa", &b);
+  assert_int_equal(b.unknown, 1);
+  assert_int_equal(md_fp_equal(&b, &b), 0);
+}
+
+struct walk_seen {
+  char keys[16][32];
+  int tomb[16];
+  int n;
+  int stop_at;      /* stop after this many rows; 0 = never */
+};
+
+static int walk_cb(const char *key, const struct md_version *v, void *arg)
+{
+  struct walk_seen *w = arg;
+
+  assert_true(w->n < 16);
+  snprintf(w->keys[w->n], sizeof(w->keys[0]), "%s", key);
+  w->tomb[w->n] = v->tombstone;
+  w->n++;
+  return w->stop_at && w->n >= w->stop_at;
+}
+
+/* k1..k5 with k2 and k4 deleted: markers sit among the live rows. */
+static void walk_seed(void)
+{
+  fp_put("wa", "k1", "v1", 100);
+  fp_put("wa", "k2", "v2", 100);
+  fp_put("wa", "k3", "v3", 100);
+  fp_put("wa", "k4", "v4", 100);
+  fp_put("wa", "k5", "v5", 100);
+  fp_put("wa", "k2", NULL, 200);
+  fp_put("wa", "k4", NULL, 200);
+  fp_put("wb", "k0", "other", 100);   /* another account: never visited */
+}
+
+static void walk_from_resumes_after_key(void **state)
+{
+  struct walk_seen w;
+
+  (void)state;
+  walk_seed();
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wa", "k2", walk_cb, &w), 3);
+  assert_int_equal(w.n, 3);
+  assert_string_equal(w.keys[0], "k3");
+  assert_string_equal(w.keys[1], "k4");
+  assert_string_equal(w.keys[2], "k5");
+  assert_int_equal(w.tomb[0], 0);
+  assert_int_equal(w.tomb[1], 1);     /* a marker, in key order */
+  memset(&w, 0, sizeof(w));           /* after a key no row has: strictly after it */
+  assert_int_equal(metadata_account_foreach_version_from("wa", "k25", walk_cb, &w), 3);
+  assert_string_equal(w.keys[0], "k3");
+  memset(&w, 0, sizeof(w));           /* a folded key, as stored */
+  assert_int_equal(metadata_account_foreach_version_from("WA", "k5", walk_cb, &w), 0);
+  memset(&w, 0, sizeof(w));
+  w.stop_at = 2;                      /* the callback's stop is honoured */
+  assert_int_equal(metadata_account_foreach_version_from("wa", "k1", walk_cb, &w), 2);
+  assert_string_equal(w.keys[1], "k3");
+}
+
+static void walk_from_null_is_whole(void **state)
+{
+  struct walk_seen w;
+  int i;
+  char want[8];
+
+  (void)state;
+  walk_seed();
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version_from("wa", NULL, walk_cb, &w), 5);
+  for (i = 0; i < 5; i++) {
+    snprintf(want, sizeof(want), "k%d", i + 1);
+    assert_string_equal(w.keys[i], want);
+  }
+  assert_int_equal(w.tomb[1], 1);
+  assert_int_equal(w.tomb[3], 1);
+  assert_int_equal(w.tomb[0], 0);
+}
+
+/* The answer to a pull in the names form (ship 1 keeps it beside the
+ * fingerprinted one) selects the newest rows among those its walk visits,
+ * and its visit cap and stamp ties make that depend on the visit order: the
+ * whole-account walk keeps its two passes, every live row in key order, then
+ * every deletion marker in key order. */
+static void the_whole_walk_is_live_rows_then_markers(void **state)
+{
+  static const char *want[] = { "k1", "k3", "k5", "k2", "k4" };
+  static const int tomb[] = { 0, 0, 0, 1, 1 };
+  struct walk_seen w;
+  int i;
+
+  (void)state;
+  walk_seed();
+  memset(&w, 0, sizeof(w));
+  assert_int_equal(metadata_account_foreach_version("wa", walk_cb, &w), 5);
+  assert_int_equal(w.n, 5);
+  for (i = 0; i < 5; i++) {
+    assert_string_equal(w.keys[i], want[i]);
+    assert_int_equal(w.tomb[i], tomb[i]);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Who may view and who may write an entry (owner, 2026-11-30)         */
 /* ------------------------------------------------------------------ */
 
@@ -1763,6 +1952,13 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channels_tombstones_are_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
+    cmocka_unit_test_setup_teardown(fingerprint_same_rows_any_write_order, setup, teardown),
+    cmocka_unit_test_setup_teardown(fingerprint_sees_a_delete, setup, teardown),
+    cmocka_unit_test_setup_teardown(fingerprint_skips_internal_keys, setup, teardown),
+    cmocka_unit_test_setup_teardown(fingerprint_capped_walk_is_unknown, setup, teardown),
+    cmocka_unit_test_setup_teardown(walk_from_resumes_after_key, setup, teardown),
+    cmocka_unit_test_setup_teardown(walk_from_null_is_whole, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_whole_walk_is_live_rows_then_markers, setup, teardown),
     cmocka_unit_test(who_may_view),
     cmocka_unit_test(who_may_write),
     cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),

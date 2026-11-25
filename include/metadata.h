@@ -1007,6 +1007,38 @@ extern int metadata_account_foreach_version(const char *account,
                        int (*cb)(const char *key, const struct md_version *v, void *arg),
                        void *arg);
 
+/** Most rows a fingerprint walk (metadata_account_fingerprint) visits, the
+ * internal ones too: the bound is on the work done. */
+#define MDSYNC_FP_MAX_VISIT 4096
+
+/** As metadata_account_foreach_version(), in store key order (live rows and
+ * deletion markers interleaved by key), starting strictly after @a after:
+ * the row keyed @a after is not visited, whether or not it exists.  (The
+ * whole-account walk, metadata_account_foreach_version(), keeps its own
+ * order -- every live row, then every deletion marker -- which the answer
+ * to a pull in the names form depends on.)
+ * @param[in] account Account name.
+ * @param[in] after Store (folded) key to continue after; NULL: from the
+ *   first row.
+ * @param[in] cb Called once per row with the key as the store keys the row;
+ *   a nonzero return stops the walk.
+ * @param[in] arg Opaque pointer passed through to @a cb.
+ * @return the number of rows visited, or -1 on error.
+ */
+extern int metadata_account_foreach_version_from(const char *account,
+                       const char *after,
+                       int (*cb)(const char *key, const struct md_version *v, void *arg),
+                       void *arg);
+
+/** Fingerprint @a account's replicable rows (md_key_replicable(); live rows
+ * and deletion markers) as the store keys them.
+ * @param[in] account Account name.
+ * @param[out] out The fingerprint; unknown if the walk visited more than
+ *   MDSYNC_FP_MAX_VISIT rows or the store failed.
+ * @return 0 on success (a capped walk included), -1 on a store error.
+ */
+extern int metadata_account_fingerprint(const char *account, struct md_fp *out);
+
 /** Apply an account-store change to every IsUser client logged into
  * @a account, local or remote: updates the in-memory MetadataEntry list
  * (metadata_apply_client_memory's per-client half) and the mode-sync
