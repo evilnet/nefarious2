@@ -320,6 +320,37 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
     if (!MetadataAware(acptr))
       continue;
 
+    /* A user's private key goes to its owner's connections only: that cheap
+     * test comes first, so only those are asked whether they are subscribed
+     * -- unless the key was made private from public, when a subscriber
+     * turned away may be owed the unset (md_unset_former_public()). */
+    if (visibility == METADATA_VIS_PRIVATE && target_cli) {
+      /* Self-sessions only.  Account-anchored targets match by cli_account
+       * so every bouncer alias / other concurrent login under the SAME
+       * account is reached — aliases are removed from the nick hash, so a
+       * plain acptr==target_cli check would see only the primary and
+       * undercount.  target_account is guaranteed non-empty here (set above
+       * only when cli_account[0]), so a recipient that is IsAccount but has
+       * an EMPTY account fails ircd_strcmp(nonempty,"")!=0 and is correctly
+       * skipped — the WEBIRC empty-account cross-delivery hole is closed on
+       * both the target and recipient sides.  Empty-account / unauthenticated
+       * targets have no multi-session concept: exact identity is the whole
+       * story (the else-if pointer check). */
+      if (target_account) {
+        if (!IsAccount(acptr) || ircd_strcmp(cli_account(acptr), target_account) != 0) {
+          if (unset_old && metadata_sub_check(acptr, key)
+              && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
+            md_unset_former_public(acptr, NULL, owners, nowners, target, key);
+          continue;
+        }
+      } else if (acptr != target_cli) {
+        if (unset_old && metadata_sub_check(acptr, key)
+            && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
+          md_unset_former_public(acptr, NULL, owners, nowners, target, key);
+        continue;
+      }
+    }
+
     /* Check if subscribed to this key */
     if (!metadata_sub_check(acptr, key))
       continue;
@@ -335,28 +366,7 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
         continue;
       }
     } else if (visibility == METADATA_VIS_PRIVATE) {
-      /* Self-sessions only.  Account-anchored targets match by cli_account
-       * so every bouncer alias / other concurrent login under the SAME
-       * account is reached — aliases are removed from the nick hash, so a
-       * plain acptr==target_cli check would see only the primary and
-       * undercount.  target_account is guaranteed non-empty here (set above
-       * only when cli_account[0]), so a recipient that is IsAccount but has
-       * an EMPTY account fails ircd_strcmp(nonempty,"")!=0 and is correctly
-       * skipped — the WEBIRC empty-account cross-delivery hole is closed on
-       * both the target and recipient sides.  Empty-account / unauthenticated
-       * targets have no multi-session concept: exact identity is the whole
-       * story (the else-if pointer check). */
-      if (target_account) {
-        if (!IsAccount(acptr) || ircd_strcmp(cli_account(acptr), target_account) != 0) {
-          if (unset_old && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
-            md_unset_former_public(acptr, NULL, owners, nowners, target, key);
-          continue;
-        }
-      } else if (acptr != target_cli) {
-        if (unset_old && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
-          md_unset_former_public(acptr, NULL, owners, nowners, target, key);
-        continue;
-      }
+      /* Owner already checked above. */
     } else if (target_cli) {
       /* Visibility: for user metadata, only notify if they share a channel
        * or are the target themselves. */
