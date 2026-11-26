@@ -1543,6 +1543,54 @@ static int client_tag_member_ok(const char *tag, size_t len)
       || (key == 22 && 0 == strncmp(tag, "draft/multiline-concat", 22));
 }
 
+/** The line being handled belongs to @a cptr's open metadata batch
+ * (evilnet.github.io/metadata-batch), while the capability is in use: a
+ * METADATA line tagged with the batch's reference, or the batch's own
+ * "BATCH -<ref>".  Those are charged with the batch, at its close
+ * (metadata_batch_close()), not one by one. */
+static int md_batch_own_line(struct Client *cptr, const char *cmd,
+                             const char *params)
+{
+  const char *ref;
+
+  if (!MetadataBatchInUse(cptr))
+    return 0;
+  ref = metadata_batch_ref(cptr);
+  if (!ref[0])
+    return 0;
+  if (0 == strcmp(cmd, MSG_METADATA))
+    return 0 == strcmp(cli_msg_batch_tag(cptr), ref);
+  return 0 == strcmp(cmd, MSG_BATCH_CMD) && params
+         && batch_end_names(params, ref);
+}
+
+/** A line tagged with the reference of @a cptr's open metadata batch that
+ * is not a METADATA command (@a cmd, the command as known, or as the
+ * client wrote it when no command has that name) is a command the batch
+ * may not hold: the batch fails with METADATA_BATCH_INVALID (the
+ * specification, "Errors") and the line is not run -- a PRIVMSG reaches
+ * no one.  The line was charged as an ordinary one: it is not the
+ * batch's own.
+ * @return 1 the batch failed and the line is dropped, 0 not. */
+static int md_batch_foreign_line(struct Client *cptr, const char *cmd)
+{
+  const char *ref;
+
+  if (!MetadataBatchInUse(cptr) || !cli_msg_batch_tag(cptr)[0])
+    return 0;
+  ref = metadata_batch_ref(cptr);
+  if (!ref[0] || 0 != strcmp(cli_msg_batch_tag(cptr), ref))
+    return 0;
+  if (cmd && 0 == ircd_strcmp(cmd, MSG_METADATA))
+    return 0;
+  metadata_batch_fail(cptr, NULL, "METADATA_BATCH_INVALID", NULL,
+                      "Invalid metadata batch");
+  /* The line's own label, if it had one, is answered as for a line that
+   * sent nothing. */
+  send_labeled_ack(cptr);
+  return 1;
+}
+
 /** The body of parse_client(): one line from a user. */
 static int
 parse_client_line(struct Client *cptr, char *buffer, char *bufend)
@@ -1598,6 +1646,11 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
       send_reply(cptr, ERR_INPUTTOOLONG);
     if (cli_ml_batch_id(cptr)[0])
       multiline_fail_batch(cptr);
+    /* An open metadata batch fails the same way: the cut line may have
+     * been one of its lines, and its answer would lack that line's. */
+    if (metadata_batch_ref(cptr)[0])
+      metadata_batch_fail(cptr, NULL, "METADATA_BATCH_INVALID", NULL,
+                          "A line of the metadata batch was too long");
     if (!IsAnOper(cptr)) {
       lagmin = get_lag_min(cptr);
       lagfactor = get_lag_factor(cptr);
@@ -1830,6 +1883,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * Hm, when is the buffer empty -- if a command
      * code has been found ?? -Armin
      */
+    /* A line of an open metadata batch with no command of that name is
+     * not one the batch may hold: the batch fails, nothing else is sent. */
+    if (!isshun && md_batch_foreign_line(cptr, ch))
+      return (-1);
     if (buffer[0] != '\0' && !isshun)
     {
       if (IsUser(from))
@@ -1903,6 +1960,14 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * tip: the meter judges the batch at it, uncharged itself.  A
      * batch left open by a client that then dropped batch (or
      * draft/multiline) has been stopped (multiline_cap_dropped()).
+     *
+     * An open metadata batch (evilnet.github.io/metadata-batch) the same
+     * way, and only its own lines (md_batch_own_line()): a METADATA line
+     * tagged with its reference and its "BATCH -<ref>", while the
+     * capability is in use; its "BATCH +" was charged as any command.
+     * The batch is charged at its close (metadata_batch_close(): a flat
+     * charge and its own cooldown); a batch that fails is not, and a line
+     * tagged with a failed batch's reference is charged here as usual.
      */
     /* A dead line any part of whose price did not fit under the window
      * (batch_meter_dead() returns that part) is charged whole on the
@@ -1927,6 +1992,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
                    || 0 == strcmp(mptr->cmd, MSG_NOTICE)))
               || (0 == strcmp(mptr->cmd, MSG_BATCH_CMD) && s
                   && batch_end_names(s, cli_ml_batch_id(cptr)))))
+        && !md_batch_own_line(cptr, mptr->cmd, s)
         && !(0 == strcmp(mptr->cmd, MSG_PONG) && cli_connect(cptr)
              && input_hold_pong_free(&con_input_hold(cli_connect(cptr)),
                                      CurrentTime, s, cli_name(&me))))
@@ -1939,6 +2005,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
     return 0;
   }
 
+  /* A line tagged with the open metadata batch's reference that is not a
+   * METADATA command fails the batch and is not run (charged above). */
+  if (md_batch_foreign_line(cptr, mptr->cmd))
+    return 0;
   /*
    * Allow only 1 msg per 2 seconds
    * (on average) to prevent dumping.

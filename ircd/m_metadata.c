@@ -1825,9 +1825,15 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   /* A line of the client's open metadata batch (evilnet.github.io/
    * metadata-batch): held, and applied when the batch closes
-   * (metadata_batch_close()).  Before the rate limit: the batch is the
-   * unit, and its lines are applied below it. */
-  if (cli_msg_batch_tag(sptr)[0] && metadata_batch_take(sptr, parc, parv))
+   * (metadata_batch_close()), or the batch fails with it.  Before the rate
+   * limit: the batch is the unit, and its lines are applied below it.  A
+   * line tagged with the reference of a batch that failed or ended is
+   * ignored ("MUST ignore all past and future commands tagged with that
+   * batch's reference"), as m_privmsg() ignores a multiline batch's; it
+   * was charged as an ordinary line (parse_client()). */
+  if (cli_msg_batch_tag(sptr)[0]
+      && (metadata_batch_take(sptr, parc, parv)
+          || metadata_batch_dead_line(sptr)))
     return 0;
 
   /* Check rate limiting */
@@ -1944,16 +1950,102 @@ static void md_batch_free(struct MdBatch *b)
   MyFree(b);
 }
 
+/** @a t may be a metadata batch's target: "*", @a sptr's own nick, or a
+ * channel name -- the right prefix, only characters a channel name may
+ * hold (strIsIrcCh), and no longer than CHANNELLEN, as JOIN checks
+ * one.  Another client's nick, or anything else, may not: a batch holds
+ * changes, and only GET reads another client's keys. */
+static int md_batch_target_valid(struct Client *sptr, const char *t)
+{
+  if (md_target_is_self(sptr, t))
+    return 1;
+  return IsChannelName(t) && strIsIrcCh(t) && strlen(t) <= CHANNELLEN;
+}
+
+void metadata_batch_fail(struct Client *sptr, const char *ref,
+                         const char *code, const char *context,
+                         const char *description)
+{
+  struct Connection *con;
+  struct MdBatch *b = NULL;
+
+  if (!sptr || !MyConnect(sptr) || EmptyString(code))
+    return;
+  con = cli_connect(sptr);
+
+  if (!ref) {
+    char saved[sizeof(((struct Connection *)0)->con_label)];
+    unsigned char responded;
+
+    /* The open batch fails: detached first, so nothing below can reach
+     * it, and freed last. */
+    if (!(b = con_md_batch(con)))
+      return;
+    con_md_batch(con) = NULL;
+    ref = b->ref;
+    /* The FAIL is the batch's answer (the specification, "Labeled
+     * response"): it carries the label of the batch's BATCH + line, or
+     * none -- never the label of the line being handled (a line of the
+     * batch, or none at all: the timeout), which is put back after. */
+    memcpy(saved, cli_label(sptr), sizeof(saved));
+    responded = cli_label_responded(sptr);
+    ircd_strncpy(cli_label(sptr), b->label, sizeof(saved));
+    cli_label_responded(sptr) = 0;
+    send_fail(sptr, "BATCH", code, context, description);
+    memcpy(cli_label(sptr), saved, sizeof(saved));
+    cli_label_responded(sptr) = responded;
+  }
+  else {
+    /* An opening refused: nothing is held, and the FAIL answers the
+     * BATCH + line being handled, under its own label. */
+    send_fail(sptr, "BATCH", code, context, description);
+  }
+
+  /* "MUST ignore all past and future commands tagged with that batch's
+   * reference": the one dead-reference slot a connection has (one client
+   * batch per connection), the one multiline's failures write.
+   * m_metadata() ignores a METADATA line tagged with it, m_privmsg() and
+   * m_notice() a PRIVMSG or NOTICE; each is charged as an ordinary line
+   * (parse_client(): no batch is open for it). */
+  ircd_strncpy(con_dead_batch_id(con), ref,
+               sizeof(con->con_dead_batch_id));
+  /* Nothing applied, no answering batch -- and no cooldown and no flat
+   * charge: they price an applied batch's work (the specification,
+   * "Server implementation considerations"). */
+  md_batch_free(b);
+}
+
 int metadata_batch_open(struct Client *sptr, const char *ref,
                         const char *target)
 {
+  struct Connection *con;
   struct MdBatch *b;
 
   if (!sptr || !MyConnect(sptr) || EmptyString(ref) || EmptyString(target))
     return 0;
+  con = cli_connect(sptr);
   /* A client that opens another while one is open: the open one goes,
    * nothing of it applied. */
   metadata_batch_discard(sptr);
+
+  /* The metadata batch's own cooldown, set by the last batch that was
+   * applied (metadata_batch_close()).  Not multiline's: neither gate
+   * reads the other's. */
+  if (con_md_cooldown_until(con) > CurrentTime) {
+    char secs[16];
+
+    ircd_snprintf(0, secs, sizeof(secs), "%ld",
+                  (long)(con_md_cooldown_until(con) - CurrentTime));
+    metadata_batch_fail(sptr, ref, "METADATA_BATCH_COOLDOWN", secs,
+                        "Metadata batch cooldown active; retry after the "
+                        "listed seconds");
+    return 0;
+  }
+  if (!md_batch_target_valid(sptr, target)) {
+    metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch");
+    return 0;
+  }
 
   b = (struct MdBatch *)MyCalloc(1, sizeof(*b));
   ircd_strncpy(b->ref, ref, sizeof(b->ref));
@@ -1970,6 +2062,9 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
     cli_label_responded(sptr) = 1;
   }
   cli_md_batch(sptr) = b;
+  /* A fresh open clears the dead reference of an earlier failure, as a
+   * multiline open does. */
+  con_dead_batch_id(con)[0] = '\0';
   return 1;
 }
 
@@ -1978,22 +2073,56 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   struct MdBatch *b;
   struct MdBatchLine *l;
   enum md_batch_line kind;
-  size_t need;
+  size_t need, bytes;
   char *p;
-  int i;
+  int i, limit;
 
   if (!sptr || !MyConnect(sptr) || !(b = cli_md_batch(sptr)))
     return 0;
   if (strcmp(cli_msg_batch_tag(sptr), b->ref) != 0)
     return 0;
 
+  /* From here the line is the batch's: held, or the batch fails with it
+   * (the specification, "Errors"), and it is never run as an ordinary
+   * command. */
   kind = md_batch_classify(parc, parv, b->is_self,
                            parc >= 2 && parv[1]
                            && md_batch_same_target(sptr, b, parv[1]));
-  /* Task C4: a line the batch cannot hold will fail the whole batch.
-   * Until then it is not taken, and the ordinary handler runs it. */
-  if (kind != MD_BL_SET && kind != MD_BL_SUB && kind != MD_BL_UNSUB)
-    return 0;
+  if (kind == MD_BL_BAD_TARGET) {
+    char ctx[BUFSIZE];
+
+    ircd_snprintf(0, ctx, sizeof(ctx), "%s %s", b->target, parv[1]);
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID_TARGET", ctx,
+                        "Invalid metadata batch target");
+    return 1;
+  }
+  if (kind != MD_BL_SET && kind != MD_BL_SUB && kind != MD_BL_UNSUB) {
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch");
+    return 1;
+  }
+
+  /* The limits, before anything of the line is copied: a batch never
+   * holds more than max-lines lines or max-bytes bytes. */
+  limit = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
+  if (b->line_count >= limit) {
+    char ctx[16];
+
+    ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_LINES", ctx,
+                        "Metadata batch max-lines exceeded");
+    return 1;
+  }
+  bytes = md_batch_line_bytes(parc, parv);
+  limit = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
+  if (limit < 0 || b->bytes + bytes > (size_t)limit) {
+    char ctx[16];
+
+    ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_BYTES", ctx,
+                        "Metadata batch max-bytes exceeded");
+    return 1;
+  }
 
   /* The parameters point into the read buffer: copy them, the parv array
    * and the strings in one block after the line. */
@@ -2021,7 +2150,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   *b->tail = l;
   b->tail = &l->next;
   b->line_count++;
-  b->bytes += md_batch_line_bytes(parc, parv);
+  b->bytes += bytes;
   /* Held: it answers nothing now, not even by ACK (its replies go in the
    * answering batch). */
   cli_label_responded(sptr) = 1;
@@ -2035,6 +2164,32 @@ const char *metadata_batch_ref(struct Client *cptr)
   if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
     return "";
   return b->ref;
+}
+
+int metadata_batch_dead_line(struct Client *sptr)
+{
+  if (!sptr || !MyConnect(sptr) || !cli_msg_batch_tag(sptr)[0])
+    return 0;
+  return cli_dead_batch_id(sptr)[0]
+      && 0 == strcmp(cli_msg_batch_tag(sptr), cli_dead_batch_id(sptr))
+      && 0 != strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr))
+      && 0 != strcmp(cli_msg_batch_tag(sptr), metadata_batch_ref(sptr));
+}
+
+int metadata_batch_check_timeout(struct Client *cptr)
+{
+  struct MdBatch *b;
+  int timeout;
+
+  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
+    return 0;
+  /* The period and the reply of a client multiline batch
+   * (check_client_batch_timeout()). */
+  timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
+  if (timeout <= 0 || CurrentTime - b->start < timeout)
+    return 0;
+  metadata_batch_fail(cptr, NULL, "TIMEOUT", b->ref, "Batch timed out");
+  return 1;
 }
 
 int metadata_batch_close(struct Client *sptr)
@@ -2051,6 +2206,23 @@ int metadata_batch_close(struct Client *sptr)
   /* Detached before anything is applied: nothing a line does can reach
    * the batch, free it or add to it. */
   con_md_batch(con) = NULL;
+  /* Ended: later lines tagged with its reference are ignored, as a
+   * multiline batch's are after it is delivered (clear_multiline_batch()). */
+  ircd_strncpy(con_dead_batch_id(con), b->ref,
+               sizeof(con->con_dead_batch_id));
+
+  /* What an applied batch costs (the specification, "Server
+   * implementation considerations"; multiline_apply_cooldown() the
+   * model): its lines and its BATCH - were not charged one by one
+   * (parse_client()), so the batch is charged about one command's worth
+   * of fake lag, the metadata batch's own cooldown -- sized by its bytes
+   * -- holds back the next metadata batch only, and the batch counts as
+   * one command against METADATA_RATE_LIMIT (its lines are replayed below
+   * that limit, never refused by it).  A batch that failed or was
+   * abandoned never gets here. */
+  con_since(con) += MD_BATCH_FLAT_CHARGE;
+  con_md_cooldown_until(con) = CurrentTime + md_batch_cooldown(b->bytes);
+  (void)check_metadata_rate_limit(sptr);
 
   /* The answer is the batch's: it carries the label of its BATCH + line,
    * never one this BATCH - line may have sent (the specification,
@@ -2062,7 +2234,7 @@ int metadata_batch_close(struct Client *sptr)
     /* The answering batch is this line's answer, as a labeled-response
      * batch is a labeled line's: every reply of the lines goes in it, the
      * standard replies (send_fail()) included, which join only the
-     * answer's batch. */
+     * answer's batch (cli_labeled_batch's second use, include/client.h). */
     cli_labeled_batch(sptr) = con->con_batch_depth;
   /* The label is on the BATCH + line or nowhere: no reply inside the
    * batch carries it, and nothing is ACKed after. */
@@ -2109,10 +2281,32 @@ void metadata_batch_discard(struct Client *cptr)
 {
   struct MdBatch *b;
 
-  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
+  if (!cptr || !MyConnect(cptr))
     return;
-  cli_md_batch(cptr) = NULL;
-  md_batch_free(b);
+  if ((b = cli_md_batch(cptr))) {
+    cli_md_batch(cptr) = NULL;
+    md_batch_free(b);
+  }
+  /* Nothing is left to resume or to fail later, and no dead reference is
+   * kept either (multiline_discard_batch(), the model). */
+  cli_dead_batch_id(cptr)[0] = '\0';
+}
+
+void metadata_batch_discard_answer(struct Client *cptr)
+{
+  struct MdBatch *b;
+  char saved[sizeof(((struct Connection *)0)->con_label)];
+  unsigned char responded;
+
+  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)) || !b->label[0])
+    return;
+  memcpy(saved, cli_label(cptr), sizeof(saved));
+  responded = cli_label_responded(cptr);
+  ircd_strncpy(cli_label(cptr), b->label, sizeof(saved));
+  cli_label_responded(cptr) = 0;
+  send_labeled_ack(cptr);
+  memcpy(cli_label(cptr), saved, sizeof(saved));
+  cli_label_responded(cptr) = responded;
 }
 
 void metadata_batch_free_connection(struct Connection *con)

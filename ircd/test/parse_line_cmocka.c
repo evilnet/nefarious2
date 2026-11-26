@@ -79,6 +79,8 @@ static struct {
   char batch_tag[128];     /* the batch= tag the PING handler saw */
   int concat;              /* and draft/multiline-concat */
   int ml_fails;            /* multiline_fail_batch() */
+  int md_fails;            /* metadata_batch_fail() of the open batch */
+  char md_code[48];        /* and its code */
   int auth_too_long;       /* authenticate_too_long() */
   char reply_label[64];    /* the label the last send_reply() went under */
   int charges;             /* fakelag_charge_client() calls */
@@ -146,6 +148,13 @@ static int h_privmsg(struct Client *cptr, struct Client *sptr, int parc, char *p
   return 0;
 }
 
+static int h_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
+{
+  (void)cptr; (void)sptr;
+  record_handler("METADATA", parc, parv);
+  return 0;
+}
+
 #define ALL_HANDLERS(h) { h, h, h, h, h }   /* LAST_HANDLER_TYPE */
 static struct Message test_msgs[] = {
   { "PING", "G", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_ping), NULL },
@@ -156,6 +165,7 @@ static struct Message test_msgs[] = {
   { "PRIVMSG", "P", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
   { "BATCH", "BT", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
   { "BOUNCER_TRANSFER", "BX", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
+  { "METADATA", "MD", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_metadata), NULL },
 };
 
 /* parse_client() compares the handler with these two. */
@@ -372,6 +382,27 @@ void multiline_fail_batch(struct Client *cptr)
 {
   (void)cptr;
   seen.ml_fails++;
+}
+
+/* m_metadata.c's open metadata batch: its reference is the test's. */
+static char test_md_ref[65];
+
+const char *metadata_batch_ref(struct Client *cptr)
+{
+  (void)cptr;
+  return test_md_ref;
+}
+
+void metadata_batch_fail(struct Client *sptr, const char *ref,
+                         const char *code, const char *context,
+                         const char *description)
+{
+  (void)sptr; (void)context; (void)description;
+  if (ref)
+    return;               /* an opening refused: not parse.c's */
+  seen.md_fails++;
+  snprintf(seen.md_code, sizeof(seen.md_code), "%s", code);
+  test_md_ref[0] = '\0';  /* the batch is gone */
 }
 
 void batch_end_line(struct Client *cptr)
@@ -1854,6 +1885,114 @@ static void client_tail_reads_the_batch_tag(void **state)
   dead_teardown();
 }
 
+/* An open metadata batch (evilnet.github.io/metadata-batch), the same:
+ * only its own lines -- a METADATA line tagged with its reference and its
+ * "BATCH -<ref>", while the capability is in use -- skip the per-line
+ * fake lag (the batch is charged at its close).  Its "BATCH +", untagged
+ * lines, lines with another reference and anything once the capability
+ * is out of use are charged.  A line tagged with its reference that is not
+ * METADATA -- a PRIVMSG, a command no one knows -- fails the batch
+ * (METADATA_BATCH_INVALID), is charged and is not run; so does a line too
+ * long to read. */
+static void client_md_batch_fakelag_only_its_own_lines(void **state)
+{
+  static const struct { const char *line; int charged; } cases[] = {
+    { "@batch=M1 METADATA * SET k :v", 0 },
+    { "@batch=M1 METADATA #c SUB k", 0 },    /* the batch judges it, not the parser */
+    { "METADATA * SET k :untagged", 1 },
+    { "@batch=M2 METADATA * SET k :another reference", 1 },
+    { "PING :plain", 1 },
+    { "BATCH -M1", 0 },                      /* the batch's own end */
+    { "BATCH -M2", 1 },
+    { "BATCH +M3 evilnet.github.io/metadata-batch *", 1 },
+  };
+  char buf[128];
+  size_t i;
+
+  (void)state;
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  user_cap(CAP_DRAFT_METADATA2, 1);
+  user_cap(CAP_BATCH, 1);
+  test_lagfactor = 120;
+
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    strcpy(test_md_ref, "M1");
+    cli_since(&user) = 1000;
+    cli_lagcredit(&user) = 0;
+    memset(&seen, 0, sizeof(seen));
+    strcpy(buf, cases[i].line);
+    assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+    assert_int_equal(seen.md_fails, 0);
+    assert_int_equal(seen.handler_calls, 1);
+    if (cases[i].charged)
+      assert_true(cli_since(&user) > 1000);
+    else
+      assert_int_equal(cli_since(&user), 1000);
+  }
+
+  /* A PRIVMSG with the batch's reference: the batch fails, the line is
+   * charged and not run. */
+  strcpy(test_md_ref, "M1");
+  cli_since(&user) = 1000;
+  memset(&seen, 0, sizeof(seen));
+  strcpy(buf, "@batch=M1 PRIVMSG #c :not a batch line");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(seen.md_fails, 1);
+  assert_string_equal(seen.md_code, "METADATA_BATCH_INVALID");
+  assert_int_equal(seen.handler_calls, 0);
+  assert_true(cli_since(&user) > 1000);
+
+  /* Then the reference is no batch's: the next one with it is charged. */
+  cli_since(&user) = 1000;
+  memset(&seen, 0, sizeof(seen));
+  strcpy(buf, "@batch=M1 METADATA * SET k :after the failure");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(seen.md_fails, 0);
+  assert_true(cli_since(&user) > 1000);
+
+  /* A command no one knows, with the reference: the batch fails, and no
+   * 421 is sent. */
+  strcpy(test_md_ref, "M1");
+  memset(&seen, 0, sizeof(seen));
+  strcpy(buf, "@batch=M1 NOSUCHCMD x");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), -1);
+  assert_int_equal(seen.md_fails, 1);
+  assert_int_equal(seen.numerics, 0);
+
+  /* A line too long to read: the open batch fails. */
+  {
+    static char big[600];
+
+    strcpy(test_md_ref, "M1");
+    memcpy(big, "@batch=M1 METADATA * SET k :", 28);
+    memset(big + 28, 'x', 520);
+    big[548] = '\0';
+    memset(&seen, 0, sizeof(seen));
+    assert_int_equal(parse_client(&user, big, big + 548), -1);
+    assert_int_equal(seen.last_numeric, ERR_INPUTTOOLONG);
+    assert_int_equal(seen.md_fails, 1);
+  }
+
+  /* The capability out of use, a batch still open: nothing is exempt and
+   * nothing fails it here. */
+  strcpy(test_md_ref, "M1");
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
+  cli_since(&user) = 1000;
+  memset(&seen, 0, sizeof(seen));
+  strcpy(buf, "@batch=M1 METADATA * SET k :inert now");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_true(cli_since(&user) > 1000);
+  strcpy(buf, "@batch=M1 PRIVMSG #c :inert now");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(seen.md_fails, 0);
+
+  test_md_ref[0] = '\0';
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+  user_cap(CAP_DRAFT_METADATA2, 0);
+  user_cap(CAP_BATCH, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1873,6 +2012,7 @@ int main(void)
     cmocka_unit_test(client_label_needs_batch),
     cmocka_unit_test(client_multiline_tags_need_batch),
     cmocka_unit_test(client_batch_fakelag_only_its_own_lines),
+    cmocka_unit_test(client_md_batch_fakelag_only_its_own_lines),
     cmocka_unit_test(client_tags_without_space_is_an_unknown_command),
     cmocka_unit_test(client_ordinary_lines),
     cmocka_unit_test(client_overlong_line_gets_417),

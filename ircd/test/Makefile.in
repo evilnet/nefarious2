@@ -140,6 +140,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_content_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
+	md_batch_fail_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -275,6 +276,7 @@ DEP_SRC = \
 	gitsync_content_cmocka.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
+	md_batch_fail_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
@@ -1290,6 +1292,19 @@ ml_discard_cmocka.o: ${srcdir}/ml_discard_cmocka.c ../m_batch.c
 ML_DISCARD_CMOCKA_OBJS = ml_discard_cmocka.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 ml_discard_cmocka: $(ML_DISCARD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_DISCARD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_batch_fail tests - a client metadata batch that is not applied: the
+# whole-batch failures, the line and byte limits (tested before a line is
+# copied), the refused openings, the timeout and a discard.  Includes
+# ../m_metadata.c, compiled with -ffunction-sections and linked with
+# --gc-sections (as ml_discard_cmocka does with m_batch.c), with the pure
+# metadata_batch.c.
+md_batch_fail_cmocka.o: ${srcdir}/md_batch_fail_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_batch_fail_cmocka.c
+
+MD_BATCH_FAIL_CMOCKA_OBJS = md_batch_fail_cmocka.o metadata_batch_test.o ../ircd_string.o ../ircd_snprintf.o
+md_batch_fail_cmocka: $(MD_BATCH_FAIL_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_BATCH_FAIL_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor

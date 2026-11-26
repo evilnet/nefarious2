@@ -636,6 +636,16 @@ struct Connection
                                                  anchor); empty = none supplied */
   /* Multiline batch state (draft/multiline) */
   char                con_ml_batch_id[65]; /**< Active multiline batch ID (IRCv3 allows up to 64 chars) */
+  char                con_dead_batch_id[65]; /**< The last dead client batch reference as the metadata batch's code
+                                              *   keeps it: a failed or ended metadata batch's
+                                              *   (metadata_batch_fail(), metadata_batch_close()), and the
+                                              *   reference of a multiline batch that was cleared.  The
+                                              *   lines tagged with it are ignored (m_metadata(); a PRIVMSG
+                                              *   or NOTICE in m_privmsg()/m_notice(), for a client the
+                                              *   parser's dead-line rule does not hold for).  Reset when a
+                                              *   new batch opens.  Not multiline's: its lines behind a
+                                              *   batch that stopped are dead lines (multiline_dead_line(),
+                                              *   con_batch_tail) */
   char                con_ml_target[CHANNELLEN + 1]; /**< Multiline batch target (channel or nick) */
   struct SLink*       con_ml_messages; /**< List of multiline messages */
   int                 con_ml_msg_count; /**< Number of messages in batch */
@@ -651,7 +661,7 @@ struct Connection
   int                 con_ml_is_notice;    /**< 1=NOTICE batch, 0=PRIVMSG batch, -1=not yet set */
   /* Client metadata batch state (evilnet.github.io/metadata-batch) */
   struct MdBatch*     con_md_batch;   /**< The open metadata batch: its reference, target, label and held lines (m_metadata.c); NULL when none.  One client batch per connection: opening a multiline batch discards it, and opening it discards an open multiline batch */
-  time_t              con_md_cooldown_until; /**< Metadata-batch-only cooldown gate: no metadata batch opens before this time */
+  time_t              con_md_cooldown_until; /**< Metadata-batch-only cooldown gate: no metadata batch opens before this time.  Set when a batch is applied (metadata_batch_close(): now + md_batch_cooldown(its bytes)); never by a batch that fails.  Neither read nor written by multiline (whose batches the meter judges: batch_meter.h) */
   /* Current message @batch tag for PRIVMSG interception */
   char                con_msg_batch_tag[65]; /**< @batch tag from current message (IRCv3 allows up to 64 chars) */
   unsigned char       con_msg_concat; /**< draft/multiline-concat tag present */
@@ -679,7 +689,7 @@ struct Connection
    * the hold's QUIT scan drops the lines ahead of a QUIT. */
   unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
-  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */
+  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the answering evilnet.github.io/metadata-batch batch while the batch's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside the answer as its numerics do; send_batch_end() clears it with the frame */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
   struct ForwardedLabel con_fwd_labels[MAX_FORWARDED_LABELS]; /**< Forwarded label FIFO */
   unsigned int        con_fwd_untracked; /**< Families (1 << enum FwdFamily) of a forwarded command left untracked, since con_fwd_untracked_at */
@@ -927,6 +937,8 @@ struct Client {
 #define cli_s2s_batch_type(cli)	con_s2s_batch_type(cli_connect(cli))
 /** Get active multiline batch ID. */
 #define cli_ml_batch_id(cli)	con_ml_batch_id(cli_connect(cli))
+/** Get the dead client batch reference (con_dead_batch_id). */
+#define cli_dead_batch_id(cli)	con_dead_batch_id(cli_connect(cli))
 /** Get multiline batch target. */
 #define cli_ml_target(cli)	con_ml_target(cli_connect(cli))
 /** Get multiline message list. */
@@ -1372,6 +1384,8 @@ struct Client {
 #define cli_attach_cursor(cli)	con_attach_cursor(cli_connect(cli))
 /** Get the multiline batch ID. */
 #define con_ml_batch_id(con)	((con)->con_ml_batch_id)
+/** Get the dead client batch reference. */
+#define con_dead_batch_id(con)	((con)->con_dead_batch_id)
 /** Get the multiline batch target. */
 #define con_ml_target(con)	((con)->con_ml_target)
 /** Get the multiline message list. */

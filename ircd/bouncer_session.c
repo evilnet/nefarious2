@@ -9577,9 +9577,9 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   /* What the ghost's Connection still holds of its OLD socket's protocol
    * state -- the hold closed the socket (close_connection()) but none of
    * this: an asynchronous LIST, a replay in progress, forwarded labels,
-   * an open client multiline batch, open batches, a label -- would go on
-   * on the reviving socket (the next ET_WRITE resumes LIST and replay
-   * into it).  It goes with the old socket: dropped now, while the ghost
+   * an open client multiline or metadata batch, open batches, a label --
+   * would go on on the reviving socket (the next ET_WRITE resumes LIST
+   * and replay into it).  It goes with the old socket: dropped now, while the ghost
    * has no socket, nothing on the wire. */
   if (cli_listing(ghost)) {
     MyFree(cli_listing(ghost));
@@ -9593,6 +9593,7 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   chathistory_forget_client(ghost);
   fwd_label_cleanup(ghost);
   multiline_discard_batch(ghost);
+  metadata_batch_discard(ghost);     /* an open metadata batch likewise */
   batch_end_all(ghost, 0);
   cli_label(ghost)[0] = '\0';
   cli_label_responded(ghost) = 0;

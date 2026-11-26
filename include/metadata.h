@@ -1044,9 +1044,14 @@ struct Connection;
 struct MdBatch;
 
 /** Open a metadata batch on @a sptr's connection (m_batch(), BATCH +):
- * an open one is discarded first; the label of the BATCH + line is kept
- * for the answering batch and answers nothing now.  The caller has
- * checked the capability, the reference and the other batch type.
+ * an open one is discarded first; then the opening is refused
+ * (metadata_batch_fail()) during the metadata batch cooldown
+ * (METADATA_BATCH_COOLDOWN <seconds>) or for a target that is not "*",
+ * the client's nick or a valid channel name (METADATA_BATCH_INVALID).
+ * The label of the BATCH + line is kept for the answering batch and
+ * answers nothing now.  The caller has checked the capability, the
+ * reference and the other batch type, and counted the opening against
+ * BATCH_RATE_LIMIT.
  * @param[in] sptr Local client opening it.
  * @param[in] ref The batch reference (without its '+').
  * @param[in] target The batch's target: "*", the client's nick or a channel.
@@ -1056,22 +1061,73 @@ extern int metadata_batch_open(struct Client *sptr, const char *ref,
                                const char *target);
 
 /** A METADATA line tagged with the open batch's reference: held (a copy
- * of parv[1..]) when it is one the batch can hold.
- * @return 1 taken, 0 not ours (the ordinary handler goes on with it).
+ * of parv[1..]) when it is one the batch can hold and within max-lines
+ * and max-bytes (tested before anything is copied); otherwise the batch
+ * fails with it (metadata_batch_fail(): METADATA_BATCH_INVALID_TARGET,
+ * METADATA_BATCH_INVALID, METADATA_BATCH_MAX_LINES, ..._MAX_BYTES).
+ * @return 1 the line was the batch's (held, or failed it), 0 not ours
+ * (the ordinary handler goes on with it).
  */
 extern int metadata_batch_take(struct Client *sptr, int parc, char *parv[]);
+
+/** The line being handled is tagged with a dead reference -- of a batch
+ * that failed or ended (con_dead_batch_id, the connection's dead client
+ * batch reference) -- and with neither open batch's: it is ignored.
+ * @return 1 ignore it, 0 not.
+ */
+extern int metadata_batch_dead_line(struct Client *sptr);
 
 /** The reference of @a cptr's open metadata batch, "" when none. */
 extern const char *metadata_batch_ref(struct Client *cptr);
 
+/** Fail a metadata batch as a whole (the specification, "Errors"); every
+ * failure goes through here.  FAIL BATCH <code> [<context>]
+ * :<description> is sent; nothing of the batch is applied and no
+ * answering batch is sent; its reference is made dead
+ * (con_dead_batch_id), so the lines tagged with it later are ignored;
+ * the held batch, if any, is freed.  It starts no cooldown and adds no
+ * flat charge.
+ * @param[in] sptr Local client.
+ * @param[in] ref NULL: @a sptr's open batch fails -- its reference, and
+ *   the FAIL under the label of its BATCH + line (no-op when none is
+ *   open).  Else the opening of batch @a ref is refused (m_batch(),
+ *   metadata_batch_open()): nothing is held, and the FAIL answers the
+ *   BATCH + line being handled, under its own label.
+ * @param[in] code The FAIL code.
+ * @param[in] context Its context parameter(s), NULL for none.
+ * @param[in] description Its description.
+ */
+extern void metadata_batch_fail(struct Client *sptr, const char *ref,
+                                const char *code, const char *context,
+                                const char *description);
+
+/** @a cptr's open metadata batch has been open CLIENT_BATCH_TIMEOUT
+ * seconds or more: it fails with FAIL BATCH TIMEOUT <ref>, as a client
+ * multiline batch does (check_client_batch_timeout()).
+ * @return 1 it timed out, 0 not (or none open, or the timeout is off).
+ */
+extern int metadata_batch_check_timeout(struct Client *cptr);
+
 /** BATCH -<ref> of the open metadata batch: apply its lines in order and
- * answer them in one batch of the same type; the batch is freed.
+ * answer them in one batch of the same type; the batch is freed.  An
+ * applied batch costs MD_BATCH_FLAT_CHARGE seconds of fake lag, starts
+ * the metadata batch cooldown (md_batch_cooldown() of its bytes) and
+ * counts once against METADATA_RATE_LIMIT.
  * @return CPTR_KILLED if applying a line exited @a sptr, else 0.
  */
 extern int metadata_batch_close(struct Client *sptr);
 
-/** Discard @a cptr's open metadata batch silently (nothing sent); frees. */
+/** Discard @a cptr's open metadata batch silently (nothing sent); frees,
+ * and keeps no dead reference (multiline_discard_batch(), the model):
+ * for a socket that is gone (a held ghost's, at its revive), a CAP change
+ * that takes the capability out of use, and a batch replaced by another. */
 extern void metadata_batch_discard(struct Client *cptr);
+
+/** The open metadata batch of @a cptr is about to be discarded at a CAP
+ * change while labeled-response stays in use: a labeled batch still gets
+ * its one answer, a labeled ACK.
+ * The CAP line's own label is put back after. */
+extern void metadata_batch_discard_answer(struct Client *cptr);
 
 /** A Connection is freed (list.c): the metadata batch it still had open
  * goes with it. */

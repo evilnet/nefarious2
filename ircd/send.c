@@ -41,6 +41,7 @@
 #include "ircd_string.h"
 #include "list.h"
 #include "m_batch.h"
+#include "metadata.h"
 #include "match.h"
 #include "msg.h"
 #include "numeric.h"
@@ -5628,7 +5629,12 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
  *    (multiline_cap_dropped()): charged by size, its tail begun, so the
  *    lines the client sends behind it are dropped, not delivered plain.
  *    The FAIL carries the batch's label while labeled-response stays in
- *    use -- else that label is inert with it.
+ *    use -- else that label is inert with it;
+ *  - evilnet.github.io/metadata-batch going out of use: the open metadata
+ *    batch is discarded (metadata_batch_discard()), nothing applied; a
+ *    labeled one is answered by a labeled ACK first when labeled-response
+ *    stays in use (metadata_batch_discard_answer()) -- else its label is
+ *    inert with it.
  * Labels saved by requests still in flight are not cleared here: each is
  * used only under LabeledResponseInUse() when its answer is sent. */
 void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
@@ -5656,6 +5662,20 @@ void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
       && !(CapHas(after, CAP_DRAFT_MULTILINE) && CapHas(after, CAP_BATCH))) {
     /* Its FAIL before the CAP ACK, labeled while labels stay in use. */
     multiline_cap_dropped(cptr, CapSetLabeledResponseInUse(after));
+  }
+
+  /* evilnet.github.io/metadata-batch going out of use (it, the metadata
+   * capability or batch dropped -- MetadataBatchInUse()): the open
+   * metadata batch is discarded the same way, nothing applied; a labeled
+   * one is answered by a labeled ACK first while labels stay in use. */
+  if (CapHas(before, CAP_EVILNET_METADATA_BATCH)
+      && CapHas(before, CAP_DRAFT_METADATA2) && CapHas(before, CAP_BATCH)
+      && !(CapHas(after, CAP_EVILNET_METADATA_BATCH)
+           && CapHas(after, CAP_DRAFT_METADATA2) && CapHas(after, CAP_BATCH))
+      && metadata_batch_ref(cptr)[0]) {
+    if (CapSetLabeledResponseInUse(after))
+      metadata_batch_discard_answer(cptr);
+    metadata_batch_discard(cptr);
   }
 }
 

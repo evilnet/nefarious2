@@ -254,6 +254,11 @@ void multiline_cap_dropped(struct Client *cptr, int labels_stay)
 {
   note_call(cptr, labels_stay ? "<multiline_cap_dropped 1>" : "<multiline_cap_dropped 0>");
 }
+/* m_metadata.c's open metadata batch: its reference is the test's. */
+static char test_md_ref[65];
+const char *metadata_batch_ref(struct Client *cptr) { (void)cptr; return test_md_ref; }
+void metadata_batch_discard_answer(struct Client *cptr) { note_call(cptr, "<metadata_batch_discard_answer>"); }
+void metadata_batch_discard(struct Client *cptr) { note_call(cptr, "<metadata_batch_discard>"); }
 
 /* ------------------------------------------------------------------ */
 /* The clients                                                         */
@@ -1572,9 +1577,10 @@ static void test_already_listing_sequence(void **state)
 /* cap_dependents_drop(): everything a dropped capability leaves is undone
  * in order, before the CAP ACK -- the line's open batches ended innermost
  * first (each tagged with its parent), then the forwarded labels, the
- * asynchronous LIST's batch, the replay's batches, and the multiline
+ * asynchronous LIST's batch, the replay's batches, the multiline
  * batch, which fails (multiline_cap_dropped()) -- under its label only
- * while labels stay in use. */
+ * while labels stay in use -- and the metadata batch, a labeled one
+ * answered first only while labels stay in use. */
 static void test_cap_dependents_drop_order(void **state)
 {
   struct CapSet before, after;
@@ -1627,6 +1633,46 @@ static void test_cap_dependents_drop_order(void **state)
   assert_string_equal(sent[0].text, "<fwd_label_drop_all 1>");
   assert_true(ends(1, "LISTB"));
   cli_listing(&asker) = NULL;
+
+  /* evilnet.github.io/metadata-batch out of use with a metadata batch
+   * open: the batch answered (labels stay in use), then discarded */
+  FlagSet(cli_active_own(&asker), CAP_EVILNET_METADATA_BATCH);
+  FlagSet(cli_active_own(&asker), CAP_DRAFT_METADATA2);
+  before = *cli_active_own(&asker);
+  strcpy(test_md_ref, "MD1");
+  reset_sent();
+  after = before;
+  FlagClr(&after, CAP_EVILNET_METADATA_BATCH);
+  cap_dependents_drop(&asker, &before, &after);
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[0].text, "<metadata_batch_discard_answer>");
+  assert_string_equal(sent[1].text, "<metadata_batch_discard>");
+
+  /* the metadata capability dropped: the same */
+  reset_sent();
+  after = before;
+  FlagClr(&after, CAP_DRAFT_METADATA2);
+  cap_dependents_drop(&asker, &before, &after);
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[1].text, "<metadata_batch_discard>");
+
+  /* labeled-response too (CAP CLEAR): discarded, nothing answered */
+  reset_sent();
+  memset(&after, 0, sizeof(after));
+  cap_dependents_drop(&asker, &before, &after);
+  assert_string_equal(sent[n_sent - 1].text, "<metadata_batch_discard>");
+  assert_true(n_sent < 2 || 0 != strcmp(sent[n_sent - 2].text,
+                                        "<metadata_batch_discard_answer>"));
+
+  /* none open: nothing */
+  test_md_ref[0] = '\0';
+  reset_sent();
+  after = before;
+  FlagClr(&after, CAP_EVILNET_METADATA_BATCH);
+  cap_dependents_drop(&asker, &before, &after);
+  assert_int_equal(n_sent, 0);
+  FlagClr(cli_active_own(&asker), CAP_EVILNET_METADATA_BATCH);
+  FlagClr(cli_active_own(&asker), CAP_DRAFT_METADATA2);
 }
 
 /* sendrawto_one_answer(): a raw line answering the line being handled --
