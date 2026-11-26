@@ -2182,11 +2182,13 @@ CAP_evilnet_metadata_batch
 Enables announcement of the 'evilnet.github.io/metadata-batch' client
 capability (its value is max-lines=<METADATA_BATCH_MAX_LINES>,
 max-bytes=<METADATA_BATCH_MAX_BYTES>, and a change of either is sent to
-cap-notify clients by CAP NEW).  The capability is withdrawn (CAP DEL,
-and CAP LS no longer lists it) while this is FALSE or while
-METADATA_BATCH_MAX_LINES is 0.  A client uses it together with 'batch'
-and 'draft/metadata-2' (CAP_draft_metadata_2, FALSE by default): without
-those the capability is announced but no batch can be opened.
+cap-notify clients by CAP NEW).  It is offered only while a metadata
+capability is: the capability is withdrawn (CAP DEL, and CAP LS no longer
+lists it) while this is FALSE, while METADATA_BATCH_MAX_LINES is 0, or
+while CAP_draft_metadata_2 (FALSE by default) is FALSE.  Switching
+CAP_draft_metadata_2 off sends cap-notify clients one CAP DEL of it, after
+the metadata capability's own, and switching it on again one CAP NEW.  A
+client uses it together with 'batch' and 'draft/metadata-2'.
 
 A client that keeps many metadata keys (a web client's settings: about
 500) writes and subscribes to them in batches of this type:
@@ -2195,11 +2197,14 @@ is "*", its own nick or a channel; then METADATA SET, SUB and UNSUB lines
 for that target tagged @batch=<ref> (SUB and UNSUB only in a batch on the
 client itself); then "BATCH -<ref>".  Nothing is done until the
 BATCH -; then the lines are applied in the order sent, each exactly as if
-it had been sent alone (the same checks, the same notifications to other
-clients), none refused by METADATA_RATE_LIMIT, and their replies (761,
-766, 770, 771, FAIL METADATA ...) go out inside one batch of the same type
-whose parameter is the client's target.  A line that fails does not stop
-the others.  A label on BATCH + goes on the answering batch's BATCH +.
+it had been sent alone (the same checks, the same notifications to
+subscribed clients, the client itself among them), none refused by
+METADATA_RATE_LIMIT, and their replies (761, 766, 770, 771, FAIL METADATA
+...) go out inside one batch of the same type whose parameter is the
+client's target; so does a MODE a line causes (a key kept in step with a
+user mode), while the notifications are sent outside it.  A line that
+fails does not stop the others.  A label on BATCH + goes on the
+answering batch's BATCH +.
 
 What a batch costs.  The batch's own lines and its BATCH - are not charged
 fake lag one by one; its BATCH + is charged as any command.  A batch that
@@ -2216,11 +2221,21 @@ neither the flat charge nor a cooldown, so a corrected batch can be sent
 at once.  What bounds those is BATCH_RATE_LIMIT: the client batches,
 multiline and metadata alike, a connection may open per minute, each
 opening counted whatever becomes of it.  A connection can therefore make
-the server read and throw away no more than BATCH_RATE_LIMIT times the
-METADATA_BATCH_MAX_BYTES a minute.  Lines tagged with the reference of a
-batch that failed or ended are charged as any command; a METADATA line
-among them is ignored, as are PRIVMSG and NOTICE, and any other command
-runs as an ordinary command.
+the server read and throw away no more than BATCH_RATE_LIMIT batches a
+minute, each of at most METADATA_BATCH_MAX_BYTES counted bytes plus the
+one line that fails it.  The message tags on the held lines are not
+counted in METADATA_BATCH_MAX_BYTES and come on top (a client line may
+carry up to 4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this
+bound off; what is left is the fake lag charged on each BATCH +.  Lines
+tagged with the reference of a batch that failed or ended are charged as
+any command; a METADATA line among them is ignored, as are PRIVMSG and
+NOTICE, and any other command runs as an ordinary command.  So a client
+that sends a whole batch behind a BATCH + that is refused (during the
+cooldown, say) pays every line of it as an ordinary command: on a class
+with fake lag, about 2 seconds a line; and a refused remainder larger
+than what the class lets a client queue unread (its recvq, CLIENT_FLOOD
+by default, plus one line of the largest size) ends the connection with
+"Excess Flood".
 
 A batch fails as a whole -- nothing applied, no answering batch, nothing
 sent in reply to its BATCH - -- with FAIL BATCH and one of:
@@ -2231,10 +2246,10 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
  * METADATA_BATCH_INVALID_TARGET <batch-target> <target>: a SET for
    another target, or a SUB or UNSUB in a batch on a channel;
  * METADATA_BATCH_COOLDOWN <seconds>: opened during the cooldown;
- * METADATA_BATCH_INVALID: opened on a target that is not "*", the
-   client's own nick or a valid channel name; a tagged line that is not
-   METADATA SET, SUB or UNSUB (such a line is not run); or a line too long
-   to read (417) while the batch is open;
+ * METADATA_BATCH_INVALID: opened with no target, or on a target that is
+   not "*", the client's own nick or a valid channel name; a tagged line
+   that is not METADATA SET, SUB or UNSUB (such a line is not run); or a
+   line too long to read (417) while the batch is open;
  * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
  * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
    the server's next periodic client check (up to PINGFREQUENCY later);
@@ -2245,13 +2260,13 @@ metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
 open; nothing of it is applied.
 
-Send queue.  The server writes each of these answers in one pass: what
-the client's connection does not take at once (a client socket's own
-buffer is small, SO_SNDBUF 2048) waits in the client's send queue, and
-once a write would block, everything else of that pass does.  A client
-whose send queue passes its class's sendq is dropped ("Max sendQ
-exceeded").  The size that is safe for every client is therefore the
-whole burst:
+Send queue.  The server writes each of these answers in one pass, and
+what has not left the server when the pass ends waits in the client's
+send queue.  A client whose send queue passes its class's sendq is
+dropped ("Max sendQ exceeded").  The size that is safe for every client
+is therefore the whole burst, and that concerns every class that
+metadata-aware clients use, not only the class of clients that keep many
+keys:
 
  * Sign-on: an account's own metadata goes out in one batch before the
    end of the MOTD, and again for METADATA * LIST.  A line is about 30
@@ -2266,36 +2281,49 @@ whole burst:
    character server name, 10-character nicks; about 100 with
    30-character nicks).  A full SET batch is answered with about the
    METADATA_BATCH_MAX_BYTES + 60 x METADATA_BATCH_MAX_LINES bytes:
-   about 39000 at the defaults, 43000 with 30-character nicks.  A SUB or
-   UNSUB line names up to 13 keys and is answered with one 770 or 771 per
-   key (about 60 bytes + the key each), and each invalid key gets its own
-   FAIL METADATA KEY_INVALID, so a SUB batch's answer grows with the keys
-   it names, not with its bytes: 100 lines of 13 eight-byte keys count
-   13100 bytes and are answered with 1300 lines, about 87000 bytes.
+   about 39000 at the defaults, 43000 with 30-character nicks.  That is
+   for a client that is not subscribed to the keys it writes; a client
+   subscribed to them is also sent a METADATA notification per changed
+   key, about as many bytes again.  A SUB or UNSUB line names up to 13
+   keys and is answered with one 770 or 771 per key (about 60 bytes + the
+   key each), and each invalid key gets its own FAIL METADATA
+   KEY_INVALID, so a SUB batch's answer grows with the keys it names, not
+   with its bytes: 100 lines of 13 eight-byte keys count 13100 bytes and
+   are answered with 1300 lines, about 87000 bytes.
+ * Other clients' notifications: a batch of 100 public SETs (a user's own
+   public keys, or a channel's keys) puts up to about 36000 to 38000
+   bytes of METADATA notifications into the send queue of every client
+   subscribed to those keys that shares a channel with the user (or is in
+   the channel), in one pass.  The default sendq is 40000
+   (DEFAULTMAXSENDQLENGTH).
 
 What was measured, on one host (the test bed: client and server on the
 same machine, a class with sendq 160000, an account with 500 keys of 280
 bytes; sign-on 181606 bytes from 001 to 376, the own-metadata batch
 177701, METADATA * LIST 180196, a full SET batch's answer 36121):
- * a client reading at once kept up and stayed connected, whatever its
-   receive buffer: the default (autotuned) one, and 16384, 65536 and
-   131072 bytes effective (SO_RCVBUF 8192, 32768, 65536 asked, which the
-   kernel doubles).  On one host its acknowledgements come back while the
-   burst is being written, so the server's small socket buffer keeps
-   emptying;
- * a client that paused 500 ms once 001 had arrived -- as a client whose
-   acknowledgements take that long would -- was dropped with "Max sendQ
-   exceeded" after 5751 bytes (8192 effective) and after 7507 bytes
-   (131072 effective): a large receive buffer did not take the burst;
+ * a client reading at once stayed connected at every receive buffer
+   size tried: the default (autotuned) one, and 16384, 65536 and 131072
+   bytes effective (SO_RCVBUF 8192, 32768, 65536 asked, which the kernel
+   doubles).  With sendq 160000 that needs about 21000 bytes of the burst
+   to leave the server while it is being written; these readers took at
+   least that much.  Why is not measured;
+ * a client that stopped reading for 500 ms once 001 had arrived was
+   dropped with "Max sendQ exceeded" after 5751 bytes (8192 effective)
+   and after 7507 bytes (131072 effective): a large receive buffer did not
+   take the burst;
  * a client that read nothing for 20 s (8192 effective) was dropped the
    same way after 3562 to 5371 bytes.
 Not measured: a class with a smaller sendq (none on the test bed has less
-than 160000; DEFAULTMAXSENDQLENGTH is 40000), and a client across a real
-network.  The paused client stands in for the second: across a link with
-any appreciable round trip, nearly all of a burst waits in the send queue,
-so size the class of clients that keep many keys to hold their whole
-sign-on (185000 or more for 500 keys of 280 bytes) and a full batch's
-answer.
+than 160000; DEFAULTMAXSENDQLENGTH is 40000), where far more of the burst
+would have to leave during the write, and a client across a real network.
+Nothing here shows that such a client keeps up.  The server's client
+sockets have a 2048-byte send buffer (CLIENT_TCP_WINDOW, which Linux
+doubles), and once a write would block the server does not try again in
+that pass, so whatever has not left by then waits in the send queue.  Size
+every class that metadata-aware clients use to hold a whole sign-on
+(185000 or more for 500 keys of 280 bytes), a full batch's answer, and as
+much again in notifications for a client subscribed to the keys being
+written (its own, or another user's public keys).
 
 CAP_draft_event_playback
  * Type: boolean
