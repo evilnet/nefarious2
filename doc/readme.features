@@ -2245,33 +2245,57 @@ metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
 open; nothing of it is applied.
 
-Send queue.  A full batch is answered in one burst: about the
-METADATA_BATCH_MAX_BYTES plus 80 bytes a line (the answer repeats each key
-and value under the server's name and the client's nick), about 41000
-bytes at the defaults.  An account that holds many keys is sent all of
-them at sign-on, in the own-metadata batch before the end of the MOTD,
-and again for METADATA * LIST: about the number of keys times (80 bytes +
-the value length) each time -- 500 keys of 280 bytes is about 180000
-bytes.  The server writes these bursts at once; what the client's
-connection has not taken yet stays in its send queue (a client socket's
-own buffer is small: SO_SNDBUF 2048), and a client whose send queue
-passes its class's sendq is dropped ("Max sendQ exceeded").
+Send queue.  The server writes each of these answers in one pass: what
+the client's connection does not take at once (a client socket's own
+buffer is small, SO_SNDBUF 2048) waits in the client's send queue, and
+once a write would block, everything else of that pass does.  A client
+whose send queue passes its class's sendq is dropped ("Max sendQ
+exceeded").  The size that is safe for every client is therefore the
+whole burst:
 
-On a test bed whose client class has sendq 160000, an account holding
-500 keys of 280 bytes measured: sign-on
-181602 bytes from 001 to 376, of which the own-metadata batch 177701;
-METADATA * LIST 180196 bytes; a full batch's answer (100 SETs of 280
-bytes) 36121 bytes.  A client on the same host reading at a normal pace
-received each whole and stayed connected; a client that read nothing (a
-4096-byte receive buffer) was dropped during the sign-on burst with "Max
-sendQ exceeded".  A client on a real network takes far less of a burst
-while the server is writing it than one on the same host (no more than the
-connection's TCP window allows in that moment), so do not rely on that
-headroom: give the class of clients that keep many keys a sendq of at
-least the keys times (80 + value bytes) plus about 4000 for the rest of
-the sign-on -- 185000 or more for 500 keys of 280 bytes -- and at least
-the METADATA_BATCH_MAX_BYTES + 80 x METADATA_BATCH_MAX_LINES (about 41000
-at the defaults, which DEFAULTMAXSENDQLENGTH, 40000, does not cover).
+ * Sign-on: an account's own metadata goes out in one batch before the
+   end of the MOTD, and again for METADATA * LIST.  A line is about 30
+   bytes + the server name + the nick + the key + the value: about 70 +
+   key + value with a 28-character server name and a 10-character nick,
+   so 500 keys of 8 + 280 bytes are about 179000 bytes.  Add the rest of
+   the sign-on: about 4000 bytes on the test bed, more with a long MOTD
+   or more ISUPPORT lines.
+ * A batch's answer: each SET is answered by a 761 of about 26 bytes +
+   the server name + twice the nick + the key + the value, about 60
+   bytes more than the SET counted toward METADATA_BATCH_MAX_BYTES (28-
+   character server name, 10-character nicks; about 100 with
+   30-character nicks).  A full SET batch is answered with about the
+   METADATA_BATCH_MAX_BYTES + 60 x METADATA_BATCH_MAX_LINES bytes:
+   about 39000 at the defaults, 43000 with 30-character nicks.  A SUB or
+   UNSUB line names up to 13 keys and is answered with one 770 or 771 per
+   key (about 60 bytes + the key each), and each invalid key gets its own
+   FAIL METADATA KEY_INVALID, so a SUB batch's answer grows with the keys
+   it names, not with its bytes: 100 lines of 13 eight-byte keys count
+   13100 bytes and are answered with 1300 lines, about 87000 bytes.
+
+What was measured, on one host (the test bed: client and server on the
+same machine, a class with sendq 160000, an account with 500 keys of 280
+bytes; sign-on 181606 bytes from 001 to 376, the own-metadata batch
+177701, METADATA * LIST 180196, a full SET batch's answer 36121):
+ * a client reading at once kept up and stayed connected, whatever its
+   receive buffer: the default (autotuned) one, and 16384, 65536 and
+   131072 bytes effective (SO_RCVBUF 8192, 32768, 65536 asked, which the
+   kernel doubles).  On one host its acknowledgements come back while the
+   burst is being written, so the server's small socket buffer keeps
+   emptying;
+ * a client that paused 500 ms once 001 had arrived -- as a client whose
+   acknowledgements take that long would -- was dropped with "Max sendQ
+   exceeded" after 5751 bytes (8192 effective) and after 7507 bytes
+   (131072 effective): a large receive buffer did not take the burst;
+ * a client that read nothing for 20 s (8192 effective) was dropped the
+   same way after 3562 to 5371 bytes.
+Not measured: a class with a smaller sendq (none on the test bed has less
+than 160000; DEFAULTMAXSENDQLENGTH is 40000), and a client across a real
+network.  The paused client stands in for the second: across a link with
+any appreciable round trip, nearly all of a burst waits in the send queue,
+so size the class of clients that keep many keys to hold their whole
+sign-on (185000 or more for 500 keys of 280 bytes) and a full batch's
+answer.
 
 CAP_draft_event_playback
  * Type: boolean
