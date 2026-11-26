@@ -44,6 +44,7 @@
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "match.h"
+#include "metadata.h"	/* MetadataBatchOffered */
 #include "motd.h"
 #include "msg.h"
 #include "numeric.h"
@@ -672,7 +673,26 @@ DEFINE_CAP_NOTIFY("draft/message-redaction", draft_message_redaction)
 DEFINE_CAP_NOTIFY("draft/read-marker", draft_read_marker)
 DEFINE_CAP_NOTIFY("draft/channel-rename", draft_channel_rename)
 DEFINE_CAP_NOTIFY("evilnet.github.io/channel-relocate", evilnet_channel_relocate)
-DEFINE_CAP_NOTIFY("draft/metadata-2", draft_metadata_2)
+/** draft/metadata-2: CAP NEW or DEL as for a simple capability, and then
+ * evilnet.github.io/metadata-batch, which is offered only while a
+ * metadata capability is (MetadataBatchOffered()): its own hook decides
+ * whether that changes what its clients were told, so switching the
+ * metadata capability off and on gives one DEL and one NEW of the batch
+ * capability, after the metadata capability's own, and nothing while the
+ * batch capability stays withdrawn for another reason. */
+static void feature_notify_cap_draft_metadata_2(void)
+{
+  if (feature_bool(FEAT_CAP_draft_metadata_2)) {
+    send_cap_notify("draft/metadata-2", 1, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/metadata-2: capability enabled, sent CAP NEW to cap-notify clients");
+  } else {
+    send_cap_notify("draft/metadata-2", 0, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/metadata-2: capability disabled, sent CAP DEL to cap-notify clients");
+  }
+  feature_notify_metadata_batch_capvalue();
+}
 DEFINE_CAP_NOTIFY("evilnet.github.io/persistence", evilnet_persistence)
 DEFINE_CAP_NOTIFY("draft/persistence", draft_persistence)
 DEFINE_CAP_NOTIFY("tls", tls)
@@ -830,9 +850,11 @@ feature_notify_multiline(void)
 }
 
 /** evilnet.github.io/metadata-batch: its value follows the two limits and
- * the capability follows its switch and METADATA_BATCH_MAX_LINES (0
- * withdraws it, as cap_offered_at() has it).  Called from each of the
- * three settings, and once at boot (ircd.c) for the configured values. */
+ * the capability follows its switch, METADATA_BATCH_MAX_LINES (0
+ * withdraws it) and the metadata capability's switch, as cap_offered_at()
+ * has it (MetadataBatchOffered()).  Called from each of the three
+ * settings, from CAP_draft_metadata_2's hook, and once at boot (ircd.c)
+ * for the configured values. */
 void
 feature_notify_metadata_batch_capvalue(void)
 {
@@ -850,9 +872,10 @@ feature_notify_metadata_batch_capvalue(void)
    * its return).  cap_announced (m_cap.c) is not the memory for this: a
    * NEW does not set it again, only a CAP LS that lists the capability
    * does, so after DEL then NEW with no LS between, the next DEL would be
-   * thought unneeded.  The switch's own hook is this function, so one
+   * thought unneeded.  The switch's own hook is this function, and the
+   * metadata capability's calls it once after its own NEW or DEL, so one
    * change is announced once. */
-  if (feature_bool(FEAT_CAP_evilnet_metadata_batch) && lines > 0) {
+  if (MetadataBatchOffered()) {
     send_cap_notify("evilnet.github.io/metadata-batch", 1, val);
     offered = 1;
   } else if (offered) {

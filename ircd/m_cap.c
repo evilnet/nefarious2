@@ -761,7 +761,7 @@ static void cap_reply(struct Client *sptr, char lines[][BUFSIZE], int n)
  *   negotiate (registration-burst SERVICELIST, TOKEN NEW/DEL); the TOKEN
  *   command itself never needs the cap;
  * - evilnet.github.io/metadata-batch: METADATA_BATCH_MAX_LINES above 0 (0
- *   withdraws it);
+ *   withdraws it) and a metadata capability offered (MetadataBatchOffered());
  * - draft/webpush: libkc's HTTP transport, which delivers the pushes and
  *   is set up only at boot (switching the feature on later cannot
  *   start it);
@@ -785,7 +785,7 @@ cap_offered_at(const struct capabilities *cap, unsigned short version)
   else if (cap->cap == CAP_DRAFT_WEBPUSH)
     available = kc_transport_ready;   /* no delivery without libkc */
   else if (cap->cap == CAP_EVILNET_METADATA_BATCH)
-    available = feature_int(FEAT_METADATA_BATCH_MAX_LINES) > 0; /* 0 lines withdraws it */
+    available = MetadataBatchOffered(); /* 0 lines, or no metadata capability, withdraws it */
 #ifdef USE_SSL
   else if (cap->cap == CAP_STS)
     min_version = CAP_VERSION_302;

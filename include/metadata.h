@@ -48,6 +48,19 @@
 /* A capability is the metadata capability, or batch: the two that make a
  * client metadata-aware. */
 #define MetadataAwareCap(cap)   ((cap) == CAP_DRAFT_METADATA2 || (cap) == CAP_BATCH)
+/* A metadata capability is offered now (CAP LS lists it): its switch.  A
+ * second metadata capability's switch is OR'd in here.  The caller
+ * includes ircd_features.h. */
+#define MetadataCapOffered()    feature_bool(FEAT_CAP_draft_metadata_2)
+/* evilnet.github.io/metadata-batch is offered now: its switch on,
+ * METADATA_BATCH_MAX_LINES above 0 (0 withdraws it), and a metadata
+ * capability offered (without one the batch cannot be used).  What
+ * cap_offered_at() (m_cap.c), the capability's announce hook
+ * (feature_notify_metadata_batch_capvalue()) and the opening of a batch
+ * (m_batch.c) each ask. */
+#define MetadataBatchOffered() \
+  (feature_bool(FEAT_CAP_evilnet_metadata_batch) \
+   && feature_int(FEAT_METADATA_BATCH_MAX_LINES) > 0 && MetadataCapOffered())
 
 /** @a cli is a metadata-aware client: the metadata capability AND batch
  * both active on its connection.  "This specification depends on the

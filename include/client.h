@@ -1303,6 +1303,8 @@ struct Client {
 /** Get the current batch reference ID. */
 /** Get the batch sequence number. */
 #define con_batch_seq(con)	((con)->con_batch_seq)
+/** Get the number of outgoing batch frames in use (con_batch). */
+#define con_batch_depth(con)	((con)->con_batch_depth)
 /** Get the held lines of a connection's deferred labeled batch. */
 #define con_batch_hold(con)	((con)->con_batch_hold)
 /** Get the number of lines parsed from a connection's client. */
@@ -1391,6 +1393,9 @@ struct Client {
 #define con_ml_batch_id(con)	((con)->con_ml_batch_id)
 /** Get the dead client batch reference. */
 #define con_dead_batch_id(con)	((con)->con_dead_batch_id)
+/** Get whether the dead batch reference is a metadata batch's (set and
+ * cleared only with the slot, by con_dead_batch_set() / con_dead_batch_clear()). */
+#define con_md_dead(con)	((con)->con_md_dead)
 /** Make @a ref the connection's dead batch reference (ircd_strncpy());
  * @a md non-zero: a metadata batch's (con_md_dead). */
 #define con_dead_batch_set(con, ref, md) \

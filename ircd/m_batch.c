@@ -892,7 +892,7 @@ batch_end_of_other_kind(struct Client *cptr, const char *ref, size_t len,
 
   if (md[0] && strlen(md) == len && 0 == strncmp(ref, md, len))
     return 1;
-  if (!end || !con->con_md_dead || !con_dead_batch_id(con)[0])
+  if (!end || !con_md_dead(con) || !con_dead_batch_id(con)[0])
     return 0;
   /* Compared as the slot keeps it, cut to its size (ircd_strncpy()): the
    * end of a refused opening whose reference was too long is recognised
@@ -2839,14 +2839,13 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
 
 /** A metadata batch may be opened by @a sptr now: it has
  * evilnet.github.io/metadata-batch in use (MetadataBatchInUse()) and the
- * capability is offered now -- its switch on, METADATA_BATCH_MAX_LINES
- * above 0.  A client without cap-notify keeps its active bit after the
- * capability is withdrawn; withdrawn means off. */
+ * capability is offered now (MetadataBatchOffered(): its switch on,
+ * METADATA_BATCH_MAX_LINES above 0, a metadata capability offered).  A
+ * client without cap-notify keeps its active bits after the capability
+ * is withdrawn; withdrawn means off. */
 static int md_batch_open_allowed(struct Client *sptr)
 {
-  return MetadataBatchInUse(sptr)
-      && feature_bool(FEAT_CAP_evilnet_metadata_batch)
-      && feature_int(FEAT_METADATA_BATCH_MAX_LINES) > 0;
+  return MetadataBatchInUse(sptr) && MetadataBatchOffered();
 }
 
 /** "BATCH -@a ref" names @a con's dead reference, and that reference is
@@ -2858,7 +2857,7 @@ static int md_dead_end_names(struct Connection *con, const char *ref)
 {
   char held[sizeof(con->con_dead_batch_id)];
 
-  if (!con->con_md_dead || !con_dead_batch_id(con)[0])
+  if (!con_md_dead(con) || !con_dead_batch_id(con)[0])
     return 0;
   ircd_strncpy(held, ref, sizeof(held));
   return 0 == strcmp(held, con_dead_batch_id(con));
@@ -2930,6 +2929,16 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     batch_type = parv[2];
 
     if (parc < 4 || EmptyString(parv[3])) {
+      /* A metadata batch opened with no target fails as a batch (the
+       * specification, "Errors": any other error is
+       * METADATA_BATCH_INVALID), so its reference is dead and the lines
+       * tagged with it are ignored, not run one by one.  Multiline's
+       * answer is the 461 below, as before. */
+      if (md_open && !EmptyString(batch_ref)) {
+        metadata_batch_fail(sptr, batch_ref, "METADATA_BATCH_INVALID", NULL,
+                            "Invalid metadata batch");
+        return 0;
+      }
       ml_opening_refused(con, batch_type);
       return send_reply(sptr, ERR_NEEDMOREPARAMS, "BATCH");
     }

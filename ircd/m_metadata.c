@@ -2233,7 +2233,7 @@ int metadata_batch_close(struct Client *sptr)
      * batch is a labeled line's: every reply of the lines goes in it, the
      * standard replies (send_fail()) included, which join only the
      * answer's batch (cli_labeled_batch's second use, include/client.h). */
-    cli_labeled_batch(sptr) = con->con_batch_depth;
+    cli_labeled_batch(sptr) = con_batch_depth(con);
   /* The label is on the BATCH + line or nowhere: no reply inside the
    * batch carries it, and nothing is ACKed after. */
   cli_label(sptr)[0] = '\0';

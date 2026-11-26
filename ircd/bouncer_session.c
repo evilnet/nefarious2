@@ -9593,7 +9593,13 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   chathistory_forget_client(ghost);
   fwd_label_cleanup(ghost);
   multiline_discard_batch(ghost);
-  metadata_batch_discard(ghost);     /* an open metadata batch likewise */
+  /* An open metadata batch likewise.  While the ghost is held its open
+   * batch is never timed out (check_pings() walks sockets only, and the
+   * ghost has none): it is freed here, or with the Connection when the
+   * session ends.  What the revived ghost keeps of the old socket is its
+   * metadata batch cooldown and its batch opens-per-minute counter, as it
+   * keeps multiline's. */
+  metadata_batch_discard(ghost);
   batch_end_all(ghost, 0);
   cli_label(ghost)[0] = '\0';
   cli_label_responded(ghost) = 0;
