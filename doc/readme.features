@@ -2185,9 +2185,12 @@ max-bytes=<METADATA_BATCH_MAX_BYTES>, and a change of either is sent to
 cap-notify clients by CAP NEW).  It is offered only while a metadata
 capability is: the capability is withdrawn (CAP DEL, and CAP LS no longer
 lists it) while this is FALSE, while METADATA_BATCH_MAX_LINES is 0, or
-while CAP_draft_metadata_2 (FALSE by default) is FALSE.  Switching
-CAP_draft_metadata_2 off sends cap-notify clients one CAP DEL of it, after
-the metadata capability's own, and switching it on again one CAP NEW.  A
+while CAP_draft_metadata_2 (FALSE by default) is FALSE.  While the
+capability is otherwise offered (this setting TRUE and
+METADATA_BATCH_MAX_LINES above 0), switching CAP_draft_metadata_2 off sends
+cap-notify clients one CAP DEL of it, after the metadata capability's own,
+and switching it on again one CAP NEW; while it is withdrawn for one of
+those reasons, switching CAP_draft_metadata_2 sends nothing of it.  A
 client uses it together with 'batch' and 'draft/metadata-2'.
 
 A client that keeps many metadata keys (a web client's settings: about
@@ -2206,6 +2209,27 @@ user mode), while the notifications are sent outside it.  A line that
 fails does not stop the others.  A label on BATCH + goes on the
 answering batch's BATCH +.
 
+A batch on "*" or on the client's own nick names the connection, not the
+nick: every line of it is applied to the client, whatever nick the line
+names and whatever nick the client has when the batch closes.  If the
+client changes nick while the batch is open and someone else takes the
+old nick, a line naming the old nick still reaches the client, never the
+other user (an oper's included).  The answering batch of a batch opened
+on the nick names the client by its nick at the close; one opened on "*"
+is answered on "*".  A batch keeps the METADATA_BATCH_MAX_LINES and
+METADATA_BATCH_MAX_BYTES in effect when it was opened; a change applies
+from the next batch.
+
+A metadata batch is not taken before registration.  A client that has
+the capability in use (from its CAP ACK) and opens one before
+registration completes is answered FAIL BATCH METADATA_BATCH_INVALID:
+the batch's tagged METADATA lines are ignored, not run as ordinary
+pre-registration commands, and its BATCH - is answered with nothing.
+That refusal is not counted against BATCH_RATE_LIMIT.  An untagged
+METADATA SET, SUB or UNSUB before registration is handled as before, and
+every other BATCH before registration (a multiline one included) is
+ignored as before.
+
 What a batch costs.  The batch's own lines and its BATCH - are not charged
 fake lag one by one; its BATCH + is charged as any command.  A batch that
 is applied adds a flat 2 seconds of fake lag, counts once against
@@ -2219,11 +2243,19 @@ are not delayed by it (and multiline's cooldown does not hold back a
 metadata batch).  A batch that fails as a whole, or is abandoned, adds
 neither the flat charge nor a cooldown, so a corrected batch can be sent
 at once.  What bounds those is BATCH_RATE_LIMIT: the client batches,
-multiline and metadata alike, a connection may open per minute, each
-opening counted whatever becomes of it.  A connection can therefore make
-the server read and throw away no more than BATCH_RATE_LIMIT batches a
-minute, each of at most METADATA_BATCH_MAX_BYTES counted bytes plus the
-one line that fails it.  The message tags on the held lines are not
+multiline and metadata alike, a connection may open per minute.  An
+opening refused for the cooldown or for its target
+(METADATA_BATCH_COOLDOWN, METADATA_BATCH_INVALID for a target that is
+not "*", the own nick or a valid channel name) is counted, as is every
+opening that opens a batch.  An opening refused before the count is not:
+one with no target (METADATA_BATCH_INVALID), an invalid reference
+(INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE), one over
+the limit itself (RATE_LIMIT_EXCEEDED), and one sent before registration.
+Such an opening holds nothing, and the lines tagged with its reference are
+charged as ordinary commands (and the METADATA ones ignored).  A
+connection can therefore make the server read and throw away no more than
+BATCH_RATE_LIMIT batches a minute, each of at most
+METADATA_BATCH_MAX_BYTES counted bytes plus the one line that fails it.  The message tags on the held lines are not
 counted in METADATA_BATCH_MAX_BYTES and come on top (a client line may
 carry up to 4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this
 bound off; what is left is the fake lag charged on each BATCH +.  Lines
@@ -2247,9 +2279,10 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
    another target, or a SUB or UNSUB in a batch on a channel;
  * METADATA_BATCH_COOLDOWN <seconds>: opened during the cooldown;
  * METADATA_BATCH_INVALID: opened with no target, or on a target that is
-   not "*", the client's own nick or a valid channel name; a tagged line
-   that is not METADATA SET, SUB or UNSUB (such a line is not run); or a
-   line too long to read (417) while the batch is open;
+   not "*", the client's own nick or a valid channel name; opened before
+   registration; a tagged line that is not METADATA SET, SUB or UNSUB
+   (such a line is not run); or a line too long to read (417) while the
+   batch is open;
  * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
  * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
    the server's next periodic client check (up to PINGFREQUENCY later);
@@ -2258,7 +2291,9 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
 A connection has one client batch open at a time: opening another
 metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
-open; nothing of it is applied.
+open; nothing of it is applied.  An opening that is refused before it
+opens anything (no target, an invalid reference, an unknown type, or over
+BATCH_RATE_LIMIT) leaves the open batch open.
 
 Send queue.  The server writes each of these answers in one pass, and
 what has not left the server when the pass ends waits in the client's
@@ -2596,6 +2631,7 @@ METADATA_BATCH_MAX_LINES
 The METADATA lines one evilnet.github.io/metadata-batch batch may hold
 (the capability's max-lines; see CAP_evilnet_metadata_batch): the line
 past it fails the batch with FAIL BATCH METADATA_BATCH_MAX_LINES <limit>.
+A batch is held to the value in effect when it was opened.
 0 withdraws the capability: cap-notify clients get CAP DEL, CAP LS no
 longer lists it, and an opening is answered FAIL BATCH UNKNOWN_TYPE;
 setting it above 0 again sends CAP NEW.  A change is sent to cap-notify
@@ -2611,8 +2647,9 @@ for each parameter, 1 and the parameter's length -- the ':' before the
 last parameter, tags and CR LF are not counted: "METADATA * SET k :v"
 counts 18.  The line that would take the batch past it fails the batch
 with FAIL BATCH METADATA_BATCH_MAX_BYTES <limit>; it is checked before the
-line is kept, so a batch never holds more.  0 fails every batch that holds
-a line (an empty batch is still answered).  The cooldown after an applied
+line is kept, so a batch never holds more.  A batch is held to the value
+in effect when it was opened.  0 fails every batch that holds a line (an
+empty batch is still answered).  The cooldown after an applied
 batch is 2 + its bytes/1024 seconds, so this also sets the longest
 cooldown (34 seconds at the default).  A change is sent to cap-notify
 clients as CAP NEW with the new value.  Size the class sendq with it: see
