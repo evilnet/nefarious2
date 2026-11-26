@@ -791,8 +791,7 @@ clear_multiline_batch(struct Connection *con)
    * (con_dead_batch_id), as the metadata batch's code keeps it: one client
    * batch per connection, and the slot then names no metadata batch. */
   if (con_ml_batch_id(con)[0])
-    ircd_strncpy(con_dead_batch_id(con), con_ml_batch_id(con),
-                 sizeof(con->con_dead_batch_id));
+    con_dead_batch_set(con, con_ml_batch_id(con), 0);
 
   /* Free all stored messages */
   for (lp = con_ml_messages(con); lp; lp = next) {
@@ -874,17 +873,34 @@ multiline_tail_live(struct Client *cptr)
 }
 
 /** Is "BATCH -<ref>" (@a ref, @a len bytes) the end of an open client
- * batch of another kind than draft/multiline?  Such a line is that
- * batch's, never a dead line of multiline's; so is a PRIVMSG or NOTICE
- * tagged with that reference (multiline_dead_line() asks the same
- * question of its tag).  The one place another kind is added: the open
- * metadata batch (evilnet.github.io/metadata-batch, m_metadata.c). */
+ * batch of another kind than draft/multiline (@a end), or a PRIVMSG or
+ * NOTICE tagged with @a ref one of its lines (!@a end)?  Such a line is
+ * that batch's, never a dead line of multiline's.  The one place another
+ * kind is added: the metadata batch (evilnet.github.io/metadata-batch,
+ * m_metadata.c) -- its open batch's reference (a line tagged with it fails
+ * the batch: parse_client()); and, for an end only, the reference of a
+ * metadata batch that failed or ended (con_md_dead), whose BATCH - the
+ * metadata batch answers itself (m_batch(): nothing; parse_client(): the
+ * free end of a failed batch's window). */
 static int
-batch_end_of_other_kind(struct Client *cptr, const char *ref, size_t len)
+batch_end_of_other_kind(struct Client *cptr, const char *ref, size_t len,
+                        int end)
 {
+  struct Connection *con = cli_connect(cptr);
   const char *md = metadata_batch_ref(cptr);
+  size_t cut;
 
-  return md[0] && strlen(md) == len && 0 == strncmp(ref, md, len);
+  if (md[0] && strlen(md) == len && 0 == strncmp(ref, md, len))
+    return 1;
+  if (!end || !con->con_md_dead || !con_dead_batch_id(con)[0])
+    return 0;
+  /* Compared as the slot keeps it, cut to its size (ircd_strncpy()): the
+   * end of a refused opening whose reference was too long is recognised
+   * too. */
+  cut = len < sizeof(con->con_dead_batch_id)
+        ? len : sizeof(con->con_dead_batch_id) - 1;
+  return strlen(con_dead_batch_id(con)) == cut
+      && 0 == strncmp(ref, con_dead_batch_id(con), cut);
 }
 
 int
@@ -904,7 +920,7 @@ multiline_dead_line(struct Client *cptr, const char *cmd, const char *params)
     const char *tag = cli_msg_batch_tag(cptr);
 
     return tag[0] && (!open[0] || 0 != strcmp(tag, open))
-        && !batch_end_of_other_kind(cptr, tag, strlen(tag));
+        && !batch_end_of_other_kind(cptr, tag, strlen(tag), 0);
   }
 
   if (0 == strcmp(cmd, MSG_BATCH_CMD) && params) {
@@ -924,7 +940,7 @@ multiline_dead_line(struct Client *cptr, const char *cmd, const char *params)
     len = trailing ? strlen(ref) : strcspn(ref, " ");
     if (open[0] && strlen(open) == len && 0 == strncmp(ref, open, len))
       return 0;                    /* the open batch's own end */
-    return !batch_end_of_other_kind(cptr, ref, len);
+    return !batch_end_of_other_kind(cptr, ref, len, 1);
   }
   return 0;
 }
@@ -1013,7 +1029,7 @@ void multiline_discard_batch(struct Client *cptr)
   if (cli_ml_batch_id(cptr)[0])
     ml_batch_stop(cptr, NULL, NULL, NULL, 0);
   /* Nor is a dead reference kept for the next socket. */
-  cli_dead_batch_id(cptr)[0] = '\0';
+  con_dead_batch_clear(cli_connect(cptr));
 }
 
 /** Fail @a cptr's open client multiline batch: one of its lines could not
@@ -2877,8 +2893,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       /* Its lines are ignored, as after any FAIL BATCH: they are read as
        * tagged only while a client batch type is in use -- here a
        * metadata batch the client may no longer open (withdrawn). */
-      ircd_strncpy(cli_dead_batch_id(sptr), parv[1] + 1,
-                   sizeof(cli_connect(sptr)->con_dead_batch_id));
+      con_dead_batch_set(cli_connect(sptr), parv[1] + 1,
+                         0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE));
     }
     return 0;
   }
@@ -2927,8 +2943,7 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (!is_valid_batch_reftag(batch_ref)) {
     send_fail(sptr, "BATCH", "INVALID_REFTAG", batch_ref,
               "Invalid batch reference tag");
-    ircd_strncpy(cli_dead_batch_id(sptr), batch_ref,
-                 sizeof(cli_connect(sptr)->con_dead_batch_id));
+      con_dead_batch_set(cli_connect(sptr), batch_ref, md_open);
     if (is_start)
       ml_opening_refused(con, batch_type);
     return 0;
@@ -2939,8 +2954,7 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     if (!md_open && ircd_strcmp(batch_type, "draft/multiline") != 0) {
       send_fail(sptr, "BATCH", "UNKNOWN_TYPE", batch_type,
                 "Unknown batch type");
-      ircd_strncpy(cli_dead_batch_id(sptr), batch_ref,
-                   sizeof(cli_connect(sptr)->con_dead_batch_id));
+      con_dead_batch_set(cli_connect(sptr), batch_ref, 0);
       return 0;
     }
 
@@ -3002,13 +3016,20 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     metadata_batch_discard(sptr);
 
     /* A fresh open clears the dead reference (con_dead_batch_id) */
-    con_dead_batch_id(con)[0] = '\0';
+    con_dead_batch_clear(con);
     ml_batch_begin(sptr, batch_ref, target);
   }
   else {
     /* End of the open metadata batch: apply and answer it */
     if (md_end)
       return metadata_batch_close(sptr);
+    /* The end of a metadata batch that failed or ended: nothing more is
+     * answered for it ("BATCH - then answers nothing more"), with
+     * draft/multiline in use too -- a client may pipeline a whole batch,
+     * its BATCH - after a failing line.  A dead reference a multiline
+     * batch left is answered below as before. */
+    if (con->con_md_dead && 0 == strcmp(batch_ref, con_dead_batch_id(con)))
+      return 0;
 
     /* End batch.  The end of a batch that is not open never gets here:
      * the parser drops it quietly as a dead line (multiline_dead_line()),

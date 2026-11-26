@@ -212,6 +212,7 @@ static void test_max_lines_before_copy(void **state)
   assert_null(cli_md_batch(&cli));
   assert_int_equal(allocs, frees);                  /* all of it freed */
   assert_string_equal(cli_dead_batch_id(&cli), "r1");
+  assert_int_equal(con.con_md_dead, 1);              /* a metadata batch's: its BATCH - is silent */
   assert_int_equal(cli_md_cooldown_until(&cli), 0);
   assert_int_equal(cli_since(&cli), 0);
   /* a line after: not the batch's (no open one), ignored as dead */
@@ -255,6 +256,7 @@ static void test_lines_that_do_not_belong(void **state)
   memset(&failed, 0, sizeof(failed));
   assert_int_equal(open_batch("r4", "#c", ""), 1);
   assert_string_equal(cli_dead_batch_id(&cli), "");   /* a fresh open clears it */
+  assert_int_equal(con.con_md_dead, 0);                  /* and whose it was */
   assert_int_equal(take("r4", 4, "#c", "SUB", "k"), 1);
   assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
   assert_string_equal(failed.context, "#c #c");
@@ -284,6 +286,7 @@ static void test_open_refused(void **state)
   assert_string_equal(failed.context, "4");
   assert_string_equal(failed.label, "L2");          /* the BATCH + line's own */
   assert_string_equal(cli_dead_batch_id(&cli), "o1");
+  assert_int_equal(con.con_md_dead, 1);
   assert_null(cli_md_batch(&cli));
   assert_int_equal(cli_md_cooldown_until(&cli), CurrentTime + 4);   /* unchanged */
   cli_md_cooldown_until(&cli) = 0;
@@ -356,6 +359,7 @@ static void test_discard(void **state)
   assert_int_equal(open_batch("d1", "*", "L4"), 1);
   assert_int_equal(take("d1", 5, "*", "SET", "k", "v"), 1);
   ircd_strncpy(cli_dead_batch_id(&cli), "old", sizeof(con.con_dead_batch_id));
+  con.con_md_dead = 1;
   ircd_strncpy(cli_label(&cli), "cap", sizeof(con.con_label));
   cli_label_responded(&cli) = 0;                    /* the CAP line's, unanswered */
   metadata_batch_discard_answer(&cli);
@@ -367,6 +371,7 @@ static void test_discard(void **state)
   assert_int_equal(allocs, frees);
   assert_int_equal(failed.n, 0);
   assert_string_equal(cli_dead_batch_id(&cli), "");
+  assert_int_equal(con.con_md_dead, 0);
   metadata_batch_discard(&cli);                     /* none open: nothing */
 
   /* the Connection freed with a batch open */

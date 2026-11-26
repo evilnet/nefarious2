@@ -18,7 +18,9 @@
  *    freed with it, nothing charged;
  *  - a line of the batch was too long (parse_client() ->
  *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
- *    under the batch's label, not the cut line's;
+ *    under the batch's label, not the cut line's, and the reference is
+ *    the connection's dead one as a multiline batch's (con_md_dead
+ *    cleared), whatever reference the slot held;
  *  - the timeout, a member carrying a tag a member may not carry, a member
  *    longer than the largest legal member (FAIL BATCH MULTILINE_INVALID);
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
@@ -173,6 +175,21 @@ int fakelag_charge_client(struct Client *cptr, const char *cmd, int lag)
   lag_charges++;
   snprintf(lag_cmd, sizeof(lag_cmd), "%s", cmd);
   return lag;
+}
+
+/* m_metadata.c: the client's open metadata batch (none here unless a case
+ * names one), and its timeout (never, here). */
+static char test_md_ref[65];
+const char *metadata_batch_ref(struct Client *cptr)
+{
+  (void)cptr;
+  return test_md_ref;
+}
+
+int metadata_batch_check_timeout(struct Client *cptr)
+{
+  (void)cptr;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -330,6 +347,7 @@ static void test_fail_batch_answers_the_batch_label(void **state)
 {
   (void)state;
   open_batch("r4", "m4", 2);
+  con.con_md_dead = 1;          /* an earlier metadata batch's dead reference */
   ircd_strncpy(cli_label(&cli), "c4", sizeof(con.con_label));
   cli_label_responded(&cli) = 1;               /* the 417 answered it */
   multiline_fail_batch(&cli);
@@ -344,6 +362,8 @@ static void test_fail_batch_answers_the_batch_label(void **state)
   assert_string_equal(con_ml_label(&con), "");
   assert_int_equal(ml_clock(), 1000 + 2);
   assert_tail_live();
+  assert_string_equal(con_dead_batch_id(&con), "r4");  /* stays dead */
+  assert_int_equal(con.con_md_dead, 0);   /* a multiline batch's now */
 }
 
 /* An unlabeled batch: the FAIL is unlabeled, whatever the cut line's own
@@ -649,6 +669,35 @@ static void test_dead_line_rule(void **state)
   cli_status(&cli) = STAT_USER;
 }
 
+/* The metadata batch's references are its own (batch_end_of_other_kind()):
+ * a PRIVMSG/NOTICE tagged with the open metadata batch's reference and that
+ * batch's BATCH - are never multiline's dead lines; nor is the BATCH - of a
+ * metadata batch that failed or ended (con_md_dead), which the metadata
+ * batch answers itself -- but a PRIVMSG tagged with that dead reference is
+ * a dead line, and a dead reference a multiline batch left is multiline's. */
+static void test_dead_line_rule_leaves_the_metadata_batch_its_lines(void **state)
+{
+  (void)state;
+  strcpy(test_md_ref, "M1");
+  assert_int_equal(dead("M1", "PRIVMSG", "#c :a"), 0);
+  assert_int_equal(dead("M1", "NOTICE", "#c :a"), 0);
+  assert_int_equal(dead("", "BATCH", "-M1"), 0);
+  assert_int_equal(dead("", "BATCH", ":-M1"), 0);
+  assert_int_equal(dead("M2", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("", "BATCH", "-M12"), 1);
+  test_md_ref[0] = '\0';
+  assert_int_equal(dead("M1", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("", "BATCH", "-M1"), 1);
+
+  con_dead_batch_set(&con, "D1", 1);                 /* a metadata batch's */
+  assert_int_equal(dead("", "BATCH", "-D1"), 0);
+  assert_int_equal(dead("D1", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("", "BATCH", "-D12"), 1);
+  con_dead_batch_set(&con, "D1", 0);                 /* a multiline batch's */
+  assert_int_equal(dead("", "BATCH", "-D1"), 1);
+  con_dead_batch_clear(&con);
+}
+
 /* Without draft/multiline (dropped): an ordinary client -- unless a tail
  * is live, which keeps the rule until CLIENT_BATCH_TIMEOUT (at least 1,
  * client_batch_timeout()) has passed. */
@@ -762,6 +811,7 @@ int main(void)
     cmocka_unit_test_setup(client_ml_member_repeated_batch_tag, setup),
     cmocka_unit_test_setup(client_ml_batch_longest_ref_and_target, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),
+    cmocka_unit_test_setup(test_dead_line_rule_leaves_the_metadata_batch_its_lines, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
   };
 

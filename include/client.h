@@ -638,14 +638,19 @@ struct Connection
   char                con_ml_batch_id[65]; /**< Active multiline batch ID (IRCv3 allows up to 64 chars) */
   char                con_dead_batch_id[65]; /**< The last dead client batch reference as the metadata batch's code
                                               *   keeps it: a failed or ended metadata batch's
-                                              *   (metadata_batch_fail(), metadata_batch_close()), and the
-                                              *   reference of a multiline batch that was cleared.  The
-                                              *   lines tagged with it are ignored (m_metadata(); a PRIVMSG
-                                              *   or NOTICE in m_privmsg()/m_notice(), for a client the
-                                              *   parser's dead-line rule does not hold for).  Reset when a
-                                              *   new batch opens.  Not multiline's: its lines behind a
-                                              *   batch that stopped are dead lines (multiline_dead_line(),
-                                              *   con_batch_tail) */
+                                              *   (metadata_batch_fail(), metadata_batch_close()), a
+                                              *   refused opening's, and the reference of a multiline
+                                              *   batch that was cleared.  The lines tagged with it are
+                                              *   ignored (m_metadata(); a PRIVMSG or NOTICE in
+                                              *   m_privmsg()/m_notice(), for a client the parser's
+                                              *   dead-line rule does not hold for).  Reset when a new
+                                              *   batch opens.  Not multiline's: its lines behind a batch
+                                              *   that stopped are dead lines (multiline_dead_line(),
+                                              *   con_batch_tail).  Written and cleared only through
+                                              *   con_dead_batch_set() / con_dead_batch_clear() */
+  unsigned char       con_md_dead; /**< con_dead_batch_id is a metadata batch's reference (it failed or ended):
+                                    *   its BATCH - is answered with nothing (m_batch()).  Set and cleared with
+                                    *   the slot, so it never describes another reference */
   char                con_ml_target[CHANNELLEN + 1]; /**< Multiline batch target (channel or nick) */
   struct SLink*       con_ml_messages; /**< List of multiline messages */
   int                 con_ml_msg_count; /**< Number of messages in batch */
@@ -1386,6 +1391,15 @@ struct Client {
 #define con_ml_batch_id(con)	((con)->con_ml_batch_id)
 /** Get the dead client batch reference. */
 #define con_dead_batch_id(con)	((con)->con_dead_batch_id)
+/** Make @a ref the connection's dead batch reference (ircd_strncpy());
+ * @a md non-zero: a metadata batch's (con_md_dead). */
+#define con_dead_batch_set(con, ref, md) \
+  (ircd_strncpy((con)->con_dead_batch_id, (ref), \
+                sizeof((con)->con_dead_batch_id)), \
+   (con)->con_md_dead = (md) ? 1 : 0)
+/** Forget the connection's dead batch reference, and whose it was. */
+#define con_dead_batch_clear(con) \
+  ((con)->con_dead_batch_id[0] = '\0', (con)->con_md_dead = 0)
 /** Get the multiline batch target. */
 #define con_ml_target(con)	((con)->con_ml_target)
 /** Get the multiline message list. */

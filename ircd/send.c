@@ -5669,9 +5669,9 @@ void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
    * metadata batch is discarded the same way, nothing applied; a labeled
    * one is answered by a labeled ACK first while labels stay in use. */
   if (CapHas(before, CAP_EVILNET_METADATA_BATCH)
-      && CapHas(before, CAP_DRAFT_METADATA2) && CapHas(before, CAP_BATCH)
+      && MetadataCapIn(before) && CapHas(before, CAP_BATCH)
       && !(CapHas(after, CAP_EVILNET_METADATA_BATCH)
-           && CapHas(after, CAP_DRAFT_METADATA2) && CapHas(after, CAP_BATCH))
+           && MetadataCapIn(after) && CapHas(after, CAP_BATCH))
       && metadata_batch_ref(cptr)[0]) {
     if (CapSetLabeledResponseInUse(after))
       metadata_batch_discard_answer(cptr);

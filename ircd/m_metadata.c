@@ -2007,8 +2007,7 @@ void metadata_batch_fail(struct Client *sptr, const char *ref,
    * m_metadata() ignores a METADATA line tagged with it, m_privmsg() and
    * m_notice() a PRIVMSG or NOTICE; each is charged as an ordinary line
    * (parse_client(): no batch is open for it). */
-  ircd_strncpy(con_dead_batch_id(con), ref,
-               sizeof(con->con_dead_batch_id));
+  con_dead_batch_set(con, ref, 1);
   /* Nothing applied, no answering batch -- and no cooldown and no flat
    * charge: they price an applied batch's work (the specification,
    * "Server implementation considerations"). */
@@ -2064,7 +2063,7 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
   cli_md_batch(sptr) = b;
   /* A fresh open clears the dead reference of an earlier failure, as a
    * multiline open does. */
-  con_dead_batch_id(con)[0] = '\0';
+  con_dead_batch_clear(con);
   return 1;
 }
 
@@ -2208,8 +2207,7 @@ int metadata_batch_close(struct Client *sptr)
   con_md_batch(con) = NULL;
   /* Ended: later lines tagged with its reference are ignored, as a
    * multiline batch's are after it is delivered (clear_multiline_batch()). */
-  ircd_strncpy(con_dead_batch_id(con), b->ref,
-               sizeof(con->con_dead_batch_id));
+  con_dead_batch_set(con, b->ref, 1);
 
   /* What an applied batch costs (the specification, "Server
    * implementation considerations"; multiline_apply_cooldown() the
@@ -2288,8 +2286,11 @@ void metadata_batch_discard(struct Client *cptr)
     md_batch_free(b);
   }
   /* Nothing is left to resume or to fail later, and no dead reference is
-   * kept either (multiline_discard_batch(), the model). */
-  cli_dead_batch_id(cptr)[0] = '\0';
+   * kept either (multiline_discard_batch(), the model) -- cleared even when
+   * no metadata batch is open: its callers rely on that (the multiline
+   * open after it, cap_dependents_drop(), the ghost revive, and
+   * metadata_batch_open() before its refusals). */
+  con_dead_batch_clear(cli_connect(cptr));
 }
 
 void metadata_batch_discard_answer(struct Client *cptr)
