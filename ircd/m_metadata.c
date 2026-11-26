@@ -2948,19 +2948,17 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
    * bare names is answered below as it always was.  md_pull_form() tells
    * the two apart by the scope and the first item (its comment gives the
    * rule, and the one request it reads otherwise than a server without
-   * this).  A refused request gets no answer, not even
-   * "MD .": logged, naming the link. */
+   * this).  A refused request (also a bad seq, scope, account
+   * name, fingerprint or continuation key) gets no answer, not even
+   * "MD .": logged, naming the link, at most once per link per 30 s with
+   * a count. */
   if (parc >= 5 && md_pull_form(parv[3], parv[4]) == MD_PULL_ITEMS) {
     struct md_pull_item items[MD_PULL_MAX_ACCOUNTS];
 
     n = md_pull_parse_items(parc, parv, &seq, &scope, items,
                             (int)(sizeof(items) / sizeof(items[0])));
     if (n < 0) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "ms_metadata: malformed pull request from %C (at most 16 "
-                "account names, or at most %d <account>=<fingerprint> "
-                "items, or one <account>=+<key>; one form per request) - "
-                "dropped", sptr, MD_PULL_MAX_ACCOUNTS);
+      mdsync_refused_pull_notice(sptr);
       return 0;
     }
     mdsync_answer_pull_items(cptr, seq, scope, items, n);
@@ -2997,11 +2995,7 @@ static int ms_metadata_pull(struct Client *cptr, struct Client *sptr,
   if (n < 0) {
     /* Ship 1: logged, as a refused request of the fingerprinted form
      * is. */
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: malformed pull request from %C (at most 16 "
-              "account names, or at most %d <account>=<fingerprint> "
-              "items, or one <account>=+<key>; one form per request) - "
-              "dropped", sptr, MD_PULL_MAX_ACCOUNTS);
+    mdsync_refused_pull_notice(sptr);
     return 0;
   }
 

@@ -73,6 +73,11 @@ struct MdSyncLink {
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
 
+  /** A pull request from this link refused as malformed: logged at most
+   * once per MDSYNC_NOTICE_INTERVAL (md_log_due()), with a count of the
+   * ones held back (mdsync_refused_pull_notice()). */
+  struct md_log_throttle refused_log;
+
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
    * -- one pull back per account per link per MDSYNC_PULL_INTERVAL, so two
@@ -253,6 +258,13 @@ extern void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
                                      char scope,
                                      const struct md_pull_item items[],
                                      int n);
+
+/** Log a pull request from @a link refused as malformed (the parser of
+ * the form md_pull_form() chose refused it; it gets no answer): at L_WARNING,
+ * once per link per 30 s, with a count of the refusals not logged since.
+ * @param[in] link The direct link the request came on.
+ */
+extern void mdsync_refused_pull_notice(struct Client *link);
 
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that

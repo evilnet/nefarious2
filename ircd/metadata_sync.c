@@ -744,6 +744,12 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
  * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
 #define MDSYNC_PULL_INTERVAL 60
 
+/** Least time between two logged lines of one kind about one link
+ * (struct MdSyncLink's md_log_throttle members): the ones between are
+ * counted, and the count goes with the next line -- a peer cannot flood
+ * the log with them. */
+#define MDSYNC_NOTICE_INTERVAL 30
+
 static void mdsync_pull_key(char *out, const char *account);
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n);
@@ -1061,6 +1067,21 @@ void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
      * still answers it. */
     mdsync_send_pull(link, 0, 'R', one, 1);
   }
+}
+
+void mdsync_refused_pull_notice(struct Client *link)
+{
+  struct MdSyncLink *st = mdsync_link_state(link);
+  unsigned int held = 0;
+
+  if (st && !md_log_due(&st->refused_log, CurrentTime, MDSYNC_NOTICE_INTERVAL,
+                        &held))
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "ms_metadata: malformed pull request from %C (at most 16 "
+            "account names, or at most %d <account>=<fingerprint> items, "
+            "or one <account>=+<key>; one form per request) - dropped (%u "
+            "more not logged)", link, MD_PULL_MAX_ACCOUNTS, held);
 }
 
 /** Size of the pull dedup table (W4 plan Bounds: "a 4096-entry table; a

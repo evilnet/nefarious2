@@ -754,11 +754,19 @@ enum md_pull_form md_pull_form(const char *scope, const char *list)
     return MD_PULL_ITEMS;
   /* As short as a name: the new form only if md_pull_parse_items() takes
    * it, as a continuation: scope R, '+' right after the first '=', a key
-   * it accepts after that, and an account name before the '=' (not
-   * empty). */
+   * it accepts after that, and before the '=' an account name it accepts
+   * (md_pull_account_wire_ok(), checked on a copy: the list is not
+   * written). */
   if (scope && scope[0] == 'R' && scope[1] == '\0' && eq[1] == '+'
-      && md_wire_key_valid(eq + 2) && eq != list)
-    return MD_PULL_ITEMS;
+      && md_wire_key_valid(eq + 2)) {
+    char account[MD_PULL_ACCOUNT_MAX + 1];
+    size_t len = (size_t)(eq - list);   /* under 15: the item is 15 at most */
+
+    memcpy(account, list, len);
+    account[len] = '\0';
+    if (md_pull_account_wire_ok(account))
+      return MD_PULL_ITEMS;
+  }
   return MD_PULL_NAMES;
 }
 
@@ -816,7 +824,7 @@ int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
       }
     }
     /* No '=' in the item: malformed (also an empty item). */
-    if (!eq || eq == start || (size_t)(eq - start) > 15)
+    if (!eq || eq == start || (size_t)(eq - start) > MD_PULL_ACCOUNT_MAX)
       return -1;
     if (count >= max)
       return -1;
@@ -830,10 +838,12 @@ int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
       if (parv[3][0] == 'A' || eq[2] == '\0' ||
           !md_wire_key_valid(eq + 2))
         return -1;
+      *eq = '\0';
+      if (!md_pull_account_wire_ok(start))
+        return -1;
       cont = 1;
       it->after = eq + 2;
       count++;
-      *eq = '\0';
       break;
     }
 
@@ -851,6 +861,8 @@ int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
       *p = save;
     }
     *eq = '\0';
+    if (!md_pull_account_wire_ok(start))
+      return -1;
     count++;
     if (*p == '\0')
       break;
@@ -1072,4 +1084,48 @@ int md_fp_parse(const char *text, struct md_fp *out)
   out->sum = sum;
   out->unknown = 0;
   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Rate-limited log lines                                              */
+/* ------------------------------------------------------------------ */
+
+int md_log_due(struct md_log_throttle *th, time_t now, time_t interval,
+               unsigned int *held)
+{
+  if (!th)
+    return 0;
+  if (th->logged && now >= th->last && (now - th->last) < interval) {
+    th->quiet++;
+    return 0;
+  }
+  if (held)
+    *held = th->quiet;
+  th->last = now;
+  th->quiet = 0;
+  th->logged = 1;
+  return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Account names in a pull request                                     */
+/* ------------------------------------------------------------------ */
+
+int md_pull_account_wire_ok(const char *name)
+{
+  size_t n;
+
+  if (!name || !name[0] || name[0] == ':')
+    return 0;
+  for (n = 0; name[n]; n++) {
+    if (n >= MD_PULL_ACCOUNT_MAX)
+      return 0;
+    switch (name[n]) {
+    case '=': case ',': case ' ': case '\r': case '\n':
+      return 0;
+    default:
+      break;
+    }
+  }
+  return 1;
 }

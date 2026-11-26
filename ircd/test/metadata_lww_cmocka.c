@@ -1138,6 +1138,28 @@ static void test_pull_form_continuation(void **state)
   assert_string_equal(accounts[2], "commas");
 }
 
+/* A short continuation's account must be a name md_pull_parse_items()
+ * takes (md_pull_account_wire_ok()); with any other the request is bare
+ * names, as on b51f53a8. */
+static void test_pull_form_continuation_account(void **state)
+{
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(-1, pp("7", "R", "b b=+avatar", it, 8, &seq, &scope));
+  assert_int_equal(MD_PULL_NAMES, pf("R", "b b=+avatar"));
+  assert_int_equal(1, pn("R", "b b=+avatar", accounts, 16));
+  assert_string_equal(accounts[0], "b b=+avatar");
+
+  assert_int_equal(-1, pp("7", "R", ":b=+avatar", it, 8, &seq, &scope));
+  assert_int_equal(MD_PULL_NAMES, pf("R", ":b=+avatar"));
+  assert_int_equal(1, pn("R", ":b=+avatar", accounts, 16));
+  assert_string_equal(accounts[0], ":b=+avatar");
+}
+
 /* The rule behind md_pull_form for a first item of 15 bytes or fewer: it
  * says "new form" only if md_pull_parse_items() then takes the request;
  * anything else goes to md_pull_parse(), whose text is b51f53a8's (the
@@ -1160,6 +1182,9 @@ static void test_pull_form_short_agrees(void **state)
     { "a=b,c=+d",                   MD_PULL_NAMES, 2 },
     { "acct=+some/key,with,commas", MD_PULL_NAMES, 3 },
     { "bob=+avatar,carol",          MD_PULL_NAMES, 2 },
+    /* account names md_pull_account_wire_ok() refuses */
+    { "b b=+avatar",                MD_PULL_NAMES, 1 },
+    { ":b=+avatar",                 MD_PULL_NAMES, 1 },
   };
   char *accounts[16];
   struct md_pull_item it[8];
@@ -1844,6 +1869,80 @@ static void test_fp_parse_rejects(void **state)
   assert_int_equal(md_fp_parse(NULL, &out), -1);
 }
 
+/* One line per interval, the rest counted and reported with the next. */
+static void test_log_due(void **state)
+{
+  struct md_log_throttle a, b;
+  unsigned int held = 99;
+  (void)state;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  assert_int_equal(1, md_log_due(&a, 100, 30, &held));   /* the first */
+  assert_int_equal(0, (int)held);
+  assert_int_equal(0, md_log_due(&a, 100, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 115, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 129, 30, &held));
+  /* another kind (or another link) is its own */
+  assert_int_equal(1, md_log_due(&b, 129, 30, &held));
+  assert_int_equal(0, (int)held);
+  held = 99;
+  assert_int_equal(1, md_log_due(&a, 130, 30, &held));   /* the interval is up */
+  assert_int_equal(3, (int)held);
+  assert_int_equal(0, md_log_due(&a, 131, 30, &held));
+  /* a clock that went back does not silence it */
+  held = 99;
+  assert_int_equal(1, md_log_due(&a, 50, 30, &held));
+  assert_int_equal(1, (int)held);
+  assert_int_equal(0, md_log_due(&a, 51, 30, &held));
+  /* the first line at time 0 still counts as logged */
+  memset(&a, 0, sizeof(a));
+  assert_int_equal(1, md_log_due(&a, 0, 30, &held));
+  assert_int_equal(0, md_log_due(&a, 1, 30, &held));
+  /* a NULL count is allowed */
+  assert_int_equal(0, md_log_due(&a, 2, 30, NULL));
+  assert_int_equal(1, md_log_due(&a, 30, 30, NULL));
+}
+
+/* An account name the pull can carry, and the item parser agrees with the
+ * rule on every name: "<name>=<fp>" parses back to the name exactly when
+ * the rule accepts it. */
+static void test_pull_account_wire_ok(void **state)
+{
+  static const char *ok[] = {
+    "a", "aaaaaaaaaaaaaaa", "Foo-bar_1", "a|b", "a:b", "[x]", "a+b", "a.b"
+  };
+  static const char *bad[] = {
+    "", "aaaaaaaaaaaaaaaa", "a=b", "a,b", "a b", ":ab", "a\r", "a\n", "=",
+    ",", ":"
+  };
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  char line[64];
+  size_t i;
+  (void)state;
+
+  assert_int_equal(0, md_pull_account_wire_ok(NULL));
+  for (i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+    assert_int_equal(1, md_pull_account_wire_ok(ok[i]));
+    snprintf(line, sizeof(line), "%s=0.0000000000000000", ok[i]);
+    assert_int_equal(1, pp("7", "A", line, it, 8, &seq, &scope));
+    assert_string_equal(it[0].account, ok[i]);
+    /* and as a second item */
+    snprintf(line, sizeof(line), "z=0.0000000000000000,%s=0.0000000000000000", ok[i]);
+    assert_int_equal(2, pp("7", "A", line, it, 8, &seq, &scope));
+    assert_string_equal(it[1].account, ok[i]);
+  }
+  for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    assert_int_equal(0, md_pull_account_wire_ok(bad[i]));
+    snprintf(line, sizeof(line), "%s=0.0000000000000000", bad[i]);
+    assert_int_equal(-1, pp("7", "A", line, it, 8, &seq, &scope));
+    snprintf(line, sizeof(line), "z=0.0000000000000000,%s=0.0000000000000000", bad[i]);
+    assert_int_equal(-1, pp("7", "A", line, it, 8, &seq, &scope));
+  }
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1900,6 +1999,7 @@ int main(void)
     cmocka_unit_test(test_pull_form_mixed),
     cmocka_unit_test(test_pull_form_continuation_shape),
     cmocka_unit_test(test_pull_form_continuation),
+    cmocka_unit_test(test_pull_form_continuation_account),
     cmocka_unit_test(test_pull_form_short_agrees),
     cmocka_unit_test(test_topn_fewer_than_cap),
     cmocka_unit_test(test_topn_exactly_cap),
@@ -1922,6 +2022,8 @@ int main(void)
     cmocka_unit_test(test_fp_unknown_never_equal),
     cmocka_unit_test(test_fp_parse_roundtrip),
     cmocka_unit_test(test_fp_parse_rejects),
+    cmocka_unit_test(test_log_due),
+    cmocka_unit_test(test_pull_account_wire_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

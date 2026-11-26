@@ -38,6 +38,10 @@
 #include <stddef.h>
 #define INCLUDED_stddef_h
 #endif
+#ifndef INCLUDED_time_h
+#include <time.h>
+#define INCLUDED_time_h
+#endif
 
 /** A hybrid-logical-clock stamp: millisecond wall time, a logical tick
  * that breaks ties within the same millisecond, and the originating
@@ -500,6 +504,8 @@ extern int md_fp_parse(const char *text, struct md_fp *out);
 /** At most this many accounts in one pull request of the fingerprinted
  * form (md_pull_parse_items()). */
 #define MD_PULL_MAX_ACCOUNTS 8
+/** Longest account name a pull request of the fingerprinted form carries. */
+#define MD_PULL_ACCOUNT_MAX 15
 
 /** One account asked for in an "MD ?" request. */
 struct md_pull_item {
@@ -513,7 +519,8 @@ struct md_pull_item {
  * pull scope), and parv[4] a comma-separated list of 1..@a max (at most
  * MD_PULL_MAX_ACCOUNTS) items, each "<account>=<fp>" (an md_fp_parse text)
  * or "<account>=+<key>" (a continuation: rows after <key>).  An account is
- * 1-15 bytes; an item without '=' is malformed.  A continuation must be
+ * a name md_pull_account_wire_ok() accepts; an item without '=' is
+ * malformed.  A continuation must be
  * the only item and needs scope "R"; its key runs to the end of parv[4]
  * (commas included) and must pass md_wire_key_valid.  The form of bare
  * names is md_pull_parse()'s.
@@ -549,8 +556,9 @@ enum md_pull_form {
  *  - '=' in it and longer than 15 bytes: the fingerprinted form;
  *  - '=' in it, 15 bytes or shorter, @a scope exactly "R", '+' right after
  *    the first '=', everything after that "=+" to the end of @a list a key
- *    md_wire_key_valid() accepts, and before the '=' an account name that
- *    is not empty: the fingerprinted form (a continuation);
+ *    md_wire_key_valid() accepts, and before the '=' an account name
+ *    md_pull_account_wire_ok() accepts: the fingerprinted form (a
+ *    continuation);
  *  - anything else: the form of bare names, parsed by md_pull_parse() and
  *    answered as a server without the fingerprinted form answers it.
  *
@@ -586,5 +594,39 @@ enum md_pull_form {
  * @return MD_PULL_ITEMS or MD_PULL_NAMES.
  */
 extern enum md_pull_form md_pull_form(const char *scope, const char *list);
+
+/* ------------------------------------------------------------------ */
+/* Rate-limited log lines                                              */
+/* ------------------------------------------------------------------ */
+
+/** One kind of log line limited to one line per interval (per link, in
+ * the ircd), with a count of the ones held back.  Zeroed = nothing logged
+ * yet. */
+struct md_log_throttle {
+  time_t last;           /**< when the last line was logged */
+  unsigned int quiet;    /**< lines held back since then */
+  unsigned char logged;  /**< a line has been logged */
+};
+
+/** Whether a line of @a th may be logged at @a now: the first one always,
+ * then one each @a interval seconds (also when the clock went back past
+ * the last line).  On 1, @a *held gets how many were held back since the
+ * last line logged, and the count starts again; on 0 this one is counted.
+ * @return 1 to log the line now, 0 to hold it back. */
+extern int md_log_due(struct md_log_throttle *th, time_t now, time_t interval,
+                      unsigned int *held);
+
+/* ------------------------------------------------------------------ */
+/* Account names in a pull request                                     */
+/* ------------------------------------------------------------------ */
+
+/** Whether @a name can be one account item of an "MD ?" request in the
+ * fingerprinted form, as md_pull_parse_items() reads it: 1 to 15 bytes, no
+ * '=' or ',' (the request's separators), no space, CR or LF (they end a P10
+ * parameter or the line), and not starting with ':' (a parameter so
+ * started is read as the line's last).  The parser refuses an item whose
+ * name this refuses.
+ * @return 1 if @a name can be carried, 0 if not (NULL included). */
+extern int md_pull_account_wire_ok(const char *name);
 
 #endif /* INCLUDED_metadata_lww_h */
