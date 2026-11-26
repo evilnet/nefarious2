@@ -2867,8 +2867,8 @@ static int md_dead_end_names(struct Connection *con, const char *ref)
  * mr_batch - BATCH from a connection that has not completed registration
  *
  * No client batch is taken before registration ("Clients MUST NOT open a
- * metadata batch before connection registration has completed",
- * docs/specs/metadata-batch.md), and BATCH is otherwise ignored, as
+ * metadata batch before connection registration has completed": the
+ * specification, "Sent by clients"), and BATCH is otherwise ignored, as
  * m_ignore() would.  The one exception: the opening of a metadata batch
  * (evilnet.github.io/metadata-batch) from a connection that has the
  * capability in use -- capabilities are in use from CAP ACK, so the lines

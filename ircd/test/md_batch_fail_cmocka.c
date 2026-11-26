@@ -437,6 +437,18 @@ static void test_self_target_held_as_star(void **state)
     assert_string_equal(l->parv[1], "*");
   assert_int_equal(n, 5);
 
+  /* a batch opened on "*": a former nick is not its target -- the batch
+   * fails (it names neither "*", the batch's target, nor the client now) */
+  assert_int_equal(open_batch("n3", "*", ""), 1);
+  assert_int_equal(take("n3", 5, "newnick", "SET", "k1", "v"), 1);
+  ircd_strncpy(cli_name(&cli), "third", sizeof(cli_name(&cli)));
+  assert_int_equal(take("n3", 5, "newnick", "SET", "k2", "v"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
+  assert_string_equal(failed.context, "* newnick");
+  assert_null(cli_md_batch(&cli));
+  memset(&failed, 0, sizeof(failed));
+
   /* a channel batch's lines keep their target */
   assert_int_equal(open_batch("n2", "#chan", ""), 1);
   assert_int_equal(take("n2", 5, "#CHAN", "SET", "k1", "v"), 1);

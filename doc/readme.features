@@ -2210,11 +2210,14 @@ fails does not stop the others.  A label on BATCH + goes on the
 answering batch's BATCH +.
 
 A batch on "*" or on the client's own nick names the connection, not the
-nick: every line of it is applied to the client, whatever nick the line
-names and whatever nick the client has when the batch closes.  If the
-client changes nick while the batch is open and someone else takes the
-old nick, a line naming the old nick still reaches the client, never the
-other user (an oper's included).  The answering batch of a batch opened
+nick.  A line naming "*", the nick the batch was opened on, or the
+client's current nick is applied to the client, whatever nick the client
+has when the batch closes: if the client changes nick while the batch is
+open and someone else takes the old nick, a line naming the nick the
+batch was opened on still reaches the client, never the other user (an
+oper's included).  A line naming any other nick (in a batch opened on
+"*", a former nick too) fails the batch with FAIL BATCH
+METADATA_BATCH_INVALID_TARGET.  The answering batch of a batch opened
 on the nick names the client by its nick at the close; one opened on "*"
 is answered on "*".  A batch keeps the METADATA_BATCH_MAX_LINES and
 METADATA_BATCH_MAX_BYTES in effect when it was opened; a change applies
@@ -2255,9 +2258,10 @@ Such an opening holds nothing, and the lines tagged with its reference are
 charged as ordinary commands (and the METADATA ones ignored).  A
 connection can therefore make the server read and throw away no more than
 BATCH_RATE_LIMIT batches a minute, each of at most
-METADATA_BATCH_MAX_BYTES counted bytes plus the one line that fails it.  The message tags on the held lines are not
-counted in METADATA_BATCH_MAX_BYTES and come on top (a client line may
-carry up to 4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this
+METADATA_BATCH_MAX_BYTES counted bytes plus the one line that fails it.
+The message tags on the held lines are not counted in
+METADATA_BATCH_MAX_BYTES and come on top (a client line may carry up to
+4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this
 bound off; what is left is the fake lag charged on each BATCH +.  Lines
 tagged with the reference of a batch that failed or ended are charged as
 any command; a METADATA line among them is ignored, as are PRIVMSG and
