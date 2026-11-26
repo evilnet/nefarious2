@@ -2863,6 +2863,39 @@ static int md_dead_end_names(struct Connection *con, const char *ref)
   return 0 == strcmp(held, con_dead_batch_id(con));
 }
 
+/*
+ * mr_batch - BATCH from a connection that has not completed registration
+ *
+ * No client batch is taken before registration ("Clients MUST NOT open a
+ * metadata batch before connection registration has completed",
+ * docs/specs/metadata-batch.md), and BATCH is otherwise ignored, as
+ * m_ignore() would.  The one exception: the opening of a metadata batch
+ * (evilnet.github.io/metadata-batch) from a connection that has the
+ * capability in use -- capabilities are in use from CAP ACK, so the lines
+ * tagged with its reference are read as tagged -- is refused as a batch:
+ * FAIL BATCH METADATA_BATCH_INVALID, its reference the connection's dead
+ * metadata reference (metadata_batch_fail()).  So the batch's METADATA
+ * lines are ignored (m_metadata()) rather than run one by one as the
+ * ordinary pre-registration SET/SUB/UNSUB they would be, and its BATCH -
+ * is answered with nothing, here or by m_batch() once registered.  The
+ * line is charged as any (parse_client(): no batch is open), and the
+ * refusal is not counted against BATCH_RATE_LIMIT.  A draft/multiline
+ * BATCH, a BATCH -, and every other BATCH are ignored as before.
+ */
+int mr_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
+{
+  assert(0 != cptr);
+  assert(cptr == sptr);
+
+  if (parc >= 3 && !EmptyString(parv[1]) && parv[1][0] == '+'
+      && !EmptyString(parv[2])
+      && 0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE)
+      && MyConnect(sptr) && MetadataBatchInUse(sptr))
+    metadata_batch_fail(sptr, parv[1] + 1, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch");
+  return 0;
+}
+
 int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Connection *con;

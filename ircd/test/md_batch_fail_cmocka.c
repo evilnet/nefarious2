@@ -383,9 +383,71 @@ static void test_discard(void **state)
   assert_int_equal(failed.n, 0);
 }
 
+/* A batch keeps the limits in effect when it was opened: lowering
+ * METADATA_BATCH_MAX_LINES / MAX_BYTES while it is open does not refuse
+ * its later lines; the next batch opened is held to the new ones. */
+static void test_limits_kept_from_open(void **state)
+{
+  (void)state;
+  test_max_lines = 100;
+  test_max_bytes = 32768;
+  assert_int_equal(open_batch("l1", "*", ""), 1);
+  assert_int_equal(take("l1", 5, "*", "SET", "k1", "v"), 1);
+  test_max_lines = 2;
+  test_max_bytes = 20;
+  assert_int_equal(take("l1", 5, "*", "SET", "k2", "v"), 1);
+  assert_int_equal(take("l1", 5, "*", "SET", "k3", "v"), 1);
+  assert_int_equal(take("l1", 5, "*", "SET", "k4", "v"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_non_null(cli_md_batch(&cli));
+  assert_int_equal(cli_md_batch(&cli)->line_count, 4);
+
+  /* the next batch: the limits now in effect */
+  test_max_bytes = 100;
+  assert_int_equal(open_batch("l2", "*", ""), 1);
+  assert_int_equal(take("l2", 5, "*", "SET", "k1", "v"), 1);
+  assert_int_equal(take("l2", 5, "*", "SET", "k2", "v"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(take("l2", 5, "*", "SET", "k3", "v"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_MAX_LINES");
+  assert_string_equal(failed.context, "2");
+  assert_null(cli_md_batch(&cli));
+}
+
+/* A batch on the client's own nickname names the connection: every line
+ * it holds names "*", whatever nickname the line was written with, so no
+ * replay can reach whoever holds an old nickname at the close. */
+static void test_self_target_held_as_star(void **state)
+{
+  struct MdBatchLine *l;
+  int n = 0;
+
+  (void)state;
+  test_max_lines = 100;
+  assert_int_equal(open_batch("n1", "nick", ""), 1);
+  assert_int_equal(take("n1", 5, "nick", "SET", "k1", "v"), 1);
+  assert_int_equal(take("n1", 5, "*", "SET", "k2", "v"), 1);
+  ircd_strncpy(cli_name(&cli), "newnick", sizeof(cli_name(&cli)));
+  assert_int_equal(take("n1", 5, "nick", "SET", "k3", "v"), 1);     /* the batch's target */
+  assert_int_equal(take("n1", 5, "newnick", "SET", "k4", "v"), 1);  /* the client now */
+  assert_int_equal(take("n1", 4, "nick", "SUB", "k5"), 1);
+  assert_int_equal(failed.n, 0);
+  for (l = cli_md_batch(&cli)->lines; l; l = l->next, n++)
+    assert_string_equal(l->parv[1], "*");
+  assert_int_equal(n, 5);
+
+  /* a channel batch's lines keep their target */
+  assert_int_equal(open_batch("n2", "#chan", ""), 1);
+  assert_int_equal(take("n2", 5, "#CHAN", "SET", "k1", "v"), 1);
+  assert_string_equal(cli_md_batch(&cli)->lines->parv[1], "#CHAN");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(test_limits_kept_from_open, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_self_target_held_as_star, setup, teardown),
     cmocka_unit_test_setup_teardown(test_max_lines_before_copy, setup, teardown),
     cmocka_unit_test_setup_teardown(test_max_bytes_before_copy, setup, teardown),
     cmocka_unit_test_setup_teardown(test_lines_that_do_not_belong, setup, teardown),

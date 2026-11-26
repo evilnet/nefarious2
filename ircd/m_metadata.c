@@ -1807,6 +1807,14 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (IsServerPort(cptr) || !cli_user(sptr))
     return exit_client(cptr, cptr, &me, "Use a different port");
 
+  /* Before registration, a line tagged with the reference of a metadata
+   * batch refused at its opening (mr_batch(): no batch is taken before
+   * registration) is ignored whatever its subcommand, as the lines of a
+   * failed batch are once registered (below): the batch's lines are not
+   * run one by one as pre-registration commands. */
+  if (!IsRegistered(sptr) && metadata_batch_dead_line(sptr))
+    return 0;
+
   /* A metadata-aware client (the cap and batch, MetadataAware()), or one
    * still registering with the metadata capability: negotiation is not
    * over, and batch is judged when it ends (MetadataAware()'s note).  Such
@@ -1916,6 +1924,8 @@ struct MdBatch {
   int line_count;             /**< Lines held */
   size_t bytes;               /**< Their size, md_batch_line_bytes() summed */
   time_t start;               /**< When it opened */
+  int max_lines;              /**< METADATA_BATCH_MAX_LINES when it opened: the batch keeps the limits it was opened under */
+  int max_bytes;              /**< METADATA_BATCH_MAX_BYTES when it opened */
 };
 
 /** @a t names @a sptr itself: "*", or its nick (m_metadata.c resolves
@@ -2052,6 +2062,11 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
   b->is_self = md_target_is_self(sptr, target);
   b->tail = &b->lines;
   b->start = CurrentTime;
+  /* The limits in effect now hold for the whole batch: a change of
+   * METADATA_BATCH_MAX_LINES / MAX_BYTES while it is open (a CAP NEW
+   * announces the new value) applies from the next batch. */
+  b->max_lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
+  b->max_bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
   /* labeled-response: the label goes on the answering batch's BATCH +
    * line when the batch closes (metadata_batch_close()); this line
    * answers nothing now, not even by ACK (multiline's con_ml_label, the
@@ -2102,8 +2117,9 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   }
 
   /* The limits, before anything of the line is copied: a batch never
-   * holds more than max-lines lines or max-bytes bytes. */
-  limit = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
+   * holds more than max-lines lines or max-bytes bytes -- those in effect
+   * when it was opened (metadata_batch_open()). */
+  limit = b->max_lines;
   if (b->line_count >= limit) {
     char ctx[16];
 
@@ -2113,7 +2129,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
     return 1;
   }
   bytes = md_batch_line_bytes(parc, parv);
-  limit = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
+  limit = b->max_bytes;
   if (limit < 0 || b->bytes + bytes > (size_t)limit) {
     char ctx[16];
 
@@ -2124,10 +2140,19 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   }
 
   /* The parameters point into the read buffer: copy them, the parv array
-   * and the strings in one block after the line. */
+   * and the strings in one block after the line.  A line of a batch on the
+   * client itself is held with "*" as its target, whatever nickname it was
+   * written with (the batch's or the client's own: md_batch_same_target()):
+   * a self target names the connection, so a nick change before the close
+   * cannot turn the replay onto whoever holds the old nickname then --
+   * metadata_cmd_set() resolves "*" to the sender.  SUB and UNSUB never
+   * read the target. */
   need = sizeof(*l) + (size_t)(parc + 1) * sizeof(char *) + 1;
-  for (i = 1; i < parc; i++)
-    need += (parv[i] ? strlen(parv[i]) : 0) + 1;
+  for (i = 1; i < parc; i++) {
+    const char *v = (i == 1 && b->is_self) ? "*" : parv[i];
+
+    need += (v ? strlen(v) : 0) + 1;
+  }
   l = (struct MdBatchLine *)MyMalloc(need);
   l->next = NULL;
   l->kind = kind;
@@ -2137,9 +2162,10 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   *p = '\0';
   l->parv[0] = p++;
   for (i = 1; i < parc; i++) {
-    size_t n = parv[i] ? strlen(parv[i]) : 0;
+    const char *v = (i == 1 && b->is_self) ? "*" : parv[i];
+    size_t n = v ? strlen(v) : 0;
 
-    memcpy(p, parv[i] ? parv[i] : "", n);
+    memcpy(p, v ? v : "", n);
     p[n] = '\0';
     l->parv[i] = p;
     p += n + 1;
@@ -2227,7 +2253,13 @@ int metadata_batch_close(struct Client *sptr)
    * "Labeled response"). */
   ircd_strncpy(cli_label(sptr), b->label, sizeof(con->con_label));
   cli_label_responded(sptr) = 0;
-  ircd_snprintf(0, type, sizeof(type), "%s %s", METADATA_BATCH_TYPE, b->target);
+  /* Its parameter is the target the client gave -- except that a batch
+   * opened on the client's own nickname names the client by its nickname
+   * now, the one its replies name: a self target is the connection, and
+   * the nickname it was opened on may be someone else's by now. */
+  ircd_snprintf(0, type, sizeof(type), "%s %s", METADATA_BATCH_TYPE,
+                (b->is_self && strcmp(b->target, "*")) ? cli_name(sptr)
+                                                       : b->target);
   if (send_batch_start(sptr, type))
     /* The answering batch is this line's answer, as a labeled-response
      * batch is a labeled line's: every reply of the lines goes in it, the

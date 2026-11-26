@@ -964,7 +964,7 @@ struct Message msgtab[] = {
     TOK_BATCH_CMD,
     0, MAXPARA, MFLG_SLOW, 0, NULL,
     /* UNREG, CLIENT, SERVER, OPER, SERVICE */
-    { m_ignore, m_batch, ms_batch, m_batch, m_ignore },
+    { mr_batch, m_batch, ms_batch, m_batch, m_ignore },
     "+id type [params] | -id - Start or end a message batch"
   },
   {

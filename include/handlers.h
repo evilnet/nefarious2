@@ -298,6 +298,7 @@ extern int ms_xreply(struct Client*, struct Client*, int, char*[]);
 extern int ms_zline(struct Client*, struct Client*, int, char*[]);
 extern int ms_batch(struct Client*, struct Client*, int, char*[]);
 extern int m_batch(struct Client*, struct Client*, int, char*[]);
+extern int mr_batch(struct Client*, struct Client*, int, char*[]);
 extern int check_client_batch_timeout(struct Client*);
 extern int ms_multiline(struct Client*, struct Client*, int, char*[]);
 extern int m_chathistory(struct Client*, struct Client*, int, char*[]);
