@@ -2316,11 +2316,13 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
    'batch' (such a client cannot use METADATA at all once registered: its
    tagged METADATA lines are answered 421, and nothing is set).
 A batch reference may not start with ':' (such an opening is refused
-INVALID_REFTAG, so no batch is open under it).  A reference that is
-empty, starts with ':', holds a space or is longer than 64 characters is
-not echoed in these replies (nor in INVALID_REFTAG): "*" stands in its
-place, and the same for a type UNKNOWN_TYPE cannot echo whole (empty,
-starting with ':', with a space, over 64 characters).
+INVALID_REFTAG, so no batch is open under it).  Only printable ASCII
+(0x21-0x7e) is echoed: a reference that is empty, starts with ':', is
+longer than 64 characters or holds any other byte (a space, a control
+byte, a byte from 0x80, UTF-8 included) is not echoed in these replies
+(nor in INVALID_REFTAG): "*" stands in its place, and the same for a type
+UNKNOWN_TYPE cannot echo whole (empty, starting with ':', over 64
+characters, a byte outside 0x21-0x7e).
 A connection has one client batch open at a time: opening another
 metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
