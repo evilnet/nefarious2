@@ -1084,6 +1084,39 @@ char *format_s2s_tags_current(char *buf, size_t buflen, struct Client *link)
   return buf;
 }
 
+/** While metadata_batch_close() (m_metadata.c) replays a metadata batch's
+ * SETs inside its -set batch, a command line sent to the batching
+ * connection (a MODE a mode-synced key causes) is not one of the -set
+ * batch's replies (con_md_cmd_steer): it takes the batch tag of the frame
+ * enclosing the -set batch (con_md_cmd_frame: a labeled batch's labeled
+ * response), or none (an unlabeled batch: as for the SET alone without a
+ * label).  Numerics (reply_tags()) and standard replies
+ * (cli_labeled_batch) do not read it.
+ * @return Non-zero when @a to's command lines are steered now. */
+static int cmd_line_steered(struct Client *to)
+{
+  struct Connection *con;
+
+  if (!to || !MyConnect(to))
+    return 0;
+  con = cli_connect(to);
+  return con->con_md_cmd_steer && con->con_md_cmd_frame <= con->con_batch_depth;
+}
+
+/** The batch a command line to @a to is tagged with ("" = none): the
+ * innermost one open (cli_batch_id()), except while it is steered
+ * (cmd_line_steered()): the enclosing frame's, or none. */
+static const char *cmd_line_batch_id(struct Client *to)
+{
+  struct Connection *con;
+
+  if (!cmd_line_steered(to))
+    return cli_batch_id(to);
+  con = cli_connect(to);
+  return con->con_md_cmd_frame ? con->con_batch[con->con_md_cmd_frame - 1].id
+                               : "";
+}
+
 /** Format message tags for a specific recipient, including label if applicable.
  * @param[out] buf Buffer for tag string.
  * @param[in] buflen Size of buffer.
@@ -1103,7 +1136,7 @@ static char *format_message_tags_for_ex(char *buf, size_t buflen, struct Client 
                   to && LabeledResponseInUse(to) && MyConnect(to) && cli_label(to)[0] &&
                   !cli_label_responded(to);
   int use_batch = feature_bool(FEAT_CAP_batch) && CapOwnHas(to, CAP_BATCH) &&
-                  to && MyConnect(to) && cli_batch_id(to)[0];
+                  to && MyConnect(to) && cmd_line_batch_id(to)[0];
   int use_fwd_batch;
   int use_msgid = msgid && *msgid && CapOwnHas(to, CAP_MSGTAGS);
   int pos = 0;
@@ -1131,7 +1164,7 @@ static char *format_message_tags_for_ex(char *buf, size_t buflen, struct Client 
   if (use_fwd_batch) {
     pos += snprintf(buf + pos, buflen - pos, "batch=%s", fwd_batch);
   } else if (use_batch) {
-    pos += snprintf(buf + pos, buflen - pos, "batch=%s", cli_batch_id(to));
+    pos += snprintf(buf + pos, buflen - pos, "batch=%s", cmd_line_batch_id(to));
   } else if (use_label) {
     pos += snprintf(buf + pos, buflen - pos, "label=%s", cli_label(to));
     /* Mark that we've sent a labeled response (for ACK mechanism) */
@@ -1925,8 +1958,11 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
      * (the STATS help list, STATS w, VERSION's library notices).  Only the
      * synchronous batch labeled_batch_start() opened -- an async LIST
      * keeps cli_batch_id set across event-loop turns, and unrelated lines
-     * must not join it. */
-    tags = (MyConnect(to) && cli_labeled_batch(to))
+     * must not join it.  Nor does a line an unlabeled metadata batch's SET
+     * causes (cmd_line_steered() with no enclosing frame): it is sent as
+     * for the SET alone without a label, outside any batch. */
+    tags = (MyConnect(to) && cli_labeled_batch(to)
+            && !(cmd_line_steered(to) && !cli_md_cmd_frame(to)))
          ? format_message_tags_for_ex(tagbuf, sizeof(tagbuf), from, to, NULL)
          : NULL;
     if (tags)
@@ -5471,6 +5507,10 @@ static void batch_pop(struct Client *to, int wire)
     con->con_labeled_batch = 0;
   if (con->con_fwd_adopted > con->con_batch_depth)
     con->con_fwd_adopted = 0;
+  if (con->con_md_cmd_frame > con->con_batch_depth) {
+    con->con_md_cmd_steer = 0;   /* the frame it named has ended */
+    con->con_md_cmd_frame = 0;
+  }
 }
 
 /**
@@ -5493,6 +5533,10 @@ void batch_end_line(struct Client *to)
     return;
   while (cli_connect(to)->con_batch_over || cli_connect(to)->con_batch_depth)
     send_batch_end(to);
+  /* A metadata batch's SET pass steers command lines during its line
+   * only (con_md_cmd_steer): never past it. */
+  cli_connect(to)->con_md_cmd_steer = 0;
+  cli_connect(to)->con_md_cmd_frame = 0;
 }
 
 /** End every open batch innermost first, sending each BATCH - line while
@@ -5533,6 +5577,10 @@ void batch_detach(struct Client *to, char *id, size_t idlen)
     con->con_labeled_batch = 0;
   if (con->con_fwd_adopted > con->con_batch_depth)
     con->con_fwd_adopted = 0;
+  if (con->con_md_cmd_frame > con->con_batch_depth) {
+    con->con_md_cmd_steer = 0;
+    con->con_md_cmd_frame = 0;
+  }
 }
 
 /** The owner of a detached batch sends into it: put it back as the
@@ -5577,6 +5625,8 @@ void batch_save(struct Client *to, struct BatchSave *save)
   save->over = con->con_batch_over;
   save->labeled = con->con_labeled_batch;
   save->adopted = con->con_fwd_adopted;
+  save->md_cmd_steer = con->con_md_cmd_steer;
+  save->md_cmd_frame = con->con_md_cmd_frame;
   /* A deferred labeled batch (the line's, labeled_batch_defer()) is set
    * aside with its held lines, still undecided: the answer sent meanwhile
    * goes straight out, and the line's answer is resolved when its frame
@@ -5587,6 +5637,8 @@ void batch_save(struct Client *to, struct BatchSave *save)
   con->con_batch_over = 0;
   con->con_labeled_batch = 0;
   con->con_fwd_adopted = 0;
+  con->con_md_cmd_steer = 0;
+  con->con_md_cmd_frame = 0;
 }
 
 void batch_restore(struct Client *to, const struct BatchSave *save)
@@ -5599,6 +5651,8 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
   con->con_batch_over = save->over;
   con->con_labeled_batch = save->labeled;
   con->con_fwd_adopted = save->adopted;
+  con->con_md_cmd_steer = save->md_cmd_steer;
+  con->con_md_cmd_frame = save->md_cmd_frame;
   if (save->hold) {
     batch_hold_free(con);   /* none: an answer opens no deferred batch */
     con_batch_hold(con) = save->hold;

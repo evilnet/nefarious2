@@ -479,6 +479,7 @@ struct BatchHold;
 struct BatchSave {
   struct BatchFrame frames[BATCH_NEST_MAX];
   unsigned char depth, over, labeled, adopted;
+  unsigned char md_cmd_steer, md_cmd_frame;   /**< con_md_cmd_steer / con_md_cmd_frame */
   struct BatchHold *hold;   /**< a deferred labeled batch's held lines, set aside */
 };
 
@@ -694,7 +695,9 @@ struct Connection
    * the hold's QUIT scan drops the lines ahead of a QUIT. */
   unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
-  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the child batch (evilnet.github.io/metadata-batch-set, then -sub) of the answering evilnet.github.io/metadata-batch batch while that child's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside the child as its numerics do; send_batch_end() clears it with the frame, and it is put back on the answer before the next child */
+  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the batch holding the replies of one kind (evilnet.github.io/metadata-batch-set, then -sub) while that kind's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside it as its numerics do; send_batch_end() clears it with the frame, and it is put back on what it was (the labeled response's frame, or 0) before the next kind */
+  unsigned char       con_md_cmd_steer; /**< 1 while metadata_batch_close() (m_metadata.c) replays a metadata batch's SETs inside its -set batch: a command line this connection is sent meanwhile (format_message_tags_for_ex(): the MODE a mode-synced key causes) is not one of the -set batch's replies, and takes the batch tag of the frame enclosing the -set batch (con_md_cmd_frame: the labeled response's), or none -- sendcmdto_one() then sends it untagged, as for the SET sent alone without a label.  Numerics and standard replies are not affected.  Cleared by the pass, with the enclosing frame (batch_pop(), batch_detach()) and at the end of the line (batch_end_line()); set aside by batch_save() */
+  unsigned char       con_md_cmd_frame; /**< With con_md_cmd_steer: the depth (1-based) of the frame enclosing the -set batch, 0 = none */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
   struct ForwardedLabel con_fwd_labels[MAX_FORWARDED_LABELS]; /**< Forwarded label FIFO */
   unsigned int        con_fwd_untracked; /**< Families (1 << enum FwdFamily) of a forwarded command left untracked, since con_fwd_untracked_at */
@@ -978,6 +981,10 @@ struct Client {
 #define cli_msg_concat(cli)	con_msg_concat(cli_connect(cli))
 /** Depth of the labeled-response batch labeled_batch_start() opened (0 = none). */
 #define cli_labeled_batch(cli)	con_labeled_batch(cli_connect(cli))
+/** Whether a metadata batch's SET pass steers command lines now. */
+#define cli_md_cmd_steer(cli)	con_md_cmd_steer(cli_connect(cli))
+/** The frame enclosing the -set batch those lines take (0 = none). */
+#define cli_md_cmd_frame(cli)	con_md_cmd_frame(cli_connect(cli))
 /** Get the depth of the labeled batch a forwarded label took over. */
 #define cli_fwd_adopted(cli)	con_fwd_adopted(cli_connect(cli))
 /** Get forwarded label FIFO array. */
@@ -1439,6 +1446,10 @@ struct Client {
 #define con_msg_concat(con)	((con)->con_msg_concat)
 /** Get the labeled batch flag (1 if labeled_batch_start opened a batch). */
 #define con_labeled_batch(con)	((con)->con_labeled_batch)
+/** Get whether a metadata batch's SET pass steers command lines now. */
+#define con_md_cmd_steer(con)	((con)->con_md_cmd_steer)
+/** Get the frame enclosing the -set batch those lines take (0 = none). */
+#define con_md_cmd_frame(con)	((con)->con_md_cmd_frame)
 /** Get the depth of the labeled batch a forwarded label took over. */
 #define con_fwd_adopted(con)	((con)->con_fwd_adopted)
 /** Get the forwarded label FIFO array. */

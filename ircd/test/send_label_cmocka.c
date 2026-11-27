@@ -52,6 +52,13 @@
 struct Client me;
 static struct Connection me_con;
 
+/* sendcmdto_one()'s server-to-server branch is linked with it (never
+ * taken here: every recipient is a local user). */
+int bounce_hold_mark_valid(char mark)
+{
+  (void)mark;
+  return 0;
+}
 /* generate_msgid()'s world (sendcmdto_one_tags() mints a msgid). */
 unsigned long MsgIdCounter;
 struct HLC hlc_global_event(void)
@@ -1036,6 +1043,105 @@ static void test_batch_end_line_closes_inner_first(void **state)
   assert_int_equal(cli_connect(&asker)->con_batch_depth, 0);
 }
 
+static int labels_sent(void);   /* below, with the deferred-batch cases */
+
+/* A metadata batch's SET pass (metadata_batch_close(), m_metadata.c),
+ * unlabeled: the -set batch is top-level, cli_labeled_batch on it.  A
+ * command line to the batching connection (a mode-synced key's MODE) is
+ * not one of its replies: steered (con_md_cmd_steer) with no enclosing
+ * frame it carries no batch tag -- sendcmdto_one() sends it untagged, as
+ * with no labeled batch at all.  Another connection's lines, and this
+ * one's once the marker is cleared, are tagged as before; batch_save()
+ * sets the marker aside, batch_end_line() clears it. */
+static void test_md_set_pass_unlabeled_command_lines(void **state)
+{
+  char set[32], v[64];
+  struct BatchSave save;
+
+  (void)state;
+  reset_sent();
+  batch_open(&other, "OTHERB");   /* another connection, its own labeled batch */
+  assert_int_equal(send_batch_start(&asker, "evilnet.github.io/metadata-batch-set nick"), 1);
+  opened_id(sent[0].text, set, sizeof(set));
+  assert_false(has_tag(sent[0].text, "batch"));   /* top-level */
+  cli_labeled_batch(&asker) = 1;
+  cli_md_cmd_steer(&asker) = 1;
+  cli_md_cmd_frame(&asker) = 0;
+
+  sendcmdto_one(&asker, CMD_MODE, &asker, "%s :+i", "nick");
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[1].text, ":nick!u@h.example MODE nick :+i");
+  sendcmdto_one_tags(&me, CMD_NOTICE, &asker, "%C :y", &asker);
+  assert_false(has_tag(sent[2].text, "batch"));
+  assert_true(has_tag(sent[2].text, "time"));
+  sendcmdto_one(&me, CMD_NOTICE, &other, "%C :z", &other);
+  assert_string_equal(tag_value(sent[3].text, "batch", v, sizeof(v)), "OTHERB");
+
+  /* Set aside with the frames, back with them. */
+  batch_save(&asker, &save);
+  assert_int_equal(cli_md_cmd_steer(&asker), 0);
+  sendcmdto_one_tags(&me, CMD_NOTICE, &asker, "%C :saved", &asker);
+  assert_false(has_tag(sent[4].text, "batch"));
+  batch_restore(&asker, &save);
+  assert_int_equal(cli_md_cmd_steer(&asker), 1);
+
+  /* Cleared: the innermost (the -set batch) again. */
+  cli_md_cmd_steer(&asker) = 0;
+  reset_sent();
+  sendcmdto_one(&asker, CMD_MODE, &asker, "%s :-i", "nick");
+  assert_string_equal(tag_value(sent[0].text, "batch", v, sizeof(v)), set);
+
+  /* The end of the line clears it, whatever is left open. */
+  cli_md_cmd_steer(&asker) = 1;
+  batch_end_line(&asker);
+  assert_int_equal(cli_md_cmd_steer(&asker), 0);
+  assert_int_equal(cli_md_cmd_frame(&asker), 0);
+}
+
+/* Labeled: the labeled response is a deferred labeled batch
+ * (labeled_batch_defer()), the -set batch nested in it.  The steered MODE
+ * takes the labeled response's tag, not the -set batch's: it is a second
+ * message of the answer, so the labeled-response batch opens, with the
+ * label, around the -set batch and the MODE.  Ending the enclosing frame
+ * clears the marker. */
+static void test_md_set_pass_labeled_command_lines(void **state)
+{
+  char outer[32], set[32], v[64];
+
+  (void)state;
+  reset_sent();
+  label_pending(&asker, "LM1");
+  assert_int_equal(labeled_batch_defer(&asker), 1);
+  assert_int_equal(cli_labeled_batch(&asker), 1);
+  send_batch_start(&asker, "evilnet.github.io/metadata-batch-set nick");
+  cli_labeled_batch(&asker) = 2;
+  cli_md_cmd_steer(&asker) = 1;
+  cli_md_cmd_frame(&asker) = 1;
+  assert_int_equal(n_sent, 0);          /* held: one message so far */
+  sendcmdto_one(&asker, CMD_MODE, &asker, "%s :+i", "nick");
+  assert_int_equal(n_sent, 3);          /* two: the batch opens */
+  opened_id(sent[0].text, outer, sizeof(outer));
+  assert_non_null(strstr(sent[0].text, "labeled-response"));
+  assert_string_equal(tag_value(sent[0].text, "label", v, sizeof(v)), "LM1");
+  opened_id(sent[1].text, set, sizeof(set));
+  assert_string_equal(tag_value(sent[1].text, "batch", v, sizeof(v)), outer);
+  assert_string_equal(tag_value(sent[2].text, "batch", v, sizeof(v)), outer);
+  assert_false(has_tag(sent[2].text, "label"));
+  assert_string_equal(body_of(sent[2].text), ":nick!u@h.example MODE nick :+i");
+
+  send_batch_end(&asker);               /* the -set batch */
+  assert_int_equal(cli_md_cmd_steer(&asker), 1);   /* its frame is the outer one */
+  cli_labeled_batch(&asker) = 1;
+  labeled_batch_end(&asker);
+  assert_int_equal(cli_md_cmd_steer(&asker), 0);
+  assert_int_equal(cli_md_cmd_frame(&asker), 0);
+  assert_int_equal(n_sent, 5);
+  assert_non_null(strstr(sent[3].text, set));
+  assert_string_equal(tag_value(sent[3].text, "batch", v, sizeof(v)), outer);
+  assert_non_null(strstr(sent[4].text, outer));
+  assert_int_equal(labels_sent(), 1);
+}
+
 /* Past BATCH_NEST_MAX a start opens nothing (its lines stay in the
  * innermost batch) and its end ends nothing: the pairing holds. */
 static void test_batch_depth_cap(void **state)
@@ -1922,6 +2028,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_batch_nesting_tags, setup, teardown),
     cmocka_unit_test_setup_teardown(test_batch_label_on_outermost, setup, teardown),
     cmocka_unit_test_setup_teardown(test_batch_end_line_closes_inner_first, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_md_set_pass_unlabeled_command_lines, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_md_set_pass_labeled_command_lines, setup, teardown),
     cmocka_unit_test_setup_teardown(test_batch_depth_cap, setup, teardown),
     cmocka_unit_test_setup_teardown(test_labeled_batch_at_cap_answers_once, setup, teardown),
     cmocka_unit_test_setup_teardown(test_batch_async_and_unrelated_labeled, setup, teardown),

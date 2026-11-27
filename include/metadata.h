@@ -1048,16 +1048,18 @@ extern struct db_cf *metadata_get_bouncer_cf(void);
 /** The client batch type of docs/specs/metadata-batch.md: a client sends
  * METADATA SET, SUB and UNSUB lines in it, the server holds them and
  * applies them when it closes -- every SET in the order sent, then every
- * SUB and UNSUB in the order sent -- answering in one batch of the same
- * type that holds one child batch per kind (below). */
+ * SUB and UNSUB in the order sent -- and answers with one batch per kind
+ * (below).  Clients only: the server never sends a batch of this type. */
 #define METADATA_BATCH_TYPE "evilnet.github.io/metadata-batch"
-/** The child of an answering metadata batch holding the replies of its
- * SET lines: exactly one 761, 766 or FAIL METADATA per SET, in order.
- * Sent only when the batch held a SET; never used for anything else. */
+/** The batch holding the replies of a metadata batch's SET lines, sent
+ * after the batch is processed: exactly one 761, 766 or FAIL METADATA
+ * per SET, in order, and nothing else; its one parameter is the target
+ * as those replies name it.  Sent only when the batch held a SET; never
+ * used for anything else. */
 #define METADATA_BATCH_SET_TYPE "evilnet.github.io/metadata-batch-set"
-/** The child of an answering metadata batch holding the replies of its
- * SUB and UNSUB lines, after the -set child.  Sent only when the batch
- * held a SUB or an UNSUB; never used for anything else. */
+/** The batch holding the replies of a metadata batch's SUB and UNSUB
+ * lines, after the -set batch, with the same parameter.  Sent only when
+ * the batch held a SUB or an UNSUB; never used for anything else. */
 #define METADATA_BATCH_SUB_TYPE "evilnet.github.io/metadata-batch-sub"
 
 struct Connection;
@@ -1070,8 +1072,8 @@ struct MdBatch;
  * (metadata_batch_fail()) during the metadata batch cooldown
  * (METADATA_BATCH_COOLDOWN <seconds>) or for a target that is not "*",
  * the client's nick or a valid channel name (METADATA_BATCH_INVALID).
- * The label of the BATCH + line is kept for the answering batch and
- * answers nothing now.  The caller has checked the capability, the
+ * The label of the BATCH + line is kept for the batch's answer (the
+ * labeled response at its close) and answers nothing now.  The caller has checked the capability, the
  * reference and the other batch type, and counted the opening against
  * BATCH_RATE_LIMIT.
  * @param[in] sptr Local client opening it.
@@ -1104,8 +1106,8 @@ extern const char *metadata_batch_ref(struct Client *cptr);
 
 /** Fail a metadata batch as a whole (the specification, "Errors"); every
  * failure goes through here.  FAIL BATCH <code> [<context>]
- * :<description> is sent; nothing of the batch is applied and no
- * answering batch is sent; its reference is made dead
+ * :<description> is sent; nothing of the batch is applied and nothing
+ * else answers it; its reference is made dead
  * (con_dead_batch_id), so the lines tagged with it later are ignored;
  * the held batch, if any, is freed.  It starts no cooldown and adds no
  * flat charge.
@@ -1131,10 +1133,14 @@ extern void metadata_batch_fail(struct Client *sptr, const char *ref,
 extern int metadata_batch_check_timeout(struct Client *cptr);
 
 /** BATCH -<ref> of the open metadata batch: apply its SET lines in the
- * order sent, then its SUB and UNSUB lines in the order sent, and answer
- * them in one batch of the same type, the replies of each kind in its own
- * child batch (METADATA_BATCH_SET_TYPE, METADATA_BATCH_SUB_TYPE); the
- * batch is freed.  An
+ * order sent, then its SUB and UNSUB lines in the order sent, the replies
+ * of each kind in a batch of its own (METADATA_BATCH_SET_TYPE,
+ * METADATA_BATCH_SUB_TYPE) -- top-level, or, for a batch whose BATCH +
+ * was labeled, the labeled response to that line, as the labeled-response
+ * machinery makes any (labeled_batch_defer()).  A command line a SET
+ * causes (a mode-synced key's MODE) is never in the -set batch: it takes
+ * the frame enclosing it, or no batch tag (con_md_cmd_steer).  The batch
+ * is freed.  An
  * applied batch costs MD_BATCH_FLAT_CHARGE seconds of fake lag, starts
  * the metadata batch cooldown (md_batch_cooldown() of its bytes) and
  * counts once against METADATA_RATE_LIMIT.

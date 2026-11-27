@@ -1903,8 +1903,9 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
  * untagged line reaches (metadata_cmd_set, metadata_cmd_sub,
  * metadata_cmd_unsub), so each is answered and has the effect it would
  * have alone at that point -- the notifications included -- and the
- * replies go out inside one answering batch of the same type, those of
- * each kind in its own child batch (metadata_batch_close()).
+ * replies of each kind go out in a batch of their own, -set then -sub
+ * (metadata_batch_close()).  The server sends no batch of the client's
+ * type.
  */
 
 /** One held line: a copy of a METADATA line's parameters, as m_metadata()
@@ -2020,7 +2021,7 @@ void metadata_batch_fail(struct Client *sptr, const char *ref,
    * m_notice() a PRIVMSG or NOTICE; each is charged as an ordinary line
    * (parse_client(): no batch is open for it). */
   con_dead_batch_set(con, ref, 1);
-  /* Nothing applied, no answering batch -- and no cooldown and no flat
+  /* Nothing applied, nothing else answers it -- and no cooldown and no flat
    * charge: they price an applied batch's work (the specification,
    * "Server implementation considerations"). */
   md_batch_free(b);
@@ -2069,10 +2070,10 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
    * announces the new value) applies from the next batch. */
   b->max_lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
   b->max_bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
-  /* labeled-response: the label goes on the answering batch's BATCH +
-   * line when the batch closes (metadata_batch_close()); this line
-   * answers nothing now, not even by ACK (multiline's con_ml_label, the
-   * model). */
+  /* labeled-response: the label is the batch's answer's, the labeled
+   * response made when the batch closes (metadata_batch_close()); this
+   * line answers nothing now, not even by ACK (multiline's con_ml_label,
+   * the model). */
   if (cli_label(sptr)[0]) {
     ircd_strncpy(b->label, cli_label(sptr), sizeof(b->label));
     cli_label_responded(sptr) = 1;
@@ -2179,7 +2180,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   b->line_count++;
   b->bytes += bytes;
   /* Held: it answers nothing now, not even by ACK (its replies go in the
-   * answering batch). */
+   * batch of its kind at the close). */
   cli_label_responded(sptr) = 1;
   return 1;
 }
@@ -2227,21 +2228,36 @@ static int md_batch_in_pass(enum md_batch_line kind, int sets)
               : (kind == MD_BL_SUB || kind == MD_BL_UNSUB);
 }
 
+/** The one parameter of the batches holding a metadata batch's replies:
+ * the target as those replies name it (send_keyvalue()) -- for a self
+ * target, every line of which is held as "*", the client's nickname now;
+ * for a channel, the channel as the batch named it. */
+static const char *md_batch_reply_target(struct Client *sptr,
+                                         const struct MdBatch *b)
+{
+  if (!b->is_self)
+    return b->target;
+  return (IsUser(sptr) && cli_name(sptr)[0]) ? cli_name(sptr) : "*";
+}
+
 /** One pass of metadata_batch_close(): the held lines of one kind -- the
  * SETs (@a sets), or the SUBs and UNSUBs together -- each as if sent alone,
- * now, in the order sent, their replies in a child batch of the answering
- * batch (METADATA_BATCH_SET_TYPE / METADATA_BATCH_SUB_TYPE).  No line of
- * the kind: no child, nothing sent.  A line that fails does not stop the
- * next.
- * @param[in] answer The frame depth of the answering batch when it opened,
- *   else what cli_labeled_batch was: where cli_labeled_batch points while
- *   the child is not open.
+ * now, in the order sent, their replies in a batch of the kind
+ * (METADATA_BATCH_SET_TYPE / METADATA_BATCH_SUB_TYPE, with the target as
+ * its parameter: md_batch_reply_target()).  No line of the kind: no
+ * batch, nothing sent.  A line that fails does not stop the next.
+ * @param[in] outer The frame enclosing the batch: the labeled response's
+ *   (labeled_batch_defer()) for a labeled metadata batch, else 0; where
+ *   cli_labeled_batch points while the batch is not open.
  * @return CPTR_KILLED when a line exited @a sptr (nothing of it is touched
- *   after: the child is left as it is), else 0. */
+ *   after: the batch is left as it is, and the connection goes with the
+ *   client), else 0. */
 static int md_batch_replay_pass(struct Client *sptr, struct MdBatch *b,
-                                int sets, unsigned char answer)
+                                int sets, unsigned char outer)
 {
   struct MdBatchLine *l;
+  char type[sizeof(METADATA_BATCH_SET_TYPE) + 1
+            + (NICKLEN > CHANNELLEN ? NICKLEN : CHANNELLEN) + 1];
   int rc = 0;
 
   for (l = b->lines; l && !md_batch_in_pass(l->kind, sets); l = l->next)
@@ -2249,19 +2265,33 @@ static int md_batch_replay_pass(struct Client *sptr, struct MdBatch *b,
   if (!l)
     return 0;
 
-  /* The previous child's end (batch_pop()) cleared cli_labeled_batch: back
-   * on the answering batch first.  So if this child opens nothing (the
-   * nesting limit; batch withdrawn, when the answer opened nothing either)
-   * its lines' numerics and standard replies still land together -- in the
-   * answering batch, the innermost frame then, or untagged -- as before
-   * there were children. */
-  cli_labeled_batch(sptr) = answer;
-  if (send_batch_start(sptr, sets ? METADATA_BATCH_SET_TYPE
-                                  : METADATA_BATCH_SUB_TYPE))
-    /* The child is the replies' batch: the standard replies (send_fail())
-     * join it as the numerics do (cli_labeled_batch's second use,
+  ircd_snprintf(0, type, sizeof(type), "%s %s",
+                sets ? METADATA_BATCH_SET_TYPE : METADATA_BATCH_SUB_TYPE,
+                md_batch_reply_target(sptr, b));
+  /* On the enclosing frame first (the previous kind's end, batch_pop(),
+   * cleared cli_labeled_batch).  So if this batch opens nothing (the
+   * nesting limit) its lines' numerics and standard replies still land
+   * together -- in the labeled response, the innermost frame then, or
+   * untagged. */
+  cli_labeled_batch(sptr) = outer;
+  if (send_batch_start(sptr, type))
+    /* The batch is the replies': the standard replies (send_fail()) join
+     * it as the numerics do (cli_labeled_batch's second use,
      * include/client.h). */
     cli_labeled_batch(sptr) = con_batch_depth(cli_connect(sptr));
+  /* The -set batch holds the SETs' replies and nothing else.  A line a
+   * SET causes that is not a reply -- the MODE of a key kept in step with
+   * a user mode (metadata_account_write() -> umode_sync_apply_butone() ->
+   * send_umode() -> sendcmdto_one()) -- is a command line, and command
+   * lines take the enclosing frame for this pass (cmd_line_steered(),
+   * send.c): for a labeled batch the labeled response, where the
+   * labeled-response machinery puts every line that answers a labeled
+   * command; for an unlabeled one no batch tag, as for the SET alone
+   * without a label. */
+  if (sets) {
+    cli_md_cmd_steer(sptr) = 1;
+    cli_md_cmd_frame(sptr) = outer;
+  }
 
   for (; l; l = l->next) {
     switch (l->kind) {
@@ -2288,9 +2318,15 @@ static int md_batch_replay_pass(struct Client *sptr, struct MdBatch *b,
     if (IsDead(sptr))
       break;                /* exiting: nothing more to apply or tell */
   }
+  /* The pass is over, its lines exiting or not: nothing after it is
+   * steered (batch_end_line() would clear it at the end of the line). */
+  cli_md_cmd_steer(sptr) = 0;
+  cli_md_cmd_frame(sptr) = 0;
   /* Paired with the start whatever it returned (send_batch_start(): a
-   * child that opened nothing ends nothing on the wire). */
+   * batch that opened nothing ends nothing on the wire); then back on the
+   * enclosing frame. */
   send_batch_end(sptr);
+  cli_labeled_batch(sptr) = outer;
   return 0;
 }
 
@@ -2298,8 +2334,7 @@ int metadata_batch_close(struct Client *sptr)
 {
   struct Connection *con;
   struct MdBatch *b;
-  char type[sizeof(METADATA_BATCH_TYPE) + 1 + CHANNELLEN + 1];
-  unsigned char answer;
+  unsigned char outer;
   int rc = 0;
 
   if (!sptr || !MyConnect(sptr) || !(b = cli_md_batch(sptr)))
@@ -2320,56 +2355,59 @@ int metadata_batch_close(struct Client *sptr)
    * -- holds back the next metadata batch only, and the batch counts as
    * one command against METADATA_RATE_LIMIT (its lines are replayed below
    * that limit, never refused by it).  A batch that failed or was
-   * abandoned never gets here. */
+   * abandoned never gets here; an empty one does (it is processed, and
+   * answered with nothing unless labeled). */
   con_since(con) += MD_BATCH_FLAT_CHARGE;
   con_md_cooldown_until(con) = CurrentTime + md_batch_cooldown(b->bytes);
   (void)check_metadata_rate_limit(sptr);
 
-  /* The answer is the batch's: it carries the label of its BATCH + line,
-   * never one this BATCH - line may have sent (the specification,
-   * "Labeled response"). */
+  /* The answer is the batch's: the labeled response to its BATCH + line
+   * when that line was labeled (the specification, "Labeled response"),
+   * never to this BATCH - line's label, which answers nothing.  The
+   * server's labeled-response machinery makes it, as for any labeled
+   * command whose answer cannot be counted before it is sent
+   * (labeled_batch_defer(), as m_metadata() opens for a labeled METADATA
+   * line): the -set and -sub batches nested in a labeled-response batch
+   * when there are two messages or more, the label on the lone batch's
+   * BATCH + when it is the only one, an ACK when nothing is sent.  No
+   * label: the batches go out at the top level. */
   ircd_strncpy(cli_label(sptr), b->label, sizeof(con->con_label));
   cli_label_responded(sptr) = 0;
-  /* Its parameter is the target the client gave -- except that a batch
-   * opened on the client's own nickname names the client by its nickname
-   * now, the one its replies name: a self target is the connection, and
-   * the nickname it was opened on may be someone else's by now. */
-  ircd_snprintf(0, type, sizeof(type), "%s %s", METADATA_BATCH_TYPE,
-                (b->is_self && strcmp(b->target, "*")) ? cli_name(sptr)
-                                                       : b->target);
-  /* The answering batch is this line's answer, as a labeled-response
-   * batch is a labeled line's: every reply of the lines goes in it, in
-   * the child batch of the line's kind (md_batch_replay_pass()). */
-  answer = cli_labeled_batch(sptr);
-  if (send_batch_start(sptr, type))
-    answer = con_batch_depth(con);
-  cli_labeled_batch(sptr) = answer;
-  /* The label is on the BATCH + line or nowhere: no reply inside the
-   * batch carries it, and nothing is ACKed after. */
-  cli_label(sptr)[0] = '\0';
-  cli_label_responded(sptr) = 0;
+  if (cli_label(sptr)[0])
+    labeled_batch_defer(sptr);
+  outer = cli_labeled_batch(sptr);
 
   /* Two passes, below the rate limit (m_metadata(): the batch is the
-   * unit): every SET in the order sent, in the -set child, then every SUB
-   * and UNSUB in the order sent, in the -sub child -- so a client can tell
-   * which command each reply answers (exactly one per SET; none to one per
-   * key of a SUB/UNSUB).  A SET therefore runs before a SUB of the same
-   * batch: a client that subscribes to and sets a key in one batch is not
-   * told of its own SET. */
-  rc = md_batch_replay_pass(sptr, b, 1, answer);
+   * unit): every SET in the order sent, in the -set batch, then every
+   * SUB and UNSUB in the order sent, in the -sub batch -- so a client can
+   * tell which command each reply answers (exactly one per SET; none to
+   * one per key of a SUB/UNSUB).  A SET therefore runs before a SUB of
+   * the same batch: a client that subscribes to and sets a key in one
+   * batch is not told of its own SET. */
+  rc = md_batch_replay_pass(sptr, b, 1, outer);
   if (rc != CPTR_KILLED && !IsDead(sptr))
-    rc = md_batch_replay_pass(sptr, b, 0, answer);
+    rc = md_batch_replay_pass(sptr, b, 0, outer);
 
   if (rc != CPTR_KILLED) {
     /* Synchronization after subscribing (the specification's section of
      * that name): draft/metadata-2 leaves it optional and nothing is sent
      * after a 770 today.  When draft/metadata-3's mandatory one is
      * implemented, it goes here -- once for the whole batch, covering
-     * every key the batch newly subscribed, after the -sub child and
-     * inside the answering batch (cli_labeled_batch back on it first) --
-     * never in the per-line replay above.  An exiting client (IsDead)
-     * still has the answer ended; a killed one is touched no more. */
-    send_batch_end(sptr);
+     * every key the batch newly subscribed, after the -sub batch, sent as
+     * that capability sends the synchronization of a SUB (so, for a
+     * labeled batch, inside the labeled response) -- never in the
+     * per-line replay above.  Then the labeled response ends
+     * (batch_hold_resolve(): the wrapper, the label on a lone batch, or
+     * the ACK); an exiting client (IsDead) still has it ended, a killed
+     * one is touched no more. */
+    if (outer)
+      labeled_batch_end(sptr);
+    /* A label the machinery could not take (no frame opened) is answered
+     * as parse_client() answers a line that sent nothing; then nothing
+     * more answers this line. */
+    send_labeled_ack(sptr);
+    cli_label(sptr)[0] = '\0';
+    cli_label_responded(sptr) = 0;
   }
   md_batch_free(b);
   return rc == CPTR_KILLED ? CPTR_KILLED : 0;
