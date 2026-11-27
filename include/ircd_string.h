@@ -18,7 +18,7 @@ struct irc_in_addr;
  * Macros
  */
 /** Check whether \a x is a NULL or empty string. */
-#define EmptyString(x) (!(x) || !(*x))
+#define EmptyString(x) (!(x) || !(*(x)))
 
 extern int string_has_wildcards(const char* str);
 

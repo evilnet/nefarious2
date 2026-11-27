@@ -241,6 +241,24 @@ static void test_EmptyString_macro(void **state)
     assert_int_equal(0, EmptyString(hello_str));
 }
 
+/* The argument is an expression: EmptyString(s + 1) tests *(s + 1), not
+ * *s + 1 (the macro parenthesizes its argument where it dereferences it). */
+static void test_EmptyString_expression_argument(void **state)
+{
+    (void)state;
+    const char *null_str = NULL;
+    const char *empty_str = "";
+    const char *a_str = "a";
+    const char *ab_str = "ab";
+
+    assert_int_not_equal(0, EmptyString(a_str + 1));
+    assert_int_equal(0, EmptyString(ab_str + 1));
+    /* a plain name, as before */
+    assert_int_not_equal(0, EmptyString(null_str));
+    assert_int_not_equal(0, EmptyString(empty_str));
+    assert_int_equal(0, EmptyString(a_str));
+}
+
 
 /* ========== string_has_wildcards ========== */
 
@@ -2344,6 +2362,7 @@ int main(void)
 
         /* EmptyString */
         cmocka_unit_test(test_EmptyString_macro),
+        cmocka_unit_test(test_EmptyString_expression_argument),
 
         /* Wildcard detection */
         cmocka_unit_test(test_string_has_wildcards),
