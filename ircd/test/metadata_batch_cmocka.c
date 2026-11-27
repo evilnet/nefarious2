@@ -96,11 +96,22 @@ static void test_line_bytes(void **state)
 static void test_cooldown(void **state)
 {
   (void)state;
-  assert_int_equal(2, md_batch_cooldown(0));
-  assert_int_equal(2, md_batch_cooldown(1023));
-  assert_int_equal(8, md_batch_cooldown(6144));
-  assert_int_equal(34, md_batch_cooldown(32768));
+  /* priced as multiline's: (2 + bytes / 128) * discount / 100 */
+  assert_int_equal(1, md_batch_cooldown(0, 50));
+  assert_int_equal(5, md_batch_cooldown(1024, 50));
+  assert_int_equal(40, md_batch_cooldown(10000, 50));
+  assert_int_equal(118, md_batch_cooldown(30000, 50));
+  assert_int_equal(129, md_batch_cooldown(32768, 50));
+  assert_int_equal(258, md_batch_cooldown(32768, 100));
+  assert_int_equal(2, md_batch_cooldown(0, 100));
+  assert_int_equal(0, md_batch_cooldown(32768, 0));
+  assert_int_equal(0, md_batch_cooldown(0, 49));  /* 2 * 49 / 100 */
+  assert_int_equal(1, md_batch_cooldown(0, 50));
+  assert_int_equal(65, md_batch_cooldown(16384, 50)); /* 130 * 50 / 100 */
+  assert_int_equal(258, md_batch_cooldown(32768, 1000)); /* clamped to 100 */
+  assert_int_equal(0, md_batch_cooldown(32768, -5));     /* clamped to 0 */
   assert_int_equal(2, MD_BATCH_FLAT_CHARGE);
+  assert_int_equal(MULTILINE_COOLDOWN_BASE, MD_BATCH_FLAT_CHARGE);
 }
 
 int main(void)

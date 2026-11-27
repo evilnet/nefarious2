@@ -1053,8 +1053,9 @@ extern struct db_cf *metadata_get_bouncer_cf(void);
 #define METADATA_BATCH_TYPE "evilnet.github.io/metadata-batch"
 /** The batch holding the replies of a metadata batch's SET lines, sent
  * after the batch is processed: exactly one 761, 766 or FAIL METADATA
- * per SET, in order, and nothing else; its one parameter is the target
- * as those replies name it.  Sent only when the batch held a SET; never
+ * per SET, in order, and nothing else; its one parameter is the channel
+ * as the client's BATCH + line named it, or the client's nickname for a
+ * self target.  Sent only when the batch held a SET; never
  * used for anything else. */
 #define METADATA_BATCH_SET_TYPE "evilnet.github.io/metadata-batch-set"
 /** The batch holding the replies of a metadata batch's SUB and UNSUB
@@ -1140,10 +1141,11 @@ extern int metadata_batch_check_timeout(struct Client *cptr);
  * machinery makes any (labeled_batch_defer()).  A command line a SET
  * causes (a mode-synced key's MODE) is never in the -set batch: it takes
  * the frame enclosing it, or no batch tag (con_md_cmd_steer).  The batch
- * is freed.  An
- * applied batch costs MD_BATCH_FLAT_CHARGE seconds of fake lag, starts
- * the metadata batch cooldown (md_batch_cooldown() of its bytes) and
- * counts once against METADATA_RATE_LIMIT.
+ * is freed.  An applied batch costs MD_BATCH_FLAT_CHARGE seconds of
+ * fake lag, starts the metadata batch cooldown (md_batch_cooldown() of
+ * its bytes, METADATA_BATCH_COOLDOWN_DISCOUNT percent of multiline's
+ * price; none, and no fake lag, at 0) and counts once against
+ * METADATA_RATE_LIMIT.
  * @return CPTR_KILLED if applying a line exited @a sptr, else 0.
  */
 extern int metadata_batch_close(struct Client *sptr);

@@ -2229,9 +2229,10 @@ static int md_batch_in_pass(enum md_batch_line kind, int sets)
 }
 
 /** The one parameter of the batches holding a metadata batch's replies:
- * the target as those replies name it (send_keyvalue()) -- for a self
- * target, every line of which is held as "*", the client's nickname now;
- * for a channel, the channel as the batch named it. */
+ * for a self target (every line of which is held as "*"), the client's
+ * nickname now; for a channel, the channel as the client's BATCH +
+ * line spelled it.  Each reply inside echoes the spelling of its own
+ * line (send_keyvalue()), which may differ in case. */
 static const char *md_batch_reply_target(struct Client *sptr,
                                          const struct MdBatch *b)
 {
@@ -2357,8 +2358,21 @@ int metadata_batch_close(struct Client *sptr)
    * that limit, never refused by it).  A batch that failed or was
    * abandoned never gets here; an empty one does (it is processed, and
    * answered with nothing unless labeled). */
-  con_since(con) += MD_BATCH_FLAT_CHARGE;
-  con_md_cooldown_until(con) = CurrentTime + md_batch_cooldown(b->bytes);
+  /* Priced as multiline's cooldown was (batch_cooldown.h): at
+   * METADATA_BATCH_COOLDOWN_DISCOUNT 0 no cooldown and no flat charge; a
+   * discounted cooldown that rounds to 0 starts none, the flat charge
+   * stays. */
+  {
+    int discount = batch_cooldown_discount(
+        feature_int(FEAT_METADATA_BATCH_COOLDOWN_DISCOUNT));
+    int applied = md_batch_cooldown(b->bytes, discount);
+
+    if (discount > 0) {
+      if (applied > 0)
+        con_md_cooldown_until(con) = CurrentTime + applied;
+      con_since(con) += MD_BATCH_FLAT_CHARGE;
+    }
+  }
   (void)check_metadata_rate_limit(sptr);
 
   /* The answer is the batch's: the labeled response to its BATCH + line

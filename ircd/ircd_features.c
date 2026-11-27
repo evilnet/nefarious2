@@ -1549,6 +1549,7 @@ static struct FeatureDesc {
   F_B(CAP_evilnet_metadata_batch, 0, 1, feature_notify_metadata_batch_capvalue),  /* evilnet.github.io/metadata-batch */
   F_I(METADATA_BATCH_MAX_LINES, 0, 100, feature_notify_metadata_batch_capvalue),  /* METADATA lines one batch may hold; the cap's max-lines. 0 withdraws the capability */
   F_I(METADATA_BATCH_MAX_BYTES, 0, 32768, feature_notify_metadata_batch_capvalue),  /* bytes of those lines one batch may hold; the cap's max-bytes */
+  F_I(METADATA_BATCH_COOLDOWN_DISCOUNT, 0, 50, 0),  /* percent of multiline's price (2 s + 1 s per 128 bytes) a metadata batch's cooldown costs; 0 = no cooldown and no flat charge */
   F_I(REDACT_WINDOW, 0, 300, 0),
   F_I(REDACT_OPER_WINDOW, 0, 0, 0),
   F_B(REDACT_CHANOP_OTHERS, 0, 1, 0),

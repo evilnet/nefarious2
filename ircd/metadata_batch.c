@@ -46,7 +46,7 @@ size_t md_batch_line_bytes(int parc, char *const parv[])
   return n;
 }
 
-int md_batch_cooldown(size_t total_bytes)
+int md_batch_cooldown(size_t total_bytes, int discount)
 {
-  return MD_BATCH_FLAT_CHARGE + (int)(total_bytes / 1024);
+  return batch_cooldown_seconds((int)total_bytes, discount);
 }

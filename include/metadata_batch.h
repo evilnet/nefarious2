@@ -20,6 +20,8 @@
 #define INCLUDED_stddef_h
 #endif
 
+#include "batch_cooldown.h"
+
 enum md_batch_line {
   MD_BL_SET, MD_BL_SUB, MD_BL_UNSUB,
   MD_BL_BAD_TARGET,   /* a SET for another target; SUB/UNSUB in a batch that is not the client's own */
@@ -27,7 +29,7 @@ enum md_batch_line {
 };
 
 /** Seconds added to the client's fakelag per applied batch. */
-#define MD_BATCH_FLAT_CHARGE 2
+#define MD_BATCH_FLAT_CHARGE MULTILINE_COOLDOWN_BASE
 
 /** Classify one METADATA line held in a batch.
  * @param[in] parc Count of parv entries, as m_metadata() receives it.
@@ -49,10 +51,12 @@ enum md_batch_line md_batch_classify(int parc, char *const parv[],
  */
 size_t md_batch_line_bytes(int parc, char *const parv[]);
 
-/** Seconds before the next metadata batch may open.
+/** Seconds before the next metadata batch may open: priced as
+ * multiline's (batch_cooldown_seconds()).
  * @param[in] total_bytes Bytes the batch added in all.
- * @return 2 + total_bytes / 1024.
+ * @param[in] discount METADATA_BATCH_COOLDOWN_DISCOUNT (clamped to 0..100).
+ * @return (2 + total_bytes / 128) * discount / 100; 0 at discount 0.
  */
-int md_batch_cooldown(size_t total_bytes);
+int md_batch_cooldown(size_t total_bytes, int discount);
 
 #endif /* INCLUDED_metadata_batch_h */
