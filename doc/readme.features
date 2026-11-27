@@ -2310,7 +2310,7 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
  * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
  * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
    the server's next periodic client check (up to PINGFREQUENCY later);
- * UNKNOWN_TYPE evilnet.github.io/metadata-batch: opened, once
+ * UNKNOWN_TYPE <ref> evilnet.github.io/metadata-batch: opened, once
    registered, while the capability is withdrawn (a client without
    cap-notify is not told), or by a client that has not negotiated
    'batch' (such a client cannot use METADATA at all once registered: its
