@@ -2222,13 +2222,14 @@ BATCH + (a label on BATCH - answers nothing), the answer is that line's
 labeled response, made by the labeled-response machinery: a
 labeled-response batch with the label around the answer when it is more
 than one message, the label on the lone batch's own BATCH + when it is
-one, an ACK for an empty batch.  A MODE a SET causes (a key kept in step with a user mode) is
-never in the -set batch: unlabeled it is sent untagged, as for the SET
-alone without a label; labeled it is inside the labeled-response batch;
-either way before that SET's 761.  The notifications are sent outside
-the answer.  Because the SETs run first, a client that subscribes to a
-key and sets it in one batch gets the 761 but no notification of its
-own SET.  A line that fails does not stop the others.
+one, an ACK for an empty batch.  A MODE a SET causes (a key kept in step
+with a user mode) is never in the -set batch: unlabeled it is sent
+untagged, as for the SET alone without a label; labeled it is inside the
+labeled-response batch; either way before that SET's 761.  The
+notifications are sent outside the answer.  Because the SETs run first,
+a client that subscribes to a key and sets it in one batch gets the 761
+but no notification of its own SET.  A line that fails does not stop the
+others.
 
 A batch on "*" or on the client's own nick names the connection, not the
 nick.  A line naming "*", the nick the batch was opened on, or the
@@ -2275,38 +2276,37 @@ connection, and an opening is answered FAIL BATCH METADATA_BATCH_COOLDOWN
 first import of 500 keys of about 300 bytes is five batches, about ten
 minutes; the same writes sent one by one would be fake-lagged for over
 half an hour.  Discount 0 starts no cooldown and adds no flat charge.
-The cooldown holds back metadata batches only: other commands, and multiline batches,
-are not delayed by it (and multiline's cooldown does not hold back a
-metadata batch).  A batch that fails as a whole, or is abandoned, adds
-neither the flat charge nor a cooldown, so a corrected batch can be sent
-at once.  What bounds those is BATCH_RATE_LIMIT: the client batches,
-multiline and metadata alike, a connection may open per minute.  An
-opening refused for the cooldown or for its target
+The cooldown holds back metadata batches only: other commands, and
+multiline batches, are not delayed by it (and multiline's cooldown does
+not hold back a metadata batch).  A batch that fails as a whole, or is
+abandoned, adds neither the flat charge nor a cooldown, so a corrected
+batch can be sent at once.  What bounds those is BATCH_RATE_LIMIT: the
+client batches, multiline and metadata alike, a connection may open per
+minute.  An opening refused for the cooldown or for its target
 (METADATA_BATCH_COOLDOWN, METADATA_BATCH_INVALID for a target that is
 not "*", the own nick or a valid channel name) is counted, as is every
 opening that opens a batch.  An opening refused before the count is not:
 one with no target (METADATA_BATCH_INVALID), an invalid reference
 (INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE, once
-registered), one over the limit itself (RATE_LIMIT_EXCEEDED), and one sent
-before registration.
-Such an opening holds nothing, and the lines tagged with its reference are
-charged as ordinary commands (and the METADATA ones ignored).  A
-connection can therefore make the server read and throw away no more than
-BATCH_RATE_LIMIT batches a minute, each of at most
-METADATA_BATCH_MAX_BYTES counted bytes plus the one line that fails it.
-The message tags on the held lines are not counted in
+registered), one over the limit itself (RATE_LIMIT_EXCEEDED), and one
+sent before registration.  Such an opening holds nothing, and the lines
+tagged with its reference are charged as ordinary commands (and the
+METADATA ones ignored).  A connection can therefore make the server read
+and throw away no more than BATCH_RATE_LIMIT batches a minute, each of
+at most METADATA_BATCH_MAX_BYTES counted bytes plus the one line that
+fails it.  The message tags on the held lines are not counted in
 METADATA_BATCH_MAX_BYTES and come on top (a client line may carry up to
-4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this
-bound off; what is left is the fake lag charged on each BATCH +.  Lines
-tagged with the reference of a batch that failed or ended are charged as
-any command; a METADATA line among them is ignored, as are PRIVMSG and
-NOTICE, and any other command runs as an ordinary command.  So a client
-that sends a whole batch behind a BATCH + that is refused (during the
-cooldown, say) pays every line of it as an ordinary command: on a class
-with fake lag, about 2 seconds a line; and a refused remainder larger
-than what the class lets a client queue unread (its recvq, CLIENT_FLOOD
-by default, plus one line of the largest size) ends the connection with
-"Excess Flood".
+4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this bound off; what
+is left is the fake lag charged on each BATCH +.  Lines tagged with the
+reference of a batch that failed or ended are charged as any command; a
+METADATA line among them is ignored, as are PRIVMSG and NOTICE, and any
+other command runs as an ordinary command.  So a client that sends a
+whole batch behind a BATCH + that is refused (during the cooldown, say)
+pays every line of it as an ordinary command: on a class with fake lag,
+about 2 seconds a line; and a refused remainder larger than what the
+class lets a client queue unread (its recvq, CLIENT_FLOOD by default,
+plus one line of the largest size) ends the connection with "Excess
+Flood".
 
 A batch fails as a whole -- nothing applied, no -set or -sub batch, nothing
 sent in reply to its BATCH - -- with FAIL BATCH and one of:
