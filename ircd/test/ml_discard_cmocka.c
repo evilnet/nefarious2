@@ -848,6 +848,39 @@ static void test_echo_param(void **state)
   assert_string_equal(batch_echo_param(ref64, BATCH_REFTAG_MAX), ref64);
 }
 
+/* Only printable ASCII (0x21-0x7e) is echoed: a control byte, DEL, or any
+ * byte from 0x80 (valid UTF-8 included) gives "*"; the two ends of the
+ * range are echoed. */
+static void test_echo_param_printable_ascii(void **state)
+{
+  (void)state;
+  assert_string_equal(batch_echo_param("a\x01" "b", BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param("a\x7f", BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param("caf\xc3\xa9", BATCH_TYPE_ECHO_MAX), "*");
+  assert_string_equal(batch_echo_param("\xff", BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param("a\tb", BATCH_TYPE_ECHO_MAX), "*");
+  assert_string_equal(batch_echo_param("!", BATCH_REFTAG_MAX), "!");
+  assert_string_equal(batch_echo_param("~", BATCH_REFTAG_MAX), "~");
+}
+
+/* is_valid_batch_reftag()'s class is inside printable ASCII: no byte
+ * outside 0x21-0x7e makes a one-character reference valid, so every valid
+ * reference is echoed whole. */
+static void test_reftag_class_is_printable_ascii(void **state)
+{
+  int c;
+  char one[3] = { 'a', 0, 0 };
+
+  (void)state;
+  for (c = 1; c < 256; c++) {
+    if (c >= 0x21 && c <= 0x7e)
+      continue;
+    one[1] = (char)c;
+    assert_false(is_valid_batch_reftag(one));
+  }
+  assert_false(is_valid_batch_reftag("r\xc3\xa9"));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -873,6 +906,8 @@ int main(void)
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
     cmocka_unit_test(test_reftag_valid),
     cmocka_unit_test(test_echo_param),
+    cmocka_unit_test(test_echo_param_printable_ascii),
+    cmocka_unit_test(test_reftag_class_is_printable_ascii),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

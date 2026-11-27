@@ -2850,14 +2850,21 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
 /** What a FAIL BATCH reply echoes for client-supplied @a param (a
  * reference that has not passed is_valid_batch_reftag(), or a batch type):
  * @a param itself when it can be sent whole as a middle parameter -- not
- * empty, not starting with ':', no space, at most @a max characters --
- * else "*", so the reply line is neither cut short nor read with other
- * parameters than the ones sent. */
+ * empty, not starting with ':', at most @a max bytes, every byte printable
+ * ASCII (0x21-0x7e: no space, no control byte, no DEL, nothing from 0x80,
+ * so no UTF-8 either) -- else "*", so the reply line is neither cut short
+ * nor read with other parameters than the ones sent, and carries no byte
+ * the client did not need echoed. */
 static const char *batch_echo_param(const char *param, size_t max)
 {
-  if (EmptyString(param) || param[0] == ':' || strchr(param, ' ')
-      || strlen(param) > max)
+  const unsigned char *p;
+  size_t len = 0;
+
+  if (EmptyString(param) || param[0] == ':')
     return "*";
+  for (p = (const unsigned char *)param; *p; p++)
+    if (*p < 0x21 || *p > 0x7e || ++len > max)
+      return "*";
   return param;
 }
 
@@ -2973,7 +2980,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * <type>, rather than silence; batch ends and malformed starts stay
    * quiet.  Neither the reference nor the type is checked here: one that
    * cannot be echoed whole (empty -- BATCH + <type> --, starting with ':',
-   * with a space, too long) is sent as '*' (batch_echo_param()). */
+   * too long, a byte that is not printable ASCII) is sent as '*'
+   * (batch_echo_param()). */
   if (!MultilineInUse(sptr) && !md_open && !md_end) {
     if (parc >= 3 && parv[1][0] == '+' && !EmptyString(parv[2])
         && ircd_strcmp(parv[2], "draft/multiline") != 0) {
@@ -3072,7 +3080,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       /* FAIL BATCH UNKNOWN_TYPE <reference-tag> <type> (client-batch);
        * batch_ref is a valid reference here (checked above), echoed as
        * is; the type is a middle parameter (a target follows it) but
-       * unbounded, so it is echoed only when short enough. */
+       * unbounded and may hold any byte, so it is echoed only when short
+       * enough and printable ASCII. */
       send_fail_ctx(sptr, "BATCH", "UNKNOWN_TYPE", "Unknown batch type",
                     "%s %s", batch_ref,
                     batch_echo_param(batch_type, BATCH_TYPE_ECHO_MAX));
