@@ -2191,7 +2191,10 @@ METADATA_BATCH_MAX_LINES above 0), switching CAP_draft_metadata_2 off sends
 cap-notify clients one CAP DEL of it, after the metadata capability's own,
 and switching it on again one CAP NEW; while it is withdrawn for one of
 those reasons, switching CAP_draft_metadata_2 sends nothing of it.  A
-client uses it together with 'batch' and 'draft/metadata-2'.
+client uses it together with 'batch' and 'draft/metadata-2': without
+'batch' an opening is refused as one of an unknown type (FAIL BATCH
+UNKNOWN_TYPE, below), since the answer is a server batch holding nested
+batches.
 
 A client that keeps many metadata keys (a web client's settings: about
 500) writes and subscribes to them in batches of this type:
@@ -2199,15 +2202,22 @@ A client that keeps many metadata keys (a web client's settings: about
 is "*", its own nick or a channel; then METADATA SET, SUB and UNSUB lines
 for that target tagged @batch=<ref> (SUB and UNSUB only in a batch on the
 client itself); then "BATCH -<ref>".  Nothing is done until the
-BATCH -; then the lines are applied in the order sent, each exactly as if
-it had been sent alone (the same checks, the same notifications to
-subscribed clients, the client itself among them), none refused by
-METADATA_RATE_LIMIT, and their replies (761, 766, 770, 771, FAIL METADATA
-...) go out inside one batch of the same type whose parameter is the
-client's target; so does a MODE a line causes (a key kept in step with a
-user mode), while the notifications are sent outside it.  A line that
-fails does not stop the others.  A label on BATCH + goes on the
-answering batch's BATCH +.
+BATCH -; then the lines are applied in two passes: every SET in the
+order sent, then every SUB and UNSUB in the order sent.  Each is applied
+exactly as if it had been sent alone at that point (the same checks, the
+same notifications to subscribed clients, the client itself among them),
+none refused by METADATA_RATE_LIMIT.  The answer is one batch of the same
+type whose parameter is the client's target, and it holds only child
+batches: an 'evilnet.github.io/metadata-batch-set' batch with the replies
+of the SETs (exactly one 761, 766 or FAIL METADATA per SET, in order),
+when the batch held a SET, then an 'evilnet.github.io/metadata-batch-sub'
+batch with the replies of the SUBs and UNSUBs (770, 771, FAIL METADATA
+...; none to one per key), when it held a SUB or an UNSUB.  A MODE a SET
+causes (a key kept in step with a user mode) goes in the -set child; the
+notifications are sent outside the answer.  Because the SETs run first, a
+client that subscribes to a key and sets it in one batch gets the 761 but
+no notification of its own SET.  A line that fails does not stop the
+others.  A label on BATCH + goes on the answering batch's BATCH + only.
 
 A batch on "*" or on the client's own nick names the connection, not the
 nick.  A line naming "*", the nick the batch was opened on, or the
@@ -2291,7 +2301,10 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
  * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
    the server's next periodic client check (up to PINGFREQUENCY later);
  * UNKNOWN_TYPE evilnet.github.io/metadata-batch: opened while the
-   capability is withdrawn (a client without cap-notify is not told).
+   capability is withdrawn (a client without cap-notify is not told), or
+   by a client that has not negotiated 'batch' (such a client cannot use
+   METADATA at all once registered: its tagged METADATA lines are
+   answered 421, and nothing is set).
 A connection has one client batch open at a time: opening another
 metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
@@ -2339,7 +2352,8 @@ keys:
 What was measured, on one host (the test bed: client and server on the
 same machine, a class with sendq 160000, an account with 500 keys of 280
 bytes; sign-on 181606 bytes from 001 to 376, the own-metadata batch
-177701, METADATA * LIST 180196, a full SET batch's answer 36121):
+177701, METADATA * LIST 180196, a full SET batch's answer 36268 with
+its -set child, 36121 before the answer had child batches):
  * a client reading at once stayed connected at every receive buffer
    size tried: the default (autotuned) one, and 16384, 65536 and 131072
    bytes effective (SO_RCVBUF 8192, 32768, 65536 asked, which the kernel
