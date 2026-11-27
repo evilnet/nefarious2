@@ -2212,9 +2212,11 @@ batch with the replies of the SETs (exactly one 761, 766 or FAIL
 METADATA per SET, in order, and nothing else), when the batch held a
 SET, then an 'evilnet.github.io/metadata-batch-sub' batch with the
 replies of the SUBs and UNSUBs (770, 771, FAIL METADATA ...; none to one
-per key), when it held a SUB or an UNSUB.  Both take the target as the
-replies name it as their parameter: the client's nick at that moment
-for "*" or its own nick, the channel for a channel.  Unlabeled, they
+per key), when it held a SUB or an UNSUB.  Both take one parameter: the
+channel as the client's BATCH + line named it, or the client's nick at
+that moment for "*" or its own nick (the replies inside echo the
+spelling of their own lines, which may differ in case from the
+channel's).  Unlabeled, they
 are top-level, and an empty batch is answered by nothing (it is still
 charged and starts the cooldown).  With a label on BATCH + (a label on
 BATCH - answers nothing), the answer is that line's labeled response,
@@ -2238,9 +2240,9 @@ batch was opened on still reaches the client, never the other user (an
 oper's included).  A line naming any other nick (in a batch opened on
 "*", a former nick too) fails the batch with FAIL BATCH
 METADATA_BATCH_INVALID_TARGET.  The -set and -sub batches of a batch on
-"*" or the nick name the client by its nick at the close.  A batch keeps the METADATA_BATCH_MAX_LINES and
-METADATA_BATCH_MAX_BYTES in effect when it was opened; a change applies
-from the next batch.
+"*" or the nick name the client by its nick at the close.  A batch keeps
+the METADATA_BATCH_MAX_LINES and METADATA_BATCH_MAX_BYTES in effect when
+it was opened; a change applies from the next batch.
 
 A metadata batch is not taken before registration.  A client that has
 the capability in use (from its CAP ACK of it, 'draft/metadata-2' and
@@ -2265,10 +2267,15 @@ What a batch costs.  The batch's own lines and its BATCH - are not charged
 fake lag one by one; its BATCH + is charged as any command.  A batch that
 is applied adds a flat 2 seconds of fake lag, counts once against
 METADATA_RATE_LIMIT, and starts the metadata batch's own cooldown: for
-2 + bytes/1024 seconds (bytes as METADATA_BATCH_MAX_BYTES counts them,
-integer division) no other metadata batch may be opened on that
+(2 + bytes/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100 seconds (the
+price of a multiline batch; bytes as METADATA_BATCH_MAX_BYTES counts
+them, integer division) no other metadata batch may be opened on that
 connection, and an opening is answered FAIL BATCH METADATA_BATCH_COOLDOWN
-<seconds>.  A full batch of 32768 bytes waits 34 seconds.  The cooldown
+<seconds>, the time remaining.  A full batch of 32768 bytes starts a
+129-second cooldown at the default discount of 50 (258 at 100).  A
+first import of 500 keys of about 300 bytes is five batches, about ten
+minutes; the same writes sent one by one would be fake-lagged for over
+half an hour.  Discount 0 starts no cooldown and adds no flat charge.  The cooldown
 holds back metadata batches only: other commands, and multiline batches,
 are not delayed by it (and multiline's cooldown does not hold back a
 metadata batch).  A batch that fails as a whole, or is abandoned, adds
@@ -2379,10 +2386,8 @@ keys:
 What was measured, on one host (the test bed: client and server on the
 same machine, a class with sendq 160000, an account with 500 keys of 280
 bytes; sign-on 181606 bytes from 001 to 376, the own-metadata batch
-177701, METADATA * LIST 180196, a full SET batch's answer 36268 with
-its -set batch nested in an enclosing batch, as first measured (the
-enclosing batch's two BATCH lines more than the top-level -set batch now
-sent), 36121 before the answer had child batches):
+177701, METADATA * LIST 180196, a full SET batch's answer 36133, the
+100 761 lines in the top-level -set batch):
  * a client reading at once stayed connected at every receive buffer
    size tried: the default (autotuned) one, and 16384, 65536 and 131072
    bytes effective (SO_RCVBUF 8192, 32768, 65536 asked, which the kernel
@@ -2698,10 +2703,27 @@ with FAIL BATCH METADATA_BATCH_MAX_BYTES <limit>; it is checked before the
 line is kept, so a batch never holds more.  A batch is held to the value
 in effect when it was opened.  0 fails every batch that holds a line (an
 empty batch is still answered).  The cooldown after an applied
-batch is 2 + its bytes/1024 seconds, so this also sets the longest
-cooldown (34 seconds at the default).  A change is sent to cap-notify
-clients as CAP NEW with the new value.  Size the class sendq with it: see
-CAP_evilnet_metadata_batch.
+batch is (2 + its bytes/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100
+seconds, so this also sets the longest cooldown (129 seconds at the
+defaults).  A change is sent to cap-notify clients as CAP NEW with the
+new value.  Size the class sendq with it: see CAP_evilnet_metadata_batch.
+
+METADATA_BATCH_COOLDOWN_DISCOUNT
+ * Type: integer
+ * Default: 50
+
+The percentage of the multiline price that the cooldown after an
+applied evilnet.github.io/metadata-batch batch costs, as
+MULTILINE_COOLDOWN_DISCOUNT is for a multiline batch (the two share
+their constants): the cooldown is (2 + bytes/128) x this / 100 seconds,
+integer division, bytes counted as METADATA_BATCH_MAX_BYTES counts them.
+At the default of 50 a batch of 0 bytes waits 1 second, one of 1024
+bytes 5, one of 10000 bytes 40 and a full one of 32768 bytes 129; at 100
+a full one waits 258.  Values are held to 0-100.  0 starts no cooldown
+and adds no flat fake lag either; a small batch under a small discount
+whose cooldown rounds down to 0 starts none, and still adds the flat 2
+seconds.  Takes effect for the next applied batch; a cooldown already
+running is not changed.  It holds back metadata batches only.
 
 METADATA_MAX_KEYS
  * Type: integer
