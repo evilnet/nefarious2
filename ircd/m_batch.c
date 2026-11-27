@@ -2945,12 +2945,19 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * batch, which it MUST be negotiated with), or a metadata batch above.
    * A client that opens some other type without it (a
    * draft/authtoken batch, say) still deserves the answer the
-   * client-batch spec asks for, FAIL BATCH UNKNOWN_TYPE, rather than
-   * silence; batch ends and malformed starts stay quiet. */
+   * client-batch spec asks for, FAIL BATCH UNKNOWN_TYPE <reference-tag>
+   * <type>, rather than silence; batch ends and malformed starts stay
+   * quiet.  The reference is not checked here: an empty one (BATCH +
+   * <type>) cannot be sent as a middle parameter and is sent as '*'. */
   if (!MultilineInUse(sptr) && !md_open && !md_end) {
     if (parc >= 3 && parv[1][0] == '+' && !EmptyString(parv[2])
         && ircd_strcmp(parv[2], "draft/multiline") != 0) {
-      send_fail(sptr, "BATCH", "UNKNOWN_TYPE", parv[2], "Unknown batch type");
+      /* A variable, not EmptyString(parv[1] + 1): the macro dereferences
+       * its argument unparenthesized, *parv[1] + 1. */
+      const char *ref = parv[1] + 1;
+
+      send_fail_ctx(sptr, "BATCH", "UNKNOWN_TYPE", "Unknown batch type",
+                    "%s %s", EmptyString(ref) ? "*" : ref, parv[2]);
       /* Its lines are ignored, as after any FAIL BATCH: they are read as
        * tagged only while a client batch type is in use -- here a
        * metadata batch the client may no longer open (withdrawn).  A
@@ -3039,8 +3046,10 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (is_start) {
     /* draft/multiline, and evilnet.github.io/metadata-batch (md_open) */
     if (!md_open && ircd_strcmp(batch_type, "draft/multiline") != 0) {
-      send_fail(sptr, "BATCH", "UNKNOWN_TYPE", batch_type,
-                "Unknown batch type");
+      /* FAIL BATCH UNKNOWN_TYPE <reference-tag> <type> (client-batch);
+       * batch_ref is a valid, non-empty reference here (checked above). */
+      send_fail_ctx(sptr, "BATCH", "UNKNOWN_TYPE", "Unknown batch type",
+                    "%s %s", batch_ref, batch_type);
       /* A metadata batch the client may not open now (withdrawn) is a
        * metadata batch's dead reference, as on the path above for a
        * client without draft/multiline. */
