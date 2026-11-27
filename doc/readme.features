@@ -2216,14 +2216,13 @@ per key), when it held a SUB or an UNSUB.  Both take one parameter: the
 channel as the client's BATCH + line named it, or the client's nick at
 that moment for "*" or its own nick (the replies inside echo the
 spelling of their own lines, which may differ in case from the
-channel's).  Unlabeled, they
-are top-level, and an empty batch is answered by nothing (it is still
-charged and starts the cooldown).  With a label on BATCH + (a label on
-BATCH - answers nothing), the answer is that line's labeled response,
-made by the labeled-response machinery: a labeled-response batch with
-the label around the answer when it is more than one message, the label
-on the lone batch's own BATCH + when it is one, an ACK for an empty
-batch.  A MODE a SET causes (a key kept in step with a user mode) is
+channel's).  Unlabeled, they are top-level, and an empty batch is answered
+by nothing (it is still charged and starts the cooldown).  With a label on
+BATCH + (a label on BATCH - answers nothing), the answer is that line's
+labeled response, made by the labeled-response machinery: a
+labeled-response batch with the label around the answer when it is more
+than one message, the label on the lone batch's own BATCH + when it is
+one, an ACK for an empty batch.  A MODE a SET causes (a key kept in step with a user mode) is
 never in the -set batch: unlabeled it is sent untagged, as for the SET
 alone without a label; labeled it is inside the labeled-response batch;
 either way before that SET's 761.  The notifications are sent outside
@@ -2275,8 +2274,8 @@ connection, and an opening is answered FAIL BATCH METADATA_BATCH_COOLDOWN
 129-second cooldown at the default discount of 50 (258 at 100).  A
 first import of 500 keys of about 300 bytes is five batches, about ten
 minutes; the same writes sent one by one would be fake-lagged for over
-half an hour.  Discount 0 starts no cooldown and adds no flat charge.  The cooldown
-holds back metadata batches only: other commands, and multiline batches,
+half an hour.  Discount 0 starts no cooldown and adds no flat charge.
+The cooldown holds back metadata batches only: other commands, and multiline batches,
 are not delayed by it (and multiline's cooldown does not hold back a
 metadata batch).  A batch that fails as a whole, or is abandoned, adds
 neither the flat charge nor a cooldown, so a corrected batch can be sent
