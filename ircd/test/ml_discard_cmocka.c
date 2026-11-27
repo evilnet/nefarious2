@@ -24,7 +24,11 @@
  *  - the timeout, a member carrying a tag a member may not carry, a member
  *    longer than the largest legal member (FAIL BATCH MULTILINE_INVALID);
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
- *    after the capability is dropped.
+ *    after the capability is dropped;
+ *  - what a client batch reference may be (is_valid_batch_reftag(): not
+ *    starting with ':', at most 64 characters), and what a FAIL BATCH reply
+ *    echoes for a reference or type the client sent (batch_echo_param():
+ *    the parameter whole, or "*" when it cannot be a whole middle one).
  *
  * This includes the real m_batch.c, compiled with -ffunction-sections and
  * linked with --gc-sections, so the program keeps the functions under test
@@ -790,6 +794,60 @@ static void test_label_arm_acks_the_end_line_label_first(void **state)
   multiline_free_connection(&con);
 }
 
+/* A reference of @a n characters 'a' (n < 128). */
+static const char *ref_of(int n)
+{
+  static char buf[128];
+
+  memset(buf, 'a', n);
+  buf[n] = '\0';
+  return buf;
+}
+
+/* A reference matches [a-zA-Z0-9_:-]{1,64} and does not start with ':'. */
+static void test_reftag_valid(void **state)
+{
+  (void)state;
+  assert_false(is_valid_batch_reftag(NULL));
+  assert_false(is_valid_batch_reftag(""));
+  assert_false(is_valid_batch_reftag(":x"));
+  assert_false(is_valid_batch_reftag(":"));
+  assert_true(is_valid_batch_reftag("x:y"));
+  assert_true(is_valid_batch_reftag("x:"));
+  assert_true(is_valid_batch_reftag("A-z_09"));
+  assert_false(is_valid_batch_reftag("a b"));
+  assert_false(is_valid_batch_reftag("a.b"));
+  assert_true(is_valid_batch_reftag(ref_of(64)));
+  assert_false(is_valid_batch_reftag(ref_of(65)));
+}
+
+/* Echoed whole when it can be one middle parameter, else "*". */
+static void test_echo_param(void **state)
+{
+  char ref64[65], ref65[66];
+
+  (void)state;
+  strcpy(ref64, ref_of(64));
+  strcpy(ref65, ref_of(65));
+  assert_string_equal(batch_echo_param(NULL, BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param("", BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param(":x", BATCH_REFTAG_MAX), "*");
+  assert_string_equal(batch_echo_param("x:y", BATCH_REFTAG_MAX), "x:y");
+  assert_string_equal(batch_echo_param("bad!ref", BATCH_REFTAG_MAX), "bad!ref");
+  assert_string_equal(batch_echo_param(ref64, BATCH_REFTAG_MAX), ref64);
+  assert_string_equal(batch_echo_param(ref65, BATCH_REFTAG_MAX), "*");
+  /* a type */
+  assert_string_equal(batch_echo_param("draft/authtoken", BATCH_TYPE_ECHO_MAX),
+                      "draft/authtoken");
+  assert_string_equal(batch_echo_param("a b", BATCH_TYPE_ECHO_MAX), "*");
+  assert_string_equal(batch_echo_param(":t", BATCH_TYPE_ECHO_MAX), "*");
+  assert_string_equal(batch_echo_param(ref64, BATCH_TYPE_ECHO_MAX), ref64);
+  assert_string_equal(batch_echo_param(ref65, BATCH_TYPE_ECHO_MAX), "*");
+  /* every valid reference is echoed whole */
+  assert_true(is_valid_batch_reftag(ref64));
+  assert_string_equal(batch_echo_param(ref64, BATCH_REFTAG_MAX), ref64);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -813,6 +871,8 @@ int main(void)
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_line_rule_leaves_the_metadata_batch_its_lines, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
+    cmocka_unit_test(test_reftag_valid),
+    cmocka_unit_test(test_echo_param),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

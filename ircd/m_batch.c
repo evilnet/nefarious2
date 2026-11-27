@@ -2757,15 +2757,25 @@ process_multiline_batch(struct Client *sptr)
  *   BATCH -id
  */
 
+/** The longest client batch reference accepted (is_valid_batch_reftag():
+ * BATCH_METER_REF_MAX, batch_meter.h, the one definition), and so the
+ * longest one a FAIL BATCH reply echoes (batch_echo_param()). */
+#define BATCH_REFTAG_MAX BATCH_METER_REF_MAX
+/** The longest batch type a FAIL BATCH UNKNOWN_TYPE echoes
+ * (batch_echo_param()); no existing constant bounds a batch type. */
+#define BATCH_TYPE_ECHO_MAX 64
+
 /** Validate batch reference tag per IRCv3 client-batch spec.
- * Must match [a-zA-Z0-9_:-]{1,64}.
+ * Must match [a-zA-Z0-9_:-]{1,64}, and may not start with ':': every reply
+ * that names the batch (TIMEOUT, NO_ACTIVE_BATCH, ...) sends its reference
+ * as a middle parameter, which a client would read as the trailing one.
  */
 static int is_valid_batch_reftag(const char *tag)
 {
   const char *p;
   int len = 0;
 
-  if (!tag || !*tag)
+  if (!tag || !*tag || *tag == ':')
     return 0;
 
   for (p = tag; *p; p++) {
@@ -2835,6 +2845,20 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   } else {
     con_ml_client_tags(con)[0] = '\0';
   }
+}
+
+/** What a FAIL BATCH reply echoes for client-supplied @a param (a
+ * reference that has not passed is_valid_batch_reftag(), or a batch type):
+ * @a param itself when it can be sent whole as a middle parameter -- not
+ * empty, not starting with ':', no space, at most @a max characters --
+ * else "*", so the reply line is neither cut short nor read with other
+ * parameters than the ones sent. */
+static const char *batch_echo_param(const char *param, size_t max)
+{
+  if (EmptyString(param) || param[0] == ':' || strchr(param, ' ')
+      || strlen(param) > max)
+    return "*";
+  return param;
 }
 
 /** A metadata batch may be opened by @a sptr now: it has
@@ -2947,17 +2971,15 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * draft/authtoken batch, say) still deserves the answer the
    * client-batch spec asks for, FAIL BATCH UNKNOWN_TYPE <reference-tag>
    * <type>, rather than silence; batch ends and malformed starts stay
-   * quiet.  The reference is not checked here: an empty one (BATCH +
-   * <type>) cannot be sent as a middle parameter and is sent as '*'. */
+   * quiet.  Neither the reference nor the type is checked here: one that
+   * cannot be echoed whole (empty -- BATCH + <type> --, starting with ':',
+   * with a space, too long) is sent as '*' (batch_echo_param()). */
   if (!MultilineInUse(sptr) && !md_open && !md_end) {
     if (parc >= 3 && parv[1][0] == '+' && !EmptyString(parv[2])
         && ircd_strcmp(parv[2], "draft/multiline") != 0) {
-      /* A variable, not EmptyString(parv[1] + 1): the macro dereferences
-       * its argument unparenthesized, *parv[1] + 1. */
-      const char *ref = parv[1] + 1;
-
       send_fail_ctx(sptr, "BATCH", "UNKNOWN_TYPE", "Unknown batch type",
-                    "%s %s", EmptyString(ref) ? "*" : ref, parv[2]);
+                    "%s %s", batch_echo_param(parv[1] + 1, BATCH_REFTAG_MAX),
+                    batch_echo_param(parv[2], BATCH_TYPE_ECHO_MAX));
       /* Its lines are ignored, as after any FAIL BATCH: they are read as
        * tagged only while a client batch type is in use -- here a
        * metadata batch the client may no longer open (withdrawn).  A
@@ -3032,7 +3054,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * that is not the open batch's (multiline_dead_line()); the metadata
    * batch's code keeps it as the dead reference (con_dead_batch_id). */
   if (!is_valid_batch_reftag(batch_ref)) {
-    send_fail(sptr, "BATCH", "INVALID_REFTAG", batch_ref,
+    send_fail(sptr, "BATCH", "INVALID_REFTAG",
+              batch_echo_param(batch_ref, BATCH_REFTAG_MAX),
               "Invalid batch reference tag");
     /* A metadata batch's opening refused (whether or not the client may
      * open one now): its reference is a metadata batch's dead one. */
@@ -3047,9 +3070,12 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     /* draft/multiline, and evilnet.github.io/metadata-batch (md_open) */
     if (!md_open && ircd_strcmp(batch_type, "draft/multiline") != 0) {
       /* FAIL BATCH UNKNOWN_TYPE <reference-tag> <type> (client-batch);
-       * batch_ref is a valid, non-empty reference here (checked above). */
+       * batch_ref is a valid reference here (checked above), echoed as
+       * is; the type is a middle parameter (a target follows it) but
+       * unbounded, so it is echoed only when short enough. */
       send_fail_ctx(sptr, "BATCH", "UNKNOWN_TYPE", "Unknown batch type",
-                    "%s %s", batch_ref, batch_type);
+                    "%s %s", batch_ref,
+                    batch_echo_param(batch_type, BATCH_TYPE_ECHO_MAX));
       /* A metadata batch the client may not open now (withdrawn) is a
        * metadata batch's dead reference, as on the path above for a
        * client without draft/multiline. */
