@@ -2242,11 +2242,15 @@ answered with nothing.  A client that has not negotiated 'batch' does not
 have the capability in use: its opening before registration is ignored
 with no reply, its batch tags are not read, and each tagged SET, SUB or
 UNSUB runs as the ordinary pre-registration command it is (a SET is
-applied).
-That refusal is not counted against BATCH_RATE_LIMIT.  An untagged
-METADATA SET, SUB or UNSUB before registration is handled as before, and
-every other BATCH before registration (a multiline one included) is
-ignored as before.
+applied).  The METADATA_BATCH_INVALID refusal is not counted against
+BATCH_RATE_LIMIT.  An untagged METADATA SET, SUB or UNSUB before
+registration is handled as before, and every other BATCH before
+registration (a multiline one included) is ignored as before.  So no
+opening before registration is answered UNKNOWN_TYPE: it is refused
+METADATA_BATCH_INVALID while the client has the capability,
+'draft/metadata-2' and 'batch' acknowledged (even when the capability has
+been withdrawn since), and ignored otherwise; the UNKNOWN_TYPE refusals
+below are a registered client's.
 
 What a batch costs.  The batch's own lines and its BATCH - are not charged
 fake lag one by one; its BATCH + is charged as any command.  A batch that
@@ -2267,8 +2271,9 @@ opening refused for the cooldown or for its target
 not "*", the own nick or a valid channel name) is counted, as is every
 opening that opens a batch.  An opening refused before the count is not:
 one with no target (METADATA_BATCH_INVALID), an invalid reference
-(INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE), one over
-the limit itself (RATE_LIMIT_EXCEEDED), and one sent before registration.
+(INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE, once
+registered), one over the limit itself (RATE_LIMIT_EXCEEDED), and one sent
+before registration.
 Such an opening holds nothing, and the lines tagged with its reference are
 charged as ordinary commands (and the METADATA ones ignored).  A
 connection can therefore make the server read and throw away no more than
@@ -2656,7 +2661,8 @@ The METADATA lines one evilnet.github.io/metadata-batch batch may hold
 past it fails the batch with FAIL BATCH METADATA_BATCH_MAX_LINES <limit>.
 A batch is held to the value in effect when it was opened.
 0 withdraws the capability: cap-notify clients get CAP DEL, CAP LS no
-longer lists it, and an opening is answered FAIL BATCH UNKNOWN_TYPE;
+longer lists it, and a registered client's opening is answered FAIL
+BATCH UNKNOWN_TYPE (one before registration, METADATA_BATCH_INVALID);
 setting it above 0 again sends CAP NEW.  A change is sent to cap-notify
 clients as CAP NEW with the new value.
 
