@@ -2191,10 +2191,10 @@ METADATA_BATCH_MAX_LINES above 0), switching CAP_draft_metadata_2 off sends
 cap-notify clients one CAP DEL of it, after the metadata capability's own,
 and switching it on again one CAP NEW; while it is withdrawn for one of
 those reasons, switching CAP_draft_metadata_2 sends nothing of it.  A
-client uses it together with 'batch' and 'draft/metadata-2': without
-'batch' an opening is refused as one of an unknown type (FAIL BATCH
-UNKNOWN_TYPE, below), since the answer is a server batch holding nested
-batches.
+client uses it together with 'batch' and 'draft/metadata-2': once
+registered, a client without 'batch' has its opening refused as one of an
+unknown type (FAIL BATCH UNKNOWN_TYPE, below), since the answer is a server
+batch holding nested batches (before registration, see below).
 
 A client that keeps many metadata keys (a web client's settings: about
 500) writes and subscribes to them in batches of this type:
@@ -2234,10 +2234,15 @@ METADATA_BATCH_MAX_BYTES in effect when it was opened; a change applies
 from the next batch.
 
 A metadata batch is not taken before registration.  A client that has
-the capability in use (from its CAP ACK) and opens one before
-registration completes is answered FAIL BATCH METADATA_BATCH_INVALID:
-the batch's tagged METADATA lines are ignored, not run as ordinary
-pre-registration commands, and its BATCH - is answered with nothing.
+the capability in use (from its CAP ACK of it, 'draft/metadata-2' and
+'batch') and opens one before registration completes is answered FAIL
+BATCH METADATA_BATCH_INVALID: the batch's tagged METADATA lines are
+ignored, not run as ordinary pre-registration commands, and its BATCH - is
+answered with nothing.  A client that has not negotiated 'batch' does not
+have the capability in use: its opening before registration is ignored
+with no reply, its batch tags are not read, and each tagged SET, SUB or
+UNSUB runs as the ordinary pre-registration command it is (a SET is
+applied).
 That refusal is not counted against BATCH_RATE_LIMIT.  An untagged
 METADATA SET, SUB or UNSUB before registration is handled as before, and
 every other BATCH before registration (a multiline one included) is
@@ -2300,11 +2305,11 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
  * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
  * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
    the server's next periodic client check (up to PINGFREQUENCY later);
- * UNKNOWN_TYPE evilnet.github.io/metadata-batch: opened while the
-   capability is withdrawn (a client without cap-notify is not told), or
-   by a client that has not negotiated 'batch' (such a client cannot use
-   METADATA at all once registered: its tagged METADATA lines are
-   answered 421, and nothing is set).
+ * UNKNOWN_TYPE evilnet.github.io/metadata-batch: opened, once
+   registered, while the capability is withdrawn (a client without
+   cap-notify is not told), or by a client that has not negotiated
+   'batch' (such a client cannot use METADATA at all once registered: its
+   tagged METADATA lines are answered 421, and nothing is set).
 A connection has one client batch open at a time: opening another
 metadata batch or a multiline batch discards the open one, and so does
 dropping this capability, 'batch' or the metadata capability while it is
