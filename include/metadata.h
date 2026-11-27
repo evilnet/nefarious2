@@ -1047,9 +1047,18 @@ extern struct db_cf *metadata_get_bouncer_cf(void);
 
 /** The client batch type of docs/specs/metadata-batch.md: a client sends
  * METADATA SET, SUB and UNSUB lines in it, the server holds them and
- * applies them in order when it closes, answering in one batch of the
- * same type. */
+ * applies them when it closes -- every SET in the order sent, then every
+ * SUB and UNSUB in the order sent -- answering in one batch of the same
+ * type that holds one child batch per kind (below). */
 #define METADATA_BATCH_TYPE "evilnet.github.io/metadata-batch"
+/** The child of an answering metadata batch holding the replies of its
+ * SET lines: exactly one 761, 766 or FAIL METADATA per SET, in order.
+ * Sent only when the batch held a SET; never used for anything else. */
+#define METADATA_BATCH_SET_TYPE "evilnet.github.io/metadata-batch-set"
+/** The child of an answering metadata batch holding the replies of its
+ * SUB and UNSUB lines, after the -set child.  Sent only when the batch
+ * held a SUB or an UNSUB; never used for anything else. */
+#define METADATA_BATCH_SUB_TYPE "evilnet.github.io/metadata-batch-sub"
 
 struct Connection;
 /** A connection's open metadata batch: its reference, target, label, the
@@ -1121,8 +1130,11 @@ extern void metadata_batch_fail(struct Client *sptr, const char *ref,
  */
 extern int metadata_batch_check_timeout(struct Client *cptr);
 
-/** BATCH -<ref> of the open metadata batch: apply its lines in order and
- * answer them in one batch of the same type; the batch is freed.  An
+/** BATCH -<ref> of the open metadata batch: apply its SET lines in the
+ * order sent, then its SUB and UNSUB lines in the order sent, and answer
+ * them in one batch of the same type, the replies of each kind in its own
+ * child batch (METADATA_BATCH_SET_TYPE, METADATA_BATCH_SUB_TYPE); the
+ * batch is freed.  An
  * applied batch costs MD_BATCH_FLAT_CHARGE seconds of fake lag, starts
  * the metadata batch cooldown (md_batch_cooldown() of its bytes) and
  * counts once against METADATA_RATE_LIMIT.

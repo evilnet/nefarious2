@@ -2838,14 +2838,26 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
 }
 
 /** A metadata batch may be opened by @a sptr now: it has
- * evilnet.github.io/metadata-batch in use (MetadataBatchInUse()) and the
- * capability is offered now (MetadataBatchOffered(): its switch on,
- * METADATA_BATCH_MAX_LINES above 0, a metadata capability offered).  A
- * client without cap-notify keeps its active bits after the capability
- * is withdrawn; withdrawn means off. */
+ * evilnet.github.io/metadata-batch in use (MetadataBatchInUse()), it has
+ * batch too -- the answer is a server-initiated batch holding nested
+ * batches, which only batch lets it receive (the specification,
+ * "Dependencies") -- and the capability is offered now
+ * (MetadataBatchOffered(): its switch on, METADATA_BATCH_MAX_LINES above
+ * 0, a metadata capability offered).  A client without cap-notify keeps
+ * its active bits after the capability is withdrawn; withdrawn means off.
+ * batch is tested here on the connection's own set (CapOwnHas()); it is
+ * also part of MetadataBatchInUse() through MetadataAware(), whose
+ * CapActive() reads cli_active, the same set today
+ * (bounce_recompute_session_caps()) -- this states the requirement at the
+ * open whatever cli_active becomes.  A client without batch is therefore
+ * not using the capability at all: its opening is refused as an unknown
+ * type (m_batch()), its batch= tags are not read (parse_client()), and its
+ * METADATA lines get what any METADATA from a registered client without
+ * batch gets, 421 (m_metadata()) -- nothing is set. */
 static int md_batch_open_allowed(struct Client *sptr)
 {
-  return MetadataBatchInUse(sptr) && MetadataBatchOffered();
+  return MetadataBatchInUse(sptr) && CapOwnHas(sptr, CAP_BATCH)
+      && MetadataBatchOffered();
 }
 
 /** "BATCH -@a ref" names @a con's dead reference, and that reference is
@@ -2917,8 +2929,10 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (parc >= 2 && parv[1][0] == '+')
     con_batch_tail(cli_connect(sptr)) = 0;
   /* evilnet.github.io/metadata-batch (m_metadata.c): the opening of one
-   * the client may open now, or the end of its open one.  A metadata batch
-   * the client may not open is answered as any unknown type is, below. */
+   * the client may open now (md_batch_open_allowed(): batch negotiated
+   * too), or the end of its open one.  A metadata batch the client may not
+   * open -- the capability withdrawn, or batch not negotiated -- is
+   * answered as any unknown type is, below. */
   md_open = parc >= 3 && !EmptyString(parv[1]) && parv[1][0] == '+'
             && !EmptyString(parv[2])
             && 0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE)
@@ -2939,7 +2953,10 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       send_fail(sptr, "BATCH", "UNKNOWN_TYPE", parv[2], "Unknown batch type");
       /* Its lines are ignored, as after any FAIL BATCH: they are read as
        * tagged only while a client batch type is in use -- here a
-       * metadata batch the client may no longer open (withdrawn). */
+       * metadata batch the client may no longer open (withdrawn).  A
+       * client without batch has no client batch type in use: its tagged
+       * METADATA lines are not read as tagged, and are answered 421 as
+       * any METADATA without batch (m_metadata()). */
       con_dead_batch_set(cli_connect(sptr), parv[1] + 1,
                          0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE));
     }

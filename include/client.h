@@ -694,7 +694,7 @@ struct Connection
    * the hold's QUIT scan drops the lines ahead of a QUIT. */
   unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
-  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the answering evilnet.github.io/metadata-batch batch while the batch's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside the answer as its numerics do; send_batch_end() clears it with the frame */
+  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the child batch (evilnet.github.io/metadata-batch-set, then -sub) of the answering evilnet.github.io/metadata-batch batch while that child's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside the child as its numerics do; send_batch_end() clears it with the frame, and it is put back on the answer before the next child */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
   struct ForwardedLabel con_fwd_labels[MAX_FORWARDED_LABELS]; /**< Forwarded label FIFO */
   unsigned int        con_fwd_untracked; /**< Families (1 << enum FwdFamily) of a forwarded command left untracked, since con_fwd_untracked_at */
@@ -2180,9 +2180,15 @@ struct Client {
  * batches and is sent them (draft/multiline requires batch). */
 #define MultilineInUse(cli) \
   (CapOwnHas((cli), CAP_DRAFT_MULTILINE) && CapOwnHas((cli), CAP_BATCH))
-/** evilnet.github.io/metadata-batch is in use on this connection: it may
- * send metadata batches.  Asks MetadataAware(), not a metadata capability
- * of its own (include/metadata.h). */
+/** evilnet.github.io/metadata-batch is in use on this connection: its
+ * batch= tags are read, a refused open records the dead metadata
+ * reference, mr_batch() refuses one before registration.  Asks
+ * MetadataAware(), not a metadata capability of its own
+ * (include/metadata.h) -- which holds only with batch too (CapActive(),
+ * the same set as the connection's own: bounce_recompute_session_caps()).
+ * Opening one tests batch on the connection's own set as well
+ * (md_batch_open_allowed(), m_batch.c): the answer is a server-initiated
+ * batch. */
 #define MetadataBatchInUse(cli) \
   (CapOwnHas((cli), CAP_EVILNET_METADATA_BATCH) && MetadataAware(cli))
 /** draft/event-playback is in use on this connection: its history
