@@ -2278,11 +2278,38 @@ minutes; the same writes sent one by one would be fake-lagged for over
 half an hour.  Discount 0 starts no cooldown and adds no flat charge.
 The cooldown holds back metadata batches only: other commands, and
 multiline batches, are not delayed by it (and multiline's cooldown does
-not hold back a metadata batch).  A batch that fails as a whole, or is
-abandoned, adds neither the flat charge nor a cooldown, so a corrected
-batch can be sent at once.  What bounds those is BATCH_RATE_LIMIT: the
-client batches, multiline and metadata alike, a connection may open per
-minute.  An opening refused for the cooldown or for its target
+not hold back a metadata batch).  A batch that is abandoned (replaced by
+another opening, the capability dropped) adds neither the flat charge
+nor a cooldown.
+
+A batch that fails is not applied and adds no flat charge.  A client may
+send a whole batch at once, its lines behind its BATCH +, so the lines
+behind a failure may be many: they are ignored, and -- when the opening
+was counted against BATCH_RATE_LIMIT (an accepted batch that failed for
+any reason, TIMEOUT included, and an opening refused for the cooldown or
+for its target) -- they are not charged fake lag one by one.  What
+arrives after the failure tagged with its reference is free up to the
+METADATA_BATCH_MAX_LINES more lines and METADATA_BATCH_MAX_BYTES more
+bytes the batch was under (for a refused opening, those in effect then),
+counted as the batch counts a held line, and its BATCH - once.  A line
+past either limit is charged as any command and ends that allowance:
+every later line tagged with the reference is charged too, and so is a
+BATCH - after the first.  The failure is priced as a cooldown instead:
+the metadata batch cooldown becomes the later of what is left of it and
+the failure time + (2 + bytes/128) x
+METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT / 100 seconds, bytes being what
+the batch held plus what was taken free after it, recomputed as each
+free line arrives.  At the default of 10 a refused opening with nothing
+behind it costs nothing beyond its BATCH +, a full batch of 32768 bytes
+sent behind a refusal costs about 25 seconds, and a client that corrects
+a batch of 1 KB that failed waits 1 second.  One failed batch can so
+make the server read at most two batches' worth of lines free (what it
+held and what came after), and there are no more such failures a minute
+than BATCH_RATE_LIMIT allows.
+
+What bounds failing batches is BATCH_RATE_LIMIT: the client batches,
+multiline and metadata alike, a connection may open per minute.  An
+opening refused for the cooldown or for its target
 (METADATA_BATCH_COOLDOWN, METADATA_BATCH_INVALID for a target that is
 not "*", the own nick or a valid channel name) is counted, as is every
 opening that opens a batch.  An opening refused before the count is not:
@@ -2293,20 +2320,22 @@ sent before registration.  Such an opening holds nothing, and the lines
 tagged with its reference are charged as ordinary commands (and the
 METADATA ones ignored).  A connection can therefore make the server read
 and throw away no more than BATCH_RATE_LIMIT batches a minute, each of
-at most METADATA_BATCH_MAX_BYTES counted bytes plus the one line that
-fails it.  The message tags on the held lines are not counted in
-METADATA_BATCH_MAX_BYTES and come on top (a client line may carry up to
-4095 bytes of them).  A BATCH_RATE_LIMIT of 0 turns this bound off; what
-is left is the fake lag charged on each BATCH +.  Lines tagged with the
-reference of a batch that failed or ended are charged as any command; a
-METADATA line among them is ignored, as are PRIVMSG and NOTICE, and any
-other command runs as an ordinary command.  So a client that sends a
-whole batch behind a BATCH + that is refused (during the cooldown, say)
-pays every line of it as an ordinary command: on a class with fake lag,
-about 2 seconds a line; and a refused remainder larger than what the
-class lets a client queue unread (its recvq, CLIENT_FLOOD by default,
-plus one line of the largest size) ends the connection with "Excess
-Flood".
+at most METADATA_BATCH_MAX_BYTES counted bytes held, as much again sent
+free behind its failure, and the one line that fails it.  The message
+tags on those lines are not counted in METADATA_BATCH_MAX_BYTES and come
+on top (a client line may carry up to 4095 bytes of them).  A
+BATCH_RATE_LIMIT of 0 turns this bound off; what is left is the fake lag
+charged on each BATCH +.  Lines tagged with the reference of a batch
+that ended, of one refused before the count, and those past the free
+allowance of a failed one are charged as any command; a METADATA line
+among them is ignored, as are PRIVMSG and NOTICE, and any other command
+runs as an ordinary command.  So a client that sends more than that
+behind a refused BATCH + pays every line past the allowance as an
+ordinary command: on a class with fake lag, about 2 seconds a line; and
+a remainder larger than what the class lets a client queue unread (its
+recvq, CLIENT_FLOOD by default, plus one line of the largest size) ends
+the connection with "Excess Flood".  Sending BATCH + alone and waiting
+for the answer is still the cheapest.
 
 A batch fails as a whole -- nothing applied, no -set or -sub batch, nothing
 sent in reply to its BATCH - -- with FAIL BATCH and one of:
@@ -2723,6 +2752,25 @@ and adds no flat fake lag either; a small batch under a small discount
 whose cooldown rounds down to 0 starts none, and still adds the flat 2
 seconds.  Takes effect for the next applied batch; a cooldown already
 running is not changed.  It holds back metadata batches only.
+
+METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT
+ * Type: integer
+ * Default: 10
+
+The percentage of the multiline price that a FAILED
+evilnet.github.io/metadata-batch batch costs as a cooldown, when its
+opening was counted against BATCH_RATE_LIMIT (see
+CAP_evilnet_metadata_batch).  The lines a client sent behind the failure
+are not charged fake lag one by one, within the batch's max-lines and
+max-bytes more; instead the metadata batch cooldown becomes the later of
+what is left of it and the failure time + (2 + bytes/128) x this / 100
+seconds, bytes being what the batch held plus what was taken free after
+it, recomputed as each such line arrives.  At the default of 10 a
+refused opening with nothing behind it costs nothing, a full batch of
+32768 bytes behind a refusal about 25 seconds, a failed batch of 1 KB 1
+second.  Values are held to 0-100.  0 starts no cooldown for a failure;
+the lines behind it are still not charged within that bound.  It never
+shortens a cooldown already running.
 
 METADATA_MAX_KEYS
  * Type: integer
