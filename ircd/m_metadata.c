@@ -2524,6 +2524,36 @@ void metadata_batch_discard(struct Client *cptr)
   con_dead_batch_clear(cli_connect(cptr));
 }
 
+void metadata_batch_state_move(struct Client *to, struct Client *from)
+{
+  struct Connection *tcon;
+  struct Connection *fcon;
+
+  /* Both ours (bouncer invariant #13): another server's client's
+   * Connection is its link's, shared by every client behind it. */
+  if (!to || !from || to == from || !MyConnect(to) || !MyConnect(from))
+    return;
+  tcon = cli_connect(to);
+  fcon = cli_connect(from);
+  if (!tcon || !fcon || tcon == fcon)
+    return;
+  /* The dead reference first, through the slot's one writer
+   * (con_dead_batch_set(): client.h) -- it closes the fail window, so the
+   * window is copied after it, as it is (open or not, with what it has
+   * taken). */
+  con_dead_batch_set(tcon, con_dead_batch_id(fcon), con_md_dead(fcon));
+  con_md_fail(tcon) = con_md_fail(fcon);
+  /* The opens count is ONE count for multiline and metadata openings
+   * (batch_open_rate_limited(), m_batch.c): per device, so multiline's
+   * BATCH_RATE_LIMIT window is the reviving connection's too. */
+  con_batch_minute(tcon) = con_batch_minute(fcon);
+  con_batch_count(tcon) = con_batch_count(fcon);
+  /* The metadata batch cooldown: completing registration clears it
+   * (metadata_registration_check()), and it is copied all the same, so
+   * the result does not depend on that running after this. */
+  con_md_cooldown_until(tcon) = con_md_cooldown_until(fcon);
+}
+
 void metadata_batch_discard_answer(struct Client *cptr)
 {
   struct MdBatch *b;

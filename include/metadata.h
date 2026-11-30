@@ -772,6 +772,15 @@ extern int metadata_sub_count(struct Client *cptr);
  */
 extern void metadata_sub_free(struct Client *cptr);
 
+/** Hand @a from's subscriptions to @a to, freeing any @a to had; @a from
+ * is left with none.  A bouncer revive (bounce_revive()): the held
+ * client takes the reviving connection's subscriptions, which is freed
+ * next -- a subscription is the device's, never the session's.  No-op
+ * for NULL or @a to == @a from (metadata_prereg_move(), the shape).
+ * @param[in] to Client that takes the list.
+ * @param[in] from Client that gives it up. */
+extern void metadata_sub_move(struct Client *to, struct Client *from);
+
 /** Send metadata subscription notifications when a client joins a channel.
  * @param[in] joiner Client that just joined.
  * @param[in] chptr Channel being joined.
@@ -1196,6 +1205,18 @@ extern int metadata_batch_close(struct Client *sptr);
  * for a socket that is gone (a held ghost's, at its revive), a CAP change
  * that takes the capability out of use, and a batch replaced by another. */
 extern void metadata_batch_discard(struct Client *cptr);
+
+/** A bouncer revive (bounce_revive()): @a to, the held client that takes
+ * the socket, gets the client batch state of @a from, the connection that
+ * brought it (freed next) -- connection-scoped state is the device's,
+ * never the session's.  Copied: the dead batch reference and whose it is
+ * (through con_dead_batch_set()), then the failed metadata batch's window
+ * (con_md_fail), the BATCH_RATE_LIMIT opens count and its minute (shared
+ * with multiline), and the metadata batch cooldown.  Never an open batch
+ * (con_md_batch, a pointer the Connection owns; multiline's con_ml_*) nor
+ * multiline's cooldown.  Both must be ours (MyConnect): otherwise, and for
+ * NULL or @a to == @a from, nothing is done. */
+extern void metadata_batch_state_move(struct Client *to, struct Client *from);
 
 /** The open metadata batch of @a cptr is about to be discarded at a CAP
  * change while labeled-response stays in use: a labeled batch still gets

@@ -9303,6 +9303,21 @@ static int bounce_hold_session(struct Client *cptr,
   ClearSetHostPending(cptr);
   cli_checkcookie(cptr) = 0;
 
+  /* Connection-scoped metadata state ends with the socket as well: it is
+   * the device's, never the session's (owner, 2026-11-27).  Its
+   * subscriptions go -- a held client is sent no notification, and a
+   * revive gives the held client the reviving connection's list
+   * (bounce_revive(), metadata_sub_move()).  So does an open metadata
+   * batch: the dead socket can never end it, and a held client's batch is
+   * never timed out (check_pings() walks sockets).  The discard also
+   * clears the dead batch reference and the failed batch's window, shared
+   * with multiline (con_dead_batch_clear()): nothing can send a line
+   * tagged with it any more, and a revive writes the reviving
+   * connection's.  Multiline's open batch is left to the revive's
+   * discard. */
+  metadata_sub_free(cptr);
+  metadata_batch_discard(cptr);
+
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.
    * We only want to close the socket connection.
@@ -9593,12 +9608,15 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   chathistory_forget_client(ghost);
   fwd_label_cleanup(ghost);
   multiline_discard_batch(ghost);
-  /* An open metadata batch likewise.  While the ghost is held its open
-   * batch is never timed out (check_pings() walks sockets only, and the
-   * ghost has none): it is freed here, or with the Connection when the
-   * session ends.  What the revived ghost keeps of the old socket is its
-   * metadata batch cooldown and its batch opens-per-minute counter, as it
-   * keeps multiline's. */
+  /* An open metadata batch likewise (the hold discarded the one of a
+   * socket of ours, bounce_hold_session(); this covers a ghost that did
+   * not go through it).  Both discards clear the dead batch reference and
+   * the failed batch's window.  Nothing of the temp's is taken here,
+   * before the commit: after it (Step 8b) the ghost takes the reviving
+   * connection's subscriptions, dead reference, fail window, opens count
+   * and metadata batch cooldown.  What the revived ghost keeps of the old
+   * socket is the client-batch meter's connection clocks (con_batch_meter;
+   * multiline has no cooldown of its own) only. */
   metadata_batch_discard(ghost);
   batch_end_all(ghost, 0);
   cli_label(ghost)[0] = '\0';
@@ -9983,6 +10001,25 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * trigger after the transplant. */
   ircd_strncpy(con_attach_cursor(ghost_con), con_attach_cursor(temp_con),
                sizeof(con_attach_cursor(ghost_con)));
+
+  /* Step 8b: the reviving connection's metadata subscriptions and client
+   * batch state.  Connection-scoped state is the device's, never the
+   * session's (owner, 2026-11-27): the ghost's subscriptions (a ghost
+   * held by bounce_hold_session() has none left; a restored one never
+   * had any) are replaced by what the reviving connection subscribed to
+   * before registration, and the temp keeps none -- it is freed next
+   * (bounce_free_temp_client()), and the burst after the welcome block
+   * (metadata_burst_self_to_client()) sees the new list.  Its dead batch
+   * reference, failed batch window, opens count and metadata batch
+   * cooldown likewise (metadata_batch_state_move(): its open batch, if
+   * any, and the client-batch meter's clocks stay where they are).  Here, after the
+   * commit: a revive refused above (-1) leaves the temp everything it had
+   * for the registration it goes on to, and a held ghost nothing of the
+   * temp's; and after the discards above, which clear the ghost's dead
+   * slot.  Before bounce_free_temp_client(), which frees what the temp
+   * still has. */
+  metadata_sub_move(ghost, temp);
+  metadata_batch_state_move(ghost, temp);
 
   /* Step 9: Update timing */
   con_lasttime(ghost_con) = con_lasttime(temp_con);

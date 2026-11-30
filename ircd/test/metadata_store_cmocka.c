@@ -25,6 +25,9 @@
  *  - metadata_entry_viewable() / metadata_channel_writable(): who may be
  *    sent an entry, and who may write a channel's key (owner,
  *    2026-11-30) -- channel.c's find_member_link() is this file's.
+ *  - metadata_sub_move(): a bouncer revive hands the reviving
+ *    connection's subscriptions to the held client; the held client's
+ *    own go, the reviving one keeps none (no store involved).
  *
  * metadata_lmdb_init() opens its environment with db_env_open(), which
  * the fake refuses (it has no on-disk env): the link wraps it
@@ -1607,6 +1610,114 @@ static void sub_walk_timing(void **state)
   free(cl);
 }
 
+/* ------------------------------------------------------------------ */
+/* metadata_sub_move(): a bouncer revive hands the reviving connection's */
+/* subscriptions to the held client (Client records only, no store)    */
+/* ------------------------------------------------------------------ */
+
+static struct Client *new_client(void)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+
+  assert_non_null(c);
+  return c;
+}
+
+static void drop_client(struct Client *c)
+{
+  metadata_sub_free(c);
+  free(c);
+}
+
+/** @a c's subscriptions as "k1,k2,..." in list order. */
+static const char *subs_of(struct Client *c)
+{
+  static char buf[256];
+  struct MetadataSub *s;
+
+  buf[0] = '\0';
+  for (s = metadata_sub_list(c); s; s = s->next) {
+    if (buf[0])
+      strcat(buf, ",");
+    strcat(buf, s->key);
+  }
+  return buf;
+}
+
+static void sub_move_with_null_does_nothing(void **state)
+{
+  struct Client *a = new_client();
+
+  (void)state;
+  assert_int_equal(metadata_sub_add(a, "k1"), 0);
+  metadata_sub_move(NULL, a);
+  assert_string_equal(subs_of(a), "k1");
+  metadata_sub_move(a, NULL);
+  assert_string_equal(subs_of(a), "k1");
+  metadata_sub_move(NULL, NULL);
+  drop_client(a);
+}
+
+static void sub_move_to_itself_keeps_the_list(void **state)
+{
+  struct Client *a = new_client();
+
+  (void)state;
+  assert_int_equal(metadata_sub_add(a, "k1"), 0);
+  assert_int_equal(metadata_sub_add(a, "k2"), 0);
+  metadata_sub_move(a, a);
+  assert_string_equal(subs_of(a), "k2,k1");
+  drop_client(a);
+}
+
+static void sub_move_of_two_empty_lists(void **state)
+{
+  struct Client *to = new_client(), *from = new_client();
+
+  (void)state;
+  metadata_sub_move(to, from);
+  assert_null(metadata_sub_list(to));
+  assert_null(metadata_sub_list(from));
+  drop_client(to);
+  drop_client(from);
+}
+
+/* The held client's own list goes (freed: the suite runs clean under
+ * valgrind), it takes the reviving connection's, and that one keeps none
+ * (its Client is freed next: nothing may be freed twice). */
+static void sub_move_replaces_the_list(void **state)
+{
+  struct Client *to = new_client(), *from = new_client();
+
+  (void)state;
+  assert_int_equal(metadata_sub_add(to, "old1"), 0);
+  assert_int_equal(metadata_sub_add(to, "old2"), 0);
+  assert_int_equal(metadata_sub_add(from, "new1"), 0);
+  assert_int_equal(metadata_sub_add(from, "new2"), 0);
+  metadata_sub_move(to, from);
+  assert_string_equal(subs_of(to), "new2,new1");
+  assert_null(metadata_sub_list(from));
+  assert_int_equal(metadata_sub_count(from), 0);
+  drop_client(from);
+  assert_string_equal(subs_of(to), "new2,new1");
+  drop_client(to);
+}
+
+/* A reviving connection that subscribed to nothing leaves the held client
+ * with nothing. */
+static void sub_move_from_an_empty_list_empties(void **state)
+{
+  struct Client *to = new_client(), *from = new_client();
+
+  (void)state;
+  assert_int_equal(metadata_sub_add(to, "old1"), 0);
+  metadata_sub_move(to, from);
+  assert_null(metadata_sub_list(to));
+  assert_null(metadata_sub_list(from));
+  drop_client(to);
+  drop_client(from);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1660,6 +1771,11 @@ int main(void)
     cmocka_unit_test(subs_lists_newest_first),
     cmocka_unit_test(many_subscriptions_add_and_remove),
     cmocka_unit_test(sub_walk_timing),
+    cmocka_unit_test(sub_move_with_null_does_nothing),
+    cmocka_unit_test(sub_move_to_itself_keeps_the_list),
+    cmocka_unit_test(sub_move_of_two_empty_lists),
+    cmocka_unit_test(sub_move_replaces_the_list),
+    cmocka_unit_test(sub_move_from_an_empty_list_empties),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

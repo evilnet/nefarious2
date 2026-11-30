@@ -2902,6 +2902,16 @@ void metadata_prereg_move(struct Client *to, struct Client *from)
   cli_metadata_prereg(from) = NULL;
 }
 
+/** See include/metadata.h. */
+void metadata_sub_move(struct Client *to, struct Client *from)
+{
+  if (!to || !from || to == from)
+    return;
+  metadata_sub_free(to);
+  cli_metadatasub(to) = cli_metadatasub(from);
+  cli_metadatasub(from) = NULL;
+}
+
 /** metadata_prereg_merge()'s context for md_prereg_merge()'s calls. */
 struct prereg_merge_ctx {
   struct Client *cptr;        /**< The client registering */
