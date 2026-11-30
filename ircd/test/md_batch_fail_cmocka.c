@@ -26,7 +26,11 @@
  *  - a batch taken before registration (metadata_batch_open()'s prereg)
  *    holds SUB and UNSUB; a SET in it fails it METADATA_BATCH_INVALID with
  *    nothing held; its answer is named by the nick once NICK set one,
- *    registered or not, "*" before.
+ *    registered or not, "*" before;
+ *  - a bouncer revive's move of the batch state
+ *    (metadata_batch_state_move()): the dead reference, then the fail
+ *    window as it is (open), the opening count and minute, the cooldown;
+ *    nothing for one client given twice or a client that is not local.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections, so the program keeps the batch functions
@@ -656,6 +660,113 @@ static void test_no_window(void **state)
   assert_int_equal(con.con_md_fail.lines, 0);
 }
 
+/* metadata_batch_state_move() (a bouncer revive gives the held client the
+ * reviving connection's batch state): the destination gets the source's
+ * dead reference, then the source's fail window as it is -- OPEN, with
+ * what it has taken -- and the opening count with its minute, and the
+ * cooldown.  The order is the point: con_dead_batch_set() closes the
+ * window of the Connection it writes, so a move that copied the window
+ * before the reference would leave the destination's window closed and
+ * the lines behind the failed batch charged one by one after the revive.
+ * Its guards make it a no-op for one client given twice and for a client
+ * that is not local (another server's client, or a second Client on a
+ * Connection that is not its own). */
+static void test_state_move(void **state)
+{
+  static struct Client to, alias, link, remote;
+  static struct Connection tcon, lcon;
+
+  (void)state;
+  caps_in_use();
+  fail_discount = 10;
+  test_max_lines = 100;
+  test_max_bytes = 32768;
+  memset(&to, 0, sizeof(to));
+  memset(&tcon, 0, sizeof(tcon));
+  memset(&alias, 0, sizeof(alias));
+  memset(&link, 0, sizeof(link));
+  memset(&remote, 0, sizeof(remote));
+  memset(&lcon, 0, sizeof(lcon));
+
+  /* The source (the reviving connection): a failed batch whose window is
+   * open and has taken one line; an opening count and a cooldown. */
+  metadata_batch_fail(&cli, "mv1", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  assert_int_equal(con.con_md_fail.open, 1);
+  CurrentTime += 2;
+  assert_int_equal(failed_line("mv1", 5, "*", "SET", "k", "v"), 1);
+  assert_int_equal(con.con_md_fail.lines, 1);
+  con_batch_minute(&con) = 960;
+  con_batch_count(&con) = 4;
+  con_md_cooldown_until(&con) = 1042;
+
+  /* The destination (the held client): state of its own -- another dead
+   * reference, a multiline one, no window -- that the move replaces. */
+  to.cli_connect = &tcon;
+  tcon.con_client = &to;
+  cli_status(&to) = STAT_USER;
+  con_dead_batch_set(&tcon, "old", 0);
+  con_batch_minute(&tcon) = 500;
+  con_batch_count(&tcon) = 9;
+  con_md_cooldown_until(&tcon) = 5000;
+
+  /* One client given twice: nothing changes (unguarded, the slot written
+   * over itself would close the window). */
+  metadata_batch_state_move(&cli, &cli);
+  assert_string_equal(cli_dead_batch_id(&cli), "mv1");
+  assert_int_equal(con.con_md_fail.open, 1);
+  assert_int_equal(con.con_md_fail.lines, 1);
+
+  /* Not local: a second Client on the source's Connection (not that
+   * Connection's client), and another server's client behind a link. */
+  alias.cli_connect = &con;
+  link.cli_connect = &lcon;
+  lcon.con_client = &link;
+  remote.cli_connect = &lcon;
+  metadata_batch_state_move(&to, &alias);
+  metadata_batch_state_move(&alias, &cli);
+  metadata_batch_state_move(&to, &remote);
+  metadata_batch_state_move(&remote, &cli);
+  metadata_batch_state_move(&to, NULL);
+  metadata_batch_state_move(NULL, &cli);
+  assert_string_equal(tcon.con_dead_batch_id, "old");
+  assert_int_equal(tcon.con_md_dead, 0);
+  assert_int_equal(tcon.con_md_fail.open, 0);
+  assert_int_equal((int)con_batch_minute(&tcon), 500);
+  assert_int_equal(con_batch_count(&tcon), 9);
+  assert_int_equal((int)con_md_cooldown_until(&tcon), 5000);
+  assert_string_equal(lcon.con_dead_batch_id, "");
+  assert_int_equal(lcon.con_md_fail.open, 0);
+  assert_int_equal(con_batch_count(&lcon), 0);
+  assert_int_equal(con.con_md_fail.open, 1);       /* the source untouched */
+
+  /* The move. */
+  metadata_batch_state_move(&to, &cli);
+  assert_string_equal(tcon.con_dead_batch_id, "mv1");
+  assert_int_equal(tcon.con_md_dead, 1);
+  assert_int_equal(tcon.con_md_fail.open, 1);       /* open: copied after the reference */
+  assert_int_equal((int)tcon.con_md_fail.at, (int)con.con_md_fail.at);
+  assert_int_equal(tcon.con_md_fail.max_lines, con.con_md_fail.max_lines);
+  assert_int_equal(tcon.con_md_fail.max_bytes, con.con_md_fail.max_bytes);
+  assert_int_equal(tcon.con_md_fail.lines, 1);
+  assert_int_equal((int)tcon.con_md_fail.bytes, (int)con.con_md_fail.bytes);
+  assert_int_equal((int)tcon.con_md_fail.held, (int)con.con_md_fail.held);
+  assert_int_equal((int)con_batch_minute(&tcon), 960);
+  assert_int_equal(con_batch_count(&tcon), 4);
+  assert_int_equal((int)con_md_cooldown_until(&tcon), 1042);
+
+  /* The window works on the destination: the next line behind the failed
+   * batch is taken free there, counted on from the source's one. */
+  ircd_strncpy(cli_msg_batch_tag(&to), "mv1", sizeof(tcon.con_msg_batch_tag));
+  *cli_active_own(&to) = *cli_active_own(&cli);
+  *cli_active(&to) = *cli_active(&cli);
+  {
+    char *parv[] = { (char *)"nick", (char *)"*", (char *)"SET", (char *)"k",
+                     (char *)"v", NULL };
+    assert_int_equal(metadata_batch_failed_line(&to, 5, parv), 1);
+  }
+  assert_int_equal(tcon.con_md_fail.lines, 2);
+}
+
 /* A batch taken before registration holds SUB and UNSUB only: a SET in
  * it fails the whole batch METADATA_BATCH_INVALID, the SUB held before it
  * freed with it -- nothing held, the reference dead. */
@@ -747,6 +858,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_window_after_failure, setup, teardown),
     cmocka_unit_test_setup_teardown(test_window_price_and_end, setup, teardown),
     cmocka_unit_test_setup_teardown(test_no_window, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_state_move, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
