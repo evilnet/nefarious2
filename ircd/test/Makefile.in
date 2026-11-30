@@ -90,6 +90,7 @@ CMOCKA_TESTPROGS = \
 	chathistory_absence_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
+	reply_tag_cmocka \
 	websocket_cmocka \
 	db_casefold_cmocka \
 	account_id_cmocka \
@@ -216,6 +217,7 @@ DEP_SRC = \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
+	reply_tag_cmocka.c \
 	kc_url_cmocka.c \
 	kc_base64_cmocka.c \
 	kc_cache_cmocka.c \
@@ -1513,6 +1515,14 @@ webpush_line_test.o: ../webpush_line.c ../../include/webpush_line.h
 WEBPUSH_LINE_CMOCKA_OBJS = webpush_line_cmocka.o webpush_line_test.o
 webpush_line_cmocka: $(WEBPUSH_LINE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# reply_tag tests - the module is pure (no ircd deps)
+reply_tag_test.o: ../reply_tag.c ../../include/reply_tag.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../reply_tag.c
+
+REPLY_TAG_CMOCKA_OBJS = reply_tag_cmocka.o reply_tag_test.o
+reply_tag_cmocka: $(REPLY_TAG_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(REPLY_TAG_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # crdt_hlc tests - the HLC_MAX_FORWARD_MS bound on hlc_receive_bounded.
 # Links the real crdt_hlc.o (built by the top-level `make` before this

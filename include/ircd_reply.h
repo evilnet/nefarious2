@@ -30,6 +30,8 @@ struct MsgBuf;
 extern int protocol_violation(struct Client* cptr, const char* pattern, ...);
 extern int need_more_params(struct Client* cptr, const char* cmd);
 extern int send_reply(struct Client* to, int reply, ...);
+extern int send_reply_tag(struct Client* to, const char* name,
+                          const char* value, int reply, ...);
 extern void send_reply_buffer(struct Client* to, struct MsgBuf* mb);
 extern void send_reply_line(struct Client* to, const char* pattern, ...);
 

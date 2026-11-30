@@ -36,6 +36,7 @@
 #include "msg.h"
 #include "msgq.h"
 #include "numeric.h"
+#include "reply_tag.h"
 #include "s_conf.h"
 #include "s_debug.h"
 #include "send.h"
@@ -187,6 +188,61 @@ int send_reply(struct Client *to, int reply, ...)
 
   /* build buffer with or without tags */
   tags = reply_tags(to, tagbuf, sizeof(tagbuf));
+  if (tags)
+    mb = msgq_make(cli_from(to), "%s%:#C %s %C %v", tags, &me, num->str, to, &vd);
+  else
+    mb = msgq_make(cli_from(to), "%:#C %s %C %v", &me, num->str, to, &vd);
+
+  va_end(vd.vd_args);
+
+  send_buffer(to, mb, 0);
+
+  msgq_clean(mb);
+
+  return 0; /* convenience return */
+}
+
+/** Send a numeric reply that carries one more server tag: what
+ * send_reply() sends, with @a name=@a value at the end of its tag region
+ * (reply_tag_add()).  The caller decides who is to have the tag.  With
+ * @a value NULL or empty, toward a remote client, or when the tag does not
+ * fit, the reply goes out exactly as send_reply() would send it.
+ * @param[in] to Client that wants a reply.
+ * @param[in] name Tag name.
+ * @param[in] value Tag value, unescaped, or NULL for no tag.
+ * @param[in] reply Numeric of message to send.
+ * @return Zero.
+ */
+int send_reply_tag(struct Client *to, const char *name, const char *value,
+                   int reply, ...)
+{
+  struct VarData vd;
+  struct MsgBuf *mb;
+  const struct Numeric *num;
+  char tagbuf[256];
+  /* reply_tags()' region, the name, and a value of 600 bytes all escaped */
+  char extbuf[256 + 64 + 1200];
+  char *tags;
+
+  assert(0 != to);
+  assert(0 != reply);
+
+  num = get_error_numeric(reply & ~SND_EXPLICIT); /* get reply... */
+
+  va_start(vd.vd_args, reply);
+
+  if (reply & SND_EXPLICIT) /* get right pattern */
+    vd.vd_format = (const char *) va_arg(vd.vd_args, char *);
+  else
+    vd.vd_format = num->format;
+
+  assert(0 != vd.vd_format);
+
+  tags = reply_tags(to, tagbuf, sizeof(tagbuf));
+  if (MyConnect(to) && value && *value
+      && reply_tag_add(extbuf, sizeof(extbuf), tags, name, value))
+    tags = extbuf;
+
   if (tags)
     mb = msgq_make(cli_from(to), "%s%:#C %s %C %v", tags, &me, num->str, to, &vd);
   else

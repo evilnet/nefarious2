@@ -91,9 +91,11 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_string.h"
+#include "metadata.h"
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
+#include "reply_tag.h"
 #include "s_bsd.h"
 #include "s_conf.h"
 #include "send.h"
@@ -466,8 +468,10 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
           continue;
       if (ShowChannel(sptr, chptr)
           || (IsAnOper(sptr) && HasPriv(sptr, PRIV_LIST_CHAN)))
-        send_reply(sptr, RPL_LIST, chptr->chname,
-                   chptr->users - number_of_zombies(chptr), chptr->topic);
+        send_reply_tag(sptr, LIST_AVATAR_TAG,
+                       metadata_list_avatar(sptr, chptr), RPL_LIST,
+                       chptr->chname, chptr->users - number_of_zombies(chptr),
+                       chptr->topic);
     }
     send_reply(sptr, RPL_LISTEND);
   }

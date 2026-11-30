@@ -672,6 +672,18 @@ extern void metadata_sub_free(struct Client *cptr);
  */
 extern void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr);
 
+/** The avatar a LIST row for @a chptr carries to @a to, as the
+ * evilnet.github.io/avatar tag (reply_tag.h): the channel's `avatar` key,
+ * when it is public and set, for a local client that has message-tags and
+ * draft/metadata-2 and is subscribed to `avatar` -- what a JOIN of the
+ * channel would send it (metadata_send_join_notifications()), without the
+ * JOIN.  The caller has already decided the channel is one @a to may see.
+ * @param[in] to Client the LIST is for.
+ * @param[in] chptr Channel of the row.
+ * @return The value (the channel's own storage), or NULL for no tag.
+ */
+extern const char *metadata_list_avatar(struct Client *to, struct Channel *chptr);
+
 /** Notify local draft/metadata-2 subscribers of a metadata change on @a target.
  * Walks LocalClientArray and sends `:me METADATA <target> <key> * [:value]` to
  * each qualifying local client that has CAP_DRAFT_METADATA2 and is subscribed
