@@ -43,11 +43,27 @@ enum md_batch_line {
  *   (compared case-insensitively); parv[0] is the sender prefix.
  * @param[in] batch_is_self The batch's target is "*" or the client's nick.
  * @param[in] same_target parv[1] names the batch's target (the caller compares).
+ * @param[in] subs_only The batch takes SUB and UNSUB only (one opened
+ *   before registration): a SET is MD_BL_INVALID.
  * @return What the line is; MD_BL_INVALID when parc is too small to hold
- *   a subcommand or the subcommand is not SET, SUB or UNSUB.
+ *   a subcommand or the subcommand is not SET, SUB or UNSUB (SET too
+ *   when @a subs_only).
  */
 enum md_batch_line md_batch_classify(int parc, char *const parv[],
-                                     int batch_is_self, int same_target);
+                                     int batch_is_self, int same_target,
+                                     int subs_only);
+
+/** The value of the evilnet.github.io/metadata-batch capability:
+ * "max-lines=<n>,max-bytes=<n>" and, when @a before_connect,
+ * ",before-connect".  Negative numbers print as 0.
+ * @param[out] buf Where to write; always terminated when buflen > 0.
+ * @param[in] buflen Size of @a buf.
+ * @param[in] max_lines METADATA_BATCH_MAX_LINES.
+ * @param[in] max_bytes METADATA_BATCH_MAX_BYTES.
+ * @param[in] before_connect Add the before-connect token.
+ * @return The length written (what fits, not counting the terminator). */
+int md_batch_cap_value(char *buf, size_t buflen, int max_lines,
+                       int max_bytes, int before_connect);
 
 /** Bytes a line adds to the batch: 8 for "METADATA" plus 1 + strlen for
  * each of parv[1..parc-1].  Never more than the specification's count.

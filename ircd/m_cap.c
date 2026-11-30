@@ -540,7 +540,7 @@ static struct capabilities capab_list[] = {
   _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", FEAT_CAP_draft_channel_rename),
   _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", FEAT_CAP_evilnet_channel_relocate),
   _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=34,max-value-bytes=300"),  /* the defaults; feature_notify_metadata_capvalue() replaces it from the settings at boot */
-  _CAP_V(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", FEAT_CAP_evilnet_metadata_batch, "max-lines=100,max-bytes=32768"),  /* the defaults; feature_notify_metadata_batch_capvalue() replaces it from the settings at boot */
+  _CAP_V(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", FEAT_CAP_evilnet_metadata_batch, "max-lines=100,max-bytes=32768,before-connect"),  /* the defaults; feature_notify_metadata_batch_capvalue() replaces it from the settings at boot */
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", FEAT_CAP_draft_webpush),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", FEAT_CAP_draft_authtoken),
   _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", FEAT_CAP_evilnet_persistence),

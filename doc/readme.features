@@ -2181,11 +2181,12 @@ CAP_evilnet_metadata_batch
 
 Enables announcement of the 'evilnet.github.io/metadata-batch' client
 capability (its value is max-lines=<METADATA_BATCH_MAX_LINES>,
-max-bytes=<METADATA_BATCH_MAX_BYTES>, and a change of either is sent to
-cap-notify clients by CAP NEW).  It is offered only while a metadata
-capability is: the capability is withdrawn (CAP DEL, and CAP LS no longer
-lists it) while this is FALSE, while METADATA_BATCH_MAX_LINES is 0, or
-while CAP_draft_metadata_2 (FALSE by default) is FALSE.  While the
+max-bytes=<METADATA_BATCH_MAX_BYTES>, then the token before-connect
+while METADATA_BATCH_BEFORE_CONNECT is TRUE, and a change of any of them
+is sent to cap-notify clients by CAP NEW).  It is offered only while a
+metadata capability is: the capability is withdrawn (CAP DEL, and CAP LS
+no longer lists it) while this is FALSE, while METADATA_BATCH_MAX_LINES
+is 0, or while CAP_draft_metadata_2 (FALSE by default) is FALSE.  While the
 capability is otherwise offered (this setting TRUE and
 METADATA_BATCH_MAX_LINES above 0), switching CAP_draft_metadata_2 off sends
 cap-notify clients one CAP DEL of it, after the metadata capability's own,
@@ -2771,6 +2772,19 @@ refused opening with nothing behind it costs nothing, a full batch of
 second.  Values are held to 0-100.  0 starts no cooldown for a failure;
 the lines behind it are still not charged within that bound.  It never
 shortens a cooldown already running.
+
+METADATA_BATCH_BEFORE_CONNECT
+ * Type: boolean
+ * Default: TRUE
+
+Whether the value of the evilnet.github.io/metadata-batch capability
+carries the token before-connect (last in the value: "max-lines=100,
+max-bytes=32768,before-connect"), which tells a client that a batch of
+SUB and UNSUB lines (never SET) may be sent before registration, once
+the client is logged in by SASL.  A change is sent to cap-notify clients
+by CAP NEW.  FALSE leaves the token out; a batch is then taken only
+after registration, as before.  The capability itself is governed by
+CAP_evilnet_metadata_batch (see there).
 
 METADATA_MAX_KEYS
  * Type: integer

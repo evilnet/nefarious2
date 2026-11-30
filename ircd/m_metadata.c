@@ -2170,7 +2170,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
    * command. */
   kind = md_batch_classify(parc, parv, b->is_self,
                            parc >= 2 && parv[1]
-                           && md_batch_same_target(sptr, b, parv[1]));
+                           && md_batch_same_target(sptr, b, parv[1]), 0);
   if (kind == MD_BL_BAD_TARGET) {
     char ctx[BUFSIZE];
 

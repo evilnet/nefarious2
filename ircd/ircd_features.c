@@ -45,6 +45,7 @@
 #include "ircd_string.h"
 #include "match.h"
 #include "metadata.h"	/* MetadataBatchOffered */
+#include "metadata_batch.h"	/* md_batch_cap_value */
 #include "motd.h"
 #include "msg.h"
 #include "numeric.h"
@@ -863,8 +864,8 @@ feature_notify_metadata_batch_capvalue(void)
   int lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
   int bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
 
-  ircd_snprintf(0, val, sizeof(val), "max-lines=%d,max-bytes=%d",
-                lines < 0 ? 0 : lines, bytes < 0 ? 0 : bytes);
+  md_batch_cap_value(val, sizeof(val), lines, bytes,
+                     feature_bool(FEAT_METADATA_BATCH_BEFORE_CONNECT));
   cap_set_value(CAP_EVILNET_METADATA_BATCH, val);
 
   /* A withdrawn capability stays silent: a DEL only on the change from
@@ -1551,6 +1552,7 @@ static struct FeatureDesc {
   F_I(METADATA_BATCH_MAX_BYTES, 0, 32768, feature_notify_metadata_batch_capvalue),  /* bytes of those lines one batch may hold; the cap's max-bytes */
   F_I(METADATA_BATCH_COOLDOWN_DISCOUNT, 0, 50, 0),  /* percent of multiline's price (2 s + 1 s per 128 bytes) a metadata batch's cooldown costs; 0 = no cooldown and no flat charge */
   F_I(METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT, 0, 10, 0),  /* percent of multiline's price a FAILED metadata batch's cooldown costs, on the bytes it held plus those of the lines sent behind it free; 0 = no cooldown from failures */
+  F_B(METADATA_BATCH_BEFORE_CONNECT, 0, 1, feature_notify_metadata_batch_capvalue),  /* the metadata batch capability's before-connect token: a logged-in client may send a batch of SUB/UNSUB lines before registration; OFF = a batch only after registration */
   F_I(REDACT_WINDOW, 0, 300, 0),
   F_I(REDACT_OPER_WINDOW, 0, 0, 0),
   F_B(REDACT_CHANOP_OTHERS, 0, 1, 0),

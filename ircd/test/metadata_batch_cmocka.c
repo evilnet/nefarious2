@@ -13,7 +13,42 @@
 
 /* parv[0] is the sender prefix, as m_metadata() receives it. */
 #define CLASSIFY(arr, self, same) \
-  md_batch_classify((int)(sizeof(arr) / sizeof((arr)[0])), (arr), (self), (same))
+  md_batch_classify((int)(sizeof(arr) / sizeof((arr)[0])), (arr), (self), (same), 0)
+#define CLASSIFY_SUBS(arr, self, same) \
+  md_batch_classify((int)(sizeof(arr) / sizeof((arr)[0])), (arr), (self), (same), 1)
+
+static void test_classify_subs_only_refuses_set(void **state)
+{
+  char set[] = "SET", sub[] = "SUB", unsub[] = "UNSUB";
+  char *pset[] = {"x", "*", set, "k", "v"};
+  char *psub[] = {"x", "*", sub, "k"};
+  char *punsub[] = {"x", "*", unsub, "k"};
+  (void)state;
+  assert_int_equal(MD_BL_INVALID, CLASSIFY_SUBS(pset, 1, 1));
+  assert_int_equal(MD_BL_SUB, CLASSIFY_SUBS(psub, 1, 1));
+  assert_int_equal(MD_BL_UNSUB, CLASSIFY_SUBS(punsub, 1, 1));
+  assert_int_equal(MD_BL_BAD_TARGET, CLASSIFY_SUBS(psub, 1, 0));
+  assert_int_equal(MD_BL_SET, CLASSIFY(pset, 1, 1));
+}
+
+static void test_cap_value_token(void **state)
+{
+  char buf[128], small[16];
+  size_t n;
+  (void)state;
+  n = md_batch_cap_value(buf, sizeof(buf), 100, 32768, 1);
+  assert_string_equal(buf, "max-lines=100,max-bytes=32768,before-connect");
+  assert_int_equal((int)strlen(buf), (int)n);
+  n = md_batch_cap_value(buf, sizeof(buf), 100, 32768, 0);
+  assert_string_equal(buf, "max-lines=100,max-bytes=32768");
+  assert_int_equal((int)strlen(buf), (int)n);
+  md_batch_cap_value(buf, sizeof(buf), -1, -5, 1);
+  assert_string_equal(buf, "max-lines=0,max-bytes=0,before-connect");
+  memset(small, 'Z', sizeof(small));
+  md_batch_cap_value(small, 8, 100, 32768, 1);
+  assert_int_equal(7, (int)strlen(small));
+  assert_int_equal('Z', small[8]);
+}
 
 static void test_classify_set_own(void **state)
 {
@@ -236,6 +271,8 @@ int main(void)
     cmocka_unit_test(test_classify_set_own),
     cmocka_unit_test(test_classify_set_channel),
     cmocka_unit_test(test_classify_set_other_target),
+    cmocka_unit_test(test_classify_subs_only_refuses_set),
+    cmocka_unit_test(test_cap_value_token),
     cmocka_unit_test(test_classify_sub_unsub_self),
     cmocka_unit_test(test_classify_sub_own_nick),
     cmocka_unit_test(test_classify_sub_in_channel_batch),
