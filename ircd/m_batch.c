@@ -2922,7 +2922,9 @@ static int md_dead_end_names(struct Connection *con, const char *ref)
  * ordinary pre-registration SET/SUB/UNSUB they would be, and its BATCH -
  * is answered with nothing, here or by m_batch() once registered.  The
  * line is charged as any (parse_client(): no batch is open), and the
- * refusal is not counted against BATCH_RATE_LIMIT.  A draft/multiline
+ * refusal is not counted against BATCH_RATE_LIMIT -- so it opens no free
+ * window either (metadata_batch_fail()'s last argument 0): the lines
+ * behind it are charged as any command.  A draft/multiline
  * BATCH, a BATCH -, and every other BATCH are ignored as before.
  */
 int mr_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
@@ -2935,7 +2937,7 @@ int mr_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       && 0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE)
       && MyConnect(sptr) && MetadataBatchInUse(sptr))
     metadata_batch_fail(sptr, parv[1] + 1, "METADATA_BATCH_INVALID", NULL,
-                        "Invalid metadata batch");
+                        "Invalid metadata batch", 0);
   return 0;
 }
 
@@ -3019,11 +3021,13 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       /* A metadata batch opened with no target fails as a batch (the
        * specification, "Errors": any other error is
        * METADATA_BATCH_INVALID), so its reference is dead and the lines
-       * tagged with it are ignored, not run one by one.  Multiline's
-       * answer is the 461 below, as before. */
+       * tagged with it are ignored, not run one by one.  Refused before
+       * the BATCH_RATE_LIMIT count: no free window, so those lines are
+       * charged as any command.  Multiline's answer is the 461 below, as
+       * before. */
       if (md_open && !EmptyString(batch_ref)) {
         metadata_batch_fail(sptr, batch_ref, "METADATA_BATCH_INVALID", NULL,
-                            "Invalid metadata batch");
+                            "Invalid metadata batch", 0);
         return 0;
       }
       ml_opening_refused(con, batch_type);
@@ -3110,10 +3114,12 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
         if (con_batch_count(con) >= rate_limit) {
           /* A metadata batch refused: through the one failure path, so
            * its reference is dead and the lines tagged with it are
-           * ignored (m_metadata.c). */
+           * ignored (m_metadata.c) -- and charged as any command: an
+           * opening over the limit opens no free window, or the limit
+           * would not bound them. */
           if (md_open)
             metadata_batch_fail(sptr, batch_ref, "RATE_LIMIT_EXCEEDED",
-                                batch_ref, "Too many batches per minute");
+                                batch_ref, "Too many batches per minute", 0);
           else {
             send_fail(sptr, "BATCH", "RATE_LIMIT_EXCEEDED", batch_ref,
                       "Too many batches per minute");
@@ -3143,7 +3149,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * multiline batch (above), and a multiline batch an open metadata
      * batch (below).  Every opening of a metadata batch was counted
      * against BATCH_RATE_LIMIT above, whatever becomes of it; its own
-     * cooldown and its target are judged in metadata_batch_open(). */
+     * cooldown and its target are judged in metadata_batch_open().  From
+     * here a failure of it has a free window (metadata_batch_fail()). */
     if (md_open) {
       metadata_batch_open(sptr, batch_ref, target);
       return 0;

@@ -65,6 +65,9 @@
 #ifndef INCLUDED_batch_meter_h
 #include "batch_meter.h"        /* struct BatchMeterClocks */
 #endif
+#ifndef INCLUDED_metadata_batch_h
+#include "metadata_batch.h"     /* struct MdFailWindow */
+#endif
 
 struct ConfItem;
 struct Listener;
@@ -652,6 +655,7 @@ struct Connection
   unsigned char       con_md_dead; /**< con_dead_batch_id is a metadata batch's reference (it failed or ended):
                                     *   its BATCH - is answered with nothing (m_batch()).  Set and cleared with
                                     *   the slot, so it never describes another reference */
+  struct MdFailWindow con_md_fail; /**< With con_md_dead: the reference is a FAILED metadata batch's, and the lines tagged with it are taken free within this window (parse_client(), metadata_batch_failed_line()).  Opened only by metadata_batch_fail() for an opening that got past the BATCH_RATE_LIMIT block; closed by con_dead_batch_set() / con_dead_batch_clear() (so an ended batch, a discarded one, a multiline batch's reference and a new opening never have one), by the batch's BATCH - and by a line past its limits.  Not read or written by multiline */
   char                con_ml_target[CHANNELLEN + 1]; /**< Multiline batch target (channel or nick) */
   struct SLink*       con_ml_messages; /**< List of multiline messages */
   int                 con_ml_msg_count; /**< Number of messages in batch */
@@ -667,7 +671,7 @@ struct Connection
   int                 con_ml_is_notice;    /**< 1=NOTICE batch, 0=PRIVMSG batch, -1=not yet set */
   /* Client metadata batch state (evilnet.github.io/metadata-batch) */
   struct MdBatch*     con_md_batch;   /**< The open metadata batch: its reference, target, label and held lines (m_metadata.c); NULL when none.  One client batch per connection: opening a multiline batch discards it, and opening it discards an open multiline batch */
-  time_t              con_md_cooldown_until; /**< Metadata-batch-only cooldown gate: no metadata batch opens before this time.  Set when a batch is applied (metadata_batch_close(): now + md_batch_cooldown(its bytes)); never by a batch that fails.  Neither read nor written by multiline (whose batches the meter judges: batch_meter.h) */
+  time_t              con_md_cooldown_until; /**< Metadata-batch-only cooldown gate: no metadata batch opens before this time.  Set when a batch is applied (metadata_batch_close(): now + md_batch_cooldown(its bytes)), and moved later by a failed batch with a window (metadata_batch_fail(), metadata_batch_failed_line(): md_fail_cooldown_until()).  Neither read nor written by multiline (whose batches the meter judges: batch_meter.h) */
   /* Current message @batch tag for PRIVMSG interception */
   char                con_msg_batch_tag[65]; /**< @batch tag from current message (IRCv3 allows up to 64 chars) */
   unsigned char       con_msg_concat; /**< draft/multiline-concat tag present */
@@ -1404,14 +1408,21 @@ struct Client {
  * cleared only with the slot, by con_dead_batch_set() / con_dead_batch_clear()). */
 #define con_md_dead(con)	((con)->con_md_dead)
 /** Make @a ref the connection's dead batch reference (ircd_strncpy());
- * @a md non-zero: a metadata batch's (con_md_dead). */
+ * @a md non-zero: a metadata batch's (con_md_dead).  Closes the failed
+ * metadata batch's window: metadata_batch_fail() opens it after, for
+ * the failures that have one. */
 #define con_dead_batch_set(con, ref, md) \
   (ircd_strncpy((con)->con_dead_batch_id, (ref), \
                 sizeof((con)->con_dead_batch_id)), \
-   (con)->con_md_dead = (md) ? 1 : 0)
-/** Forget the connection's dead batch reference, and whose it was. */
+   (con)->con_md_dead = (md) ? 1 : 0, (con)->con_md_fail.open = 0)
+/** Forget the connection's dead batch reference, whose it was, and the
+ * failed metadata batch's window. */
 #define con_dead_batch_clear(con) \
-  ((con)->con_dead_batch_id[0] = '\0', (con)->con_md_dead = 0)
+  ((con)->con_dead_batch_id[0] = '\0', (con)->con_md_dead = 0, \
+   (con)->con_md_fail.open = 0)
+/** The window of the failed metadata batch whose reference is the dead
+ * one (open only then: struct MdFailWindow). */
+#define con_md_fail(con)	((con)->con_md_fail)
 /** Get the multiline batch target. */
 #define con_ml_target(con)	((con)->con_ml_target)
 /** Get the multiline message list. */

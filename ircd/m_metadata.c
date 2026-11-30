@@ -1838,7 +1838,8 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * line tagged with the reference of a batch that failed or ended is
    * ignored ("MUST ignore all past and future commands tagged with that
    * batch's reference"), as m_privmsg() ignores a multiline batch's; it
-   * was charged as an ordinary line (parse_client()). */
+   * was charged as an ordinary line (parse_client()), unless a failed
+   * batch's window took it free (metadata_batch_failed_line()). */
   if (cli_msg_batch_tag(sptr)[0]
       && (metadata_batch_take(sptr, parc, parv)
           || metadata_batch_dead_line(sptr)))
@@ -1977,7 +1978,7 @@ static int md_batch_target_valid(struct Client *sptr, const char *t)
 
 void metadata_batch_fail(struct Client *sptr, const char *ref,
                          const char *code, const char *context,
-                         const char *description)
+                         const char *description, int window)
 {
   struct Connection *con;
   struct MdBatch *b = NULL;
@@ -2018,13 +2019,78 @@ void metadata_batch_fail(struct Client *sptr, const char *ref,
    * reference": the one dead-reference slot a connection has (one client
    * batch per connection), the one multiline's failures write.
    * m_metadata() ignores a METADATA line tagged with it, m_privmsg() and
-   * m_notice() a PRIVMSG or NOTICE; each is charged as an ordinary line
-   * (parse_client(): no batch is open for it). */
+   * m_notice() a PRIVMSG or NOTICE.  Writing the slot closes any earlier
+   * failure's window. */
   con_dead_batch_set(con, ref, 1);
-  /* Nothing applied, nothing else answers it -- and no cooldown and no flat
-   * charge: they price an applied batch's work (the specification,
-   * "Server implementation considerations"). */
+  /* A client may pipeline a whole batch behind its BATCH +, so the lines
+   * behind a failure may be many; charged one by one they could fake-lag
+   * it for minutes or flood it off for one refused batch.  Within the
+   * window (struct MdFailWindow: up to the batch's max-lines and max-bytes
+   * more, and its BATCH - once) they are taken free (parse_client(),
+   * metadata_batch_failed_line()) and still ignored, and the failure is
+   * priced with the metadata batch cooldown instead -- moved to the later
+   * of where it is and now + the price of what the batch held, at
+   * METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT, and again as each free line is
+   * counted.  No flat charge.  Only an opening that got past the
+   * BATCH_RATE_LIMIT block (@a window: an accepted batch that failed, an
+   * opening refused for the cooldown or its target) has a window, so
+   * there are no more of them a minute than BATCH_RATE_LIMIT allows; the
+   * lines behind a refusal before that block (no target, over the rate
+   * limit, before registration) are charged as any command. */
+  if (window) {
+    md_fail_window_open(&con_md_fail(con), CurrentTime,
+                        b ? b->max_lines
+                          : feature_int(FEAT_METADATA_BATCH_MAX_LINES),
+                        b ? b->max_bytes
+                          : feature_int(FEAT_METADATA_BATCH_MAX_BYTES),
+                        b ? b->bytes : 0);
+    con_md_cooldown_until(con) = md_fail_cooldown_until(
+        &con_md_fail(con), con_md_cooldown_until(con),
+        feature_int(FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT));
+  }
+  /* Nothing applied, nothing else answers it. */
   md_batch_free(b);
+}
+
+int metadata_batch_failed_ref(struct Client *cptr)
+{
+  struct Connection *con;
+
+  if (!cptr || !MyConnect(cptr) || !MetadataBatchInUse(cptr))
+    return 0;
+  con = cli_connect(cptr);
+  /* The window is open only while the slot holds the failed batch's
+   * reference (con_dead_batch_set() / _clear() close it), and no batch is
+   * open then (an opening clears the slot); tested anyway, as
+   * metadata_batch_dead_line() does. */
+  return con_md_fail(con).open && con_md_dead(con)
+      && con_dead_batch_id(con)[0] && !con_ml_batch_id(con)[0]
+      && !con_md_batch(con);
+}
+
+int metadata_batch_failed_line(struct Client *cptr, int parc, char *parv[])
+{
+  struct Connection *con;
+
+  if (!metadata_batch_failed_ref(cptr)
+      || 0 != strcmp(cli_msg_batch_tag(cptr), cli_dead_batch_id(cptr)))
+    return 0;
+  con = cli_connect(cptr);
+  /* Counted as the batch counts a line it holds (md_batch_line_bytes()). */
+  if (!md_fail_window_take(&con_md_fail(con),
+                           md_batch_line_bytes(parc, parv)))
+    return 0;
+  con_md_cooldown_until(con) = md_fail_cooldown_until(
+      &con_md_fail(con), con_md_cooldown_until(con),
+      feature_int(FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT));
+  return 1;
+}
+
+int metadata_batch_failed_end(struct Client *cptr)
+{
+  if (!metadata_batch_failed_ref(cptr))
+    return 0;
+  return md_fail_window_end(&con_md_fail(cli_connect(cptr)));
 }
 
 int metadata_batch_open(struct Client *sptr, const char *ref,
@@ -2050,12 +2116,12 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
                   (long)(con_md_cooldown_until(con) - CurrentTime));
     metadata_batch_fail(sptr, ref, "METADATA_BATCH_COOLDOWN", secs,
                         "Metadata batch cooldown active; retry after the "
-                        "listed seconds");
+                        "listed seconds", 1);
     return 0;
   }
   if (!md_batch_target_valid(sptr, target)) {
     metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
-                        "Invalid metadata batch");
+                        "Invalid metadata batch", 1);
     return 0;
   }
 
@@ -2110,12 +2176,12 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%s %s", b->target, parv[1]);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID_TARGET", ctx,
-                        "Invalid metadata batch target");
+                        "Invalid metadata batch target", 1);
     return 1;
   }
   if (kind != MD_BL_SET && kind != MD_BL_SUB && kind != MD_BL_UNSUB) {
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID", NULL,
-                        "Invalid metadata batch");
+                        "Invalid metadata batch", 1);
     return 1;
   }
 
@@ -2128,7 +2194,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_LINES", ctx,
-                        "Metadata batch max-lines exceeded");
+                        "Metadata batch max-lines exceeded", 1);
     return 1;
   }
   bytes = md_batch_line_bytes(parc, parv);
@@ -2138,7 +2204,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_BYTES", ctx,
-                        "Metadata batch max-bytes exceeded");
+                        "Metadata batch max-bytes exceeded", 1);
     return 1;
   }
 
@@ -2216,7 +2282,7 @@ int metadata_batch_check_timeout(struct Client *cptr)
   timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
   if (timeout <= 0 || CurrentTime - b->start < timeout)
     return 0;
-  metadata_batch_fail(cptr, NULL, "TIMEOUT", b->ref, "Batch timed out");
+  metadata_batch_fail(cptr, NULL, "TIMEOUT", b->ref, "Batch timed out", 1);
   return 1;
 }
 

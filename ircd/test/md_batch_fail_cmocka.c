@@ -12,7 +12,13 @@
  *    is not SET/SUB/UNSUB fail it the same way (INVALID_TARGET, INVALID);
  *  - an opening during the cooldown, or on a target that is not "*", the
  *    own nick or a valid channel name, is refused and its reference dead;
- *  - a failure starts no cooldown and adds no fake lag;
+ *  - a failure adds no fake lag; at METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT
+ *    0 (this suite's default) it starts no cooldown;
+ *  - a failure of an opening past the BATCH_RATE_LIMIT block opens the
+ *    free window for the lines behind it (max-lines / max-bytes more,
+ *    the BATCH - once) and prices the failure as a cooldown; a refusal
+ *    before it, an ended or discarded batch, a multiline reference, a new
+ *    opening and a dropped capability have none;
  *  - the batch timeout (CLIENT_BATCH_TIMEOUT) fails it with TIMEOUT <ref>;
  *  - a discard (CAP change, a revived ghost, a replacement) frees it,
  *    sends nothing and keeps no dead reference; the Connection freed with
@@ -64,6 +70,7 @@ int log_inassert;
 static int test_max_lines = 3;
 static int test_max_bytes = 200;
 static int timeout_setting = 30;
+static int fail_discount = 0;
 
 int feature_int(enum Feature feat)
 {
@@ -71,6 +78,7 @@ int feature_int(enum Feature feat)
   case FEAT_METADATA_BATCH_MAX_LINES: return test_max_lines;
   case FEAT_METADATA_BATCH_MAX_BYTES: return test_max_bytes;
   case FEAT_CLIENT_BATCH_TIMEOUT:     return timeout_setting;
+  case FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT: return fail_discount;
   default:                            return 0;
   }
 }
@@ -145,6 +153,7 @@ static int setup(void **state)
   test_max_lines = 3;
   test_max_bytes = 200;
   timeout_setting = 30;
+  fail_discount = 0;
   allocs = frees = acked = 0;
   memset(&failed, 0, sizeof(failed));
   return 0;
@@ -455,6 +464,186 @@ static void test_self_target_held_as_star(void **state)
   assert_string_equal(cli_md_batch(&cli)->lines->parv[1], "#CHAN");
 }
 
+/* The capabilities that put evilnet.github.io/metadata-batch in use
+ * (MetadataBatchInUse()). */
+static void caps_in_use(void)
+{
+  FlagSet(cli_active_own(&cli), CAP_EVILNET_METADATA_BATCH);
+  FlagSet(cli_active_own(&cli), CAP_DRAFT_METADATA2);
+  FlagSet(cli_active_own(&cli), CAP_BATCH);
+  *cli_active(&cli) = *cli_active_own(&cli);
+}
+
+/** A METADATA line tagged @a ref offered to the failed batch's window, as
+ * parse_client() does once its parameters are split. */
+static int failed_line(const char *ref, int parc, ...)
+{
+  char *parv[8];
+  va_list ap;
+  int i;
+
+  parv[0] = (char *)"nick";
+  va_start(ap, parc);
+  for (i = 1; i < parc; i++)
+    parv[i] = va_arg(ap, char *);
+  va_end(ap);
+  parv[parc] = NULL;
+  ircd_strncpy(cli_msg_batch_tag(&cli), ref, sizeof(con.con_msg_batch_tag));
+  return metadata_batch_failed_line(&cli, parc, parv);
+}
+
+/* An accepted batch that fails: a window under the limits it was opened
+ * with, the bytes it held kept for the price; the lines after the failure
+ * free up to max-lines more; past it charged, and closed for good. */
+static void test_window_after_failure(void **state)
+{
+  int i;
+
+  (void)state;
+  caps_in_use();
+  fail_discount = 10;
+  test_max_lines = 3;
+  test_max_bytes = 2000;
+  assert_int_equal(open_batch("w1", "*", ""), 1);
+  for (i = 0; i < 3; i++)
+    assert_int_equal(take("w1", 5, "*", "SET", "k", "v"), 1);   /* 3 x 18 bytes */
+  test_max_lines = 1;                               /* changed after the open: not the batch's */
+  assert_int_equal(take("w1", 5, "*", "SET", "k4", "v"), 1);    /* the 4th: MAX_LINES */
+  assert_string_equal(failed.code, "METADATA_BATCH_MAX_LINES");
+  assert_int_equal(con.con_md_fail.open, 1);
+  assert_int_equal(con.con_md_fail.max_lines, 3);
+  assert_int_equal(con.con_md_fail.max_bytes, 2000);
+  assert_int_equal((int)con.con_md_fail.held, 54);
+  assert_int_equal((int)con.con_md_fail.at, 1000);
+  assert_int_equal(cli_md_cooldown_until(&cli), 0);     /* (2 + 0) x 10 / 100 = 0 */
+  assert_int_equal(metadata_batch_failed_ref(&cli), 1);
+  /* another reference, or an untagged line: not the window's */
+  assert_int_equal(failed_line("w2", 5, "*", "SET", "k", "v"), 0);
+  assert_int_equal(failed_line("", 5, "*", "SET", "k", "v"), 0);
+  assert_int_equal(con.con_md_fail.lines, 0);
+  /* up to max-lines (3) more lines free, whatever the batch held */
+  for (i = 0; i < 3; i++)
+    assert_int_equal(failed_line("w1", 5, "*", "SET", "k", "v"), 1);
+  assert_int_equal((int)con.con_md_fail.bytes, 54);
+  assert_int_equal(failed_line("w1", 5, "*", "SET", "k", "v"), 0);   /* the 4th: charged */
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(metadata_batch_failed_ref(&cli), 0);
+  assert_int_equal(failed_line("w1", 5, "*", "SET", "k", "v"), 0);   /* closed for good */
+  assert_int_equal(metadata_batch_failed_end(&cli), 0);              /* its BATCH - too */
+  assert_string_equal(cli_dead_batch_id(&cli), "w1");             /* still ignored */
+  assert_int_equal(metadata_batch_dead_line(&cli), 1);
+  assert_int_equal(cli_since(&cli), 0);                              /* no flat charge */
+}
+
+/* The price: the later of the cooldown and the failure time + the price
+ * of the bytes held and taken since, moved as each free line is counted;
+ * never backwards.  The BATCH - is free once and closes the window. */
+static void test_window_price_and_end(void **state)
+{
+  char v[1001];
+  int i;
+
+  (void)state;
+  caps_in_use();
+  fail_discount = 10;
+  test_max_lines = 100;
+  test_max_bytes = 32768;
+  memset(v, 'x', sizeof(v) - 1);
+  v[sizeof(v) - 1] = '\0';
+  cli_md_cooldown_until(&cli) = CurrentTime + 3;
+  assert_int_equal(open_batch("p1", "*", ""), 0);   /* refused for the cooldown */
+  assert_string_equal(failed.code, "METADATA_BATCH_COOLDOWN");
+  assert_int_equal(con.con_md_fail.open, 1);
+  assert_int_equal(con.con_md_fail.max_lines, 100); /* the limits in effect now */
+  assert_int_equal(con.con_md_fail.max_bytes, 32768);
+  assert_int_equal((int)con.con_md_fail.held, 0);
+  assert_int_equal(cli_md_cooldown_until(&cli), CurrentTime + 3);   /* nothing behind it yet */
+  CurrentTime += 1;
+  /* 1017 bytes a line ("METADATA" 8 + 2 + 4 + 2 + 1001) */
+  for (i = 0; i < 2; i++)
+    assert_int_equal(failed_line("p1", 5, "*", "SET", "k", v), 1);
+  /* 2034 bytes: (2 + 15) x 10 / 100 = 1: 1001, earlier than 1003 */
+  assert_int_equal(cli_md_cooldown_until(&cli), 1003);
+  for (i = 0; i < 30; i++)
+    assert_int_equal(failed_line("p1", 5, "*", "SET", "k", v), 1);
+  /* 32544 bytes: (2 + 254) x 10 / 100 = 25 from the failure time 1000 */
+  assert_int_equal((int)con.con_md_fail.bytes, 32544);
+  assert_int_equal(cli_md_cooldown_until(&cli), 1025);
+  assert_int_equal(failed_line("p1", 5, "*", "SET", "k", v), 0);   /* past max-bytes: charged */
+  assert_int_equal(cli_md_cooldown_until(&cli), 1025);             /* and not priced */
+  assert_int_equal(metadata_batch_failed_end(&cli), 0);            /* closed */
+
+  /* the BATCH -: free once, it closes the window */
+  CurrentTime = 2000;
+  assert_int_equal(open_batch("p2", "#bad chan", ""), 0);          /* refused for the target */
+  assert_int_equal(con.con_md_fail.open, 1);
+  assert_int_equal(failed_line("p2", 5, "*", "SET", "k", "v"), 1);
+  assert_int_equal(metadata_batch_failed_end(&cli), 1);
+  assert_int_equal(metadata_batch_failed_end(&cli), 0);
+  assert_int_equal(failed_line("p2", 5, "*", "SET", "k", "v"), 0);
+
+  /* discount 0: no cooldown from failures; the window as before */
+  fail_discount = 0;
+  cli_md_cooldown_until(&cli) = 0;
+  assert_int_equal(open_batch("p3", "*", ""), 1);
+  for (i = 0; i < 30; i++)
+    assert_int_equal(take("p3", 5, "*", "SET", "k", v), 1);
+  assert_int_equal(take("p3", 3, "*", "LIST"), 1);                 /* INVALID */
+  assert_int_equal(con.con_md_fail.open, 1);
+  assert_int_equal((int)con.con_md_fail.held, 30510);
+  for (i = 0; i < 30; i++)
+    assert_int_equal(failed_line("p3", 5, "*", "SET", "k", v), 1);
+  assert_int_equal(cli_md_cooldown_until(&cli), 0);
+}
+
+/* No window: a refusal before the count (the caller says so), an ended
+ * batch's reference, a discard, a multiline reference, a new opening, the
+ * capability not in use. */
+static void test_no_window(void **state)
+{
+  (void)state;
+  caps_in_use();
+  fail_discount = 10;
+  test_max_lines = 100;
+  /* a refusal made before the BATCH_RATE_LIMIT block */
+  metadata_batch_fail(&cli, "n1", "RATE_LIMIT_EXCEEDED", "n1", "x", 0);
+  assert_string_equal(cli_dead_batch_id(&cli), "n1");
+  assert_int_equal(con.con_md_dead, 1);
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(failed_line("n1", 5, "*", "SET", "k", "v"), 0);
+  assert_int_equal(metadata_batch_failed_end(&cli), 0);
+
+  /* a window, then the slot written for something else: closed */
+  metadata_batch_fail(&cli, "n2", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  assert_int_equal(con.con_md_fail.open, 1);
+  con_dead_batch_set(&con, "n2", 1);                /* the same reference, an ended batch's */
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(failed_line("n2", 5, "*", "SET", "k", "v"), 0);
+  metadata_batch_fail(&cli, "n3", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  con_dead_batch_set(&con, "n3", 0);                /* a multiline batch's, same reference */
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(failed_line("n3", 5, "*", "SET", "k", "v"), 0);
+  metadata_batch_fail(&cli, "n4", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  metadata_batch_discard(&cli);                     /* a discard (CAP change, ...) */
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(failed_line("n4", 5, "*", "SET", "k", "v"), 0);
+  metadata_batch_fail(&cli, "n5", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  assert_int_equal(open_batch("n6", "*", ""), 1);   /* a new opening */
+  assert_int_equal(con.con_md_fail.open, 0);
+  assert_int_equal(failed_line("n5", 5, "*", "SET", "k", "v"), 0);
+  metadata_batch_discard(&cli);
+
+  /* the capability dropped (without the discard): nothing is free */
+  metadata_batch_fail(&cli, "n7", "METADATA_BATCH_COOLDOWN", "1", "x", 1);
+  assert_int_equal(con.con_md_fail.open, 1);
+  FlagClr(cli_active_own(&cli), CAP_EVILNET_METADATA_BATCH);
+  *cli_active(&cli) = *cli_active_own(&cli);
+  assert_int_equal(metadata_batch_failed_ref(&cli), 0);
+  assert_int_equal(failed_line("n7", 5, "*", "SET", "k", "v"), 0);
+  assert_int_equal(metadata_batch_failed_end(&cli), 0);
+  assert_int_equal(con.con_md_fail.lines, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -466,6 +655,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_open_refused, setup, teardown),
     cmocka_unit_test_setup_teardown(test_timeout, setup, teardown),
     cmocka_unit_test_setup_teardown(test_discard, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_window_after_failure, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_window_price_and_end, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_no_window, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

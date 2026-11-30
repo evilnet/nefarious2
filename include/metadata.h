@@ -1110,8 +1110,12 @@ extern const char *metadata_batch_ref(struct Client *cptr);
  * :<description> is sent; nothing of the batch is applied and nothing
  * else answers it; its reference is made dead
  * (con_dead_batch_id), so the lines tagged with it later are ignored;
- * the held batch, if any, is freed.  It starts no cooldown and adds no
- * flat charge.
+ * the held batch, if any, is freed.  It adds no flat charge.  With
+ * @a window it opens the failed batch's window (struct MdFailWindow: the
+ * lines behind it are taken free within the batch's max-lines and
+ * max-bytes, parse_client()) and moves the metadata batch cooldown to the
+ * later of where it is and now + the price of the bytes it held, at
+ * METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT.
  * @param[in] sptr Local client.
  * @param[in] ref NULL: @a sptr's open batch fails -- its reference, and
  *   the FAIL under the label of its BATCH + line (no-op when none is
@@ -1121,10 +1125,37 @@ extern const char *metadata_batch_ref(struct Client *cptr);
  * @param[in] code The FAIL code.
  * @param[in] context Its context parameter(s), NULL for none.
  * @param[in] description Its description.
+ * @param[in] window Non-zero: the opening got past the BATCH_RATE_LIMIT
+ *   block in m_batch() (an accepted batch that fails, an opening refused
+ *   for the cooldown or for its target), so the failure has a window.
+ *   Zero for a refusal before it (no target, RATE_LIMIT_EXCEEDED, before
+ *   registration): the lines behind it are charged as any command.  Told
+ *   by the caller, never inferred.
  */
 extern void metadata_batch_fail(struct Client *sptr, const char *ref,
                                 const char *code, const char *context,
-                                const char *description);
+                                const char *description, int window);
+
+/** The connection's dead reference is a failed metadata batch's whose
+ * window is open (struct MdFailWindow), with the capability in use.
+ * @return 1 so, 0 not. */
+extern int metadata_batch_failed_ref(struct Client *cptr);
+
+/** The METADATA line being handled (its parameters split: @a parc,
+ * @a parv as m_metadata() gets them) is tagged with the failed batch's
+ * reference and its window takes it (md_fail_window_take(), its bytes
+ * counted by md_batch_line_bytes()): it is not charged fake lag, and the
+ * cooldown moves to the failure's new price.  m_metadata() ignores it
+ * either way.
+ * @return 1 taken free, 0 charged as any command (and the window closed
+ *   when the line went past a limit). */
+extern int metadata_batch_failed_line(struct Client *cptr, int parc,
+                                      char *parv[]);
+
+/** The failed batch's BATCH -<ref> (the caller compared the reference):
+ * free once while its window is open, and it closes the window.
+ * @return 1 free, 0 charged as any command. */
+extern int metadata_batch_failed_end(struct Client *cptr);
 
 /** @a cptr's open metadata batch has been open CLIENT_BATCH_TIMEOUT
  * seconds or more: it fails with FAIL BATCH TIMEOUT <ref>, as a client

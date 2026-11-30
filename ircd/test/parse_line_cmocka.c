@@ -395,14 +395,60 @@ const char *metadata_batch_ref(struct Client *cptr)
 
 void metadata_batch_fail(struct Client *sptr, const char *ref,
                          const char *code, const char *context,
-                         const char *description)
+                         const char *description, int window)
 {
   (void)sptr; (void)context; (void)description;
+  assert_int_equal(window, 1);   /* parse.c fails only an open batch */
   if (ref)
     return;               /* an opening refused: not parse.c's */
   seen.md_fails++;
   snprintf(seen.md_code, sizeof(seen.md_code), "%s", code);
   test_md_ref[0] = '\0';  /* the batch is gone */
+}
+
+/* m_metadata.c's failed batch window (struct MdFailWindow): open or not,
+ * and how many more METADATA lines it takes free; what it was offered. */
+static int test_failed_open;
+static int test_failed_free;
+static struct {
+  int lines;               /* metadata_batch_failed_line() calls */
+  int parc;                /* the last one's */
+  char last[64];           /* its last parameter */
+  int ends;                /* metadata_batch_failed_end() calls that were free */
+} failed_seen;
+
+int metadata_batch_failed_ref(struct Client *cptr)
+{
+  (void)cptr;
+  return test_failed_open;
+}
+
+int metadata_batch_failed_line(struct Client *cptr, int parc, char *parv[])
+{
+  if (!test_failed_open
+      || strcmp(cli_msg_batch_tag(cptr), cli_dead_batch_id(cptr)))
+    return 0;
+  failed_seen.lines++;
+  failed_seen.parc = parc;
+  snprintf(failed_seen.last, sizeof(failed_seen.last), "%s",
+           parc > 1 && parv[parc - 1] ? parv[parc - 1] : "");
+  assert_null(parv[parc]);
+  if (test_failed_free <= 0) {
+    test_failed_open = 0;       /* past a limit: closed */
+    return 0;
+  }
+  test_failed_free--;
+  return 1;
+}
+
+int metadata_batch_failed_end(struct Client *cptr)
+{
+  (void)cptr;
+  if (!test_failed_open)
+    return 0;
+  test_failed_open = 0;
+  failed_seen.ends++;
+  return 1;
 }
 
 void batch_end_line(struct Client *cptr)
@@ -1993,9 +2039,124 @@ static void client_md_batch_fakelag_only_its_own_lines(void **state)
   user_cap(CAP_BATCH, 0);
 }
 
+/* A FAILED metadata batch with its window open (metadata_batch_failed_ref()):
+ * a METADATA line tagged with its reference is offered to the window once
+ * its parameters are split -- free if the window takes it, else charged
+ * what it would have been; the batch's BATCH - is free once.  Every other
+ * line is charged as before: another command or another reference, an
+ * untagged line, and everything once the window is closed. */
+static void client_failed_md_batch_window(void **state)
+{
+  static const struct { const char *line; int charged; int offered; } cases[] = {
+    { "@batch=F1 METADATA * SET k :a value", 0, 1 },
+    { "@batch=F1 METADATA #c SUB k", 0, 1 },
+    { "METADATA * SET k :untagged", 1, 0 },
+    { "@batch=F2 METADATA * SET k :another reference", 1, 0 },
+    { "@batch=F1 PRIVMSG #c :not METADATA", 1, 0 },
+    { "@batch=F1 PING :not METADATA", 1, 0 },
+    { "BATCH -F2", 1, 0 },
+    { "BATCH +F3 evilnet.github.io/metadata-batch *", 1, 0 },
+  };
+  char buf[128];
+  size_t i;
+  time_t ordinary;
+
+  (void)state;
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  user_cap(CAP_DRAFT_METADATA2, 1);
+  user_cap(CAP_BATCH, 1);
+  test_lagfactor = 120;
+  test_md_ref[0] = '\0';                          /* no batch open */
+  strcpy(cli_dead_batch_id(&user), "F1");
+
+  /* what an ordinary line of this size is charged */
+  test_failed_open = 0;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  ordinary = cli_since(&user) - 1000;
+  assert_true(ordinary > 0);
+  assert_int_equal(failed_seen.lines, 0);          /* closed: not offered */
+
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    test_failed_open = 1;
+    test_failed_free = 10;
+    memset(&failed_seen, 0, sizeof(failed_seen));
+    cli_since(&user) = 1000;
+    cli_lagcredit(&user) = 0;
+    memset(&seen, 0, sizeof(seen));
+    strcpy(buf, cases[i].line);
+    assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+    assert_int_equal(seen.handler_calls, 1);      /* the handler still sees it (and ignores it) */
+    assert_int_equal(failed_seen.lines, cases[i].offered);
+    if (cases[i].charged)
+      assert_true(cli_since(&user) > 1000);
+    else
+      assert_int_equal(cli_since(&user), 1000);
+  }
+  /* offered with its parameters split, as m_metadata() gets them */
+  test_failed_open = 1;
+  test_failed_free = 1;
+  memset(&failed_seen, 0, sizeof(failed_seen));
+  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(failed_seen.parc, 5);
+  assert_string_equal(failed_seen.last, "a value");
+
+  /* the window will not take it: charged exactly as an ordinary line */
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(failed_seen.lines, 2);
+  assert_int_equal(cli_since(&user) - 1000, ordinary);
+  assert_int_equal(test_failed_open, 0);
+  /* closed: later lines charged, not offered */
+  cli_since(&user) = 1000;
+  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(failed_seen.lines, 2);
+  assert_true(cli_since(&user) > 1000);
+
+  /* the batch's BATCH -: free once, it closes the window */
+  test_failed_open = 1;
+  test_failed_free = 10;
+  memset(&failed_seen, 0, sizeof(failed_seen));
+  cli_since(&user) = 1000;
+  strcpy(buf, "BATCH -F1");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_int_equal(cli_since(&user), 1000);
+  assert_int_equal(failed_seen.ends, 1);
+  strcpy(buf, "BATCH -F1");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_true(cli_since(&user) > 1000);           /* again: charged */
+  cli_since(&user) = 1000;
+  strcpy(buf, "@batch=F1 METADATA * SET k :after its end");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_true(cli_since(&user) > 1000);
+  assert_int_equal(failed_seen.lines, 0);
+
+  /* the capability out of use: the batch= tag is not read, nothing free */
+  test_failed_open = 1;
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
+  cli_since(&user) = 1000;
+  strcpy(buf, "@batch=F1 METADATA * SET k :inert");
+  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  assert_true(cli_since(&user) > 1000);
+
+  test_failed_open = 0;
+  cli_dead_batch_id(&user)[0] = '\0';
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+  user_cap(CAP_DRAFT_METADATA2, 0);
+  user_cap(CAP_BATCH, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test(client_failed_md_batch_window),
     cmocka_unit_test(server_tags_then_nothing_is_an_empty_line),
     cmocka_unit_test(server_prefix_then_nothing),
     cmocka_unit_test(server_p9_prefix_edges),
