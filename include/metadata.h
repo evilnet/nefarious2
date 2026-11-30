@@ -351,6 +351,9 @@ extern void metadata_burst_self_to_client(struct Client *to, int path);
  * with no account: everything it set before registration), its
  * before-connect writes and its subscriptions are dropped, and it is
  * inert from then on.
+ * It also clears the connection's metadata batch cooldown, on every path
+ * (a batch taken before registration must not make the first one after it
+ * wait); an open fail window is left alone.
  * @param[in] cptr A local client completing registration.
  * @param[in] path As for metadata_burst_self_to_client().
  * @return Non-zero if it is metadata-aware.
