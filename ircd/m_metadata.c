@@ -452,6 +452,26 @@ void metadata_send_join_notifications(struct Client *joiner, struct Channel *chp
   }
 }
 
+/** See include/metadata.h. */
+const char *metadata_list_avatar(struct Client *to, struct Channel *chptr)
+{
+  struct MetadataEntry *entry;
+
+  if (!to || !chptr || !MyConnect(to)
+      || !feature_bool(FEAT_CAP_message_tags)
+      || !feature_bool(FEAT_CAP_draft_metadata_2)
+      || !CapOwnHas(to, CAP_MSGTAGS)
+      || !CapOwnHas(to, CAP_DRAFT_METADATA2)
+      || !metadata_sub_check(to, "avatar"))
+    return NULL;
+
+  entry = metadata_get_channel(chptr, "avatar");
+  if (!entry || entry->visibility == METADATA_VIS_PRIVATE
+      || !entry->value || !*entry->value)
+    return NULL;
+  return entry->value;
+}
+
 /** Check if a client can see a specific metadata entry.
  * @param[in] viewer Client requesting to view.
  * @param[in] owner Client that owns the metadata (NULL for channels).
