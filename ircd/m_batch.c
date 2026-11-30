@@ -54,6 +54,7 @@
 #include "msg.h"
 #include "numeric.h"
 #include "numnicks.h"
+#include "s_auth.h"
 #include "s_bsd.h"
 #include "fakelag.h"
 #include "send.h"
@@ -2906,38 +2907,175 @@ static int md_dead_end_names(struct Connection *con, const char *ref)
   return 0 == strcmp(held, con_dead_batch_id(con));
 }
 
+/** Count the opening of a client batch (@a batch_ref, a valid reference)
+ * against BATCH_RATE_LIMIT, the opens a connection may make a minute --
+ * m_batch() for every type it takes, mr_batch() for a metadata batch taken
+ * before registration: one count per connection, whichever handler took
+ * the line.  Over the limit the opening is refused RATE_LIMIT_EXCEEDED
+ * <ref>; a metadata batch's (@a md_open) through the one failure path, so
+ * its reference is dead and the lines tagged with it are ignored
+ * (m_metadata.c) -- and charged as any command: an opening over the limit
+ * opens no free window (metadata_batch_fail()'s last argument 0), or the
+ * limit would not bound them.
+ * @return 1 refused (answered), 0 counted. */
+static int batch_open_rate_limited(struct Client *sptr, const char *batch_ref,
+                                   int md_open)
+{
+  struct Connection *con = cli_connect(sptr);
+  int rate_limit = feature_int(FEAT_BATCH_RATE_LIMIT);
+
+  if (rate_limit <= 0)
+    return 0;
+  /* Reset counter if we're in a new minute */
+  if (CurrentTime - con_batch_minute(con) >= 60) {
+    con_batch_minute(con) = CurrentTime;
+    con_batch_count(con) = 0;
+  }
+  if (con_batch_count(con) >= rate_limit) {
+    if (md_open)
+      metadata_batch_fail(sptr, batch_ref, "RATE_LIMIT_EXCEEDED",
+                          batch_ref, "Too many batches per minute", 0);
+    else
+      send_fail(sptr, "BATCH", "RATE_LIMIT_EXCEEDED", batch_ref,
+                "Too many batches per minute");
+    return 1;
+  }
+  con_batch_count(con)++;
+  return 0;
+}
+
+/** @a batch_ref (without its '+' or '-') is not a valid reference tag
+ * (is_valid_batch_reftag()): refused FAIL BATCH INVALID_REFTAG, the
+ * reference echoed when it can be (batch_echo_param()), and recorded as
+ * the connection's dead reference -- a metadata batch's when @a md_start
+ * (the opening of one, whether or not the client may open one now), so
+ * the lines tagged with it are ignored and its BATCH - is answered with
+ * nothing (md_dead_end_names()).  No window: refused before the
+ * BATCH_RATE_LIMIT count.  m_batch() for every BATCH, mr_batch() for an
+ * opening it would otherwise take.
+ * @return 1 refused (answered), 0 valid. */
+static int batch_reftag_refused(struct Client *sptr, const char *batch_ref,
+                                int md_start)
+{
+  if (is_valid_batch_reftag(batch_ref))
+    return 0;
+  send_fail(sptr, "BATCH", "INVALID_REFTAG",
+            batch_echo_param(batch_ref, BATCH_REFTAG_MAX),
+            "Invalid batch reference tag");
+  con_dead_batch_set(cli_connect(sptr), batch_ref, md_start);
+  return 1;
+}
+
+/** A metadata batch may be taken from @a sptr before registration: the
+ * window of the capability's before-connect token (the specification,
+ * "Sent by clients").  METADATA_BATCH_BEFORE_CONNECT on (the token is
+ * advertised); the client may open a metadata batch at all
+ * (md_batch_open_allowed(): the capability, a metadata capability and
+ * batch in use, the capability offered); it holds a login completed by a
+ * SASL exchange on this connection -- the 903: IsSASLComplete() with a
+ * SASL account, and not a login made by REGISTER, which sets the same
+ * flag and account (sasl_auth.c) and marks itself FLAG_REGLOGIN; and it
+ * has not sent CAP END (auth_cap_end_received()). */
+static int md_batch_prereg_window(struct Client *sptr)
+{
+  return feature_bool(FEAT_METADATA_BATCH_BEFORE_CONNECT)
+      && md_batch_open_allowed(sptr)
+      && IsSASLComplete(sptr) && !HasFlag(sptr, FLAG_REGLOGIN)
+      && cli_saslaccount(sptr)[0]
+      && !auth_cap_end_received(sptr);
+}
+
 /*
  * mr_batch - BATCH from a connection that has not completed registration
  *
- * No client batch is taken before registration ("Clients MUST NOT open a
- * metadata batch before connection registration has completed": the
- * specification, "Sent by clients"), and BATCH is otherwise ignored, as
- * m_ignore() would.  The one exception: the opening of a metadata batch
- * (evilnet.github.io/metadata-batch) from a connection that has the
- * capability in use -- capabilities are in use from CAP ACK, so the lines
- * tagged with its reference are read as tagged -- is refused as a batch:
- * FAIL BATCH METADATA_BATCH_INVALID, its reference the connection's dead
- * metadata reference (metadata_batch_fail()).  So the batch's METADATA
- * lines are ignored (m_metadata()) rather than run one by one as the
- * ordinary pre-registration SET/SUB/UNSUB they would be, and its BATCH -
- * is answered with nothing, here or by m_batch() once registered.  The
- * line is charged as any (parse_client(): no batch is open), and the
- * refusal is not counted against BATCH_RATE_LIMIT -- so it opens no free
- * window either (metadata_batch_fail()'s last argument 0): the lines
- * behind it are charged as any command.  A draft/multiline
- * BATCH, a BATCH -, and every other BATCH are ignored as before.
+ * One client batch is taken before registration: a metadata batch
+ * (evilnet.github.io/metadata-batch) of SUB and UNSUB lines on "*", inside
+ * the window of the capability's before-connect token -- after the 903 of
+ * a SASL login, before CAP END (md_batch_prereg_window()).  Everything
+ * else stays as it was:
+ *
+ *  - every BATCH that is neither the opening nor the end of a metadata
+ *    batch from a connection with the capability in use
+ *    (MetadataBatchInUse()) is ignored, as m_ignore() would -- a
+ *    draft/multiline batch among them: multiline is not taken before
+ *    registration;
+ *  - "BATCH -<ref>" of the open metadata batch applies it and answers it
+ *    (metadata_batch_close(): the -sub batch, named by the nick or "*").
+ *    The end of a dead one -- failed, ended, or refused at its opening
+ *    (md_dead_end_names()) -- and every other end are answered with
+ *    nothing;
+ *  - an opening outside the window, or with no target, is refused as a
+ *    batch: FAIL BATCH METADATA_BATCH_INVALID, its reference the
+ *    connection's dead metadata reference (metadata_batch_fail()), so its
+ *    METADATA lines are ignored (m_metadata()) rather than run one by one
+ *    as the ordinary pre-registration SET/SUB/UNSUB they would be.  Not
+ *    counted against BATCH_RATE_LIMIT, so it opens no free window either
+ *    (metadata_batch_fail()'s last argument 0);
+ *  - inside the window, an opening with an empty reference is answered
+ *    461 and one with an invalid reference FAIL BATCH INVALID_REFTAG, as
+ *    m_batch() answers them; a target other than "*" is refused
+ *    METADATA_BATCH_INVALID ("Clients that have not completed connection
+ *    registration MUST use * to target themselves"), not counted;
+ *  - the rest is counted against BATCH_RATE_LIMIT as m_batch() counts an
+ *    opening (batch_open_rate_limited(): RATE_LIMIT_EXCEEDED <ref> over
+ *    it) and opened marked subscriptions only (metadata_batch_open(), its
+ *    prereg argument), which applies the metadata batch cooldown
+ *    (METADATA_BATCH_COOLDOWN <seconds>).  A SET in it fails it
+ *    (metadata_batch_take()); one still open at CAP END is failed there
+ *    (cap_end(), m_cap.c).
+ *
+ * The opening line is charged as any (parse_client(): no batch is open);
+ * the batch's own lines and its BATCH - are not, and the batch is priced at
+ * its close, as after registration.
  */
 int mr_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
+  const char *ref;
+
   assert(0 != cptr);
   assert(cptr == sptr);
 
-  if (parc >= 3 && !EmptyString(parv[1]) && parv[1][0] == '+'
-      && !EmptyString(parv[2])
-      && 0 == ircd_strcmp(parv[2], METADATA_BATCH_TYPE)
-      && MyConnect(sptr) && MetadataBatchInUse(sptr))
-    metadata_batch_fail(sptr, parv[1] + 1, "METADATA_BATCH_INVALID", NULL,
+  if (!MyConnect(sptr) || !MetadataBatchInUse(sptr)
+      || parc < 2 || EmptyString(parv[1]))
+    return 0;
+
+  if (parv[1][0] == '-') {
+    ref = parv[1] + 1;
+    if (metadata_batch_ref(sptr)[0] && 0 == strcmp(ref, metadata_batch_ref(sptr)))
+      return metadata_batch_close(sptr);
+    /* A dead metadata reference's end (md_dead_end_names()) is swallowed,
+     * as m_batch() swallows it; every other end is ignored, as before. */
+    return 0;
+  }
+
+  if (parv[1][0] != '+' || parc < 3 || EmptyString(parv[2])
+      || 0 != ircd_strcmp(parv[2], METADATA_BATCH_TYPE))
+    return 0;
+  ref = parv[1] + 1;
+
+  /* Outside the window, or no target: refused as a batch, not counted. */
+  if (!md_batch_prereg_window(sptr) || parc < 4 || EmptyString(parv[3])) {
+    metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
                         "Invalid metadata batch", 0);
+    return 0;
+  }
+  /* The reference, as m_batch() checks it. */
+  if (EmptyString(ref))
+    return send_reply(sptr, ERR_NEEDMOREPARAMS, "BATCH");
+  if (batch_reftag_refused(sptr, ref, 1))
+    return 0;
+  /* Before registration a client names itself "*" only. */
+  if (0 != strcmp(parv[3], "*")) {
+    metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch", 0);
+    return 0;
+  }
+
+  if (batch_open_rate_limited(sptr, ref, 1))
+    return 0;
+  /* Counted: from here a failure of it has a free window
+   * (metadata_batch_fail()), the cooldown refusal included. */
+  metadata_batch_open(sptr, ref, "*", 1);
   return 0;
 }
 
@@ -3064,15 +3202,11 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   /* Validate batch reference tag charset and length.  For multiline a line
    * tagged with it is a dead line like any line tagged with a reference
    * that is not the open batch's (multiline_dead_line()); the metadata
-   * batch's code keeps it as the dead reference (con_dead_batch_id). */
-  if (!is_valid_batch_reftag(batch_ref)) {
-    send_fail(sptr, "BATCH", "INVALID_REFTAG",
-              batch_echo_param(batch_ref, BATCH_REFTAG_MAX),
-              "Invalid batch reference tag");
-    /* A metadata batch's opening refused (whether or not the client may
-     * open one now): its reference is a metadata batch's dead one. */
-    con_dead_batch_set(cli_connect(sptr), batch_ref,
-                       is_start && 0 == ircd_strcmp(batch_type, METADATA_BATCH_TYPE));
+   * batch's code keeps it as the dead reference (con_dead_batch_id).  A
+   * metadata batch's opening refused (whether or not the client may open
+   * one now): its reference is a metadata batch's dead one. */
+  if (batch_reftag_refused(sptr, batch_ref,
+                           is_start && 0 == ircd_strcmp(batch_type, METADATA_BATCH_TYPE))) {
     if (is_start)
       ml_opening_refused(con, batch_type);
     return 0;
@@ -3102,33 +3236,9 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * bounds how many batches a minute can be thrown away. */
 
     /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
-    {
-      int rate_limit = feature_int(FEAT_BATCH_RATE_LIMIT);
-      if (rate_limit > 0) {
-        /* Reset counter if we're in a new minute */
-        if (CurrentTime - con_batch_minute(con) >= 60) {
-          con_batch_minute(con) = CurrentTime;
-          con_batch_count(con) = 0;
-        }
-        /* Check rate limit */
-        if (con_batch_count(con) >= rate_limit) {
-          /* A metadata batch refused: through the one failure path, so
-           * its reference is dead and the lines tagged with it are
-           * ignored (m_metadata.c) -- and charged as any command: an
-           * opening over the limit opens no free window, or the limit
-           * would not bound them. */
-          if (md_open)
-            metadata_batch_fail(sptr, batch_ref, "RATE_LIMIT_EXCEEDED",
-                                batch_ref, "Too many batches per minute", 0);
-          else {
-            send_fail(sptr, "BATCH", "RATE_LIMIT_EXCEEDED", batch_ref,
-                      "Too many batches per minute");
-            ml_opening_refused(con, batch_type);
-          }
-          return 0;
-        }
-        con_batch_count(con)++;
-      }
+    if (batch_open_rate_limited(sptr, batch_ref, md_open)) {
+      ml_opening_refused(con, batch_type);
+      return 0;
     }
 
     /* A batch still open is replaced: it fails, FAIL BATCH
@@ -3152,7 +3262,7 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * cooldown and its target are judged in metadata_batch_open().  From
      * here a failure of it has a free window (metadata_batch_fail()). */
     if (md_open) {
-      metadata_batch_open(sptr, batch_ref, target);
+      metadata_batch_open(sptr, batch_ref, target, 0);
       return 0;
     }
     metadata_batch_discard(sptr);

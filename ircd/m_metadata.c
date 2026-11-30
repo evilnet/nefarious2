@@ -1808,10 +1808,12 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return exit_client(cptr, cptr, &me, "Use a different port");
 
   /* Before registration, a line tagged with the reference of a metadata
-   * batch refused at its opening (mr_batch(): no batch is taken before
-   * registration) is ignored whatever its subcommand, as the lines of a
-   * failed batch are once registered (below): the batch's lines are not
-   * run one by one as pre-registration commands. */
+   * batch refused at its opening (mr_batch(): outside the before-connect
+   * window), failed or ended is ignored whatever its subcommand, as the
+   * lines of a failed batch are once registered (below): the batch's lines
+   * are not run one by one as pre-registration commands.  A line of the
+   * batch mr_batch() took is not a dead one: it is held below
+   * (metadata_batch_take(), which has no registration test). */
   if (!IsRegistered(sptr) && metadata_batch_dead_line(sptr))
     return 0;
 
@@ -1930,6 +1932,7 @@ struct MdBatch {
   time_t start;               /**< When it opened */
   int max_lines;              /**< METADATA_BATCH_MAX_LINES when it opened: the batch keeps the limits it was opened under */
   int max_bytes;              /**< METADATA_BATCH_MAX_BYTES when it opened */
+  int prereg;                 /**< Taken before registration (mr_batch()): it holds SUB and UNSUB only, a SET fails it */
 };
 
 /** @a t names @a sptr itself: "*", or its nick (m_metadata.c resolves
@@ -2036,7 +2039,8 @@ void metadata_batch_fail(struct Client *sptr, const char *ref,
    * opening refused for the cooldown or its target) has a window, so
    * there are no more of them a minute than BATCH_RATE_LIMIT allows; the
    * lines behind a refusal before that block (no target, over the rate
-   * limit, before registration) are charged as any command. */
+   * limit, an opening before registration refused by mr_batch()) are
+   * charged as any command. */
   if (window) {
     md_fail_window_open(&con_md_fail(con), CurrentTime,
                         b ? b->max_lines
@@ -2094,7 +2098,7 @@ int metadata_batch_failed_end(struct Client *cptr)
 }
 
 int metadata_batch_open(struct Client *sptr, const char *ref,
-                        const char *target)
+                        const char *target, int prereg)
 {
   struct Connection *con;
   struct MdBatch *b;
@@ -2136,6 +2140,9 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
    * announces the new value) applies from the next batch. */
   b->max_lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
   b->max_bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
+  /* Before registration (mr_batch()): subscriptions only -- a SET is a
+   * line the batch may not hold (metadata_batch_take()). */
+  b->prereg = prereg ? 1 : 0;
   /* labeled-response: the label is the batch's answer's, the labeled
    * response made when the batch closes (metadata_batch_close()); this
    * line answers nothing now, not even by ACK (multiline's con_ml_label,
@@ -2167,10 +2174,13 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
   /* From here the line is the batch's: held, or the batch fails with it
    * (the specification, "Errors"), and it is never run as an ordinary
-   * command. */
+   * command.  A batch taken before registration holds SUB and UNSUB
+   * only: a SET in it fails it METADATA_BATCH_INVALID, as any line the
+   * batch may not hold. */
   kind = md_batch_classify(parc, parv, b->is_self,
                            parc >= 2 && parv[1]
-                           && md_batch_same_target(sptr, b, parv[1]), 0);
+                           && md_batch_same_target(sptr, b, parv[1]),
+                           b->prereg);
   if (kind == MD_BL_BAD_TARGET) {
     char ctx[BUFSIZE];
 
@@ -2296,15 +2306,18 @@ static int md_batch_in_pass(enum md_batch_line kind, int sets)
 
 /** The one parameter of the batches holding a metadata batch's replies:
  * for a self target (every line of which is held as "*"), the client's
- * nickname now; for a channel, the channel as the client's BATCH +
- * line spelled it.  Each reply inside echoes the spelling of its own
- * line (send_keyvalue()), which may differ in case. */
+ * nickname now -- as the replies inside name the client (%C): its nick
+ * once NICK has set it, registered or not, "*" before (and while a NICK
+ * is deferred against a held session, which sets no name); for a channel,
+ * the channel as the client's BATCH + line spelled it.  Each reply inside
+ * echoes the spelling of its own line (send_keyvalue()), which may differ
+ * in case. */
 static const char *md_batch_reply_target(struct Client *sptr,
                                          const struct MdBatch *b)
 {
   if (!b->is_self)
     return b->target;
-  return (IsUser(sptr) && cli_name(sptr)[0]) ? cli_name(sptr) : "*";
+  return cli_name(sptr)[0] ? cli_name(sptr) : "*";
 }
 
 /** One pass of metadata_batch_close(): the held lines of one kind -- the

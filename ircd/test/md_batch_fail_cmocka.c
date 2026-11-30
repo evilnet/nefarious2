@@ -22,7 +22,11 @@
  *  - the batch timeout (CLIENT_BATCH_TIMEOUT) fails it with TIMEOUT <ref>;
  *  - a discard (CAP change, a revived ghost, a replacement) frees it,
  *    sends nothing and keeps no dead reference; the Connection freed with
- *    a batch open frees it.
+ *    a batch open frees it;
+ *  - a batch taken before registration (metadata_batch_open()'s prereg)
+ *    holds SUB and UNSUB; a SET in it fails it METADATA_BATCH_INVALID with
+ *    nothing held; its answer is named by the nick once NICK set one,
+ *    registered or not, "*" before.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections, so the program keeps the batch functions
@@ -173,10 +177,18 @@ static int open_batch(const char *ref, const char *target, const char *label)
 
   ircd_strncpy(cli_label(&cli), label, sizeof(con.con_label));
   cli_label_responded(&cli) = 0;
-  r = metadata_batch_open(&cli, ref, target);
+  r = metadata_batch_open(&cli, ref, target, 0);
   cli_label(&cli)[0] = '\0';
   cli_label_responded(&cli) = 0;
   return r;
+}
+
+/** Open batch @a ref on "*" before registration (mr_batch(): marked
+ * subscriptions only), from a connection still registering. */
+static int open_prereg(const char *ref)
+{
+  cli_status(&cli) = STAT_UNKNOWN_USER;
+  return metadata_batch_open(&cli, ref, "*", 1);
 }
 
 /** One line "METADATA <a1> <a2> ..." tagged with @a ref, as m_metadata()
@@ -644,9 +656,86 @@ static void test_no_window(void **state)
   assert_int_equal(con.con_md_fail.lines, 0);
 }
 
+/* A batch taken before registration holds SUB and UNSUB only: a SET in
+ * it fails the whole batch METADATA_BATCH_INVALID, the SUB held before it
+ * freed with it -- nothing held, the reference dead. */
+static void test_prereg_batch_fails_on_set(void **state)
+{
+  (void)state;
+  test_max_lines = 100;
+  assert_int_equal(open_prereg("q1"), 1);
+  assert_non_null(cli_md_batch(&cli));
+  assert_int_equal(cli_md_batch(&cli)->prereg, 1);
+  assert_int_equal(take("q1", 4, "*", "SUB", "k1"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(cli_md_batch(&cli)->line_count, 1);
+  assert_int_equal(take("q1", 5, "*", "SET", "k1", "v"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);                  /* the SUB went with it */
+  assert_string_equal(cli_dead_batch_id(&cli), "q1");
+  assert_int_equal(con.con_md_dead, 1);
+
+  /* the same SET in a batch opened after registration is held */
+  memset(&failed, 0, sizeof(failed));
+  cli_status(&cli) = STAT_USER;
+  assert_int_equal(open_batch("q2", "*", ""), 1);
+  assert_int_equal(cli_md_batch(&cli)->prereg, 0);
+  assert_int_equal(take("q2", 5, "*", "SET", "k1", "v"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(cli_md_batch(&cli)->line_count, 1);
+}
+
+/* A batch taken before registration holds its SUB and UNSUB lines, in the
+ * order sent, as one after registration does. */
+static void test_prereg_batch_holds_sub_and_unsub(void **state)
+{
+  struct MdBatchLine *l;
+
+  (void)state;
+  test_max_lines = 100;
+  assert_int_equal(open_prereg("q3"), 1);
+  assert_int_equal(take("q3", 6, "*", "SUB", "k1", "k2", "k3"), 1);
+  assert_int_equal(take("q3", 4, "*", "UNSUB", "k2"), 1);
+  assert_int_equal(take("q3", 4, "*", "SUB", "k4"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_non_null(cli_md_batch(&cli));
+  assert_int_equal(cli_md_batch(&cli)->line_count, 3);
+  l = cli_md_batch(&cli)->lines;
+  assert_int_equal(l->kind, MD_BL_SUB);
+  assert_int_equal(l->parc, 6);
+  assert_string_equal(l->parv[5], "k3");
+  assert_int_equal(l->next->kind, MD_BL_UNSUB);
+  assert_int_equal(l->next->next->kind, MD_BL_SUB);
+  /* still a batch: a line that is no subcommand at all fails it too */
+  assert_int_equal(take("q3", 3, "*", "LIST"), 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);
+}
+
+/* The parameter of the answer's batches for a self target is what the
+ * replies inside name the client by (%C): its nick once NICK has set it,
+ * registered or not, "*" before. */
+static void test_prereg_reply_target(void **state)
+{
+  (void)state;
+  assert_int_equal(open_prereg("q4"), 1);
+  cli_name(&cli)[0] = '\0';
+  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "*");
+  ircd_strncpy(cli_name(&cli), "early", sizeof(cli_name(&cli)));
+  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "early");
+  cli_status(&cli) = STAT_USER;
+  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "early");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(test_prereg_batch_fails_on_set, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_prereg_batch_holds_sub_and_unsub, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_prereg_reply_target, setup, teardown),
     cmocka_unit_test_setup_teardown(test_limits_kept_from_open, setup, teardown),
     cmocka_unit_test_setup_teardown(test_self_target_held_as_star, setup, teardown),
     cmocka_unit_test_setup_teardown(test_max_lines_before_copy, setup, teardown),

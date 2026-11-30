@@ -159,6 +159,13 @@ void bounce_recompute_session_caps(struct Client *primary)
 { *cli_active(primary) = *cli_active_own(primary); }
 void bounce_emit_alias_caps(struct Client *cptr) { (void)cptr; }
 void metadata_sub_free(struct Client *cptr) { (void)cptr; }
+/* cap_end() fails a metadata batch still open (m_metadata.c): none is
+ * open here. */
+const char *metadata_batch_ref(struct Client *cptr) { (void)cptr; return ""; }
+void metadata_batch_fail(struct Client *sptr, const char *ref,
+                         const char *code, const char *context,
+                         const char *description, int window)
+{ (void)sptr; (void)ref; (void)code; (void)context; (void)description; (void)window; }
 int labeled_batch_start(struct Client *sptr) { (void)sptr; return 0; }
 void labeled_batch_end(struct Client *sptr) { (void)sptr; }
 const char *batch_current_id(struct Client *cli) { (void)cli; return ""; }

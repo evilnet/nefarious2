@@ -1076,14 +1076,18 @@ struct MdBatch;
  * The label of the BATCH + line is kept for the batch's answer (the
  * labeled response at its close) and answers nothing now.  The caller has checked the capability, the
  * reference and the other batch type, and counted the opening against
- * BATCH_RATE_LIMIT.
+ * BATCH_RATE_LIMIT -- m_batch() after registration, mr_batch() before it
+ * (inside the window: after a SASL login, before CAP END, target "*").
  * @param[in] sptr Local client opening it.
  * @param[in] ref The batch reference (without its '+').
  * @param[in] target The batch's target: "*", the client's nick or a channel.
+ * @param[in] prereg Non-zero: taken before registration (mr_batch()); the
+ *   batch holds SUB and UNSUB only, a SET fails it METADATA_BATCH_INVALID
+ *   (md_batch_classify()'s subs_only).  m_batch() passes 0.
  * @return 1 when opened, 0 when not.
  */
 extern int metadata_batch_open(struct Client *sptr, const char *ref,
-                               const char *target);
+                               const char *target, int prereg);
 
 /** A METADATA line tagged with the open batch's reference: held (a copy
  * of parv[1..]) when it is one the batch can hold and within max-lines
@@ -1128,9 +1132,12 @@ extern const char *metadata_batch_ref(struct Client *cptr);
  * @param[in] window Non-zero: the opening got past the BATCH_RATE_LIMIT
  *   block in m_batch() (an accepted batch that fails, an opening refused
  *   for the cooldown or for its target), so the failure has a window.
- *   Zero for a refusal before it (no target, RATE_LIMIT_EXCEEDED, before
- *   registration): the lines behind it are charged as any command.  Told
- *   by the caller, never inferred.
+ *   Zero for a refusal before it (no target, RATE_LIMIT_EXCEEDED, an
+ *   opening before registration refused by mr_batch()): the lines behind
+ *   it are charged as any command.  An opening mr_batch() counted and
+ *   metadata_batch_open() refused, a batch taken before registration that
+ *   fails, and one still open at CAP END (cap_end()) are counted: non-zero.
+ *   Told by the caller, never inferred.
  */
 extern void metadata_batch_fail(struct Client *sptr, const char *ref,
                                 const char *code, const char *context,

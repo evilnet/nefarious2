@@ -1204,8 +1204,20 @@ cap_clear(struct Client *sptr, const char *caplist)
 static int
 cap_end(struct Client *sptr, const char *caplist)
 {
-  if (!IsUnknown(sptr) || !cli_auth(sptr)) /* registration has completed... */
+  if (!IsUnknown(sptr)) /* registration has completed... */
     return 0; /* so just ignore the message... */
+
+  /* A metadata batch taken before registration (mr_batch()) ends before
+   * CAP END: one still open here fails as a whole, nothing of it applied,
+   * its reference dead (the specification, "Errors").  Before the auth
+   * request hears of CAP END, which may complete registration at once.
+   * Its opening was counted against BATCH_RATE_LIMIT: a window. */
+  if (metadata_batch_ref(sptr)[0])
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID", NULL,
+                        "Metadata batch still open at CAP END", 1);
+
+  if (!cli_auth(sptr)) /* registration is already under way */
+    return 0;
 
   return auth_cap_done(cli_auth(sptr));
 }

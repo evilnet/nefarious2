@@ -2204,7 +2204,8 @@ struct Client {
   (CapOwnHas((cli), CAP_DRAFT_MULTILINE) && CapOwnHas((cli), CAP_BATCH))
 /** evilnet.github.io/metadata-batch is in use on this connection: its
  * batch= tags are read, a refused open records the dead metadata
- * reference, mr_batch() refuses one before registration.  Asks
+ * reference, mr_batch() takes one before registration inside the
+ * before-connect window and refuses the rest.  Asks
  * MetadataAware(), not a metadata capability of its own
  * (include/metadata.h) -- which holds only with batch too (CapActive(),
  * the same set as the connection's own: bounce_recompute_session_caps()).

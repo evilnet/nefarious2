@@ -2186,6 +2186,26 @@ int auth_cap_done(struct AuthRequest *auth)
   return check_auth_finished(auth);
 }
 
+/** Has @a cptr sent CAP END (or is it past the point where one matters)?
+ * Asked by mr_batch(): a metadata batch is taken before registration only
+ * before CAP END.  An auth request with AR_CAP_DONE has received it; a
+ * connection with no auth request any more is registering already -- the
+ * request goes once every check is done, CAP END among them when
+ * negotiation was started (auth_cap_start()), and in the cases where
+ * registration is still pending after that (a NICK deferred against a
+ * held session, a bouncer burst defer) the request is already gone.
+ * @param[in] cptr Local client, not registered.
+ * @return 1 so, 0 CAP END not received yet.
+ */
+int auth_cap_end_received(const struct Client *cptr)
+{
+  const struct AuthRequest *auth;
+
+  if (!cptr || !cli_connect(cptr) || !(auth = cli_auth(cptr)))
+    return 1;
+  return FlagHas(&auth->flags, AR_CAP_DONE) ? 1 : 0;
+}
+
 /** Mark that SASL authentication has started.
  * This blocks authorization until auth_sasl_done() is called.
  * @param[in] auth Authorization request for client.
