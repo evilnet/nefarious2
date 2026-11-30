@@ -2195,7 +2195,8 @@ those reasons, switching CAP_draft_metadata_2 sends nothing of it.  A
 client uses it together with 'batch' and 'draft/metadata-2': once
 registered, a client without 'batch' has its opening refused as one of an
 unknown type (FAIL BATCH UNKNOWN_TYPE, below), since the answer is a server
-batch holding nested batches (before registration, see below).
+batch holding nested batches (before registration, see below: a batch of
+SUB and UNSUB lines is taken after a SASL login).
 
 A client that keeps many metadata keys (a web client's settings: about
 500) writes and subscribes to them in batches of this type:
@@ -2245,24 +2246,75 @@ METADATA_BATCH_INVALID_TARGET.  The -set and -sub batches of a batch on
 the METADATA_BATCH_MAX_LINES and METADATA_BATCH_MAX_BYTES in effect when
 it was opened; a change applies from the next batch.
 
-A metadata batch is not taken before registration.  A client that has
-the capability in use (from its CAP ACK of it, 'draft/metadata-2' and
-'batch') and opens one before registration completes is answered FAIL
-BATCH METADATA_BATCH_INVALID: the batch's tagged METADATA lines are
-ignored, not run as ordinary pre-registration commands, and its BATCH - is
-answered with nothing.  A client that has not negotiated 'batch' does not
-have the capability in use: its opening before registration is ignored
-with no reply, its batch tags are not read, and each tagged SET, SUB or
-UNSUB runs as the ordinary pre-registration command it is (a SET is
-applied).  The METADATA_BATCH_INVALID refusal is not counted against
-BATCH_RATE_LIMIT.  An untagged METADATA SET, SUB or UNSUB before
-registration is handled as before, and every other BATCH before
-registration (a multiline one included) is ignored as before.  So no
-opening before registration is answered UNKNOWN_TYPE: it is refused
+A metadata batch is taken before registration in one case: a batch of
+SUB and UNSUB lines on "*", sent by a client logged in by SASL on this
+connection that has not sent CAP END. The server announces it with the
+token before-connect, last in the capability's value
+(METADATA_BATCH_BEFORE_CONNECT). The window runs from the client's 903
+to its CAP END. The login is a completed SASL exchange on this
+connection; an account logged in by REGISTER before registration does
+not open the window. The target is "*" only (not the client's own nick),
+and there is no SET in such a batch: a SET fails it (FAIL BATCH
+METADATA_BATCH_INVALID) and nothing of it, the SUBs before it included,
+is applied.
+
+The batch is held and applied at its BATCH -, below METADATA_RATE_LIMIT
+as after registration, and answered at once, before CAP END: one
+top-level 'evilnet.github.io/metadata-batch-sub' batch (a label on the
+opening gives the usual labeled response, an ACK when the batch is
+empty). Its parameter is the client's nick when it has sent NICK and "*"
+when it has not, and the 770 and 771 lines inside name the same. No
+synchronization follows, and nothing else about metadata is sent to the
+connection before it registers: no notification of a change to a
+subscribed key, no values; the client is sent its own metadata when it
+registers.
+
+A batch still open when CAP END arrives is failed (FAIL BATCH
+METADATA_BATCH_INVALID) and nothing of it is applied; registration then
+goes on. An opening sent after CAP END, while registration is still
+pending, is refused. A batch left open on a connection that never
+registers is failed TIMEOUT no later than the server closes the
+connection, which is the registration timeout (CONNECTTIMEOUT) and can
+be later than the CLIENT_BATCH_TIMEOUT that applies after registration.
+Inside the window an opening is answered as after registration: an empty
+reference 461, an invalid one FAIL BATCH INVALID_REFTAG, over
+BATCH_RATE_LIMIT RATE_LIMIT_EXCEEDED, during the cooldown
+METADATA_BATCH_COOLDOWN; it counts against BATCH_RATE_LIMIT as any
+opening does. The batch is priced at its close as after registration,
+and completing registration ends the cooldown it started: the first
+batch after the welcome is not refused for it. A failed batch's lines
+that arrive after registration can still start a new, short cooldown, as
+a failure does.
+
+The subscriptions, the batch cooldown and the batch-opening count belong
+to the client's connection, and nothing carries over a disconnect: a
+client must subscribe on every connection. A connection that revives a
+held session (the bouncer) brings its own subscriptions, those of its
+batch before registration, and its own batch state; the subscriptions of
+the session's previous socket are gone, dropped when that socket went
+into hold together with any metadata batch it had left open. A device
+that attaches to a live session keeps its own subscriptions.
+
+Outside the window every opening before registration is refused as
+before: a client that has the capability in use (from its CAP ACK of it,
+'draft/metadata-2' and 'batch') and opens a batch before the 903,
+without a login, after a login by REGISTER, after CAP END, on a target
+other than "*", or while METADATA_BATCH_BEFORE_CONNECT is FALSE is
+answered FAIL BATCH METADATA_BATCH_INVALID: the batch's tagged METADATA
+lines are ignored, not run as ordinary pre-registration commands, and
+its BATCH - is answered with nothing. A client that has not negotiated
+'batch' does not have the capability in use: its opening before
+registration is ignored with no reply, its batch tags are not read, and
+each tagged SET, SUB or UNSUB runs as the ordinary pre-registration
+command it is (a SET is applied). The METADATA_BATCH_INVALID refusal is
+not counted against BATCH_RATE_LIMIT. An untagged METADATA SET, SUB or
+UNSUB before registration is handled as before, and every other BATCH
+before registration (a multiline one included) is ignored as before. So
+no opening before registration is answered UNKNOWN_TYPE: it is refused
 METADATA_BATCH_INVALID while the client has the capability,
-'draft/metadata-2' and 'batch' acknowledged (even when the capability has
-been withdrawn since), and ignored otherwise; the UNKNOWN_TYPE refusals
-below are a registered client's.
+'draft/metadata-2' and 'batch' acknowledged (even when the capability
+has been withdrawn since), and ignored otherwise; the UNKNOWN_TYPE
+refusals below are a registered client's.
 
 What a batch costs.  The batch's own lines and its BATCH - are not charged
 fake lag one by one; its BATCH + is charged as any command.  A batch that
@@ -2317,7 +2369,9 @@ opening that opens a batch.  An opening refused before the count is not:
 one with no target (METADATA_BATCH_INVALID), an invalid reference
 (INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE, once
 registered), one over the limit itself (RATE_LIMIT_EXCEEDED), and one
-sent before registration.  Such an opening holds nothing, and the lines
+sent before registration outside the window of the before-connect token
+(inside it an opening is counted as any other).  Such an opening holds
+nothing, and the lines
 tagged with its reference are charged as ordinary commands (and the
 METADATA ones ignored).  A connection can therefore make the server read
 and throw away no more than BATCH_RATE_LIMIT batches a minute, each of
@@ -2349,7 +2403,10 @@ sent in reply to its BATCH - -- with FAIL BATCH and one of:
  * METADATA_BATCH_COOLDOWN <seconds>: opened during the cooldown;
  * METADATA_BATCH_INVALID: opened with no target, or on a target that is
    not "*", the client's own nick or a valid channel name; opened before
-   registration; a tagged line that is not METADATA SET, SUB or UNSUB
+   registration outside the window of the before-connect token, or inside
+   it on a target other than "*"; a SET in a batch opened before
+   registration; a batch opened before registration that is still open
+   at CAP END; a tagged line that is not METADATA SET, SUB or UNSUB
    (such a line is not run); or a line too long to read (417) while the
    batch is open;
  * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
@@ -2781,10 +2838,14 @@ Whether the value of the evilnet.github.io/metadata-batch capability
 carries the token before-connect (last in the value: "max-lines=100,
 max-bytes=32768,before-connect"), which tells a client that a batch of
 SUB and UNSUB lines (never SET) may be sent before registration, once
-the client is logged in by SASL.  A change is sent to cap-notify clients
-by CAP NEW.  FALSE leaves the token out; a batch is then taken only
-after registration, as before.  The capability itself is governed by
-CAP_evilnet_metadata_batch (see there).
+the client's SASL exchange has completed on this connection (its 903;
+a login by REGISTER does not count) and before its CAP END.  A change is
+sent to cap-notify clients by CAP NEW.  FALSE leaves the token out; a
+batch is then taken only after registration, as before, and every
+opening before it is refused FAIL BATCH METADATA_BATCH_INVALID.  The
+subscriptions such a batch makes belong to the connection: a client
+subscribes on every connection (see CAP_evilnet_metadata_batch).  The
+capability itself is governed by CAP_evilnet_metadata_batch (see there).
 
 METADATA_MAX_KEYS
  * Type: integer
