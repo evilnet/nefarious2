@@ -2519,7 +2519,8 @@ void metadata_batch_discard(struct Client *cptr)
   /* Nothing is left to resume or to fail later, and no dead reference is
    * kept either (multiline_discard_batch(), the model) -- cleared even when
    * no metadata batch is open: its callers rely on that (the multiline
-   * open after it, cap_dependents_drop(), the ghost revive, and
+   * open after it, cap_dependents_drop(), the hold (bounce_hold_session()),
+   * the ghost revive, and
    * metadata_batch_open() before its refusals). */
   con_dead_batch_clear(cli_connect(cptr));
 }

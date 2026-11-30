@@ -1202,7 +1202,8 @@ extern int metadata_batch_close(struct Client *sptr);
 
 /** Discard @a cptr's open metadata batch silently (nothing sent); frees,
  * and keeps no dead reference (multiline_discard_batch(), the model):
- * for a socket that is gone (a held ghost's, at its revive), a CAP change
+ * for a socket that is gone (a client going into hold, bounce_hold_session();
+ * a held ghost's, at its revive), a CAP change
  * that takes the capability out of use, and a batch replaced by another. */
 extern void metadata_batch_discard(struct Client *cptr);
 
