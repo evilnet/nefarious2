@@ -520,6 +520,7 @@ struct notify_iter_data {
   const char *account;
   const char *message;
   size_t message_len;
+  int urgent;           /* a message the user should see now (Urgency) */
 };
 
 static int notify_iter_cb(const char *stored, void *data)
@@ -554,7 +555,7 @@ static int notify_iter_cb(const char *stored, void *data)
   ctx->endpoint[sizeof(ctx->endpoint) - 1] = '\0';
 
   /* Send push notification asynchronously */
-  if (webpush_notify(&sub, nid->message, nid->message_len,
+  if (webpush_notify(&sub, nid->message, nid->message_len, nid->urgent,
                      notify_send_cb, ctx) != 0) {
     /* Delivery submission failed */
     wp_delivery.submit_fail++;
@@ -572,9 +573,11 @@ static int notify_iter_cb(const char *stored, void *data)
  * @param[in] account IRC account name.
  * @param[in] message Notification message payload.
  * @param[in] message_len Length of message.
+ * @param[in] urgent A message the user should see now: sent with
+ *   webpush_urgency_header()'s Urgency (a read relay is not).
  */
 void webpush_notify_account(const char *account, const char *message,
-                            size_t message_len)
+                            size_t message_len, int urgent)
 {
   struct notify_iter_data nid;
 
@@ -587,6 +590,7 @@ void webpush_notify_account(const char *account, const char *message,
   nid.account = account;
   nid.message = message;
   nid.message_len = message_len;
+  nid.urgent = urgent;
 
   log_write(LS_SYSTEM, L_DEBUG, 0,
             "WebPush: notify_account: iterating subscriptions for %s", account);
@@ -1098,7 +1102,7 @@ static void webpush_emit_resolved(const char *account, const char *kind,
                 (msgid && msgid[0]) ? msgid : "-");
       return;
     }
-    webpush_notify_account(account, line, (size_t)len);
+    webpush_notify_account(account, line, (size_t)len, 1);
     return;
   }
 
@@ -1129,7 +1133,7 @@ static void webpush_emit_resolved(const char *account, const char *kind,
       return;
     dumplen = strlen(dump);
     if (dumplen > 0 && dumplen <= WEBPUSH_MAX_PAYLOAD)
-      webpush_notify_account(account, dump, dumplen);
+      webpush_notify_account(account, dump, dumplen, 1);
     else
       log_write(LS_SYSTEM, L_WARNING, 0,
                 "WebPush: %s JSON payload for %s does not fit; dropped", kind, account);
@@ -1151,7 +1155,7 @@ static void webpush_emit_resolved(const char *account, const char *kind,
   }
   str_appendf(out, sizeof(out), &pos, "}");
   if (pos > 1 && pos < sizeof(out) && out[pos - 1] == '}')
-    webpush_notify_account(account, out, pos);
+    webpush_notify_account(account, out, pos, 1);
   else
     log_write(LS_SYSTEM, L_WARNING, 0,
               "WebPush: %s JSON payload for %s does not fit; dropped", kind, account);
@@ -1187,7 +1191,7 @@ static void webpush_emit_read(const char *account, const char *target,
               "WebPush: MARKREAD payload for %s/%s does not fit; dropped", account, target);
     return;
   }
-  webpush_notify_account(account, line, (size_t)len);
+  webpush_notify_account(account, line, (size_t)len, 0);
 }
 
 /** The arming time carried on a WP R/B line (trailing param), or 0 when

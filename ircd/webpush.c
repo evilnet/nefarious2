@@ -984,7 +984,7 @@ static int webpush_connect_check(const struct sockaddr *addr, size_t len,
 
 int webpush_send_async(const struct webpush_subscription *sub,
                        const unsigned char *encrypted, size_t encrypted_len,
-                       unsigned long ttl,
+                       unsigned long ttl, int urgent,
                        webpush_send_cb cb, void *cb_data)
 {
   struct kc_http_request req;
@@ -1048,6 +1048,19 @@ int webpush_send_async(const struct webpush_subscription *sub,
   if (!headers)
     goto error;
 
+  /* A message the user should see now asks for prompt delivery: a
+   * normal-priority one may be held while an Android device dozes.  Not
+   * Apple's service, nor a read relay (webpush_urgency_header()). */
+  {
+    const char *urgency = webpush_urgency_header(sub->endpoint, urgent);
+
+    if (urgency) {
+      headers = curl_slist_append(headers, urgency);
+      if (!headers)
+        goto error;
+    }
+  }
+
   {
     char auth_hdr_full[1100];
     snprintf(auth_hdr_full, sizeof(auth_hdr_full),
@@ -1100,10 +1113,11 @@ error:
 
 int webpush_send_async(const struct webpush_subscription *sub,
                        const unsigned char *encrypted, size_t encrypted_len,
-                       unsigned long ttl,
+                       unsigned long ttl, int urgent,
                        webpush_send_cb cb, void *cb_data)
 {
-  (void)sub; (void)encrypted; (void)encrypted_len; (void)ttl; (void)cb; (void)cb_data;
+  (void)sub; (void)encrypted; (void)encrypted_len; (void)ttl; (void)urgent;
+  (void)cb; (void)cb_data;
   log_write(LS_SYSTEM, L_ERROR, 0,
             "WebPush: built without libkc (--enable-keycloak): cannot deliver");
   return -1;
@@ -1116,7 +1130,7 @@ int webpush_send_async(const struct webpush_subscription *sub,
  * ---------------------------------------------------------------------------*/
 
 int webpush_notify(const struct webpush_subscription *sub,
-                   const char *message, size_t message_len,
+                   const char *message, size_t message_len, int urgent,
                    webpush_send_cb cb, void *cb_data)
 {
   unsigned char encrypted[WEBPUSH_ENCRYPTED_MAX];
@@ -1147,7 +1161,7 @@ int webpush_notify(const struct webpush_subscription *sub,
               encrypted_len, host);
   }
 
-  return webpush_send_async(sub, encrypted, encrypted_len, 0, cb, cb_data);
+  return webpush_send_async(sub, encrypted, encrypted_len, 0, urgent, cb, cb_data);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1255,14 +1269,14 @@ int webpush_encrypt(const struct webpush_subscription *s,
 }
 int webpush_send_async(const struct webpush_subscription *s,
                        const unsigned char *e, size_t el,
-                       unsigned long t, webpush_send_cb c, void *d) {
-  (void)s; (void)e; (void)el; (void)t; (void)c; (void)d;
+                       unsigned long t, int u, webpush_send_cb c, void *d) {
+  (void)s; (void)e; (void)el; (void)t; (void)u; (void)c; (void)d;
   return -1;
 }
 int webpush_notify(const struct webpush_subscription *s,
-                   const char *m, size_t ml,
+                   const char *m, size_t ml, int u,
                    webpush_send_cb c, void *d) {
-  (void)s; (void)m; (void)ml; (void)c; (void)d;
+  (void)s; (void)m; (void)ml; (void)u; (void)c; (void)d;
   return -1;
 }
 
