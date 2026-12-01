@@ -622,6 +622,7 @@ struct Connection
   char                con_pre_away_msg[AWAYLEN + 1]; /**< Pre-registration away message */
   uint64_t            con_pre_away_ms; /**< When this connection last set its own away state (the event's HLC time, epoch ms); 0 never (W3 Task 16) */
   char                con_pre_away_msgid[S2S_MSGID_BUFSIZE]; /**< That event's msgid; "" none */
+  unsigned char       con_connect_unstamped; /**< Its connect was not counted as activity (declared away before registration, bounce_connect_is_activity()); its first AWAY to present stamps it */
   /* draft/persistence active profile (Phase 4 / M2).
    * Set via PERSISTENCE ATTACH pre-CAP-END or implicitly to
    * "default" at registration if not specified.  Per-connection
@@ -1297,6 +1298,8 @@ struct Client {
 #define con_pre_away_ms(con)	((con)->con_pre_away_ms)
 /** Get the msgid of the connection's last own-away event. */
 #define con_pre_away_msgid(con)	((con)->con_pre_away_msgid)
+/** Get whether the connection's connect stamp is still withheld. */
+#define con_connect_unstamped(con)	((con)->con_connect_unstamped)
 /** Get the active draft/persistence profile name (per-connection). */
 #define con_active_profile(con)	((con)->con_active_profile)
 #define cli_active_profile(cli)	con_active_profile(cli_connect(cli))
