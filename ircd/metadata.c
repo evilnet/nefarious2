@@ -4108,6 +4108,19 @@ metadata_report_store_info(struct Client *to)
 }
 
 /** See include/metadata.h. */
+int metadata_account_viewable(struct Client *viewer, const char *account)
+{
+  if (!viewer)
+    return 0;
+  if (IsOper(viewer))
+    return 1;
+  /* The same NON-EMPTY account (the notification fan-out's rule: an empty
+   * one, which WEBIRC TRUSTACCOUNT can set, matches nobody). */
+  return account && account[0] && IsAccount(viewer) && cli_user(viewer)
+         && ircd_strcmp(cli_user(viewer)->account, account) == 0;
+}
+
+/** See include/metadata.h. */
 int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
                             struct Channel *chptr, int visibility)
 {
@@ -4120,15 +4133,22 @@ int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
   if (IsOper(viewer))
     return 1;
   /* A connection with no User (a server port's, before it authenticates)
-   * is nobody's member and nobody's owner; find_member_link() would
+   * is nobody's member and nobody's owner; find_channel_member() would
    * dereference its User. */
   if (!cli_user(viewer))
     return 0;
   if (chptr) {
-    member = find_member_link(chptr, viewer);
+    /* A member, not a zombie (kicked, not yet acknowledged). */
+    member = find_channel_member(viewer, chptr);
     return member && (IsChanOp(member) || IsHalfOp(member));
   }
-  return owner && owner == viewer;
+  if (!owner)
+    return 0;
+  if (owner == viewer)
+    return 1;
+  /* The owner's account's: a client logged in to the same account. */
+  return IsAccount(owner) && cli_user(owner)
+         && metadata_account_viewable(viewer, cli_user(owner)->account);
 }
 
 /** See include/metadata.h. */
@@ -4139,7 +4159,7 @@ int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
 
   if (!writer || !chptr || !cli_user(writer))   /* no User: see above */
     return 0;
-  member = find_member_link(chptr, writer);
+  member = find_channel_member(writer, chptr);   /* not a zombie */
   if (!member)
     return 0;
   if (IsChanOp(member) || IsOper(writer))

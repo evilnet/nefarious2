@@ -609,10 +609,12 @@ extern int can_view_channel_metadata(struct Client *viewer,
  * can_view_metadata() / can_view_channel_metadata() where it holds an
  * entry).  PUBLIC: everyone (who may see the target: the caller's test).
  * PRIVATE, or any visibility this rule does not know: opers; for a user's
- * entry (@a owner, @a chptr NULL) its owner, the same client; for a
- * channel's (@a chptr) a member who is chanop or halfop (oplevels are not
- * taken into account).  The notification fan-out's account-wide owner
- * rule is metadata_notify_subscribers()'s.
+ * entry (@a owner, @a chptr NULL) its owner's own connections -- the same
+ * client, or a client logged in to the owner's NON-EMPTY account
+ * (metadata_account_viewable()); for a channel's (@a chptr) a member, not
+ * a zombie, who is chanop or halfop (oplevels are not taken into
+ * account).  A client with no User (a server port's) views no private
+ * entry.
  * @param[in] viewer Client the entry would be sent to.
  * @param[in] owner Client the entry belongs to (NULL for a channel's).
  * @param[in] chptr Channel the entry belongs to (NULL for a user's).
@@ -620,6 +622,13 @@ extern int can_view_channel_metadata(struct Client *viewer,
  * @return Non-zero if @a viewer may be sent it. */
 extern int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
                                    struct Channel *chptr, int visibility);
+
+/** The account half of metadata_entry_viewable(): whether @a viewer may
+ * view a private entry of @a account -- an oper, or a client logged in to
+ * that account when it is not empty (an empty account matches nobody).
+ * Also the test for a stored row of an account with no client here
+ * (METADATA GET's store fallback). */
+extern int metadata_account_viewable(struct Client *viewer, const char *account);
 
 /** THE rule of who may write a key of channel @a chptr from a client
  * (owner, 2026-11-30): a member who is chanop, or an oper member (as

@@ -522,13 +522,9 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
 
           /* Check visibility for private metadata from LMDB */
           if (vis_str[0] == 'p') {
-            /* Private metadata - check if viewer is owner or oper */
-            int can_view = 0;
-            if (IsOper(sptr))
-              can_view = 1;
-            else if (IsAccount(sptr) && ircd_strcmp(cli_account(sptr), account) == 0)
-              can_view = 1;
-            if (!can_view) {
+            /* Private metadata: the account's own connections and opers
+             * (the one rule, metadata_account_viewable()) */
+            if (!metadata_account_viewable(sptr, account)) {
               /* Existence-leak fix (spec "Known deferrals" #3): reply
                * exactly as the absent case does (display-expansion
                * pattern below, matching :578) instead of silently
@@ -1586,10 +1582,14 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
 
     /* Sync metadata for the users in the channel NAMES would show the
      * requester (do_names()): a non-member is not told of an invisible
-     * (+i) member, nobody of a zombie but itself. */
+     * (+i) member, nobody of a zombie but itself, and a bouncer device's
+     * (alias) membership is passed over -- it carries its primary's nick,
+     * whose own membership says it once. */
     is_member = cli_user(sptr) && find_member_link(target_channel, sptr) != NULL;
     for (member = target_channel->members; member; member = member->next_member) {
       struct Client *member_client = member->user;
+      if (IsMemberAlias(member))
+        continue;
       if (member_client && IsUser(member_client)
           && (member_client == sptr
               || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)))) {

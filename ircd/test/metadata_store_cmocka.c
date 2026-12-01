@@ -49,6 +49,7 @@
 #include "fake_db.h"
 #include "ircd.h"
 #include "ircd_features.h"
+#include "ircd_string.h"
 #include "metadata.h"
 #include "metadata_lww.h"
 #include "metadata_sync.h"
@@ -946,6 +947,14 @@ struct Membership *find_member_link(struct Channel *chptr, const struct Client *
   return NULL;
 }
 
+/* find_channel_member(): channel.c's -- a member, not a zombie. */
+struct Membership *find_channel_member(struct Client *cptr, struct Channel *chptr)
+{
+  struct Membership *m = find_member_link(chptr, cptr);
+
+  return (m && !IsZombie(m)) ? m : NULL;
+}
+
 static void member_of(struct Channel *ch, const struct Client *cli, unsigned int status)
 {
   assert_true(nlinks < (int)(sizeof(links) / sizeof(links[0])));
@@ -961,12 +970,23 @@ static void member_of(struct Channel *ch, const struct Client *cli, unsigned int
  * a User.  And a connection with none (a server port's, before it
  * authenticates): no viewer, no writer. */
 static struct Client owner, stranger, ircop, chanop, halfop, voiced, plain, opmember, bare;
-static struct User users[8];
+/* Accounts: the owner's other session (same account), a user logged in
+ * to another account, two clients flagged logged in with an EMPTY account
+ * (WEBIRC TRUSTACCOUNT can set one), and a chanop that is a zombie. */
+static struct Client twin, other, emptya, emptyb, zombie;
+static struct User users[13];
 static struct Channel chan;
+
+static void logged_in(struct Client *cli, const char *account)
+{
+  ircd_strncpy(cli_user(cli)->account, account, sizeof(cli_user(cli)->account));
+  SetAccount(cli);
+}
 
 static void cast(void)
 {
-  struct Client *withuser[] = { &owner, &stranger, &ircop, &chanop, &halfop, &voiced, &plain, &opmember };
+  struct Client *withuser[] = { &owner, &stranger, &ircop, &chanop, &halfop, &voiced, &plain, &opmember,
+                                &twin, &other, &emptya, &emptyb, &zombie };
   int i;
 
   memset(&owner, 0, sizeof(owner));
@@ -978,9 +998,19 @@ static void cast(void)
   memset(&plain, 0, sizeof(plain));
   memset(&opmember, 0, sizeof(opmember));
   memset(&bare, 0, sizeof(bare));
+  memset(&twin, 0, sizeof(twin));
+  memset(&other, 0, sizeof(other));
+  memset(&emptya, 0, sizeof(emptya));
+  memset(&emptyb, 0, sizeof(emptyb));
+  memset(&zombie, 0, sizeof(zombie));
   memset(users, 0, sizeof(users));
-  for (i = 0; i < 8; i++)
+  for (i = 0; i < 13; i++)
     cli_user(withuser[i]) = &users[i];
+  logged_in(&owner, "acctone");
+  logged_in(&twin, "AcctOne");     /* account names compare without case */
+  logged_in(&other, "accttwo");
+  logged_in(&emptya, "");
+  logged_in(&emptyb, "");
   memset(&chan, 0, sizeof(chan));
   SetOper(&ircop);
   SetOper(&opmember);
@@ -990,6 +1020,7 @@ static void cast(void)
   member_of(&chan, &voiced, CHFL_VOICE);
   member_of(&chan, &plain, 0);
   member_of(&chan, &opmember, 0);
+  member_of(&chan, &zombie, CHFL_CHANOP | CHFL_ZOMBIE);
 }
 
 /* View: a public entry to everyone; a user's private entry to its owner
@@ -1009,6 +1040,26 @@ static void who_may_view(void **state)
   assert_false(metadata_entry_viewable(&chanop, &owner, NULL, prv));
   assert_true(metadata_entry_viewable(&ircop, &owner, NULL, prv));
 
+  /* A user's private entry is its account's: another session logged in
+   * to the same account views it; another account does not; an EMPTY
+   * account matches nobody, not even another empty one. */
+  assert_true(metadata_entry_viewable(&twin, &owner, NULL, prv));
+  assert_true(metadata_entry_viewable(&owner, &twin, NULL, prv));
+  assert_false(metadata_entry_viewable(&other, &owner, NULL, prv));
+  assert_false(metadata_entry_viewable(&emptyb, &emptya, NULL, prv));
+  assert_true(metadata_entry_viewable(&emptya, &emptya, NULL, prv));
+  assert_false(metadata_entry_viewable(&stranger, &emptya, NULL, prv));
+
+  /* The account half alone (METADATA GET's store fallback asks it for an
+   * account with no client here). */
+  assert_true(metadata_account_viewable(&twin, "acctone"));
+  assert_false(metadata_account_viewable(&other, "acctone"));
+  assert_false(metadata_account_viewable(&stranger, "acctone"));
+  assert_false(metadata_account_viewable(&emptya, ""));
+  assert_false(metadata_account_viewable(&twin, NULL));
+  assert_false(metadata_account_viewable(&bare, "acctone"));
+  assert_true(metadata_account_viewable(&ircop, "acctone"));
+
   /* A channel's entries. */
   assert_true(metadata_entry_viewable(&stranger, NULL, &chan, pub));
   assert_true(metadata_entry_viewable(&plain, NULL, &chan, pub));
@@ -1019,6 +1070,10 @@ static void who_may_view(void **state)
   assert_false(metadata_entry_viewable(&stranger, NULL, &chan, prv));
   assert_true(metadata_entry_viewable(&ircop, NULL, &chan, prv));
   assert_true(metadata_entry_viewable(&opmember, NULL, &chan, prv));
+  /* A zombie (kicked, not yet acknowledged) is not a chanop. */
+  assert_false(metadata_entry_viewable(&zombie, NULL, &chan, prv));
+  /* A channel's private entry never goes by account. */
+  assert_false(metadata_entry_viewable(&twin, &owner, &chan, prv));
 
   /* A channel's entry has no owner: a client is not its "owner" by being
    * passed as one alongside the channel. */
@@ -1060,6 +1115,9 @@ static void who_may_write(void **state)
   assert_false(metadata_channel_writable(&plain, &chan, 1));
   assert_false(metadata_channel_writable(&stranger, &chan, 1));
   assert_false(metadata_channel_writable(&ircop, &chan, 1));
+
+  assert_false(metadata_channel_writable(&zombie, &chan, 0));
+  assert_false(metadata_channel_writable(&zombie, &chan, 1));
 
   assert_false(metadata_channel_writable(NULL, &chan, 0));
   assert_false(metadata_channel_writable(&chanop, NULL, 0));
