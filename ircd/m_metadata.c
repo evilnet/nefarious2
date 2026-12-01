@@ -52,6 +52,7 @@
 #include "msg.h"
 #include "numeric.h"
 #include "s_bsd.h"
+#include "s_misc.h"
 #include "s_user.h"
 #include "send.h"
 
@@ -1586,7 +1587,7 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
     /* Sync metadata for the users in the channel NAMES would show the
      * requester (do_names()): a non-member is not told of an invisible
      * (+i) member, nobody of a zombie but itself. */
-    is_member = find_member_link(target_channel, sptr) != NULL;
+    is_member = cli_user(sptr) && find_member_link(target_channel, sptr) != NULL;
     for (member = target_channel->members; member; member = member->next_member) {
       struct Client *member_client = member->user;
       if (member_client && IsUser(member_client)
@@ -1655,6 +1656,12 @@ static int check_metadata_rate_limit(struct Client *sptr)
 int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   const char *subcmd;
+
+  /* A connection on a server port (before it authenticates) has no User:
+   * every channel test below would dereference it.  Turned away as NICK
+   * and USER turn it away (m_nick(), m_user()). */
+  if (IsServerPort(cptr) || !cli_user(sptr))
+    return exit_client(cptr, cptr, &me, "Use a different port");
 
   /* A metadata-aware client (the cap and batch, MetadataAware()), or one
    * still registering with the metadata capability: negotiation is not

@@ -929,7 +929,9 @@ static void a_channels_tombstones_are_bounded(void **state)
 
 /* find_member_link(): the memberships a case sets up (channel.c's walks
  * the client's list; the rule only asks "is this client a member, and
- * with which status"). */
+ * with which status").  Like channel.c's, it reads the client's User
+ * (cli_user(cptr)->channel): a client with none -- a connection on a
+ * server port before it authenticates -- must never reach it. */
 static struct { struct Channel *ch; const struct Client *cli; struct Membership m; } links[8];
 static int nlinks;
 
@@ -937,6 +939,7 @@ struct Membership *find_member_link(struct Channel *chptr, const struct Client *
 {
   int i;
 
+  assert_non_null(cli_user(cptr));
   for (i = 0; i < nlinks; i++)
     if (links[i].ch == chptr && links[i].cli == cptr)
       return &links[i].m;
@@ -954,12 +957,18 @@ static void member_of(struct Channel *ch, const struct Client *cli, unsigned int
 }
 
 /* The cast: an owner, a stranger, an oper; a channel's chanop, halfop,
- * voiced and plain members, and an oper member with no status. */
-static struct Client owner, stranger, ircop, chanop, halfop, voiced, plain, opmember;
+ * voiced and plain members, and an oper member with no status; each with
+ * a User.  And a connection with none (a server port's, before it
+ * authenticates): no viewer, no writer. */
+static struct Client owner, stranger, ircop, chanop, halfop, voiced, plain, opmember, bare;
+static struct User users[8];
 static struct Channel chan;
 
 static void cast(void)
 {
+  struct Client *withuser[] = { &owner, &stranger, &ircop, &chanop, &halfop, &voiced, &plain, &opmember };
+  int i;
+
   memset(&owner, 0, sizeof(owner));
   memset(&stranger, 0, sizeof(stranger));
   memset(&ircop, 0, sizeof(ircop));
@@ -968,6 +977,10 @@ static void cast(void)
   memset(&voiced, 0, sizeof(voiced));
   memset(&plain, 0, sizeof(plain));
   memset(&opmember, 0, sizeof(opmember));
+  memset(&bare, 0, sizeof(bare));
+  memset(users, 0, sizeof(users));
+  for (i = 0; i < 8; i++)
+    cli_user(withuser[i]) = &users[i];
   memset(&chan, 0, sizeof(chan));
   SetOper(&ircop);
   SetOper(&opmember);
@@ -1015,8 +1028,12 @@ static void who_may_view(void **state)
   assert_false(metadata_entry_viewable(&stranger, &owner, NULL, 7));
   assert_false(metadata_entry_viewable(&plain, NULL, &chan, 7));
 
-  /* No viewer views a private entry. */
+  /* No viewer views a private entry; nor does a connection with no User
+   * (it is not a member of anything: no membership is looked up). */
   assert_false(metadata_entry_viewable(NULL, &owner, NULL, prv));
+  assert_false(metadata_entry_viewable(&bare, NULL, &chan, prv));
+  assert_false(metadata_entry_viewable(&bare, &owner, NULL, prv));
+  assert_true(metadata_entry_viewable(&bare, NULL, &chan, pub));
 }
 
 /* Write, on a channel: a public key by a chanop, a halfop, or an oper
@@ -1046,6 +1063,9 @@ static void who_may_write(void **state)
 
   assert_false(metadata_channel_writable(NULL, &chan, 0));
   assert_false(metadata_channel_writable(&chanop, NULL, 0));
+  /* A connection with no User writes nothing (no membership is looked up). */
+  assert_false(metadata_channel_writable(&bare, &chan, 0));
+  assert_false(metadata_channel_writable(&bare, &chan, 1));
 }
 
 int main(void)

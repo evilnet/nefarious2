@@ -4119,6 +4119,11 @@ int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
     return 0;
   if (IsOper(viewer))
     return 1;
+  /* A connection with no User (a server port's, before it authenticates)
+   * is nobody's member and nobody's owner; find_member_link() would
+   * dereference its User. */
+  if (!cli_user(viewer))
+    return 0;
   if (chptr) {
     member = find_member_link(chptr, viewer);
     return member && (IsChanOp(member) || IsHalfOp(member));
@@ -4132,7 +4137,7 @@ int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
 {
   struct Membership *member;
 
-  if (!writer || !chptr)
+  if (!writer || !chptr || !cli_user(writer))   /* no User: see above */
     return 0;
   member = find_member_link(chptr, writer);
   if (!member)
