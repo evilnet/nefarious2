@@ -599,6 +599,39 @@ extern int metadata_key_ceiling(void);
 extern int can_view_metadata(struct Client *viewer, struct Client *owner,
                              struct MetadataEntry *entry);
 
+/** can_view_metadata() for an entry of channel @a chptr. */
+extern int can_view_channel_metadata(struct Client *viewer,
+                                     struct Channel *chptr,
+                                     struct MetadataEntry *entry);
+
+/** THE rule of who may view an entry of @a visibility (owner, 2026-11-30):
+ * every path that sends a key or a value to a client asks it (through
+ * can_view_metadata() / can_view_channel_metadata() where it holds an
+ * entry).  PUBLIC: everyone (who may see the target: the caller's test).
+ * PRIVATE, or any visibility this rule does not know: opers; for a user's
+ * entry (@a owner, @a chptr NULL) its owner, the same client; for a
+ * channel's (@a chptr) a member who is chanop or halfop (oplevels are not
+ * taken into account).  The notification fan-out's account-wide owner
+ * rule is metadata_notify_subscribers()'s.
+ * @param[in] viewer Client the entry would be sent to.
+ * @param[in] owner Client the entry belongs to (NULL for a channel's).
+ * @param[in] chptr Channel the entry belongs to (NULL for a user's).
+ * @param[in] visibility METADATA_VIS_PUBLIC or METADATA_VIS_PRIVATE.
+ * @return Non-zero if @a viewer may be sent it. */
+extern int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
+                                   struct Channel *chptr, int visibility);
+
+/** THE rule of who may write a key of channel @a chptr from a client
+ * (owner, 2026-11-30): a member who is chanop, or an oper member (as
+ * before); a halfop only when no private entry is involved -- @a
+ * private_key is non-zero when the key exists as private or is being made
+ * private (a set, change or delete of a private key, turning a public key
+ * private; a CLEAR of a private key).  Never a non-member.  Writes from
+ * other servers are not gated.
+ * @return Non-zero if @a writer may make the write. */
+extern int metadata_channel_writable(struct Client *writer,
+                                     struct Channel *chptr, int private_key);
+
 /** Get visibility string for metadata entry.
  * @param[in] entry Metadata entry.
  * @return "*" for public, "private" for private.
@@ -685,8 +718,9 @@ extern void metadata_send_join_notifications(struct Client *joiner, struct Chann
  *     the specific nick @a target resolves to (aliases are removed from the
  *     nick hash — see the bouncer-architecture skill).  An unauthenticated
  *     target reduces to exact client identity (no multi-session concept).
- *     Channel targets have no session "owner" (matches can_view_metadata():
- *     a channel's private entries have owner==NULL) so nothing is sent.
+ *     Channel targets have no session "owner", so nothing is sent (its
+ *     chanops and halfops, who may view the entry, are not notified
+ *     either: a choice, 2026-11-30, not a visibility rule).
  * LOCAL delivery only — no S2S emission.  value==NULL/empty is an unset
  * notification (wire form unchanged regardless of visibility — a value-less
  * unset carries no value, so scoping is the only thing visibility affects).

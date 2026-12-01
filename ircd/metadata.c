@@ -4106,3 +4106,38 @@ metadata_report_store_info(struct Client *to)
                (unsigned long)cf_stats.approx_keys,
                (unsigned long)(cf_stats.on_disk_bytes / 1024));
 }
+
+/** See include/metadata.h. */
+int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
+                            struct Channel *chptr, int visibility)
+{
+  struct Membership *member;
+
+  if (visibility == METADATA_VIS_PUBLIC)
+    return 1;
+  if (!viewer)
+    return 0;
+  if (IsOper(viewer))
+    return 1;
+  if (chptr) {
+    member = find_member_link(chptr, viewer);
+    return member && (IsChanOp(member) || IsHalfOp(member));
+  }
+  return owner && owner == viewer;
+}
+
+/** See include/metadata.h. */
+int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
+                              int private_key)
+{
+  struct Membership *member;
+
+  if (!writer || !chptr)
+    return 0;
+  member = find_member_link(chptr, writer);
+  if (!member)
+    return 0;
+  if (IsChanOp(member) || IsOper(writer))
+    return 1;
+  return IsHalfOp(member) && !private_key;
+}

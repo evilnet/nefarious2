@@ -224,6 +224,37 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
   md_emit_versioned(src, one, butone, '%', chname, key, v);
 }
 
+int metadata_account_live_vis(const char *account, const char *key, int *vis)
+{
+  struct Client *cptr;
+  struct MetadataEntry *e;
+
+  if (!account || !account[0] || !key || !vis)
+    return 0;
+
+  if (metadata_lmdb_is_available()) {
+    struct md_version old;
+    char valbuf[METADATA_VALUE_LEN];
+
+    if (metadata_account_get_version(account, key, &old, valbuf,
+                                     sizeof(valbuf)) != 0 || old.tombstone)
+      return 0;
+    *vis = old.vis;
+    return 1;
+  }
+
+  for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
+        || ircd_strcmp(cli_user(cptr)->account, account) != 0)
+      continue;
+    if ((e = metadata_get_client(cptr, key))) {
+      *vis = e->visibility;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int metadata_account_write(struct Client *src, const char *account,
                            const char *key, const char *value, int vis)
 {
@@ -273,6 +304,13 @@ int metadata_account_write(struct Client *src, const char *account,
                 "not sent", account, key);
       return -1;
     }
+  } else if (!value) {
+    /* No store: a delete is told as the memory entry it removes was
+     * visible, as the stored row says it with a store (md_notify_vis()). */
+    int ovis;
+
+    if (metadata_account_live_vis(account, key, &ovis))
+      nvis = ovis;
   }
 
   /* Memory and mode flags whatever the row said before (a mode already so

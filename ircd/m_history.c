@@ -201,9 +201,9 @@ static int history_get(struct Client *sptr, struct Channel *chptr,
     return 0;
   }
 
-  /* Get the metadata */
+  /* Get the metadata: an entry the requester may not view is absent. */
   entry = metadata_get_channel(chptr, metadata_key);
-  if (entry && entry->value)
+  if (entry && entry->value && can_view_channel_metadata(sptr, chptr, entry))
     value = entry->value;
   else
     value = default_value;
@@ -272,6 +272,12 @@ int m_history(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       sendcmdto_one(&me, CMD_NOTICE, sptr,
                     "%C :Usage: HISTORY GET #channel <LIMIT|QUOTA>",
                     sptr);
+      return 0;
+    }
+    /* A channel the requester may not see is not there, as for a name
+     * nobody holds (METADATA's can_see_target() rule). */
+    if (!ShowChannel(sptr, chptr) && !IsOper(sptr)) {
+      send_reply(sptr, ERR_NOSUCHCHANNEL, target);
       return 0;
     }
     return history_get(sptr, chptr, parv[3]);

@@ -158,6 +158,19 @@ extern void metadata_emit_channel_versioned(struct Client *src,
 extern int metadata_account_write(struct Client *src, const char *account,
                                   const char *key, const char *value, int vis);
 
+/** The entry of @a key that a delete for @a account would remove: the
+ * stored row when there is a store, else the memory of a client of the
+ * account here.  A delete line carries no visibility of its own: it is
+ * told as the entry it removes was visible, and to nobody when there was
+ * none (the visibility rule, 2026-11-30).
+ * @param[in] account Account name.
+ * @param[in] key Metadata key.
+ * @param[out] vis The entry's visibility, when there is one.
+ * @return 1 when there is a live entry, 0 when there is none.
+ */
+extern int metadata_account_live_vis(const char *account, const char *key,
+                                     int *vis);
+
 /** Whether a user's metadata goes to other servers by its session id
  * ("MD !<sessid>"): it has no account, it has a session id, and
  * P10_MESSAGE_TAGS is on -- the only way every peer holds the same

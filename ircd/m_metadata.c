@@ -146,16 +146,9 @@ static int can_modify_target(struct Client *sptr, const char *target, int is_cha
                              struct Client *target_client, struct Channel *target_channel)
 {
   if (is_channel) {
-    struct Membership *member;
-    if (!target_channel)
-      return 0;
-    /* Must be chanop or halfop to modify channel metadata */
-    member = find_member_link(target_channel, sptr);
-    if (!member)
-      return 0;
-    if (!IsChanOp(member) && !IsHalfOp(member) && !IsOper(sptr))
-      return 0;
-    return 1;
+    /* A member who is chanop or halfop, or an oper member; a private key
+     * is checked again by the caller (metadata_channel_writable()). */
+    return metadata_channel_writable(sptr, target_channel, 0);
   } else {
     /* Can only modify own metadata */
     if (target_client != sptr && !IsOper(sptr))
@@ -241,9 +234,9 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
 
   if (visibility == METADATA_VIS_PRIVATE) {
     /* Private: deliver ONLY to the target's own (subscribed) sessions — no
-     * channel-share fan-out.  A channel target has no session "owner"
-     * (matches can_view_metadata(): a channel's private entries pass
-     * owner==NULL, visible only to opers) so there is nothing to notify. */
+     * channel-share fan-out.  A channel target has no session "owner",
+     * so there is nothing to notify (its chanops and halfops may view the
+     * entry but are not notified of it: a choice, 2026-11-30). */
     if (!target_cli)
       return;
     /* Match by account only for a NON-EMPTY account.  WEBIRC TRUSTACCOUNT
@@ -379,22 +372,16 @@ void metadata_send_join_notifications(struct Client *joiner, struct Channel *chp
 int can_view_metadata(struct Client *viewer, struct Client *owner,
                       struct MetadataEntry *entry)
 {
-  if (!entry)
-    return 0;
+  /* The one rule: metadata_entry_viewable(). */
+  return entry && metadata_entry_viewable(viewer, owner, NULL, entry->visibility);
+}
 
-  /* Public metadata is visible to all */
-  if (entry->visibility == METADATA_VIS_PUBLIC)
-    return 1;
-
-  /* Private metadata visible to owner */
-  if (owner && owner == viewer)
-    return 1;
-
-  /* Opers can see all metadata */
-  if (IsOper(viewer))
-    return 1;
-
-  return 0;
+/** can_view_metadata() for an entry of channel @a chptr: public to all,
+ * private to opers and the channel's chanops and halfops. */
+int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
+                              struct MetadataEntry *entry)
+{
+  return entry && metadata_entry_viewable(viewer, NULL, chptr, entry->visibility);
 }
 
 /** Get visibility string for metadata entry.
@@ -500,7 +487,8 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
 
       if (entry) {
         /* Check visibility */
-        if (can_view_metadata(sptr, is_channel ? NULL : target_client, entry)) {
+        if (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+                       : can_view_metadata(sptr, target_client, entry)) {
           send_keyvalue(sptr, target, key, entry->value, get_visibility_str(entry));
           found = 1;
         }
@@ -574,8 +562,12 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
       /* Nefarious is authoritative - no X3 query, just report not set */
     }
 
-    /* For channels, check LMDB cache for registered channel metadata */
-    if (!found && is_channel) {
+    /* For channels, check LMDB cache for registered channel metadata --
+     * only while the channel IS registered: a channel's rows are stored
+     * under its name and stay when it empties, so without +R a row found
+     * here is an earlier incarnation's, not this channel's. */
+    if (!found && is_channel && target_channel
+        && (target_channel->mode.mode & MODE_REGISTERED)) {
       char value_buf[METADATA_VALUE_LEN + 1];
 
       /* First check LMDB cache (works for both existing and non-existent channels) */
@@ -595,16 +587,8 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
 
           /* Check visibility for private channel metadata from LMDB */
           if (vis_str[0] == 'p') {
-            /* Private channel metadata - visible to chanops and opers only */
-            int can_view = 0;
-            if (IsOper(sptr))
-              can_view = 1;
-            else if (target_channel) {
-              struct Membership *member = find_member_link(target_channel, sptr);
-              if (member && IsChanOp(member))
-                can_view = 1;
-            }
-            if (!can_view) {
+            /* The one rule (metadata_entry_viewable()) */
+            if (!metadata_entry_viewable(sptr, NULL, target_channel, vis)) {
               /* Existence-leak fix, same as the user-branch fix above:
                * reply 766 instead of silently skipping so denied == absent. */
               send_reply(sptr, RPL_KEYNOTSET,
@@ -1029,6 +1013,22 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
+  /* A channel's private keys are its chanops' to write (owner,
+   * 2026-11-30): a new private key, any write of a key that is private,
+   * a public key made private.  A halfop, who may view them, is refused. */
+  if (is_channel) {
+    struct MetadataEntry *cur = metadata_get_channel(target_channel, key);
+
+    if (!metadata_channel_writable(sptr, target_channel,
+                                   (value && visibility == METADATA_VIS_PRIVATE)
+                                   || (cur && cur->visibility == METADATA_VIS_PRIVATE))) {
+      send_fail_ctx(sptr, "METADATA", "KEY_NO_PERMISSION",
+                    "You don't have permission to set metadata on this target",
+                    "%s %s", target, key);
+      return 0;
+    }
+  }
+
   /* Check limits */
   switch (metadata_check_limits(target_client, target_channel, is_channel, key, value)) {
   case METADATA_LIMIT_UTF8:
@@ -1147,7 +1147,8 @@ static int metadata_cmd_list(struct Client *sptr, int parc, char *parv[])
 
   while (entry) {
     /* Check visibility using helper function */
-    if (can_view_metadata(sptr, is_channel ? NULL : target_client, entry)) {
+    if (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+                   : can_view_metadata(sptr, target_client, entry)) {
       send_keyvalue(sptr, target, entry->key, entry->value, get_visibility_str(entry));
     }
     entry = entry->next;
@@ -1340,12 +1341,22 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
     struct clear_key { char key[METADATA_KEY_LEN]; int vis; } *keys;
     int n = 0, i;
 
+    /* Only the keys the requester may write (metadata_channel_writable(),
+     * owner 2026-11-30): a halfop's CLEAR leaves the private ones, and --
+     * not clearing the whole channel -- raises no floor, which would turn
+     * a kept private key into a tombstone when an older copy of it reaches
+     * this server. */
+    int whole = metadata_channel_writable(sptr, target_channel, 1);
+
     for (entry = metadata_list_channel(target_channel); entry; entry = entry->next)
       n++;
     keys = n ? (struct clear_key *)MyMalloc(sizeof(*keys) * n) : NULL;
     n = 0;
     if (keys)
       for (entry = metadata_list_channel(target_channel); entry; entry = entry->next) {
+        if (!metadata_channel_writable(sptr, target_channel,
+                                       entry->visibility == METADATA_VIS_PRIVATE))
+          continue;
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
         n++;
@@ -1370,7 +1381,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
       metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
                                       keys[i].key, &t);
     }
-    metadata_channel_floor_raise(target_channel, &st);
+    if (whole)
+      metadata_channel_floor_raise(target_channel, &st);
     if (keys)
       MyFree(keys);
   }
@@ -1493,19 +1505,22 @@ static int sync_target_metadata(struct Client *sptr, const char *target,
     entry = metadata_list_client(target_client);
   }
 
-  /* Send each metadata item if client is subscribed to that key */
+  /* Send each metadata item if client is subscribed to that key and may
+   * view it, with its own visibility (as LIST does) */
   while (entry) {
     /* Check if client is subscribed to this key */
-    if (metadata_sub_check(sptr, entry->key)) {
+    if (metadata_sub_check(sptr, entry->key)
+        && (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+                       : can_view_metadata(sptr, target_client, entry))) {
       /* Send metadata notification */
       if (entry->value && *entry->value) {
-        sendrawto_one(sptr, "@batch=%s :%s METADATA %s %s * :%s",
+        sendrawto_one(sptr, "@batch=%s :%s METADATA %s %s %s :%s",
                       cli_batch_id(sptr), cli_name(&me), target,
-                      entry->key, entry->value);
+                      entry->key, get_visibility_str(entry), entry->value);
       } else {
-        sendrawto_one(sptr, "@batch=%s :%s METADATA %s %s * :",
+        sendrawto_one(sptr, "@batch=%s :%s METADATA %s %s %s :",
                       cli_batch_id(sptr), cli_name(&me), target,
-                      entry->key);
+                      entry->key, get_visibility_str(entry));
       }
       count++;
     }
@@ -1528,6 +1543,7 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
   struct Channel *target_channel = NULL;
   struct Membership *member;
   int count = 0;
+  int is_member;
 
   if (parc < 3) {
     send_fail(sptr, "METADATA", "INVALID_PARAMS", NULL,
@@ -1567,10 +1583,15 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
     /* Sync channel metadata */
     count += sync_target_metadata(sptr, target, NULL, target_channel, 1);
 
-    /* Sync metadata for all users in the channel */
+    /* Sync metadata for the users in the channel NAMES would show the
+     * requester (do_names()): a non-member is not told of an invisible
+     * (+i) member, nobody of a zombie but itself. */
+    is_member = find_member_link(target_channel, sptr) != NULL;
     for (member = target_channel->members; member; member = member->next_member) {
       struct Client *member_client = member->user;
-      if (member_client && IsUser(member_client)) {
+      if (member_client && IsUser(member_client)
+          && (member_client == sptr
+              || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)))) {
         count += sync_target_metadata(sptr, cli_name(member_client),
                                        member_client, NULL, 0);
       }
@@ -1820,11 +1841,17 @@ static int ms_metadata_session(struct Client *cptr, struct Client *sptr,
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
     } else {
+      /* A delete line carries no visibility: told as the entry it
+       * removes was visible, and to nobody when there was none. */
+      struct MetadataEntry *was = value ? NULL : metadata_get_client(only, key);
+      int nvis = was ? was->visibility : visibility;
+
       /* metadata_set_client is memory-only here: `only` carries no
        * account, so its own IsAccount guard never takes the
        * LMDB-persist branch. */
       metadata_set_client(only, key, value, visibility);
-      metadata_notify_subscribers(cli_name(only), key, value, visibility);
+      if (value || was)
+        metadata_notify_subscribers(cli_name(only), key, value, nvis);
     }
   }
 
@@ -2375,6 +2402,12 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
     } else {
+      /* A delete line carries no visibility: told as the entry it
+       * removes (the stored row) was visible, and to nobody when there
+       * was none -- read before the write below removes it. */
+      int nvis = visibility;
+      int tell = value || metadata_account_live_vis(account_name, key, &nvis);
+
       /* Apply to memory regardless of storage availability (mirrors
        * metadata_set_client's own local-client resilience); the store
        * write itself is a no-op (metadata_write_versioned's own guard)
@@ -2384,7 +2417,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
         rc = metadata_account_put_versioned(account_name, key, value, visibility, &st);
         (void)rc;
       }
-      metadata_account_apply_memory(account_name, key, value, visibility);
+      metadata_account_apply_memory_ex(account_name, key, value, nvis,
+                                       NULL, NULL, tell);
     }
 
     if (value)
@@ -2498,6 +2532,12 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     if (limit_rc != METADATA_LIMIT_OK) {
       mdsync_limit_notice(cptr, target, key, metadata_limit_why(limit_rc));
     } else {
+      /* A delete line carries no visibility: told as the entry it
+       * removes was visible, and to nobody when there was none. */
+      struct MetadataEntry *was = (value || !target_client)
+                                  ? NULL : metadata_get_client(target_client, key);
+      int nvis = was ? was->visibility : visibility;
+
       /* Apply the change with visibility (a user target: a channel's
        * row returned above).  metadata_set_client() persists
        * PERMANENTLY for authed users (metadata_account_set_permanent). */
@@ -2506,7 +2546,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
       /* Notify local subscribers (vis-aware -- see
        * metadata_notify_subscribers). */
-      metadata_notify_subscribers(target, key, value, visibility);
+      if (value || was)
+        metadata_notify_subscribers(target, key, value, nvis);
     }
   }
 

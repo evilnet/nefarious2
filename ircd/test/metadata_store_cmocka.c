@@ -17,6 +17,9 @@
  *    stamp the store holds (within HLC_MAX_FORWARD_MS), so a write made
  *    right after a restart is never stamped below the row it replaces.
  *    The clock here is the REAL ../crdt_hlc.o.
+ *  - metadata_entry_viewable() / metadata_channel_writable(): who may be
+ *    sent an entry, and who may write a channel's key (owner,
+ *    2026-11-30) -- channel.c's find_member_link() is this file's.
  *
  * metadata_lmdb_init() opens its environment with db_env_open(), which
  * the fake refuses (it has no on-disk env): the link wraps it
@@ -920,6 +923,131 @@ static void a_channels_tombstones_are_bounded(void **state)
   drop_chan(c);
 }
 
+/* ------------------------------------------------------------------ */
+/* Who may view and who may write an entry (owner, 2026-11-30)         */
+/* ------------------------------------------------------------------ */
+
+/* find_member_link(): the memberships a case sets up (channel.c's walks
+ * the client's list; the rule only asks "is this client a member, and
+ * with which status"). */
+static struct { struct Channel *ch; const struct Client *cli; struct Membership m; } links[8];
+static int nlinks;
+
+struct Membership *find_member_link(struct Channel *chptr, const struct Client *cptr)
+{
+  int i;
+
+  for (i = 0; i < nlinks; i++)
+    if (links[i].ch == chptr && links[i].cli == cptr)
+      return &links[i].m;
+  return NULL;
+}
+
+static void member_of(struct Channel *ch, const struct Client *cli, unsigned int status)
+{
+  assert_true(nlinks < (int)(sizeof(links) / sizeof(links[0])));
+  memset(&links[nlinks], 0, sizeof(links[nlinks]));
+  links[nlinks].ch = ch;
+  links[nlinks].cli = cli;
+  links[nlinks].m.status = status;
+  nlinks++;
+}
+
+/* The cast: an owner, a stranger, an oper; a channel's chanop, halfop,
+ * voiced and plain members, and an oper member with no status. */
+static struct Client owner, stranger, ircop, chanop, halfop, voiced, plain, opmember;
+static struct Channel chan;
+
+static void cast(void)
+{
+  memset(&owner, 0, sizeof(owner));
+  memset(&stranger, 0, sizeof(stranger));
+  memset(&ircop, 0, sizeof(ircop));
+  memset(&chanop, 0, sizeof(chanop));
+  memset(&halfop, 0, sizeof(halfop));
+  memset(&voiced, 0, sizeof(voiced));
+  memset(&plain, 0, sizeof(plain));
+  memset(&opmember, 0, sizeof(opmember));
+  memset(&chan, 0, sizeof(chan));
+  SetOper(&ircop);
+  SetOper(&opmember);
+  nlinks = 0;
+  member_of(&chan, &chanop, CHFL_CHANOP);
+  member_of(&chan, &halfop, CHFL_HALFOP);
+  member_of(&chan, &voiced, CHFL_VOICE);
+  member_of(&chan, &plain, 0);
+  member_of(&chan, &opmember, 0);
+}
+
+/* View: a public entry to everyone; a user's private entry to its owner
+ * and opers; a channel's private entry to opers and to members who are
+ * chanop or halfop -- not a voiced or plain member, not a non-member. */
+static void who_may_view(void **state)
+{
+  const int pub = METADATA_VIS_PUBLIC, prv = METADATA_VIS_PRIVATE;
+
+  (void)state;
+  cast();
+
+  /* A user's entries. */
+  assert_true(metadata_entry_viewable(&stranger, &owner, NULL, pub));
+  assert_true(metadata_entry_viewable(&owner, &owner, NULL, prv));
+  assert_false(metadata_entry_viewable(&stranger, &owner, NULL, prv));
+  assert_false(metadata_entry_viewable(&chanop, &owner, NULL, prv));
+  assert_true(metadata_entry_viewable(&ircop, &owner, NULL, prv));
+
+  /* A channel's entries. */
+  assert_true(metadata_entry_viewable(&stranger, NULL, &chan, pub));
+  assert_true(metadata_entry_viewable(&plain, NULL, &chan, pub));
+  assert_true(metadata_entry_viewable(&chanop, NULL, &chan, prv));
+  assert_true(metadata_entry_viewable(&halfop, NULL, &chan, prv));
+  assert_false(metadata_entry_viewable(&voiced, NULL, &chan, prv));
+  assert_false(metadata_entry_viewable(&plain, NULL, &chan, prv));
+  assert_false(metadata_entry_viewable(&stranger, NULL, &chan, prv));
+  assert_true(metadata_entry_viewable(&ircop, NULL, &chan, prv));
+  assert_true(metadata_entry_viewable(&opmember, NULL, &chan, prv));
+
+  /* A channel's entry has no owner: a client is not its "owner" by being
+   * passed as one alongside the channel. */
+  assert_false(metadata_entry_viewable(&plain, &plain, &chan, prv));
+
+  /* A visibility this rule does not know is not public. */
+  assert_false(metadata_entry_viewable(&stranger, &owner, NULL, 7));
+  assert_false(metadata_entry_viewable(&plain, NULL, &chan, 7));
+
+  /* No viewer views a private entry. */
+  assert_false(metadata_entry_viewable(NULL, &owner, NULL, prv));
+}
+
+/* Write, on a channel: a public key by a chanop, a halfop, or an oper
+ * member (as today); a private key -- new, changed, deleted, or a public
+ * one made private -- by a chanop or an oper member only.  Nobody else,
+ * and never a non-member (an oper included, as today). */
+static void who_may_write(void **state)
+{
+  (void)state;
+  cast();
+
+  assert_true(metadata_channel_writable(&chanop, &chan, 0));
+  assert_true(metadata_channel_writable(&halfop, &chan, 0));
+  assert_true(metadata_channel_writable(&opmember, &chan, 0));
+  assert_false(metadata_channel_writable(&voiced, &chan, 0));
+  assert_false(metadata_channel_writable(&plain, &chan, 0));
+  assert_false(metadata_channel_writable(&stranger, &chan, 0));
+  assert_false(metadata_channel_writable(&ircop, &chan, 0));
+
+  assert_true(metadata_channel_writable(&chanop, &chan, 1));
+  assert_false(metadata_channel_writable(&halfop, &chan, 1));
+  assert_true(metadata_channel_writable(&opmember, &chan, 1));
+  assert_false(metadata_channel_writable(&voiced, &chan, 1));
+  assert_false(metadata_channel_writable(&plain, &chan, 1));
+  assert_false(metadata_channel_writable(&stranger, &chan, 1));
+  assert_false(metadata_channel_writable(&ircop, &chan, 1));
+
+  assert_false(metadata_channel_writable(NULL, &chan, 0));
+  assert_false(metadata_channel_writable(&chanop, NULL, 0));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -960,6 +1088,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channels_tombstones_are_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
+    cmocka_unit_test(who_may_view),
+    cmocka_unit_test(who_may_write),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
