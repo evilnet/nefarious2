@@ -1791,6 +1791,22 @@ extern int bounce_away_aggregate(const struct bounce_away_member *members,
                                  const char *fallback, const char **msg,
                                  int *winner);
 
+/** Is a registering connection's connect activity -- does it move the
+ * session's idle clock (WHOIS and WHO idle, the public last_present
+ * metadata, the promotion order)?  Not when the connection declared itself
+ * away before registration (draft/pre-away: its own state AWAY or STAR):
+ * that is nobody looking -- a device on Away, a push worker's throwaway
+ * login -- and stamping it showed every reconnect as fresh activity.  A
+ * connection that declared nothing, or itself present, is a person opening
+ * a client.  The stamp is withheld, not dropped: the connection's first
+ * AWAY to present applies it (away_apply(), con_connect_unstamped), so
+ * webpush attention -- which never counts an away connection -- counts it
+ * from its return as it would have from the connect.
+ * @param[in] own_away The connection's own state (enum bounce_away_state,
+ *                     con_pre_away()).
+ * @return 1 when the connect counts as activity. */
+extern int bounce_connect_is_activity(int own_away);
+
 /** Does a decision's line carry its winner's event (msgid and time)?  Only
  * the first time that event is shown: when its time is newer than the
  * session's shown-event mark (hs_effective_away_ms).  A leave, a merge, an

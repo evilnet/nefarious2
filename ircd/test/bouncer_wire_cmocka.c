@@ -3187,6 +3187,22 @@ static void away_remote_primary_away_with_a_star_is_its_text(void **s)
   assert_int_equal(w, 0);
 }
 
+/* bounce_connect_is_activity(own_away): a registering connection's connect
+ * moves the session's idle clock (WHOIS/WHO idle, last_present) unless it
+ * declared itself away before registration (draft/pre-away). */
+static void connect_activity_unless_declared_away(void **s)
+{
+  (void)s;
+  /* Declared nothing, or itself present: a person opening a client. */
+  assert_int_equal(bounce_connect_is_activity(BOUNCE_AWAY_PRESENT), 1);
+  /* A device on Away, a push worker's throwaway login: nobody looking. */
+  assert_int_equal(bounce_connect_is_activity(BOUNCE_AWAY_AWAY), 0);
+  assert_int_equal(bounce_connect_is_activity(BOUNCE_AWAY_STAR), 0);
+  /* Never a state a Connection holds; read as looking, as the
+   * aggregation reads an unknown member. */
+  assert_int_equal(bounce_connect_is_activity(BOUNCE_AWAY_UNKNOWN), 1);
+}
+
 static void away_all_star_is_star(void **s)
 {
   struct bounce_away_member m[3];
@@ -3915,6 +3931,7 @@ int main(void)
     cmocka_unit_test(away_remote_primary_present_hides_a_star),
     cmocka_unit_test(away_remote_primary_away_with_a_star_is_its_text),
     cmocka_unit_test(away_all_star_is_star),
+    cmocka_unit_test(connect_activity_unless_declared_away),
     cmocka_unit_test(away_unknown_member_counts_present),
     cmocka_unit_test(away_without_text_is_never_back),
     cmocka_unit_test(away_newest_text_wins),
