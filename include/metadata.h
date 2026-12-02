@@ -727,9 +727,11 @@ extern void metadata_send_join_notifications(struct Client *joiner, struct Chann
  *     the specific nick @a target resolves to (aliases are removed from the
  *     nick hash — see the bouncer-architecture skill).  An unauthenticated
  *     target reduces to exact client identity (no multi-session concept).
- *     Channel targets have no session "owner", so nothing is sent (its
- *     chanops and halfops, who may view the entry, are not notified
- *     either: a choice, 2026-11-30, not a visibility rule).
+ *     A channel target: its subscribed MEMBERS who may view the entry
+ *     (metadata_entry_viewable(): chanops, halfops, an oper who is a
+ *     member; not a zombie, not an oper who is not a member; owner,
+ *     2026-12-02).  Nothing is sent when a member gains op or halfop: a
+ *     client asks with METADATA <channel> SYNC.
  * LOCAL delivery only — no S2S emission.  value==NULL/empty is an unset
  * notification (wire form unchanged regardless of visibility — a value-less
  * unset carries no value, so scoping is the only thing visibility affects).

@@ -5321,8 +5321,8 @@ mode_channel_registered_hook(struct Channel *chptr, struct Client *cptr,
      * list strictly shrinks and no saved next pointer ever dangles.  The
      * notify shape: NULL
      * value (unset), the removed entry's own visibility for delivery scope
-     * (a PRIVATE channel entry notifies nobody — channels have no session
-     * owner — exactly like the reconcile path). */
+     * (a PRIVATE channel entry notifies the subscribed members who may
+     * view it -- metadata_notify_subscribers). */
     struct MetadataEntry *md;
     while ((md = chptr->metadata) != NULL) {
       char mkey[METADATA_KEY_LEN + 1];

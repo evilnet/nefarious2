@@ -204,8 +204,9 @@ static int md_sender_owns_client(struct Client *sptr, struct Client *target_clie
 /** Notify all clients subscribed to a metadata key about a change.
  * PUBLIC: subscribed viewers sharing a channel with / being the target user
  * (or any member, for a channel target).  PRIVATE: only the target's own
- * subscribed sessions (same account, covering bouncer aliases — see
- * metadata.h for the full contract).
+ * subscribed sessions (same account, covering bouncer aliases), or for a
+ * channel its subscribed members who may view it — see metadata.h for the
+ * full contract.
  * @param[in] target Target name (nick or channel).
  * @param[in] key Metadata key that changed.
  * @param[in] value New value (NULL if deleted).
@@ -234,11 +235,10 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
     target_cli = FindUser(target);
 
   if (visibility == METADATA_VIS_PRIVATE) {
-    /* Private: deliver ONLY to the target's own (subscribed) sessions — no
-     * channel-share fan-out.  A channel target has no session "owner",
-     * so there is nothing to notify (its chanops and halfops may view the
-     * entry but are not notified of it: a choice, 2026-11-30). */
-    if (!target_cli)
+    /* Private: a user's goes ONLY to the target's own (subscribed)
+     * sessions — no channel-share fan-out.  A channel's goes to its
+     * members who may view it (the loop below; owner, 2026-12-02). */
+    if (!target_cli && !target_chptr)
       return;
     /* Match by account only for a NON-EMPTY account.  WEBIRC TRUSTACCOUNT
      * (m_webirc.c) sets IsAccount() from a caller-supplied account string
@@ -248,7 +248,7 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
      * filter and receive the private value.  An empty-account target falls
      * through to the pointer-identity branch below (exact Client* only),
      * which is correct — nobody but that literal client is "the owner". */
-    if (IsAccount(target_cli) && cli_account(target_cli)[0])
+    if (target_cli && IsAccount(target_cli) && cli_account(target_cli)[0])
       target_account = cli_account(target_cli);
   }
 
@@ -265,7 +265,14 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
     if (!metadata_sub_check(acptr, key))
       continue;
 
-    if (visibility == METADATA_VIS_PRIVATE) {
+    if (visibility == METADATA_VIS_PRIVATE && !target_cli) {
+      /* A channel's private entry: its members who may view it -- chanops,
+       * halfops, an oper who is a member (metadata_entry_viewable(), the
+       * one rule); a member, not a zombie; not an oper who is not one. */
+      if (!find_channel_member(acptr, target_chptr)
+          || !metadata_entry_viewable(acptr, NULL, target_chptr, METADATA_VIS_PRIVATE))
+        continue;
+    } else if (visibility == METADATA_VIS_PRIVATE) {
       /* Self-sessions only.  Account-anchored targets match by cli_account
        * so every bouncer alias / other concurrent login under the SAME
        * account is reached — aliases are removed from the nick hash, so a
@@ -1095,8 +1102,8 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
 
   /* Channel target from here on (a user's key returned above).  Notify
    * local subscribers.  Vis-aware (Task 5, §A6): public reaches
-   * subscribed members; private reaches nobody (a channel has no
-   * session owner) -- see metadata_notify_subscribers. */
+   * subscribed members; private the subscribed members who may view it
+   * -- see metadata_notify_subscribers. */
   metadata_notify_subscribers(target, key, value, visibility);
 
   /* Propagate to other servers: the stamped row (a delete is its
