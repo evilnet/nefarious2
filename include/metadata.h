@@ -756,6 +756,21 @@ extern void metadata_notify_subscribers_butone(const char *target, const char *k
                                                const char *value, int visibility,
                                                struct Client *butone);
 
+/** metadata_notify_subscribers_butone() for a change from an entry of
+ * visibility @a old_visibility (-1: none, or not known).  The same lines;
+ * and when a value is made PRIVATE from PUBLIC, a local subscriber that
+ * was told the key as public and may not view it now is sent its unset,
+ * as a public key's delete sends it (`METADATA <target> <key> *`), once
+ * per target it was told the key of -- the channel, or each nick of the
+ * user's account (controller ruling, 2026-12-02).  Nobody who may view
+ * the new entry is sent the unset.  An absent or unchanged old visibility,
+ * a delete, or private made public: exactly the butone call.
+ */
+extern void metadata_notify_subscribers_change(const char *target, const char *key,
+                                               const char *value, int visibility,
+                                               int old_visibility,
+                                               struct Client *butone);
+
 /** Change one key of @a cptr's in-memory metadata and its mode-sync flag
  * (metadata_mode_sync[]) only: no store row, no notification, nothing
  * sent.  For a server that learns a user's mode-synced key from another

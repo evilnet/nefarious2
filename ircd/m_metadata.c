@@ -227,10 +227,48 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
                                         const char *value, int visibility,
                                         struct Client *butone)
 {
+  metadata_notify_subscribers_change(target, key, value, visibility, -1,
+                                     butone);
+}
+
+/** The unsets owed to @a acptr, a subscriber that may not view a key made
+ * private from public (controller ruling, 2026-12-02): told the key under
+ * its old visibility, it is sent its unset as a public key's delete sends
+ * it, once per target it was told the key of -- the channel @a chptr when
+ * it is a member, else each of the user's nicks @a owners it is or shares
+ * a channel with (a user's public key is told per nick). */
+static void md_unset_former_public(struct Client *acptr, struct Channel *chptr,
+                                   struct Client **owners, int nowners,
+                                   const char *target, const char *key)
+{
+  int i;
+
+  if (chptr) {
+    if (find_member_link(chptr, acptr))
+      sendrawto_one(acptr, ":%s METADATA %s %s *", cli_name(&me), target, key);
+    return;
+  }
+  for (i = 0; i < nowners; i++)
+    if (acptr == owners[i] || shares_channel(acptr, owners[i]))
+      sendrawto_one(acptr, ":%s METADATA %s %s *", cli_name(&me),
+                    cli_name(owners[i]), key);
+}
+
+void metadata_notify_subscribers_change(const char *target, const char *key,
+                                        const char *value, int visibility,
+                                        int old_visibility,
+                                        struct Client *butone)
+{
   struct Client *acptr;
   struct Client *target_cli = NULL;
   struct Channel *target_chptr = NULL;
   const char *target_account = NULL;
+  struct Client *owners[64];
+  int nowners = 0;
+  /* A value made private from public: who was told it and may not view it
+   * now is sent its unset (md_unset_former_public()). */
+  int unset_old = value && *value && visibility == METADATA_VIS_PRIVATE
+                  && old_visibility == METADATA_VIS_PUBLIC;
   int fd;
 
   /* Resolve target for visibility checks */
@@ -255,6 +293,19 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
      * which is correct — nobody but that literal client is "the owner". */
     if (target_cli && IsAccount(target_cli) && cli_account(target_cli)[0])
       target_account = cli_account(target_cli);
+    /* The nicks the old public value was told under: each non-device
+     * client of the account (metadata_account_apply_memory_ex() tells a
+     * public key per nick), or the client itself. */
+    if (unset_old && target_account) {
+      struct Client *c;
+
+      for (c = GlobalClientList; c && nowners < (int)(sizeof(owners) / sizeof(owners[0]));
+           c = cli_next(c))
+        if (IsUser(c) && cli_user(c) && !IsBouncerAlias(c) && IsAccount(c)
+            && ircd_strcmp(cli_account(c), target_account) == 0)
+          owners[nowners++] = c;
+    } else if (unset_old && target_cli)
+      owners[nowners++] = target_cli;
   }
 
   /* Iterate over all local clients */
@@ -275,8 +326,11 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
        * halfops, an oper who is a member (metadata_entry_viewable(), the
        * one rule); a member, not a zombie; not an oper who is not one. */
       if (!find_channel_member(acptr, target_chptr)
-          || !metadata_entry_viewable(acptr, NULL, target_chptr, METADATA_VIS_PRIVATE))
+          || !metadata_entry_viewable(acptr, NULL, target_chptr, METADATA_VIS_PRIVATE)) {
+        if (unset_old)
+          md_unset_former_public(acptr, target_chptr, NULL, 0, target, key);
         continue;
+      }
     } else if (visibility == METADATA_VIS_PRIVATE) {
       /* Self-sessions only.  Account-anchored targets match by cli_account
        * so every bouncer alias / other concurrent login under the SAME
@@ -290,9 +344,14 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
        * targets have no multi-session concept: exact identity is the whole
        * story (the else-if pointer check). */
       if (target_account) {
-        if (!IsAccount(acptr) || ircd_strcmp(cli_account(acptr), target_account) != 0)
+        if (!IsAccount(acptr) || ircd_strcmp(cli_account(acptr), target_account) != 0) {
+          if (unset_old)
+            md_unset_former_public(acptr, NULL, owners, nowners, target, key);
           continue;
+        }
       } else if (acptr != target_cli) {
+        if (unset_old)
+          md_unset_former_public(acptr, NULL, owners, nowners, target, key);
         continue;
       }
     } else if (target_cli) {
@@ -873,6 +932,7 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
   struct Channel *target_channel = NULL;
   int rc;
   struct md_version written;   /* a channel write's row, for the wire */
+  int old_vis = -1;            /* the visibility of the entry a channel write replaces */
 
   if (parc < 4) {
     send_fail(sptr, "METADATA", "INVALID_PARAMS", NULL,
@@ -1093,6 +1153,15 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
                                      sizeof(curbuf)) == 0 && !cur.tombstone)
       visibility = cur.vis;
   }
+  /* The entry a value replaces, as its subscribers were told it (memory):
+   * made private from public, it is unset for those who may no longer
+   * view it (metadata_notify_subscribers_change()). */
+  if (value) {
+    struct MetadataEntry *was = metadata_get_channel(target_channel, key);
+
+    if (was)
+      old_vis = was->visibility;
+  }
 
   /* Perform the set/delete: stamped here, now (metadata_channel_write). */
   rc = metadata_channel_write(target_channel, key, value, visibility, &written);
@@ -1111,7 +1180,8 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
    * local subscribers.  Vis-aware (Task 5, §A6): public reaches
    * subscribed members; private the subscribed members who may view it
    * -- see metadata_notify_subscribers. */
-  metadata_notify_subscribers(target, key, value, visibility);
+  metadata_notify_subscribers_change(target, key, value, visibility, old_vis,
+                                     NULL);
 
   /* Propagate to other servers: the stamped row (a delete is its
    * tombstone), under the channel's own name. */
@@ -1866,13 +1936,17 @@ static int ms_metadata_session(struct Client *cptr, struct Client *sptr,
        * removes was visible, and to nobody when there was none. */
       struct MetadataEntry *was = value ? NULL : metadata_get_client(only, key);
       int nvis = was ? was->visibility : visibility;
+      /* The entry a value replaces (metadata_notify_subscribers_change()). */
+      struct MetadataEntry *cur = value ? metadata_get_client(only, key) : NULL;
+      int ovis = cur ? cur->visibility : -1;
 
       /* metadata_set_client is memory-only here: `only` carries no
        * account, so its own IsAccount guard never takes the
        * LMDB-persist branch. */
       metadata_set_client(only, key, value, visibility);
       if (value || was)
-        metadata_notify_subscribers(cli_name(only), key, value, nvis);
+        metadata_notify_subscribers_change(cli_name(only), key, value, nvis,
+                                           ovis, NULL);
     }
   }
 
@@ -2322,9 +2396,10 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* kept the local version (0), or an error (-1): no relay */
   /* 2: nothing a subscriber has seen changes (the account rule). */
   if (merge_rc == 1)
-    metadata_notify_subscribers(chptr->chname, wire_key,
-                                tombstone ? NULL : chunk->value,
-                                tombstone ? old_vis : vis);
+    metadata_notify_subscribers_change(chptr->chname, wire_key,
+                                       tombstone ? NULL : chunk->value,
+                                       tombstone ? old_vis : vis, old_vis,
+                                       NULL);
   metadata_emit_channel_versioned(sptr, NULL, cptr, chptr->chname, wire_key, &in);
   return 0;
 }
@@ -2511,8 +2586,9 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     if (merge_rc != 1 && merge_rc != 2)
       return 0;
     if (merge_rc == 1)
-      metadata_notify_subscribers(target_channel->chname, key, value,
-                                  value ? visibility : old_vis);
+      metadata_notify_subscribers_change(target_channel->chname, key, value,
+                                         value ? visibility : old_vis, old_vis,
+                                         NULL);
     metadata_emit_channel_versioned(sptr, NULL, cptr, target_channel->chname,
                                     key, &in);
     return 0;
@@ -2558,6 +2634,10 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
       struct MetadataEntry *was = (value || !target_client)
                                   ? NULL : metadata_get_client(target_client, key);
       int nvis = was ? was->visibility : visibility;
+      /* The entry a value replaces (metadata_notify_subscribers_change()). */
+      struct MetadataEntry *cur = (value && target_client)
+                                  ? metadata_get_client(target_client, key) : NULL;
+      int ovis = cur ? cur->visibility : -1;
 
       /* Apply the change with visibility (a user target: a channel's
        * row returned above).  metadata_set_client() persists
@@ -2568,7 +2648,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
       /* Notify local subscribers (vis-aware -- see
        * metadata_notify_subscribers). */
       if (value || was)
-        metadata_notify_subscribers(target, key, value, nvis);
+        metadata_notify_subscribers_change(target, key, value, nvis, ovis,
+                                           NULL);
     }
   }
 

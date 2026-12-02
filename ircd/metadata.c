@@ -2501,6 +2501,12 @@ void metadata_account_apply_memory_ex(const char *account, const char *key,
   const char *notified_nicks[64];
   int notified_count = 0;
   int ms;
+  /* The visibility of the entry a private value replaces, as the
+   * account's clients hold it (read before each is changed): made private
+   * from public, it is unset for those who may no longer view it
+   * (metadata_notify_subscribers_change()). */
+  int old_vis = -1;
+  int want_old = value && vis == METADATA_VIS_PRIVATE && tell;
 
   if (!account || !key)
     return;
@@ -2515,6 +2521,13 @@ void metadata_account_apply_memory_ex(const char *account, const char *key,
       continue;
     if (ircd_strcmp(cli_user(cptr)->account, account) != 0)
       continue;
+
+    if (want_old && old_vis < 0) {
+      struct MetadataEntry *was = metadata_get_client(cptr, key);
+
+      if (was)
+        old_vis = was->visibility;
+    }
 
     if (cptr == quiet) {
       /* A client of ours whose N has not gone out yet (its before-connect
@@ -2574,8 +2587,8 @@ void metadata_account_apply_memory_ex(const char *account, const char *key,
 
     if (vis == METADATA_VIS_PRIVATE) {
       if (!private_notified) {
-        metadata_notify_subscribers_butone(cli_name(cptr), key, value, vis,
-                                           butone);
+        metadata_notify_subscribers_change(cli_name(cptr), key, value, vis,
+                                           old_vis, butone);
         private_notified = 1;
       }
     } else {

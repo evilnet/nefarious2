@@ -430,8 +430,9 @@ int metadata_client_write(struct Client *src, struct Client *target,
     if (metadata_set_client(target, key, value, vis) < 0)
       return -1;
     if (!unchanged)
-      metadata_notify_subscribers(cli_name(target), key, value,
-                                  md_notify_vis(old ? &was : NULL, &now, vis));
+      metadata_notify_subscribers_change(cli_name(target), key, value,
+                                         md_notify_vis(old ? &was : NULL, &now, vis),
+                                         old ? was.vis : -1, NULL);
   }
 
   /* Addressed by session id (metadata_session_addressable), else the

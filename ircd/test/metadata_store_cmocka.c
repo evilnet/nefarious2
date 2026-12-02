@@ -1279,6 +1279,7 @@ const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibil
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
+void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }
 int send_batch_start(struct Client *to, const char *type) { never("send_batch_start"); }
 void send_fail(struct Client *to, const char *command, const char *code, const char *context, const char *description) { never("send_fail"); }
