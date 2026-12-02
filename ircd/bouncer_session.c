@@ -3205,6 +3205,8 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   active = announce || !cli_connect(cptr)
            || bounce_connect_is_activity(con_pre_away(cli_connect(cptr)));
   prior = bounce_session_last_active(session);
+  if (prior > CurrentTime)      /* another server's clock may run ahead */
+    prior = CurrentTime;
 
   /* The record names the client first (register row 346).  A refused
    * install (another account or Keycloak user) changes nothing. */
@@ -10019,6 +10021,13 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   if (cli_user(ghost) && active) {
     cli_user(ghost)->last = CurrentTime;
     bounce_record_activity(ghost);
+  } else if (cli_user(ghost) && cli_user(ghost)->last <= 0) {
+    /* Never 0: a ghost restored with no recorded message time would show
+     * WHO and /IRCOPS an idle time since the epoch.  The session's last
+     * activity, else now as before. */
+    time_t prior = bounce_session_last_active(session);
+
+    cli_user(ghost)->last = (prior > 0 && prior <= CurrentTime) ? prior : CurrentTime;
   }
 
 #ifdef USE_SSL
@@ -14038,6 +14047,8 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   active = !cli_connect(sptr)
            || bounce_connect_is_activity(con_pre_away(cli_connect(sptr)));
   prior = bounce_session_last_active(session);
+  if (prior > CurrentTime)      /* another server's clock may run ahead */
+    prior = CurrentTime;
 
   /* The primary must exist on the network (remote Client from N token) */
   primary = session->hs_client;
@@ -14210,6 +14221,10 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
        * used the slot before left there (the roster shifts down on a
        * leave without clearing the slot past its end). */
       ba->ba_last_active = cli_user(sptr) ? cli_user(sptr)->last : CurrentTime;
+      /* ... and its own emit stamp: a recent one left by the previous
+       * device would hold back this device's first la= (its comeback
+       * stamp, away_apply()) for up to a quiet period. */
+      ba->ba_last_active_emitted = 0;
       /* Phase 4 M4b: snapshot the connecting alias's active-profile
        * name from cli_active_profile (set by PERSISTENCE ATTACH
        * pre-CAP-END).  Empty string means "default" at the reconciler. */
