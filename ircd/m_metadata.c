@@ -123,7 +123,12 @@ static int can_see_target(struct Client *sptr, const char *target, int *is_chann
       return 0;
     return 1;
   } else if (*target == '*') {
-    /* Self reference */
+    /* Self reference: the exact target "*" only.  "*<name>" is no target
+     * here (the oper form METADATA *<account> SET is handled before this
+     * check); it used to resolve to the requester, so a non-oper's
+     * METADATA *bob CLEAR cleared the requester's own keys. */
+    if (target[1])
+      return 0;
     *target_client = sptr;
     return 1;
   } else {
