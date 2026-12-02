@@ -1792,8 +1792,8 @@ extern int bounce_away_aggregate(const struct bounce_away_member *members,
                                  int *winner);
 
 /** Is a registering connection's connect activity -- does it move the
- * session's idle clock (WHOIS and WHO idle, the public last_present
- * metadata, the promotion order)?  Not when the connection declared itself
+ * session's idle clocks (WHOIS and WHO idle, the public last_present
+ * metadata)?  Not when the connection declared itself
  * away before registration (draft/pre-away: its own state AWAY or STAR):
  * that is nobody looking -- a device on Away, a push worker's throwaway
  * login -- and stamping it showed every reconnect as fresh activity.  A
@@ -1801,7 +1801,9 @@ extern int bounce_away_aggregate(const struct bounce_away_member *members,
  * a client.  The stamp is withheld, not dropped: the connection's first
  * AWAY to present applies it (away_apply(), con_connect_unstamped), so
  * webpush attention -- which never counts an away connection -- counts it
- * from its return as it would have from the connect.
+ * from its return as it would have from the connect.  A withheld device
+ * takes the session's latest activity, so in the promotion order it still
+ * ranks above devices last active earlier, as before.
  * @param[in] own_away The connection's own state (enum bounce_away_state,
  *                     con_pre_away()).
  * @return 1 when the connect counts as activity. */
