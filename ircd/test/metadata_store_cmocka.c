@@ -3,9 +3,14 @@
  * REAL ../metadata.o over the in-memory storage fake (fake_db.o).
  *
  *  - metadata_account_has_rows(): METADATA GET's test of an offline
- *    target.  It must say "yes" for exactly the accounts
- *    metadata_account_list() returns a row for -- every case below asks
- *    both -- while stopping at the first such row: no walk of the rest.
+ *    target.  For a viewer that may view every row of the account (an
+ *    oper, a connection logged in to it) it must say "yes" for exactly
+ *    the accounts metadata_account_list() returns a row for -- the cases
+ *    that ask assert_has_rows() ask both, as an oper -- while stopping at
+ *    the first such row: no walk of the rest.  For anyone else only a
+ *    listed row that decodes PUBLIC counts (owner, 2026-12-02: a stranger
+ *    is not told that an account holding only private rows exists), in
+ *    the same one walk, which then steps past the private rows.
  *  - metadata_account_purge_expired(): each purge it runs is governed by
  *    its own setting -- the tombstones by METADATA_TOMBSTONE_TTL, whatever
  *    METADATA_CACHE_TTL says.
@@ -176,11 +181,17 @@ static int listed(const char *account)
   return any;
 }
 
-/** has_rows answers exactly what list does, and returns @a want. */
+/** A viewer that may view every row of any account: an oper. */
+static struct Client lister;
+
+/** has_rows, asked by an oper, answers exactly what list does, and
+ * returns @a want. */
 static void assert_has_rows(const char *account, int want)
 {
+  memset(&lister, 0, sizeof(lister));
+  SetOper(&lister);
   assert_int_equal(listed(account), want);
-  assert_int_equal(metadata_account_has_rows(account), want);
+  assert_int_equal(metadata_account_has_rows(&lister, account), want);
 }
 
 static int setup(void **state)
@@ -320,7 +331,9 @@ static void it_stops_at_the_first_row(void **state)
   opens = fake_db_iter_opens(cf);
   firsts = fake_db_seek_firsts(cf);
   steps = 0;
-  assert_int_equal(metadata_account_has_rows("gus"), 1);
+  memset(&lister, 0, sizeof(lister));
+  SetOper(&lister);
+  assert_int_equal(metadata_account_has_rows(&lister, "gus"), 1);
   assert_int_equal(fake_db_iter_opens(cf), opens + 1);
   assert_int_equal(fake_db_seek_firsts(cf), firsts);
   assert_int_equal(steps, 0);
@@ -1126,6 +1139,75 @@ static void who_may_write(void **state)
   assert_false(metadata_channel_writable(&bare, &chan, 1));
 }
 
+/* ------------------------------------------------------------------ */
+/* Who is told an offline account has rows (owner, 2026-12-02)          */
+/* ------------------------------------------------------------------ */
+
+/* An oper and a connection logged in to the account: any listed row.
+ * Anyone else: a listed row that decodes PUBLIC only -- a "P:" row and a
+ * server-managed row (stored bare, private by rule) do not count, a "*:"
+ * row and a legacy bare row do, an expired public row does not. */
+static void a_stranger_is_told_only_of_a_public_row(void **state)
+{
+  (void)state;
+  cast();
+  put_value("acctone", "avatar", "T0|P:x");
+  put_value("acctone", "draft/persistence/hold", "T0|1");
+  assert_int_equal(listed("acctone"), 1);
+  assert_int_equal(metadata_account_has_rows(&ircop, "acctone"), 1);
+  assert_int_equal(metadata_account_has_rows(&owner, "acctone"), 1);
+  assert_int_equal(metadata_account_has_rows(&twin, "ACCTONE"), 1);
+  assert_int_equal(metadata_account_has_rows(&stranger, "acctone"), 0);
+  assert_int_equal(metadata_account_has_rows(&other, "acctone"), 0);
+  assert_int_equal(metadata_account_has_rows(&emptya, "acctone"), 0);
+  assert_int_equal(metadata_account_has_rows(&bare, "acctone"), 0);
+  assert_int_equal(metadata_account_has_rows(NULL, "acctone"), 0);
+
+  put_value("acctone", "url", "T0|*:http://x");     /* public, after them */
+  assert_int_equal(metadata_account_has_rows(&stranger, "acctone"), 1);
+  assert_int_equal(metadata_account_has_rows(&other, "acctone"), 1);
+  assert_int_equal(metadata_account_has_rows(NULL, "acctone"), 1);
+
+  put_value("acctsix", "bio", "legacy bare value"); /* reads public */
+  assert_int_equal(metadata_account_has_rows(&stranger, "acctsix"), 1);
+
+  cache_ttl = 100;
+  put_value("acctten", "bio", "T1000|*:old");       /* public, expired */
+  assert_int_equal(metadata_account_has_rows(&stranger, "acctten"), 0);
+  assert_int_equal(metadata_account_has_rows(&ircop, "acctten"), 0);
+
+  /* No rows at all: nobody is told of any. */
+  assert_int_equal(metadata_account_has_rows(&ircop, "nobody"), 0);
+  assert_int_equal(metadata_account_has_rows(&stranger, "nobody"), 0);
+}
+
+/* Still one walk: for a stranger it steps past the private rows to the
+ * first public one, and stops there; for an oper it stops at the first. */
+static void a_strangers_walk_passes_the_private_rows(void **state)
+{
+  struct db_cf *cf = cf_named("metadata");
+  unsigned int opens;
+  char key[16];
+  int i;
+
+  (void)state;
+  cast();
+  for (i = 0; i < 20; i++) {
+    snprintf(key, sizeof(key), "a%02d", i);
+    put_value("gus", key, "T0|P:x");
+  }
+  put_value("gus", "m-pub", "T0|*:x");
+  put_value("gus", "z-pub", "T0|*:x");
+  opens = fake_db_iter_opens(cf);
+  steps = 0;
+  assert_int_equal(metadata_account_has_rows(&stranger, "gus"), 1);
+  assert_int_equal(fake_db_iter_opens(cf), opens + 1);
+  assert_int_equal(steps, 20);
+  steps = 0;
+  assert_int_equal(metadata_account_has_rows(&ircop, "gus"), 1);
+  assert_int_equal(steps, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1168,6 +1250,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
     cmocka_unit_test(who_may_view),
     cmocka_unit_test(who_may_write),
+    cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_strangers_walk_passes_the_private_rows, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

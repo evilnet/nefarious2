@@ -460,10 +460,12 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
                 "No such channel");
       return 0;
     }
-    /* For offline users, check if the account has any metadata in the
-     * store: a row metadata_account_list() would return, found by one
-     * seek (it used to list and decode them all, then free them). */
-    if (!metadata_lmdb_is_available() || !metadata_account_has_rows(target)) {
+    /* For offline users, check if the account has metadata in the store
+     * that the requester may view: a row metadata_account_list() would
+     * return, private ones only for the account's own connections and
+     * opers -- else a stranger would learn that an account holding only
+     * private rows exists (owner, 2026-12-02). */
+    if (!metadata_lmdb_is_available() || !metadata_account_has_rows(sptr, target)) {
       send_fail(sptr, "METADATA", "INVALID_TARGET", target,
                 "No such target");
       return 0;

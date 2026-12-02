@@ -1332,14 +1332,20 @@ static int account_prefix(char prefix[CHANNELLEN + 2], const char *account)
 }
 
 /** See include/metadata.h.  The listing's rule (account_row_listed), up
- * to its first listed row: one seek, where METADATA GET used to walk and
- * decode every row of the account only to see whether there was one. */
-int metadata_account_has_rows(const char *account)
+ * to its first listed row @a viewer may view: one seek, where METADATA
+ * GET used to walk and decode every row of the account only to see
+ * whether there was one.  A viewer that may view every row of the
+ * account (metadata_account_viewable()) stops at the first listed row;
+ * anyone else at the first that decodes PUBLIC, past the private ones. */
+int metadata_account_has_rows(struct Client *viewer, const char *account)
 {
   struct db_iter *it;
   char prefix[CHANNELLEN + 2];
   char decoded[METADATA_VALUE_LEN];
+  char key[METADATA_KEY_LEN];
+  const char *stripped;
   int prefixlen;
+  int all;
   int found = 0;
   int rc;
 
@@ -1348,6 +1354,7 @@ int metadata_account_has_rows(const char *account)
   prefixlen = account_prefix(prefix, account);
   if (prefixlen < 0)
     return 0;
+  all = metadata_account_viewable(viewer, account);
 
   it = db_iter_open(metadata_db_env, metadata_cf, /*snap=*/NULL);
   if (!it)
@@ -1363,6 +1370,14 @@ int metadata_account_has_rows(const char *account)
         memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
       break;
     if (account_row_listed(klen - prefixlen, vbuf, vlen, decoded)) {
+      if (!all) {
+        /* listed: the key fits METADATA_KEY_LEN with its NUL */
+        memcpy(key, (const char *)kbuf + prefixlen, klen - prefixlen);
+        key[klen - prefixlen] = '\0';
+        if (metadata_decode_visibility(key, decoded, &stripped)
+            != METADATA_VIS_PUBLIC)
+          continue;
+      }
       found = 1;
       break;
     }
@@ -1789,7 +1804,7 @@ int metadata_account_get_vis(const char *account, const char *key, char *value, 
 int metadata_account_set(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }
 int metadata_account_set_permanent(const char *account, const char *key, const char *value, int visibility) { (void)visibility; return -1; }
 struct MetadataEntry *metadata_account_list(const char *account) { return NULL; }
-int metadata_account_has_rows(const char *account) { (void)account; return 0; }
+int metadata_account_has_rows(struct Client *viewer, const char *account) { (void)viewer; (void)account; return 0; }
 int metadata_account_clear(const char *account) { return -1; }
 int metadata_account_forget(const char *name) { (void)name; return -1; }
 int metadata_account_count_keys(const char *account, int limit) { return 0; }

@@ -176,13 +176,19 @@ extern int metadata_account_set_permanent(const char *account, const char *key, 
  */
 extern struct MetadataEntry *metadata_account_list(const char *account);
 
-/** Would metadata_account_list() return a row for @a account?  Stops at
- * the first such row instead of reading them all.  Tombstones are not
- * rows (they live in the clock store); a server-managed key is.
+/** Would metadata_account_list() return a row for @a account that
+ * @a viewer may view?  Any listed row when the viewer may view every row
+ * of the account (metadata_account_viewable(): an oper, a connection
+ * logged in to that non-empty account); otherwise only a listed row that
+ * decodes PUBLIC (a server-managed key, stored bare, reads private), so a
+ * stranger is not told that an account holding only private rows exists
+ * (owner, 2026-12-02).  Stops at the first such row instead of reading
+ * them all.  Tombstones are not rows (they live in the clock store).
+ * @param[in] viewer The client asking (NULL: nobody's connection).
  * @param[in] account Account name.
  * @return 1 yes; 0 no, the store unavailable, or a read error.
  */
-extern int metadata_account_has_rows(const char *account);
+extern int metadata_account_has_rows(struct Client *viewer, const char *account);
 
 /*
  * Read Marker API (IRCv3 draft/read-marker)
