@@ -3683,6 +3683,17 @@ void metadata_channel_forget(struct Channel *chptr)
 }
 
 /** See include/metadata.h. */
+void metadata_channel_memory_drop(struct Channel *chptr)
+{
+  if (!chptr)
+    return;
+  free_entry_list(chptr->metadata);
+  chptr->metadata = NULL;
+  free_entry_list(chptr->metadata_dead);
+  chptr->metadata_dead = NULL;
+}
+
+/** See include/metadata.h. */
 void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
 {
   struct MetadataEntry *e;

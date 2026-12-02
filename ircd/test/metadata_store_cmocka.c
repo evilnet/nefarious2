@@ -970,6 +970,58 @@ static void a_ts_lost_channel_keeps_nothing(void **state)
   drop_chan(c);
 }
 
+/* A server MODE that re-dates a channel and sets +R: the interim
+ * channel's memory (rows, tombstones, the CLEAR floor) goes, the store
+ * is left alone, and the +R load then brings the registration's stored
+ * row back instead of being beaten by the newer interim one. */
+static void channel_memory_drop_leaves_the_store(void **state)
+{
+  struct Channel *c = new_chan("#redate", 0);  /* the re-created channel */
+  struct md_stamp st;
+  struct md_version v, out;
+  char buf[64];
+  int ov;
+
+  (void)state;
+  memset(&st, 0, sizeof(st));
+  st.node = 3;
+  st.ms = ago(1000);
+  assert_int_equal(metadata_account_put_versioned("#redate", "k1", "reg", 0, &st), 0);
+
+  v = live_at(ago(100), "interim");            /* newer than the stored row */
+  assert_int_equal(metadata_channel_merge(c, "k1", &v, &ov), 1);
+  v = live_at(ago(90), "interim2");
+  assert_int_equal(metadata_channel_merge(c, "k2", &v, &ov), 1);
+  v = dead_at(ago(80));
+  assert_int_equal(metadata_channel_merge(c, "k3", &v, &ov), 2);
+  st.ms = ago(70);
+  metadata_channel_floor_raise(c, &st);
+  assert_non_null(c->metadata);
+  assert_non_null(c->metadata_dead);
+
+  metadata_channel_memory_drop(c);
+  assert_null(c->metadata);
+  assert_null(c->metadata_dead);
+  assert_int_equal(metadata_account_get_version("#redate", "k1", &out, buf, sizeof(buf)), 0);
+  assert_false(out.tombstone);
+  assert_int_equal(out.vlen, 3);
+  assert_memory_equal(out.value, "reg", 3);
+  assert_int_equal(out.st.ms, ago(1000));
+  assert_int_equal(metadata_account_get_version("#redate", "k2", &out, buf, sizeof(buf)), 1);
+  assert_int_equal(metadata_account_get_version("#redate", "k3", &out, buf, sizeof(buf)), 1);
+
+  c->mode.mode |= MODE_REGISTERED;             /* the +R, then its load */
+  metadata_channel_load(c);
+  assert_string_equal(chan_value(c, "k1"), "reg");
+  assert_null(chan_value(c, "k2"));
+  assert_null(c->metadata_dead);
+  assert_int_equal(metadata_account_get_version("#redate", "k1", &out, buf, sizeof(buf)), 0);
+  assert_int_equal(out.st.ms, ago(1000));
+
+  metadata_channel_memory_drop(NULL);          /* NULL-safe */
+  drop_chan(c);
+}
+
 /* +R: loading the store brings each row's stamp, tombstones included. */
 static void a_loaded_channel_keeps_the_stored_stamps(void **state)
 {
@@ -1575,6 +1627,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_registered_channel_stores_the_rows_stamp, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_expires, setup, teardown),
     cmocka_unit_test_setup_teardown(a_ts_lost_channel_keeps_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(channel_memory_drop_leaves_the_store, setup, teardown),
     cmocka_unit_test_setup_teardown(a_loaded_channel_keeps_the_stored_stamps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_write_here_is_the_newest, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),

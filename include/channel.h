@@ -676,6 +676,9 @@ extern int has_voice(struct Client *cptr, struct Channel *chptr);
 extern int IsInvited(struct Client* cptr, const void* chptr);
 /** A channel that lost on TS drops its metadata (channel.c). */
 extern void channel_metadata_ts_lost(struct Channel *chptr);
+/** A server MODE re-dated the channel and sets +R: its in-memory
+ * metadata goes, the store stays (channel.c). */
+extern void channel_metadata_redated(struct Channel *chptr);
 extern void send_channel_modes(struct Client *cptr, struct Channel *chptr);
 extern char *pretty_mask(char *mask);
 extern char *pretty_extmask(char *mask);

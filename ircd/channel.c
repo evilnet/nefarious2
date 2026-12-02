@@ -1744,6 +1744,26 @@ void channel_metadata_ts_lost(struct Channel *chptr)
   metadata_channel_forget(chptr);
 }
 
+/** A server MODE took a re-created channel back to an older timestamp
+ * and sets +R on it (services restoring a registration): the metadata
+ * set in the re-created channel is not the registration's.  Each key
+ * goes, its local subscribers told as on a TS loss, with its tombstones
+ * and the CLEAR floor -- from memory only (metadata_channel_memory_drop()),
+ * so the +R load that follows brings the registration's stored rows back
+ * instead of writing the interim ones over them.  Nothing is sent between
+ * servers: every server that applies the MODE drops its own.
+ * @param[in] chptr The channel, before its +R hook runs. */
+void channel_metadata_redated(struct Channel *chptr)
+{
+  struct MetadataEntry *md;
+
+  if (!chptr)
+    return;
+  for (md = chptr->metadata; md; md = md->next)
+    metadata_notify_subscribers(chptr->chname, md->key, NULL, md->visibility);
+  metadata_channel_memory_drop(chptr);
+}
+
 /** send_channel_modes()'s metadata walk: the link, the channel. */
 struct burst_md_ctx {
   struct Client *link;
@@ -5420,6 +5440,7 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   unsigned int t_exmode;
   char *modestr;
   struct ParseState state;
+  int redated = 0;  /* a server MODE's timestamp re-dated the channel */
 
   assert(0 != cptr);
   assert(0 != sptr);
@@ -5662,6 +5683,7 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
 	  time_t old_ts = state.chptr->creationtime;
 
 	  state.chptr->creationtime = recv_ts; /* respect earlier TS */
+	  redated = 1;
 	  /* An older incarnation: what this server received was not its
 	   * traffic (receive windows, W5 Task 9 fix round 1, M6). */
 	  history_recv_reset(state.chptr);
@@ -5782,9 +5804,15 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
 
     /* B3: fire the channel-metadata ±R hook AFTER the flip (so the persist
      * leg observes the new bit).  See mode_channel_registered_hook. */
-    if (reg_before != (t_mode & MODE_REGISTERED))
+    if (reg_before != (t_mode & MODE_REGISTERED)) {
+      /* Re-dated by this server MODE and +R set by it: the re-created
+       * channel's metadata goes first, so the +R load below restores the
+       * registration's stored rows (channel_metadata_redated()). */
+      if (redated && !reg_before)
+        channel_metadata_redated(state.chptr);
       mode_channel_registered_hook(state.chptr, state.cptr,
                                    (t_mode & MODE_REGISTERED) ? 1 : 0);
+    }
   }
 
   if (state.flags & MODE_PARSE_WIPEOUT) {

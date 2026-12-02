@@ -128,6 +128,7 @@ int metadata_account_set_permanent(const char *account, const char *key,
                                    const char *value, int visibility) { return 0; }
 void metadata_channel_load(struct Channel *chptr) {}
 int metadata_channel_memory_del(struct Channel *chptr, const char *key) { return 0; }
+void metadata_channel_memory_drop(struct Channel *chptr) {}
 int metadata_lmdb_is_available(void) { return 0; }
 void metadata_notify_subscribers(const char *target, const char *key,
                                  const char *value, int visibility) {}
