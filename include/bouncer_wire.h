@@ -1809,6 +1809,19 @@ extern int bounce_away_aggregate(const struct bounce_away_member *members,
  * @return 1 when the connect counts as activity. */
 extern int bounce_connect_is_activity(int own_away);
 
+/** The session's last activity a non-burst BS A leaves on a receiving
+ * server for the session's primary.  The line carries the holder's own
+ * time (\a carried with \a la > 0): the holder stamped a connect that was
+ * activity before it sent the line, and kept the old time for one that
+ * declared itself away (bounce_connect_is_activity()) -- which "now" here
+ * showed as fresh activity, in the public last_present, on every server
+ * but the holder's.  Kept, never past \a now (a peer's clock may run
+ * ahead).  An older peer's 3-arg line carries none: \a now, as before.
+ * @param[in] carried 1 when the line's la was applied to the primary.
+ * @param[in] la      That time (epoch seconds).
+ * @param[in] now     This server's clock. */
+extern long bounce_bsa_last_active(int carried, long la, long now);
+
 /** Does a decision's line carry its winner's event (msgid and time)?  Only
  * the first time that event is shown: when its time is newer than the
  * session's shown-event mark (hs_effective_away_ms).  A leave, a merge, an
