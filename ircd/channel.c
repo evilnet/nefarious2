@@ -1744,24 +1744,65 @@ void channel_metadata_ts_lost(struct Channel *chptr)
   metadata_channel_forget(chptr);
 }
 
+static void mode_channel_registered_hook(struct Channel *chptr,
+                                         struct Client *cptr, int adding);
+
+/** @a key's entry in the list @a e, or NULL. */
+static struct MetadataEntry *md_list_find(struct MetadataEntry *e,
+                                          const char *key)
+{
+  for (; e; e = e->next)
+    if (ircd_strcmp(e->key, key) == 0)
+      return e;
+  return NULL;
+}
+
 /** A server MODE took a re-created channel back to an older timestamp
  * and sets +R on it (services restoring a registration): the metadata
- * set in the re-created channel is not the registration's.  Each key
- * goes, its local subscribers told as on a TS loss, with its tombstones
- * and the CLEAR floor -- from memory only (metadata_channel_memory_drop()),
- * so the +R load that follows brings the registration's stored rows back
- * instead of writing the interim ones over them.  Nothing is sent between
- * servers: every server that applies the MODE drops its own.
- * @param[in] chptr The channel, before its +R hook runs. */
-void channel_metadata_redated(struct Channel *chptr)
+ * set in the re-created channel is not the registration's.  Its rows
+ * come off the channel, its tombstones and CLEAR floor go -- from memory
+ * only (metadata_channel_memory_drop()) -- and the +R hook runs, whose
+ * load brings the registration's stored rows back instead of writing the
+ * interim ones over them.  Then the local subscribers are told what each
+ * key is now, against what it was:
+ *  - an old key the channel no longer has: its unset, with the old
+ *    visibility;
+ *  - a key now PUBLIC: its value, unless the old row said the same with
+ *    the same visibility;
+ *  - a key now PRIVATE that was public: its unset, with the old (public)
+ *    visibility -- a channel's private row reaches no subscriber, and the
+ *    public ones would keep a stale value;
+ *  - a key only the registration has: its value, with its own visibility.
+ * A private row's value is never sent as public.  Nothing is sent between
+ * servers: every server that applies the MODE does this for its own.
+ * Without a store the hook loads nothing and every old key is unset.
+ * @param[in] chptr The channel, its +R just set.
+ * @param[in] cptr  Connection the MODE arrived on (for the hook). */
+void channel_metadata_redated(struct Channel *chptr, struct Client *cptr)
 {
-  struct MetadataEntry *md;
+  struct MetadataEntry *old, *o, *n;
 
   if (!chptr)
     return;
-  for (md = chptr->metadata; md; md = md->next)
-    metadata_notify_subscribers(chptr->chname, md->key, NULL, md->visibility);
-  metadata_channel_memory_drop(chptr);
+  old = metadata_channel_memory_drop(chptr);
+  mode_channel_registered_hook(chptr, cptr, 1);
+
+  for (o = old; o; o = o->next) {
+    n = md_list_find(chptr->metadata, o->key);
+    if (!n)
+      metadata_notify_subscribers(chptr->chname, o->key, NULL, o->visibility);
+    else if (n->visibility != METADATA_VIS_PRIVATE) {
+      if (o->visibility != n->visibility || strcmp(o->value, n->value) != 0)
+        metadata_notify_subscribers(chptr->chname, n->key, n->value,
+                                    METADATA_VIS_PUBLIC);
+    } else if (o->visibility != METADATA_VIS_PRIVATE)
+      metadata_notify_subscribers(chptr->chname, o->key, NULL, o->visibility);
+  }
+  for (n = chptr->metadata; n; n = n->next)
+    if (!md_list_find(old, n->key))
+      metadata_notify_subscribers(chptr->chname, n->key, n->value,
+                                  n->visibility);
+  metadata_free_entry_list(old);
 }
 
 /** send_channel_modes()'s metadata walk: the link, the channel. */
@@ -5809,9 +5850,10 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
        * channel's metadata goes first, so the +R load below restores the
        * registration's stored rows (channel_metadata_redated()). */
       if (redated && !reg_before)
-        channel_metadata_redated(state.chptr);
-      mode_channel_registered_hook(state.chptr, state.cptr,
-                                   (t_mode & MODE_REGISTERED) ? 1 : 0);
+        channel_metadata_redated(state.chptr, state.cptr);
+      else
+        mode_channel_registered_hook(state.chptr, state.cptr,
+                                     (t_mode & MODE_REGISTERED) ? 1 : 0);
     }
   }
 

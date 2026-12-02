@@ -970,17 +970,29 @@ static void a_ts_lost_channel_keeps_nothing(void **state)
   drop_chan(c);
 }
 
+/** @a key's value in the list @a e, or NULL. */
+static const char *list_value(struct MetadataEntry *e, const char *key)
+{
+  for (; e; e = e->next)
+    if (!strcmp(e->key, key))
+      return e->value;
+  return NULL;
+}
+
 /* A server MODE that re-dates a channel and sets +R: the interim
- * channel's memory (rows, tombstones, the CLEAR floor) goes, the store
- * is left alone, and the +R load then brings the registration's stored
- * row back instead of being beaten by the newer interim one. */
+ * channel's memory (rows, tombstones, the CLEAR floor) goes off the
+ * channel, the old live rows handed back for the caller to tell
+ * subscribers what changed, the store is left alone, and the +R load
+ * then brings the registration's stored row back instead of being beaten
+ * by the newer interim one. */
 static void channel_memory_drop_leaves_the_store(void **state)
 {
   struct Channel *c = new_chan("#redate", 0);  /* the re-created channel */
+  struct MetadataEntry *old, *e;
   struct md_stamp st;
   struct md_version v, out;
   char buf[64];
-  int ov;
+  int ov, n = 0;
 
   (void)state;
   memset(&st, 0, sizeof(st));
@@ -999,9 +1011,14 @@ static void channel_memory_drop_leaves_the_store(void **state)
   assert_non_null(c->metadata);
   assert_non_null(c->metadata_dead);
 
-  metadata_channel_memory_drop(c);
+  old = metadata_channel_memory_drop(c);
   assert_null(c->metadata);
   assert_null(c->metadata_dead);
+  for (e = old; e; e = e->next)                /* the live rows, no tombstone */
+    n++;
+  assert_int_equal(n, 2);
+  assert_string_equal(list_value(old, "k1"), "interim");
+  assert_string_equal(list_value(old, "k2"), "interim2");
   assert_int_equal(metadata_account_get_version("#redate", "k1", &out, buf, sizeof(buf)), 0);
   assert_false(out.tombstone);
   assert_int_equal(out.vlen, 3);
@@ -1018,7 +1035,9 @@ static void channel_memory_drop_leaves_the_store(void **state)
   assert_int_equal(metadata_account_get_version("#redate", "k1", &out, buf, sizeof(buf)), 0);
   assert_int_equal(out.st.ms, ago(1000));
 
-  metadata_channel_memory_drop(NULL);          /* NULL-safe */
+  metadata_free_entry_list(old);
+  assert_null(metadata_channel_memory_drop(NULL));   /* NULL-safe */
+  metadata_free_entry_list(NULL);
   drop_chan(c);
 }
 

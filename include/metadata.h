@@ -553,12 +553,18 @@ extern int metadata_channel_write(struct Channel *chptr, const char *key,
  * their stamps.  Tells no one: the caller does. */
 extern void metadata_channel_forget(struct Channel *chptr);
 
-/** Free @a chptr's in-memory rows, tombstones and CLEAR floor
- * (chptr->metadata, chptr->metadata_dead) and leave the store alone: a
- * server MODE that re-dates a channel and sets +R drops the re-created
- * channel's interim metadata, so the +R load brings the registration's
- * stored rows back.  Tells no one: the caller does.  NULL-safe. */
-extern void metadata_channel_memory_drop(struct Channel *chptr);
+/** Take @a chptr's in-memory rows off the channel and free its tombstones
+ * and CLEAR floor (chptr->metadata, chptr->metadata_dead), leaving the
+ * store alone: a server MODE that re-dates a channel and sets +R drops
+ * the re-created channel's interim metadata, so the +R load brings the
+ * registration's stored rows back.  Tells no one: the caller does, from
+ * the old rows.  NULL-safe.
+ * @return The old live rows (the caller frees them with
+ * metadata_free_entry_list()), or NULL. */
+extern struct MetadataEntry *metadata_channel_memory_drop(struct Channel *chptr);
+
+/** Free a list of metadata entries (NULL-safe). */
+extern void metadata_free_entry_list(struct MetadataEntry *head);
 
 /** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too). */
 extern void metadata_channel_floor_raise(struct Channel *chptr,
