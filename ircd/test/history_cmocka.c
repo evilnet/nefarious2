@@ -1596,6 +1596,29 @@ static void restamp_ignores_sentinel_bytes_in_content(void **state)
                                             out, sizeof out), 0);
 }
 
+/* A legacy row (written before the #103 escape, so its text holds raw
+ * sentinel bytes) that is unstamped but carries \x07<from>\x07 in its
+ * text: the reader sees no section there, so neither does the re-stamp.
+ * A search for the bytes anywhere in the value would rewrite the text. */
+static void restamp_leaves_a_legacy_row_with_sentinel_bytes_in_text(void **state)
+{
+    static const char legacy[] = "0|n!u@h|a|hi \x07" "1796233224\x07";
+    char out[512], canary[512];
+    struct HistoryMessage msg;
+    (void)state;
+
+    memset(&msg, 0, sizeof msg);
+    assert_int_equal(history_deserialize_record(legacy, sizeof legacy - 1, &msg), 0);
+    assert_int_equal(msg.incarnation, 0);                 /* unstamped */
+    assert_string_equal(msg.content, "hi \x07" "1796233224\x07");
+
+    memset(out, 0xAA, sizeof out);
+    memset(canary, 0xAA, sizeof canary);
+    assert_int_equal(history_record_restamp(legacy, sizeof legacy - 1, RS_FROM, RS_TO,
+                                            out, sizeof out), 0);
+    assert_memory_equal(out, canary, sizeof out);         /* nothing written */
+}
+
 static void restamp_handles_a_shorter_stamp(void **state)
 {
     char val[512], out[512], expect[512];
@@ -1687,6 +1710,13 @@ static void restamp_keeps_a_compressed_value_compressed(void **state)
                                sizeof plain_out);
     assert_int_equal(n, vlen);
     assert_false(is_compressed((unsigned char *)plain_out, (size_t)n));
+
+    /* Too small for the recompressed value: -1, nothing past outsize. */
+    memset(out, 0xAA, sizeof out);
+    assert_int_equal(history_record_restamp(packed, packed_len, RS_FROM, RS_TO,
+                                            out, 16), -1);
+    for (i = 16; i < (int)sizeof out; i++)
+        assert_int_equal((unsigned char)out[i], 0xAA);
 #else
     (void)state;
     skip();
@@ -2051,6 +2081,7 @@ int main(void)
         cmocka_unit_test(restamp_leaves_another_incarnation),
         cmocka_unit_test(restamp_leaves_an_unstamped_row),
         cmocka_unit_test(restamp_ignores_sentinel_bytes_in_content),
+        cmocka_unit_test(restamp_leaves_a_legacy_row_with_sentinel_bytes_in_text),
         cmocka_unit_test(restamp_handles_a_shorter_stamp),
         cmocka_unit_test(restamp_refuses_a_small_buffer),
         cmocka_unit_test(restamp_keeps_a_compressed_value_compressed),

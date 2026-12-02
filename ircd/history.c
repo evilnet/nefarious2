@@ -2893,8 +2893,13 @@ int history_purge_incarnation(const char *channel, time_t incarnation)
 /** Room for one re-stamped value: a decompressed record is at most
  * COMPRESS_MAX_UNCOMPRESSED bytes and its recompressed form fits in that
  * plus zstd's bound; an uncompressed one is its own length and a few
- * digits (the walk grows the buffer for a longer one). */
+ * digits (the walk grows the buffer for a longer one).  Without zstd no
+ * stored value is compressed, so the growth is the whole job. */
+#ifdef USE_ZSTD
 #define RESTAMP_OUT_MIN (COMPRESS_MAX_UNCOMPRESSED + 4096)
+#else
+#define RESTAMP_OUT_MIN (HISTORY_VALUE_BUFSIZE + 64)
+#endif
 
 /** A server MODE re-dated @a channel (an older timestamp: the same
  * channel, not wiped -- mode_parse()): every row of @a channel stamped
