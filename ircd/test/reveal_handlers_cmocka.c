@@ -264,6 +264,10 @@ void metadata_free_entry_list(struct MetadataEntry *head) {}
 int metadata_lmdb_is_available(void) { return 0; }
 void metadata_notify_subscribers(const char *target, const char *key,
                                  const char *value, int visibility) {}
+void metadata_notify_subscribers_change(const char *target, const char *key,
+                                        const char *value, int visibility,
+                                        int old_visibility,
+                                        struct Client *butone) {}
 
 /* ------------------------------------------------------------------ */
 /* Servers, users, channels                                            */

@@ -1764,18 +1764,24 @@ static struct MetadataEntry *md_list_find(struct MetadataEntry *e,
  * only (metadata_channel_memory_drop()) -- and the +R hook runs, whose
  * load brings the registration's stored rows back instead of writing the
  * interim ones over them.  Then the local subscribers are told what each
- * key is now, against what it was:
+ * key is now, against what it was, by the notification functions, which
+ * own the audience rule (a channel's private entry: its subscribed members
+ * who may view it -- chanops, halfops, an oper who is a member;
+ * metadata_entry_viewable()):
  *  - an old key the channel no longer has: its unset, with the old
- *    visibility;
- *  - a key now PUBLIC: its value, unless the old row said the same with
- *    the same visibility;
- *  - a key now PRIVATE that was public: its unset, with the old (public)
- *    visibility -- a channel's private row reaches no subscriber, and the
- *    public ones would keep a stale value;
+ *    visibility (a private one: to those who may view it);
+ *  - a key whose value and visibility are both unchanged: nothing;
+ *  - any other key both have: its new value with its new visibility, as a
+ *    change from the old visibility (metadata_notify_subscribers_change()):
+ *    public made private tells those who may view it the private value and
+ *    sends the unset to every other subscriber told the public one;
+ *    private to private tells those who may view it; private made public,
+ *    and public to public, tell every subscriber the public value;
  *  - a key only the registration has: its value, with its own visibility.
- * A private row's value is never sent as public.  Nothing is sent between
- * servers: every server that applies the MODE does this for its own.
- * Without a store the hook loads nothing and every old key is unset.
+ * A private row's value goes only to those who may view it.  Nothing is
+ * sent between servers: every server that applies the MODE does this for
+ * its own.  Without a store the hook loads nothing and every old key is
+ * unset.
  * @param[in] chptr The channel, its +R just set.
  * @param[in] cptr  Connection the MODE arrived on (for the hook). */
 void channel_metadata_redated(struct Channel *chptr, struct Client *cptr)
@@ -1791,12 +1797,9 @@ void channel_metadata_redated(struct Channel *chptr, struct Client *cptr)
     n = md_list_find(chptr->metadata, o->key);
     if (!n)
       metadata_notify_subscribers(chptr->chname, o->key, NULL, o->visibility);
-    else if (n->visibility != METADATA_VIS_PRIVATE) {
-      if (o->visibility != n->visibility || strcmp(o->value, n->value) != 0)
-        metadata_notify_subscribers(chptr->chname, n->key, n->value,
-                                    METADATA_VIS_PUBLIC);
-    } else if (o->visibility != METADATA_VIS_PRIVATE)
-      metadata_notify_subscribers(chptr->chname, o->key, NULL, o->visibility);
+    else if (o->visibility != n->visibility || strcmp(o->value, n->value) != 0)
+      metadata_notify_subscribers_change(chptr->chname, n->key, n->value,
+                                         n->visibility, o->visibility, NULL);
   }
   for (n = chptr->metadata; n; n = n->next)
     if (!md_list_find(old, n->key))
@@ -5846,9 +5849,10 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
     /* B3: fire the channel-metadata ±R hook AFTER the flip (so the persist
      * leg observes the new bit).  See mode_channel_registered_hook. */
     if (reg_before != (t_mode & MODE_REGISTERED)) {
-      /* Re-dated by this server MODE and +R set by it: the re-created
-       * channel's metadata goes first, so the +R load below restores the
-       * registration's stored rows (channel_metadata_redated()). */
+      /* Re-dated by this server MODE and +R set by it:
+       * channel_metadata_redated() takes the re-created channel's metadata
+       * off first and then runs the +R hook itself, so its load restores
+       * the registration's stored rows, and tells subscribers what changed. */
       if (redated && !reg_before)
         channel_metadata_redated(state.chptr, state.cptr);
       else
