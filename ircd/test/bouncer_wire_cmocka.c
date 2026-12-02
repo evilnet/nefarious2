@@ -3203,6 +3203,19 @@ static void connect_activity_unless_declared_away(void **s)
   assert_int_equal(bounce_connect_is_activity(BOUNCE_AWAY_UNKNOWN), 1);
 }
 
+/* bounce_bsa_last_active(carried, la, now): a non-burst BS A keeps the
+ * holder's own time for its primary (a declared-away connect kept the old
+ * one there), never past our clock; an older peer's 3-arg line, now. */
+static void bsa_keeps_the_holders_time(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_bsa_last_active(1, 1000, 5000), 1000);   /* kept */
+  assert_int_equal(bounce_bsa_last_active(1, 5000, 5000), 5000);
+  assert_int_equal(bounce_bsa_last_active(1, 9000, 5000), 5000);   /* clamped */
+  assert_int_equal(bounce_bsa_last_active(0, 1000, 5000), 5000);   /* none carried */
+  assert_int_equal(bounce_bsa_last_active(1, 0, 5000), 5000);      /* carried 0 */
+}
+
 static void away_all_star_is_star(void **s)
 {
   struct bounce_away_member m[3];
@@ -3932,6 +3945,7 @@ int main(void)
     cmocka_unit_test(away_remote_primary_away_with_a_star_is_its_text),
     cmocka_unit_test(away_all_star_is_star),
     cmocka_unit_test(connect_activity_unless_declared_away),
+    cmocka_unit_test(bsa_keeps_the_holders_time),
     cmocka_unit_test(away_unknown_member_counts_present),
     cmocka_unit_test(away_without_text_is_never_back),
     cmocka_unit_test(away_newest_text_wins),

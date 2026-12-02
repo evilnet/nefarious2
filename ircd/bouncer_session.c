@@ -7892,6 +7892,7 @@ bsc_forward:
     enum bounce_bsa_action bsa;
     struct Client *slot;
     int slot_ours;
+    int bsa_la_carried = 0;   /* the line's la became our primary's time */
 
     session = bounce_find_by_token_sessid(account, sessid);
     if (!session)
@@ -8061,6 +8062,7 @@ bsc_forward:
          * the peer's copy while our client holds the slot) is not our
          * primary's activity. */
         session->hs_last_active = la;
+        bsa_la_carried = 1;
       }
     }
 
@@ -8076,7 +8078,13 @@ bsc_forward:
         timer_del(&session->hs_hold_timer);
 
       session->hs_state = BOUNCE_ACTIVE;
-      session->hs_last_active = CurrentTime;
+      /* The holder's own time when the line carries one, never ahead of
+       * our clock: a connect that declared itself away kept the old time
+       * there (bounce_bsa_last_active()); an older peer's line, now. */
+      session->hs_last_active =
+        (time_t)bounce_bsa_last_active(bsa_la_carried,
+                                       (long)session->hs_last_active,
+                                       (long)CurrentTime);
       session->hs_disconnect_time = 0;
     }
 
