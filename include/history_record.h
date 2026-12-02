@@ -46,5 +46,11 @@ extern int history_split_header(const char *hdr, size_t len,
                                 char *sender, size_t sender_size,
                                 char *account, size_t account_size,
                                 int *shifted);
+/* A stored value re-stamped from incarnation @a from to @a to (a channel
+ * re-dated by a server MODE): its length in @a out, 0 when the record is
+ * unstamped or stamped otherwise, -1 when it cannot be parsed or @a out
+ * is too small.  Compressed if and only if @a val was. */
+extern int history_record_restamp(const void *val, size_t vallen, time_t from,
+                                  time_t to, char *out, size_t outsize);
 
 #endif /* INCLUDED_history_record_h */

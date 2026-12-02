@@ -26,6 +26,11 @@
  * long as the stale-data limit (STALE_AFTER) runs from the last time one
  * was linked, after a restart too, and no longer.
  *
+ * And the re-stamp a server MODE's re-date runs (history_restamp_incarnation):
+ * the channel's rows of the previous timestamp move to the new one, and
+ * rows of another era of the name, unstamped rows and the rows of channels
+ * whose names share a prefix stay as they were; plus its cost for N rows.
+ *
  * Built with -fsanitize=thread it is also the data-race check of that
  * path (the Makefile's plain build runs it as an ordinary suite).  The
  * search's own row hook is static in m_chathistory.c; the hook here does
@@ -43,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <cmocka.h>
 
@@ -56,6 +62,7 @@
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
+#include "ircd_string.h"
 #include "send.h"
 #include "stale.h"
 #include "store_job.h"
@@ -132,10 +139,15 @@ int feature_bool(enum Feature feat)
   return 0;
 }
 
+/** The channel the restamp cases stamp their rows with (NULL: none, the
+ * rows are stored unstamped, as in every other case). */
+static struct Channel *stamp_chan;
+
 struct Channel *hSeekChannel(const char *name)
 {
-  (void)name;
   main_only();
+  if (stamp_chan && name && !ircd_strcmp(name, stamp_chan->chname))
+    return stamp_chan;
   return NULL;
 }
 
@@ -455,6 +467,7 @@ static int case_setup(void **state)
   open_views = 0;
   next_row = 0;
   retention_days = 0;
+  stamp_chan = NULL;
   snprintf(store_dir, sizeof store_dir, "%s/histviewXXXXXX",
            tmp && *tmp ? tmp : "/tmp");
   assert_non_null(mkdtemp(store_dir));
@@ -750,6 +763,153 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/* ------------------------------------------------------------------ */
+/* A server MODE re-dates a channel: its rows follow                   */
+/* ------------------------------------------------------------------ */
+
+#define RS_T0 ((time_t)1699000000)   /* an earlier era of the name */
+#define RS_T1 ((time_t)1699500000)   /* the re-dated timestamp */
+#define RS_T2 ((time_t)1700000000)   /* the re-created channel's */
+
+/** The channel the next rows are stamped with: @a name at @a ts, or none
+ * (@a name NULL: the rows go unstamped). */
+static void stamp_as(const char *name, time_t ts)
+{
+  static union {
+    struct Channel ch;
+    char room[sizeof(struct Channel) + CHANNELLEN + 1];
+  } chan;
+
+  if (!name) {
+    stamp_chan = NULL;
+    return;
+  }
+  memset(&chan, 0, sizeof chan);
+  ircd_strncpy(chan.ch.chname, name, CHANNELLEN + 1);
+  chan.ch.creationtime = ts;
+  stamp_chan = &chan.ch;
+}
+
+static void store_at(const char *target, const char *msgid, const char *ts)
+{
+  assert_int_equal(history_store_message(msgid, ts, target, NULL,
+                                         "nick!user@host", "acct",
+                                         HISTORY_PRIVMSG, msgid, NULL, NULL), 0);
+}
+
+/** Every row of @a target, oldest first, whatever its incarnation. */
+static int all_rows(const char *target, struct HistoryMessage **rows)
+{
+  struct HistoryRowFilter f;
+
+  memset(&f, 0, sizeof f);
+  f.live_inc_set = 1;          /* no channel lookup: every incarnation */
+  f.live_inc = 0;
+  return history_query_after(target, HISTORY_REF_TIMESTAMP, "1.000", 1000,
+                             rows, &f);
+}
+
+/** The incarnation of @a target's row @a msgid, or -1 when it has none. */
+static long inc_of(const struct HistoryMessage *rows, const char *msgid)
+{
+  for (; rows; rows = rows->next)
+    if (!strcmp(rows->msgid, msgid)) {
+      assert_string_equal(rows->content, msgid);   /* the text is intact */
+      return (long)rows->incarnation;
+    }
+  return -1;
+}
+
+/** history_restamp_incarnation() rewrites the channel's rows stamped with
+ * the previous timestamp and nothing else: rows of an earlier era of the
+ * name, unstamped rows, and the rows of channels whose names share a
+ * prefix with it (stamped with the same number) are left as they were;
+ * the channel is matched under the casemapping; a second run finds
+ * nothing. */
+static void a_restamp_moves_only_that_incarnations_rows(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  int n;
+
+  (void)state;
+  stamp_as(NULL, 0);                              /* unstamped */
+  store_at("#walk", "u1", "1698000000.000");
+  stamp_as("#walk", RS_T0);                       /* an earlier era */
+  store_at("#walk", "e1", "1699000010.000");
+  store_at("#walk", "e2", "1699000020.000");
+  stamp_as("#walk", RS_T2);                       /* the re-created channel */
+  store_at("#walk", "i1", "1700000010.000");
+  store_at("#walk", "i2", "1700000011.000");
+  store_at("#walk", "i3", "1700000012.000");
+  stamp_as("#walkabout", RS_T2);                  /* names sharing a prefix */
+  store_at("#walkabout", "w1", "1700000010.500");
+  stamp_as("#wal", RS_T2);
+  store_at("#wal", "v1", "1700000010.600");
+  stamp_as("#walk", RS_T0);                       /* another era, keyed later */
+  store_at("#walk", "e3", "1700000013.000");
+  stamp_as(NULL, 0);
+  store_at("#walk", "u2", "1700000014.000");
+
+  assert_int_equal(history_restamp_incarnation("#WALK", RS_T2, RS_T1), 3);
+
+  n = all_rows("#walk", &rows);
+  assert_int_equal(n, 8);
+  assert_int_equal(inc_of(rows, "i1"), (long)RS_T1);
+  assert_int_equal(inc_of(rows, "i2"), (long)RS_T1);
+  assert_int_equal(inc_of(rows, "i3"), (long)RS_T1);
+  assert_int_equal(inc_of(rows, "e1"), (long)RS_T0);
+  assert_int_equal(inc_of(rows, "e2"), (long)RS_T0);
+  assert_int_equal(inc_of(rows, "e3"), (long)RS_T0);
+  assert_int_equal(inc_of(rows, "u1"), 0);
+  assert_int_equal(inc_of(rows, "u2"), 0);
+  history_free_messages(rows);
+  rows = NULL;
+  assert_int_equal(all_rows("#walkabout", &rows), 1);
+  assert_int_equal(inc_of(rows, "w1"), (long)RS_T2);
+  history_free_messages(rows);
+  rows = NULL;
+  assert_int_equal(all_rows("#wal", &rows), 1);
+  assert_int_equal(inc_of(rows, "v1"), (long)RS_T2);
+  history_free_messages(rows);
+
+  /* Done: nothing is left stamped with the previous timestamp. */
+  assert_int_equal(history_restamp_incarnation("#walk", RS_T2, RS_T1), 0);
+  /* Nothing to do for a channel with no rows, or no change. */
+  assert_int_equal(history_restamp_incarnation("#none", RS_T2, RS_T1), 0);
+  assert_int_equal(history_restamp_incarnation("#walk", RS_T1, RS_T1), 0);
+}
+
+/** The cost: one unbudgeted walk on the main loop from the previous
+ * incarnation's creation second, one batch.  Times it for N rows. */
+static void a_restamp_of_many_rows(void **state)
+{
+  enum { N = 10000 };
+  struct HistoryMessage *rows = NULL, *m;
+  struct timespec a, b;
+  char msgid[32], ts[HISTORY_TIMESTAMP_LEN];
+  int i, n;
+
+  (void)state;
+  stamp_as("#walk", RS_T2);
+  for (i = 0; i < N; i++) {
+    snprintf(msgid, sizeof msgid, "row%07d", i);
+    snprintf(ts, sizeof ts, "%lu.%03d", (unsigned long)RS_T2 + 1 + i / 1000, i % 1000);
+    store_at("#walk", msgid, ts);
+  }
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  n = history_restamp_incarnation("#walk", RS_T2, RS_T1);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  assert_int_equal(n, N);
+  print_message("history_restamp_incarnation: %d rows in %.1f ms\n", n,
+                (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6);
+
+  assert_int_equal(all_rows("#walk", &rows), 1000);
+  for (m = rows; m; m = m->next)
+    assert_int_equal((long)m->incarnation, (long)RS_T1);
+  history_free_messages(rows);
+  assert_int_equal(history_restamp_incarnation("#walk", RS_T2, RS_T1), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -762,6 +922,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_restamp_of_many_rows,
                                     case_setup, case_teardown),
   };
 

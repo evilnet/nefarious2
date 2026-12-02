@@ -552,6 +552,10 @@ extern int history_query_around(const char *target, enum HistoryRefType ref_type
  * and the responder's overflow trim so all three agree. */
 extern time_t history_live_incarnation(const char *target);
 extern int history_purge_incarnation(const char *channel, time_t incarnation);
+/** A server MODE re-dated @a channel: its rows stamped @a from are
+ * re-stamped @a to (one batch).  Rows re-stamped, 0 when history is
+ * unavailable, -1 on a store error (nothing changed). */
+extern int history_restamp_incarnation(const char *channel, time_t from, time_t to);
 extern int history_between_descending(const char *target,
                                       enum HistoryRefType ref_type1, const char *reference1,
                                       enum HistoryRefType ref_type2, const char *reference2);

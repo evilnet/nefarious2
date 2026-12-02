@@ -5735,6 +5735,9 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
 	   * same channel, corrected.  A relocation tombstone's record
 	   * follows. */
 	  relocate_channel_restamped(state.chptr, old_ts);
+	  /* ...and so does its stored history: what was said under the
+	   * previous timestamp stays the channel's. */
+	  history_restamp_incarnation(state.chptr->chname, old_ts, recv_ts);
 	}
         else if (recv_ts > state.chptr->creationtime) {
           struct Client *sserv;

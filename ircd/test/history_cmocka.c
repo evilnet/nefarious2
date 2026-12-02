@@ -26,6 +26,7 @@
 /* The real record codec: ../history_record.o */
 #include "history.h"
 #include "history_record.h"
+#include "ircd_compress.h"
 
 /* Define constants from history.c */
 #define KEY_SEP '\0'
@@ -1490,6 +1491,234 @@ static void test_deserialize_all_message_types(void **state)
     }
 }
 
+/* ========== history_record_restamp: a re-dated channel's rows ========== */
+
+/* A server MODE that re-dates a channel (an older timestamp, no wipe)
+ * re-stamps the channel's rows of the previous incarnation with the new
+ * one (history_restamp_incarnation); history_record_restamp is the
+ * per-row rewrite.  Each case decodes the result with the real reader. */
+
+#define RS_FROM ((time_t)1796233224)
+#define RS_TO   ((time_t)1796233212)
+
+/** Serialize a channel PRIVMSG with client tags, stamped @a inc. */
+static int rs_record(char *buf, int size, const char *content, time_t inc)
+{
+    return history_serialize_record(buf, size, HISTORY_PRIVMSG,
+                                    "nick!user@host", "acct", content,
+                                    "+reply=abc;+draft/react=x", NULL, inc);
+}
+
+static void restamp_changes_only_the_incarnation(void **state)
+{
+    char val[512], out[512], expect[512];
+    int vlen, n, elen;
+    struct HistoryMessage before, after;
+    (void)state;
+
+    vlen = rs_record(val, sizeof val, "hello there", RS_FROM);
+    assert_true(vlen > 0);
+    n = history_record_restamp(val, (size_t)vlen, RS_FROM, RS_TO, out, sizeof out);
+    assert_int_equal(n, vlen);
+
+    memset(&before, 0, sizeof before);
+    memset(&after, 0, sizeof after);
+    assert_int_equal(history_deserialize_record(val, (size_t)vlen, &before), 0);
+    assert_int_equal(history_deserialize_record(out, (size_t)n, &after), 0);
+    assert_int_equal(before.incarnation, RS_FROM);
+    assert_int_equal(after.incarnation, RS_TO);
+    assert_int_equal(after.type, before.type);
+    assert_string_equal(after.sender, before.sender);
+    assert_string_equal(after.account, before.account);
+    assert_string_equal(after.content, before.content);
+    assert_string_equal(after.client_tags, before.client_tags);
+    assert_string_equal(after.original_target, before.original_target);
+
+    /* Byte for byte the record the writer makes with the new stamp. */
+    elen = rs_record(expect, sizeof expect, "hello there", RS_TO);
+    assert_int_equal(n, elen);
+    assert_memory_equal(out, expect, (size_t)n);
+}
+
+static void restamp_leaves_another_incarnation(void **state)
+{
+    char val[512], out[512], canary[512];
+    int vlen;
+    (void)state;
+
+    vlen = rs_record(val, sizeof val, "said in another era", RS_FROM);
+    assert_true(vlen > 0);
+    memset(out, 0xAA, sizeof out);
+    memset(canary, 0xAA, sizeof canary);
+    assert_int_equal(history_record_restamp(val, (size_t)vlen, RS_FROM - 1, RS_TO,
+                                            out, sizeof out), 0);
+    assert_memory_equal(out, canary, sizeof out);   /* nothing written */
+}
+
+static void restamp_leaves_an_unstamped_row(void **state)
+{
+    char val[512], out[512], canary[512];
+    int vlen;
+    (void)state;
+
+    vlen = rs_record(val, sizeof val, "said before the stamp existed", 0);
+    assert_true(vlen > 0);
+    assert_null(memchr(val, '\x07', (size_t)vlen));
+    memset(out, 0xAA, sizeof out);
+    memset(canary, 0xAA, sizeof canary);
+    assert_int_equal(history_record_restamp(val, (size_t)vlen, RS_FROM, RS_TO,
+                                            out, sizeof out), 0);
+    assert_memory_equal(out, canary, sizeof out);
+}
+
+static void restamp_ignores_sentinel_bytes_in_content(void **state)
+{
+    static const char content[] = "\x07" "1796233224" "\x07" "tail";
+    char val[512], out[512];
+    int vlen, n;
+    struct HistoryMessage msg;
+    (void)state;
+
+    /* A stamped row: the section changes, the content's look-alike not. */
+    vlen = rs_record(val, sizeof val, content, RS_FROM);
+    assert_true(vlen > 0);
+    n = history_record_restamp(val, (size_t)vlen, RS_FROM, RS_TO, out, sizeof out);
+    assert_true(n > 0);
+    memset(&msg, 0, sizeof msg);
+    assert_int_equal(history_deserialize_record(out, (size_t)n, &msg), 0);
+    assert_int_equal(msg.incarnation, RS_TO);
+    assert_string_equal(msg.content, content);
+
+    /* An unstamped row whose content holds the look-alike: no section. */
+    vlen = rs_record(val, sizeof val, content, 0);
+    assert_true(vlen > 0);
+    assert_int_equal(history_record_restamp(val, (size_t)vlen, RS_FROM, RS_TO,
+                                            out, sizeof out), 0);
+}
+
+static void restamp_handles_a_shorter_stamp(void **state)
+{
+    char val[512], out[512], expect[512];
+    int vlen, n, elen;
+    struct HistoryMessage msg;
+    (void)state;
+
+    vlen = rs_record(val, sizeof val, "ten digits to nine", (time_t)1000000000);
+    n = history_record_restamp(val, (size_t)vlen, (time_t)1000000000,
+                               (time_t)999999999, out, sizeof out);
+    assert_int_equal(n, vlen - 1);
+    elen = rs_record(expect, sizeof expect, "ten digits to nine", (time_t)999999999);
+    assert_int_equal(n, elen);
+    assert_memory_equal(out, expect, (size_t)n);
+    memset(&msg, 0, sizeof msg);
+    assert_int_equal(history_deserialize_record(out, (size_t)n, &msg), 0);
+    assert_int_equal(msg.incarnation, (time_t)999999999);
+    assert_string_equal(msg.content, "ten digits to nine");
+
+    /* And back: a longer stamp. */
+    memcpy(val, out, (size_t)n);
+    vlen = n;
+    n = history_record_restamp(val, (size_t)vlen, (time_t)999999999,
+                               (time_t)1000000000, out, sizeof out);
+    assert_int_equal(n, vlen + 1);
+    elen = rs_record(expect, sizeof expect, "ten digits to nine", (time_t)1000000000);
+    assert_memory_equal(out, expect, (size_t)elen);
+}
+
+static void restamp_refuses_a_small_buffer(void **state)
+{
+    char val[512], out[600];
+    int vlen, i;
+    (void)state;
+
+    /* A longer stamp: the value grows by one byte, the buffer holds the
+     * old length only. */
+    vlen = rs_record(val, sizeof val, "no room", (time_t)999999999);
+    assert_true(vlen > 0);
+    memset(out, 0xAA, sizeof out);
+    assert_int_equal(history_record_restamp(val, (size_t)vlen, (time_t)999999999,
+                                            (time_t)1000000000, out, (size_t)vlen),
+                     -1);
+    for (i = vlen; i < (int)sizeof out; i++)
+        assert_int_equal((unsigned char)out[i], 0xAA);
+
+    /* An exact fit is taken. */
+    assert_int_equal(history_record_restamp(val, (size_t)vlen, (time_t)999999999,
+                                            (time_t)1000000000, out, (size_t)vlen + 1),
+                     vlen + 1);
+    for (i = vlen + 1; i < (int)sizeof out; i++)
+        assert_int_equal((unsigned char)out[i], 0xAA);
+}
+
+static void restamp_keeps_a_compressed_value_compressed(void **state)
+{
+#ifdef USE_ZSTD
+    char content[700], val[1024], out[2048], plain_out[1024];
+    unsigned char packed[1100];
+    size_t packed_len;
+    int vlen, n, i;
+    struct HistoryMessage msg;
+    (void)state;
+
+    for (i = 0; i < (int)sizeof content - 1; i++)
+        content[i] = "abcdefgh "[i % 9];
+    content[sizeof content - 1] = '\0';
+    vlen = rs_record(val, sizeof val, content, RS_FROM);
+    assert_true(vlen > 256);
+    assert_int_equal(compress_data((unsigned char *)val, (size_t)vlen, packed,
+                                   sizeof packed, &packed_len), 1);
+    assert_true(is_compressed(packed, packed_len));
+
+    n = history_record_restamp(packed, packed_len, RS_FROM, RS_TO, out, sizeof out);
+    assert_true(n > 0);
+    assert_true(is_compressed((unsigned char *)out, (size_t)n));
+    memset(&msg, 0, sizeof msg);
+    assert_int_equal(history_deserialize_record(out, (size_t)n, &msg), 0);
+    assert_int_equal(msg.incarnation, RS_TO);
+    assert_string_equal(msg.content, content);
+    assert_string_equal(msg.client_tags, "+reply=abc;+draft/react=x");
+
+    /* Another incarnation's compressed row is left. */
+    assert_int_equal(history_record_restamp(packed, packed_len, RS_TO, RS_FROM,
+                                            out, sizeof out), 0);
+
+    /* An uncompressed value stays uncompressed, whatever its length. */
+    n = history_record_restamp(val, (size_t)vlen, RS_FROM, RS_TO, plain_out,
+                               sizeof plain_out);
+    assert_int_equal(n, vlen);
+    assert_false(is_compressed((unsigned char *)plain_out, (size_t)n));
+#else
+    (void)state;
+    skip();
+#endif
+}
+
+/* The section is found as the reader finds it: a legacy row whose
+ * header a '|' shifted keeps its sections behind the header bytes. */
+static void restamp_finds_the_section_as_the_reader_does(void **state)
+{
+    static const char legacy[] =
+        "0|a|b!u@h|acct|\006+reply=abc\006\0071796233224\007text|more";
+    char out[512];
+    int n;
+    struct HistoryMessage msg;
+    (void)state;
+
+    n = history_record_restamp(legacy, sizeof legacy - 1, RS_FROM, RS_TO,
+                               out, sizeof out);
+    assert_int_equal(n, (int)sizeof legacy - 1);
+    memset(&msg, 0, sizeof msg);
+    assert_int_equal(history_deserialize_record(out, (size_t)n, &msg), 0);
+    assert_int_equal(msg.incarnation, RS_TO);
+    assert_string_equal(msg.sender, "a|b!u@h");
+    assert_string_equal(msg.client_tags, "+reply=abc");
+    assert_string_equal(msg.content, "text|more");
+
+    /* Unparseable: no type field. */
+    assert_int_equal(history_record_restamp("garbage", 7, RS_FROM, RS_TO,
+                                            out, sizeof out), -1);
+}
+
 /* ========== parse_reference Tests ========== */
 
 static void test_parse_reference_timestamp(void **state)
@@ -1818,6 +2047,14 @@ int main(void)
         cmocka_unit_test(test_multiline_ref_is_type_keyed),
         cmocka_unit_test(test_reserved_vendor_tag),
         cmocka_unit_test(test_deserialize_all_message_types),
+        cmocka_unit_test(restamp_changes_only_the_incarnation),
+        cmocka_unit_test(restamp_leaves_another_incarnation),
+        cmocka_unit_test(restamp_leaves_an_unstamped_row),
+        cmocka_unit_test(restamp_ignores_sentinel_bytes_in_content),
+        cmocka_unit_test(restamp_handles_a_shorter_stamp),
+        cmocka_unit_test(restamp_refuses_a_small_buffer),
+        cmocka_unit_test(restamp_keeps_a_compressed_value_compressed),
+        cmocka_unit_test(restamp_finds_the_section_as_the_reader_does),
 
         /* parse_reference tests */
         cmocka_unit_test(test_parse_reference_timestamp),

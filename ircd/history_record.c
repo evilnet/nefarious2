@@ -630,6 +630,176 @@ deser_cleanup:
   return ret;
 }
 
+/** Re-stamp a stored value with another channel incarnation.
+ *
+ * A server MODE that re-dates a channel (an older timestamp: the same
+ * channel, no wipe) moves the channel's rows of the previous incarnation
+ * to the new one (history_restamp_incarnation()).  The incarnation section
+ * \x07<digits>\x07 is found exactly as deserialize_message() finds it --
+ * past the type, the header fields (a legacy row a '|' shifted re-split
+ * by history_split_header()), and the optional \x05 and \x06 sections --
+ * so a look-alike in the content (escaped since #103, and behind the
+ * section in any case) is never taken for it.  Only those digits change;
+ * every other byte of the record is copied.
+ * @param[in] val Stored value (possibly zstd-compressed).
+ * @param[in] vallen Length of \a val.
+ * @param[in] from The incarnation to replace (> 0).
+ * @param[in] to The incarnation to write (> 0).
+ * @param[out] out Buffer for the new value: compressed if and only if
+ *   \a val was.  Not NUL-terminated.
+ * @param[in] outsize Size of \a out; nothing is written past it.
+ * @return Length written to \a out; 0 when the record is unstamped or
+ *   stamped other than \a from (nothing written); -1 when it cannot be
+ *   parsed, \a from or \a to is not positive, or \a out is too small. */
+int history_record_restamp(const void *val, size_t vallen, time_t from,
+                           time_t to, char *out, size_t outsize)
+{
+  const char *data = (const char *)val;
+  const char *p, *end, *field, *sec, *sec_end;
+  size_t datalen = vallen, content_len, head_len, tail_len, newlen;
+  char sender[HISTORY_SENDER_LEN], account[ACCOUNTLEN + 1];
+  char stamp[32];
+  int stamp_len, off, type, ret = -1;
+  int compressed = 0;
+#ifdef USE_ZSTD
+  char decomp_stack[HISTORY_VALUE_BUFSIZE];
+  char *decompressed = NULL;
+  int decomp_dynamic = 0;
+  size_t decompressed_len;
+  char plain_stack[HISTORY_VALUE_BUFSIZE + 32];
+  char *plain = NULL;
+  int plain_dynamic = 0;
+#endif
+
+  if (!val || !out || from <= 0 || to <= 0)
+    return -1;
+
+#ifdef USE_ZSTD
+  /* Decompressed as deserialize_message() does. */
+  if (is_compressed((const unsigned char *)data, datalen)) {
+    unsigned long long frame_size = ZSTD_getFrameContentSize(
+        (const unsigned char *)data + 1, datalen - 1);
+    size_t out_size;
+
+    compressed = 1;
+    if (frame_size != ZSTD_CONTENTSIZE_ERROR
+        && frame_size != ZSTD_CONTENTSIZE_UNKNOWN
+        && frame_size > sizeof(decomp_stack)) {
+      if (frame_size > COMPRESS_MAX_UNCOMPRESSED)
+        goto restamp_cleanup;
+      decompressed = (char *)MyMalloc(frame_size + 1);
+      decomp_dynamic = 1;
+      out_size = frame_size + 1;
+    } else {
+      decompressed = decomp_stack;
+      out_size = sizeof(decomp_stack);
+    }
+    if (decompress_data((const unsigned char *)data, datalen,
+                        (unsigned char *)decompressed, out_size,
+                        &decompressed_len) < 0)
+      goto restamp_cleanup;
+    data = decompressed;
+    datalen = decompressed_len;
+  }
+#endif
+
+  p = data;
+  end = data + datalen;
+
+  /* The type */
+  field = memchr(p, '|', end - p);
+  if (!field)
+    goto restamp_cleanup;
+  type = atoi(p);
+  if (type < 0 || type > HISTORY_MULTILINE)
+    goto restamp_cleanup;
+  p = field + 1;
+
+  /* The header fields */
+  off = history_split_header(p, end - p, sender, sizeof(sender),
+                             account, sizeof(account), NULL);
+  if (off < 0)
+    goto restamp_cleanup;
+  p += off;
+
+  /* The optional \x05 and \x06 sections, then the incarnation's. */
+  content_len = end - p;
+  if (content_len > 2 && p[0] == '\x05') {
+    const char *ot_end = memchr(p + 1, '\x05', content_len - 1);
+    if (ot_end) {
+      p = ot_end + 1;
+      content_len = end - p;
+    }
+  }
+  if (content_len > 2 && p[0] == '\x06') {
+    const char *tag_end = memchr(p + 1, '\x06', content_len - 1);
+    if (tag_end) {
+      p = tag_end + 1;
+      content_len = end - p;
+    }
+  }
+  ret = 0;
+  if (!(content_len > 2 && p[0] == '\x07'))
+    goto restamp_cleanup;                   /* unstamped */
+  sec = p;
+  sec_end = memchr(p + 1, '\x07', content_len - 1);
+  if (!sec_end)
+    goto restamp_cleanup;                   /* unstamped, as the reader sees it */
+  if ((time_t)strtoul(sec + 1, NULL, 10) != from)
+    goto restamp_cleanup;                   /* another incarnation */
+
+  /* head | \x07<to>\x07 | tail */
+  stamp_len = ircd_snprintf(0, stamp, sizeof(stamp), "\x07%lu\x07",
+                            (unsigned long)to);
+  head_len = sec - data;
+  tail_len = end - (sec_end + 1);
+  newlen = head_len + (size_t)stamp_len + tail_len;
+  ret = -1;
+
+  if (!compressed) {
+    if (newlen > outsize)
+      goto restamp_cleanup;
+    memcpy(out, data, head_len);
+    memcpy(out + head_len, stamp, (size_t)stamp_len);
+    memcpy(out + head_len + stamp_len, sec_end + 1, tail_len);
+    ret = (int)newlen;
+    goto restamp_cleanup;
+  }
+
+#ifdef USE_ZSTD
+  {
+    size_t zlen;
+
+    if (newlen > sizeof(plain_stack)) {
+      plain = (char *)MyMalloc(newlen);
+      plain_dynamic = 1;
+    } else
+      plain = plain_stack;
+    memcpy(plain, data, head_len);
+    memcpy(plain + head_len, stamp, (size_t)stamp_len);
+    memcpy(plain + head_len + stamp_len, sec_end + 1, tail_len);
+    if (outsize < 2)
+      goto restamp_cleanup;
+    /* Compressed whatever it saves: the value keeps its form. */
+    zlen = ZSTD_compress(out + 1, outsize - 1, plain, newlen,
+                         compress_get_level());
+    if (ZSTD_isError(zlen))
+      goto restamp_cleanup;
+    out[0] = COMPRESS_MAGIC;
+    ret = (int)(zlen + 1);
+  }
+#endif
+
+restamp_cleanup:
+#ifdef USE_ZSTD
+  if (plain_dynamic && plain)
+    MyFree(plain);
+  if (decomp_dynamic && decompressed)
+    MyFree(decompressed);
+#endif
+  return ret;
+}
+
 /** Parse a stored history record value (as read from the DB, possibly
  * zstd-compressed) into \a msg.  Public wrapper for consumers that
  * receive raw record values off the wire -- notably the CH Z federation

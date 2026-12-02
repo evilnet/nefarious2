@@ -2890,6 +2890,128 @@ int history_purge_incarnation(const char *channel, time_t incarnation)
   return deleted;
 }
 
+/** Room for one re-stamped value: a decompressed record is at most
+ * COMPRESS_MAX_UNCOMPRESSED bytes and its recompressed form fits in that
+ * plus zstd's bound; an uncompressed one is its own length and a few
+ * digits (the walk grows the buffer for a longer one). */
+#define RESTAMP_OUT_MIN (COMPRESS_MAX_UNCOMPRESSED + 4096)
+
+/** A server MODE re-dated @a channel (an older timestamp: the same
+ * channel, not wiped -- mode_parse()): every row of @a channel stamped
+ * with the previous timestamp @a from is re-stamped with @a to, so what
+ * was said under it stays the channel's history (row_incarnation_ok()).
+ * A timestamp LOSS (BURST, JOIN) wipes the channel and purges instead
+ * (history_purge_incarnation()).
+ *
+ * Each row's VALUE is rewritten under its own key through
+ * history_record_restamp(); nothing else is touched.  The trim index
+ * keeps the size it recorded when the row was first stored and takes
+ * that same figure off at its delete, so its totals stay balanced.  Rows
+ * of another incarnation of the name, unstamped rows and rows the record
+ * reader cannot parse are left as they are.  As
+ * history_purge_incarnation() does, the walk starts at @a from's second
+ * (no row of that incarnation is older), runs on the main loop in one
+ * unbudgeted pass, and stops at the end of the channel's range; every
+ * rewrite goes in one write batch committed once, so a store error
+ * leaves nothing half-written.
+ * @return Rows re-stamped, 0 when history is unavailable or there is
+ *   nothing to do, -1 on a store error (logged; nothing changed). */
+int history_restamp_incarnation(const char *channel, time_t from, time_t to)
+{
+  struct db_iter *it;
+  struct db_writebatch *wb;
+  char startbuf[CHANNELLEN + HISTORY_TIMESTAMP_LEN + 8];
+  char prefix[CHANNELLEN + 2];
+  char ts[HISTORY_TIMESTAMP_LEN];
+  char *out;
+  size_t outsize = RESTAMP_OUT_MIN;
+  int startlen, prefixlen, restamped = 0, skipped = 0, rc;
+  const char *failed = NULL;
+
+  if (!history_available || !channel || !IsChannelName(channel)
+      || from <= 0 || to <= 0 || from == to)
+    return 0;
+
+  ircd_snprintf(0, ts, sizeof(ts), "%lu.000", (unsigned long)from);
+  startlen = build_key(startbuf, sizeof(startbuf), channel, ts, NULL);
+  prefixlen = build_key(prefix, sizeof(prefix), channel, NULL, NULL);
+  if (startlen < 0 || prefixlen < 0)
+    return -1;
+
+  it = history_prefix_iter(history_cf_messages, NULL, prefix, (size_t)prefixlen);
+  if (!it) {
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "history_restamp_incarnation: %s: cannot open an iterator: %s", channel,
+              db_env_last_error(history_db_env) ? db_env_last_error(history_db_env) : "?");
+    return -1;
+  }
+  wb = db_writebatch_new(history_db_env);
+  if (!wb) {
+    db_iter_close(it);
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "history_restamp_incarnation: %s: cannot open a write batch: %s", channel,
+              db_env_last_error(history_db_env) ? db_env_last_error(history_db_env) : "?");
+    return -1;
+  }
+  out = (char *)MyMalloc(outsize);
+
+  for (rc = db_iter_seek(it, startbuf, startlen);
+       rc == DB_OK && db_iter_valid(it);
+       rc = db_iter_next(it)) {
+    size_t klen, vlen;
+    const void *kbase = db_iter_key(it, &klen);
+    const void *vbase;
+    int n;
+
+    if (klen < (size_t)prefixlen || memcmp(kbase, prefix, prefixlen) != 0)
+      break;   /* past this channel */
+    vbase = db_iter_value(it, &vlen);
+    if (!vbase)
+      continue;
+    if (vlen + 64 > outsize) {
+      outsize = vlen + 64;
+      MyFree(out);
+      out = (char *)MyMalloc(outsize);
+    }
+    n = history_record_restamp(vbase, vlen, from, to, out, outsize);
+    if (n == 0)
+      continue;   /* unstamped, or another incarnation */
+    if (n < 0) {
+      skipped++;  /* the reader cannot parse it either */
+      continue;
+    }
+    if (db_writebatch_put(wb, history_cf_messages, kbase, klen, out, (size_t)n)
+        != DB_OK) {
+      failed = "cannot stage a rewrite";
+      break;
+    }
+    restamped++;
+  }
+  /* A walk cut short by a read error commits nothing either. */
+  if (!failed && rc != DB_OK && rc != DB_NOTFOUND)
+    failed = "read error";
+  db_iter_close(it);
+  MyFree(out);
+
+  if (!failed && restamped > 0
+      && db_writebatch_commit(wb, /*sync_durably=*/0) != DB_OK)
+    failed = "commit failed";
+  db_writebatch_destroy(wb);
+  if (failed) {
+    log_write(LS_SYSTEM, L_ERROR, 0, "history_restamp_incarnation: %s: %s: %s",
+              channel, failed,
+              db_env_last_error(history_db_env) ? db_env_last_error(history_db_env) : "?");
+    return -1;
+  }
+  if (restamped > 0 || skipped > 0)
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "chathistory: re-stamped %d row(s) of %s from incarnation %lu to %lu "
+              "(re-dated by a server MODE)%s",
+              restamped, channel, (unsigned long)from, (unsigned long)to,
+              skipped ? "; rows the record reader cannot parse were left" : "");
+  return restamped;
+}
+
 /** Resolve BETWEEN's two selectors to store keys and decide the walk
  * direction.  Bounds are ROWS when given as msgids (full key),
  * milliseconds when given as timestamps (prefix).  Both selectors are

@@ -750,6 +750,12 @@ void history_recv_reset(struct Channel *chptr)
   (void)chptr;
 }
 
+int history_restamp_incarnation(const char *channel, time_t from, time_t to)
+{
+  (void)channel; (void)from; (void)to;
+  return 0;
+}
+
 int64_t presence_event_time(const char *msgid, uint64_t event_ms)
 {
   (void)msgid;

@@ -120,6 +120,7 @@ int history_store_message(const char *msgid, const char *timestamp,
 int rcv_store_open(int require_auth, unsigned int authusers,
                    int public_history, int nostorage) { return 0; }
 void history_recv_reset(struct Channel *chptr) {}
+int history_restamp_incarnation(const char *channel, time_t from, time_t to) { return 0; }
 void history_recv_update(struct Channel *chptr) {}
 void bounce_mark_dirty(struct Client *cptr) {}
 void bounce_sync_alias_chanmodes(struct Channel *chptr, struct Client *primary) {}
