@@ -2504,7 +2504,11 @@ void metadata_account_apply_memory_ex(const char *account, const char *key,
   /* The visibility of the entry a private value replaces, as the
    * account's clients hold it (read before each is changed): made private
    * from public, it is unset for those who may no longer view it
-   * (metadata_notify_subscribers_change()). */
+   * (metadata_notify_subscribers_change()).  Not for a mode-synced key
+   * changed by MODE: set_user_mode() has already rewritten the setter's
+   * own entry (umode_md_note()) when this runs, so the old visibility is
+   * read as the new one (or from another session of the account) and the
+   * unset is not reliably sent; left as it is. */
   int old_vis = -1;
   int want_old = value && vis == METADATA_VIS_PRIVATE && tell;
 

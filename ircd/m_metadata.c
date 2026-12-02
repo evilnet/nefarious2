@@ -232,7 +232,10 @@ void metadata_notify_subscribers_butone(const char *target, const char *key,
 }
 
 /** The unsets owed to @a acptr, a subscriber that may not view a key made
- * private from public (controller ruling, 2026-12-02): told the key under
+ * private from public (controller ruling, 2026-12-02; the caller checks
+ * that it may not: one that may -- an oper, who is not notified of a
+ * user's private key, or an oper who is a zombie member -- is sent
+ * nothing): told the key under
  * its old visibility, it is sent its unset as a public key's delete sends
  * it, once per target it was told the key of -- the channel @a chptr when
  * it is a member, else each of the user's nicks @a owners it is or shares
@@ -327,7 +330,7 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
        * one rule); a member, not a zombie; not an oper who is not one. */
       if (!find_channel_member(acptr, target_chptr)
           || !metadata_entry_viewable(acptr, NULL, target_chptr, METADATA_VIS_PRIVATE)) {
-        if (unset_old)
+        if (unset_old && !metadata_entry_viewable(acptr, NULL, target_chptr, METADATA_VIS_PRIVATE))
           md_unset_former_public(acptr, target_chptr, NULL, 0, target, key);
         continue;
       }
@@ -345,12 +348,12 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
        * story (the else-if pointer check). */
       if (target_account) {
         if (!IsAccount(acptr) || ircd_strcmp(cli_account(acptr), target_account) != 0) {
-          if (unset_old)
+          if (unset_old && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
             md_unset_former_public(acptr, NULL, owners, nowners, target, key);
           continue;
         }
       } else if (acptr != target_cli) {
-        if (unset_old)
+        if (unset_old && !metadata_entry_viewable(acptr, target_cli, NULL, METADATA_VIS_PRIVATE))
           md_unset_former_public(acptr, NULL, owners, nowners, target, key);
         continue;
       }
