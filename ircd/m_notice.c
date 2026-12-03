@@ -196,24 +196,12 @@ int m_notice(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * Must be checked BEFORE the empty-text check so that blank lines
    * in a multiline batch can reach multiline_add_message() for validation.
    */
-  /* Lines tagged with a FAILed batch's ref are ignored per spec --
-   * without this they leaked into the target as ordinary messages. */
-  if (cli_msg_batch_tag(sptr)[0] != '\0'
-      && cli_ml_dead_batch_id(sptr)[0] != '\0'
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_dead_batch_id(sptr)) == 0
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) != 0)
-    return 0;
-
-  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0') {
-    if (strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
-      return multiline_add_message(sptr, parv[1],
-               (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
-    } else {
-      send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
-                "Batch tag does not match active multiline batch");
-      return 0;
-    }
-  }
+  /* A line tagged with another reference never gets here: the parser
+   * drops it as a dead line (multiline_dead_line()). */
+  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0'
+      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0)
+    return multiline_add_message(sptr, parv[1],
+             (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);
@@ -373,24 +361,12 @@ int mo_notice(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     return send_reply(sptr, ERR_NORECIPIENT, MSG_NOTICE);
 
   /* Multiline batch interception for NOTICE */
-  /* Lines tagged with a FAILed batch's ref are ignored per spec --
-   * without this they leaked into the target as ordinary messages. */
-  if (cli_msg_batch_tag(sptr)[0] != '\0'
-      && cli_ml_dead_batch_id(sptr)[0] != '\0'
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_dead_batch_id(sptr)) == 0
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) != 0)
-    return 0;
-
-  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0') {
-    if (strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
-      return multiline_add_message(sptr, parv[1],
-               (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
-    } else {
-      send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
-                "Batch tag does not match active multiline batch");
-      return 0;
-    }
-  }
+  /* A line tagged with another reference never gets here: the parser
+   * drops it as a dead line (multiline_dead_line()). */
+  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0'
+      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0)
+    return multiline_add_message(sptr, parv[1],
+             (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);

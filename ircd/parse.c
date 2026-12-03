@@ -1564,6 +1564,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   cli_line_bytes(cptr) = 0;
   cli_line_cost(cptr) = 0;
   cli_line_other_tags(cptr) = 0;
+  cli_line_dead(cptr) = 0;
 
   if (IsDead(cptr))
     return 0;
@@ -1718,8 +1719,11 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
            * while draft/multiline is in use (it and batch active).  A
            * client holding draft/multiline without batch is one without
            * it: its batch= and draft/multiline-concat tags are not read,
-           * and each line goes out as the plain message it is. */
-          if (MultilineInUse(cptr)) {
+           * and each line goes out as the plain message it is.  Also
+           * while a multiline tail is live (a batch stopped, the
+           * capability dropped since): the lines behind the batch are
+           * still dead lines (multiline_dead_line()). */
+          if (MultilineInUse(cptr) || multiline_tail_live(cptr)) {
             char *batch_val = tag_name + 6;
             size_t batch_len = next_semi - batch_val;
             if (batch_len >= sizeof(cli_msg_batch_tag(cptr)))
@@ -1853,6 +1857,23 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   cli_line_cost(cptr) = IsUser(cptr)
       ? batch_meter_price(lagmin, lagfactor, cli_line_bytes(cptr))
       : batch_meter_price(2, 120, cli_line_bytes(cptr));
+  /* A dead line of a multiline batch (multiline_dead_line(): a PRIVMSG or
+   * NOTICE tagged with a reference that is not the open batch's, or the
+   * BATCH - of a batch that is not open): it is dropped -- its handler is
+   * not called -- and charged by its SIZE to the connection's multiline
+   * meter clock (batch_meter_dead()).  Once that clock is a full window
+   * ahead (one window's worth of input read and thrown away), or with the
+   * meter off, it is charged on the ordinary clock exactly as a line of
+   * its command is, below.  It counts in the multiline tail, which a dead
+   * BATCH - or MULTILINE_MAX_LINES dead lines end. */
+  if (multiline_dead_line(cptr, mptr->cmd, s)) {
+    cli_line_dead(cptr) = 1;
+    if (cli_batch_tail(cptr)
+        && (0 == strcmp(mptr->cmd, MSG_BATCH_CMD)
+            || ++cli_batch_tail_lines(cptr)
+               >= feature_int(FEAT_MULTILINE_MAX_LINES)))
+      cli_batch_tail(cptr) = 0;
+  }
   if (((mptr->flags & MFLG_SLOW) || !IsAnOper(cptr)) && lagfactor > 0) {
     int lag = lagmin + i / lagfactor;
     /*
@@ -1866,19 +1887,30 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      *
      * Exempt are only the batch's OWN lines: a PRIVMSG or NOTICE tagged
      * with the open batch's reference, while draft/multiline is in use.
-     * Every other line sent while a batch is open -- untagged, tagged with
-     * another reference, or a command that does not join the batch
+     * A PRIVMSG or NOTICE tagged with another reference is a dead line,
+     * charged by size (above, and here once the meter's connection clock
+     * is a window ahead).  Every other line sent while a batch is open --
+     * untagged, or a command that does not join the batch
      * (`@batch=<ref> WHOIS x`) -- is charged as usual: testing only that
      * a batch was open let a client flood anything for the batch timeout,
      * renewably.  The batch's own "BATCH -<ref>" stays exempt as on the
      * tip: the meter judges the batch at it, uncharged itself.  A
      * batch left open by a client that then dropped batch (or
-     * draft/multiline) takes no more lines, so nothing is exempt.
+     * draft/multiline) has been stopped (multiline_cap_dropped()).
      */
+    if (cli_line_dead(cptr)) {
+      if (!batch_meter_dead(&cli_batch_meter(cptr), BATCH_METER_MULTILINE,
+                            batch_meter_dead_price(lagfactor,
+                                                   cli_line_bytes(cptr)),
+                            batch_meter_window(BATCH_METER_MULTILINE),
+                            batch_meter_clamp_for(cptr, BATCH_METER_MULTILINE),
+                            CurrentTime))
+        cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
+    }
     /* The PONG to a server PING an orphan hold sent (s_bsd.c): a line
      * the server caused, parsed with the held lines at the release --
      * not charged, within the bounds input_hold_pong_free() keeps. */
-    if (!(MultilineInUse(cptr)
+    else if (!(MultilineInUse(cptr)
           && cli_ml_batch_id(cptr)[0]
           && ((0 == strcmp(cli_msg_batch_tag(cptr), cli_ml_batch_id(cptr))
                && (0 == strcmp(mptr->cmd, MSG_PRIVATE)
@@ -1890,6 +1922,13 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
                                      CurrentTime, s, cli_name(&me))))
       cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
   }
+  /* A dead line goes no further: no handler, no idle time.  A label on it
+   * is answered by ACK -- it has no other answer. */
+  if (cli_line_dead(cptr)) {
+    send_labeled_ack(cptr);
+    return 0;
+  }
+
   /*
    * Allow only 1 msg per 2 seconds
    * (on average) to prevent dumping.

@@ -79,20 +79,46 @@ extern int multiline_add_message(struct Client *sptr, const char *target,
 extern void s2s_multiline_cleanup_link(struct Client *link);
 
 /** Fail @a cptr's open client multiline batch with FAIL BATCH
- * MULTILINE_INVALID; its reference stays dead (m_batch.c). */
+ * MULTILINE_INVALID (a line of it was cut); it stops (ml_batch_stopped()). */
 extern void multiline_fail_batch(struct Client *cptr);
 
-/** Discard @a cptr's open client multiline batch silently (m_batch.c). */
+/** Stop @a cptr's open client multiline batch where there is no socket to
+ * tell (a ghost at its revive): nothing sent, charged, its tail begun. */
 extern void multiline_discard_batch(struct Client *cptr);
+
+/** The one way a client multiline batch ends without being delivered.
+ * Sends FAIL BATCH <code> <ref> :<text> under the batch's label when
+ * @a code is non-NULL and there is a socket (@a ref NULL: the open
+ * batch's); charges what was read for it once -- its members' dead price
+ * to the connection's multiline meter clock, or, when that clock is already
+ * a full window ahead, their ordinary price to the ordinary fake-lag clock;
+ * begins its tail (con_batch_tail); clears it. */
+extern void ml_batch_stopped(struct Client *cptr, const char *ref,
+                             const char *code, const char *text);
+
+/** Is the line being parsed (command @a cmd, unsplit parameters
+ * @a params) a dead line of draft/multiline for @a cptr?  1 when the
+ * client uses draft/multiline (or its multiline tail is live) and either
+ * a PRIVMSG/NOTICE carries a batch tag naming anything but the open
+ * multiline batch, or a BATCH -<ref> does not name the open multiline
+ * batch (nor an open batch of another kind).  Pure: changes nothing but
+ * an expired tail. */
+extern int multiline_dead_line(struct Client *cptr, const char *cmd,
+                               const char *params);
+
+/** Is @a cptr's multiline tail live (con_batch_tail; it is ended here once
+ * CLIENT_BATCH_TIMEOUT has passed)? */
+extern int multiline_tail_live(struct Client *cptr);
+
+/** draft/multiline goes inert for @a cptr (cap_dependents_drop(), before
+ * the CAP ACK) with a batch open: FAIL BATCH MULTILINE_INVALID <ref>,
+ * under the batch's label when @a labels_stay, and the batch stops. */
+extern void multiline_cap_dropped(struct Client *cptr, int labels_stay);
 
 /** Free the lines of a multiline batch a freed Connection still had open
  * (list.c, dealloc_connection()). */
 struct Connection;
 extern void multiline_free_connection(struct Connection *con);
-
-/** Answer the label of @a cptr's open client multiline batch (a labeled
- * ACK) before it is discarded for draft/multiline going inert (m_batch.c). */
-extern void multiline_discard_answer(struct Client *cptr);
 
 /** Free any S2S multiline batches whose original sender is exiting.
  * Called from exit_one_client for every exiting user, so a batch whose

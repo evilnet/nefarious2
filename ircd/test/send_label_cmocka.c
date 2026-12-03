@@ -250,8 +250,10 @@ void fwd_label_drop_all(struct Client *cptr, int send_end)
   note_call(cptr, send_end ? "<fwd_label_drop_all 1>" : "<fwd_label_drop_all 0>");
 }
 void replay_batch_drop(struct Client *sptr) { note_call(sptr, "<replay_batch_drop>"); }
-void multiline_discard_answer(struct Client *cptr) { note_call(cptr, "<multiline_discard_answer>"); }
-void multiline_discard_batch(struct Client *cptr) { note_call(cptr, "<multiline_discard_batch>"); }
+void multiline_cap_dropped(struct Client *cptr, int labels_stay)
+{
+  note_call(cptr, labels_stay ? "<multiline_cap_dropped 1>" : "<multiline_cap_dropped 0>");
+}
 
 /* ------------------------------------------------------------------ */
 /* The clients                                                         */
@@ -1571,8 +1573,8 @@ static void test_already_listing_sequence(void **state)
  * in order, before the CAP ACK -- the line's open batches ended innermost
  * first (each tagged with its parent), then the forwarded labels, the
  * asynchronous LIST's batch, the replay's batches, and the multiline
- * batch; a labeled multiline batch is answered first only while labels
- * stay in use. */
+ * batch, which fails (multiline_cap_dropped()) -- under its label only
+ * while labels stay in use. */
 static void test_cap_dependents_drop_order(void **state)
 {
   struct CapSet before, after;
@@ -1601,20 +1603,19 @@ static void test_cap_dependents_drop_order(void **state)
   assert_true(ends(5, "LISTB"));
   assert_string_equal(listing.batch_id, "");
   assert_string_equal(sent[6].text, "<replay_batch_drop>");
-  assert_string_equal(sent[7].text, "<multiline_discard_batch>");   /* no answer: labels go too */
+  assert_string_equal(sent[7].text, "<multiline_cap_dropped 0>");   /* labels go too */
   assert_int_equal(n_sent, 8);
   assert_int_equal(cli_connect(&asker)->con_batch_depth, 0);
 
-  /* draft/multiline alone: the multiline batch answered, then discarded;
-   * nothing else touched */
+  /* draft/multiline alone: the multiline batch fails, labeled; nothing
+   * else touched */
   reset_sent();
   after = before;
   FlagClr(&after, CAP_DRAFT_MULTILINE);
   strcpy(listing.batch_id, "LISTB");
   cap_dependents_drop(&asker, &before, &after);
-  assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[0].text, "<multiline_discard_answer>");
-  assert_string_equal(sent[1].text, "<multiline_discard_batch>");
+  assert_int_equal(n_sent, 1);
+  assert_string_equal(sent[0].text, "<multiline_cap_dropped 1>");
   assert_string_equal(listing.batch_id, "LISTB");
 
   /* labeled-response alone: forwarded labels and the LIST's batch */

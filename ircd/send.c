@@ -5622,10 +5622,12 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
  *    a replay has open is ended (the page's, then the outer, then a
  *    suspended catch-up's) and the replay goes on unframed, its row types
  *    as decided (replay_batch_drop());
- *  - draft/multiline going inert: the open client batch is discarded
- *    (multiline_discard_batch()), nothing delivered; a labeled one is
- *    answered by a labeled ACK first when labeled-response stays in use
- *    (multiline_discard_answer()) -- else its label is inert with it.
+ *  - draft/multiline going inert: the open client batch fails, FAIL BATCH
+ *    MULTILINE_INVALID <ref>, nothing delivered, and stops
+ *    (multiline_cap_dropped()): charged by size, its tail begun, so the
+ *    lines the client sends behind it are dropped, not delivered plain.
+ *    The FAIL carries the batch's label while labeled-response stays in
+ *    use -- else that label is inert with it.
  * Labels saved by requests still in flight are not cleared here: each is
  * used only under LabeledResponseInUse() when its answer is sent. */
 void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
@@ -5651,11 +5653,8 @@ void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
 
   if (CapHas(before, CAP_DRAFT_MULTILINE) && CapHas(before, CAP_BATCH)
       && !(CapHas(after, CAP_DRAFT_MULTILINE) && CapHas(after, CAP_BATCH))) {
-    /* A labeled batch still answered while labels stay in use (only
-     * draft/multiline dropped): its labeled ACK, before the CAP ACK. */
-    if (CapSetLabeledResponseInUse(after))
-      multiline_discard_answer(cptr);
-    multiline_discard_batch(cptr);
+    /* Its FAIL before the CAP ACK, labeled while labels stay in use. */
+    multiline_cap_dropped(cptr, CapSetLabeledResponseInUse(after));
   }
 }
 

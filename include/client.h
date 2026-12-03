@@ -635,10 +635,6 @@ struct Connection
                                                  anchor); empty = none supplied */
   /* Multiline batch state (draft/multiline) */
   char                con_ml_batch_id[65]; /**< Active multiline batch ID (IRCv3 allows up to 64 chars) */
-  char                con_ml_dead_batch_id[65]; /**< Last FAILed/cleared batch ref: spec says all past and
-                                                 *   future messages in that batch are ignored, so tagged
-                                                 *   lines arriving after the FAIL are swallowed, not
-                                                 *   delivered (reset when a new batch opens) */
   char                con_ml_target[CHANNELLEN + 1]; /**< Multiline batch target (channel or nick) */
   struct SLink*       con_ml_messages; /**< List of multiline messages */
   int                 con_ml_msg_count; /**< Number of messages in batch */
@@ -661,6 +657,17 @@ struct Connection
   unsigned int        con_line_bytes; /**< The line as received: tags, any prefix, command and parameters, without the line ending */
   int                 con_line_cost;  /**< Its price alone, batch_meter_price() of con_line_bytes with the class's lag minimum and factor as the fake-lag charge resolves them (2 and 120 before registration); before any oper or MFLG_SLOW exemption and any credit */
   unsigned char       con_line_other_tags; /**< 1 when its tag region held a tag other than batch and draft/multiline-concat (read or not, whatever capabilities are negotiated) */
+  unsigned char       con_line_dead;  /**< 1 when it is a dead line of a client batch (multiline_dead_line()): dropped before its handler, charged by size to the batch meter's connection clock */
+  /* The tail of a client batch that ended without being delivered
+   * (ml_batch_stopped(), or a refused opening): while it is live the dead
+   * rule holds for the connection even without the batch's capability, so
+   * the lines the client still sends behind it are dropped, never run as
+   * plain commands.  It ends at the first dead BATCH -, the next BATCH +,
+   * CLIENT_BATCH_TIMEOUT seconds after it began, or once the kind's
+   * maximum line count of dead lines has been seen. */
+  unsigned char       con_batch_tail;       /**< 1 + the BatchMeterKind of the live tail, 0 none */
+  int                 con_batch_tail_lines; /**< Dead lines seen since it began */
+  time_t              con_batch_tail_at;    /**< When it began */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
   unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
@@ -910,7 +917,6 @@ struct Client {
 #define cli_s2s_batch_type(cli)	con_s2s_batch_type(cli_connect(cli))
 /** Get active multiline batch ID. */
 #define cli_ml_batch_id(cli)	con_ml_batch_id(cli_connect(cli))
-#define cli_ml_dead_batch_id(cli)	con_ml_dead_batch_id(cli_connect(cli))
 /** Get multiline batch target. */
 #define cli_ml_target(cli)	con_ml_target(cli_connect(cli))
 /** Get multiline message list. */
@@ -1288,6 +1294,19 @@ struct Client {
 /** Did a client's current line carry a tag other than batch and
  * draft/multiline-concat? */
 #define cli_line_other_tags(cli)	con_line_other_tags(cli_connect(cli))
+/** Is a connection's current line a dead line of a client batch? */
+#define con_line_dead(con)	((con)->con_line_dead)
+/** Is a client's current line a dead line of a client batch? */
+#define cli_line_dead(cli)	con_line_dead(cli_connect(cli))
+/** Get the kind (1 + BatchMeterKind) of a connection's live batch tail, 0 none. */
+#define con_batch_tail(con)	((con)->con_batch_tail)
+#define cli_batch_tail(cli)	con_batch_tail(cli_connect(cli))
+/** Get the number of dead lines seen in a connection's batch tail. */
+#define con_batch_tail_lines(con)	((con)->con_batch_tail_lines)
+#define cli_batch_tail_lines(cli)	con_batch_tail_lines(cli_connect(cli))
+/** Get when a connection's batch tail began. */
+#define con_batch_tail_at(con)	((con)->con_batch_tail_at)
+#define cli_batch_tail_at(cli)	con_batch_tail_at(cli_connect(cli))
 /** Get a connection's client-batch meter clocks. */
 #define con_batch_meter(con)	((con)->con_batch_meter)
 /** Get a client's connection's client-batch meter clocks. */
@@ -1337,7 +1356,6 @@ struct Client {
 #define cli_attach_cursor(cli)	con_attach_cursor(cli_connect(cli))
 /** Get the multiline batch ID. */
 #define con_ml_batch_id(con)	((con)->con_ml_batch_id)
-#define con_ml_dead_batch_id(con)	((con)->con_ml_dead_batch_id)
 /** Get the multiline batch target. */
 #define con_ml_target(con)	((con)->con_ml_target)
 /** Get the multiline message list. */

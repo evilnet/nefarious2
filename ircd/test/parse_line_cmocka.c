@@ -83,6 +83,12 @@ static struct {
   char reply_label[64];    /* the label the last send_reply() went under */
   int charges;             /* fakelag_charge_client() calls */
   int charged_lag;         /* the lag the last of them was asked for */
+  int acks;                /* send_labeled_ack() calls that sent an ACK */
+  char ack_label[64];      /* the label the last ACK went under */
+  int dead_asks;           /* multiline_dead_line() calls */
+  char dead_cmd[16];       /* its command */
+  char dead_params[64];    /* its parameters */
+  char dead_tag[64];       /* the batch= tag read from the line by then */
 } seen;
 
 static void record_handler(const char *cmd, int parc, char *parv[])
@@ -262,8 +268,7 @@ int feature_bool(enum Feature feat)
 
 int feature_int(enum Feature feat)
 {
-  (void)feat;
-  return 0;
+  return feat == FEAT_MULTILINE_MAX_LINES ? 100 : 0;
 }
 
 /* S2S compact tags: the HLC receive. */
@@ -379,9 +384,50 @@ void labeled_batch_end(struct Client *cptr)
   (void)cptr;
 }
 
+/* send.c's: an ACK goes out for a label not yet answered (labeled-response
+ * in use is the parser's test, client_take_label()). */
 void send_labeled_ack(struct Client *cptr)
 {
+  if (cli_label(cptr)[0] && !cli_label_responded(cptr)) {
+    seen.acks++;
+    snprintf(seen.ack_label, sizeof(seen.ack_label), "%s", cli_label(cptr));
+    cli_label_responded(cptr) = 1;
+  }
+}
+
+/* m_batch.c's dead-line rule and the meter's settings: the rule itself is
+ * ml_discard_cmocka's; here the parser's handling of its answer. */
+static int test_dead;              /* what multiline_dead_line() answers */
+static int test_tail;              /* what multiline_tail_live() answers */
+static int test_window;            /* MULTILINE_METER_WINDOW */
+
+int multiline_dead_line(struct Client *cptr, const char *cmd,
+                        const char *params)
+{
+  seen.dead_asks++;
+  snprintf(seen.dead_cmd, sizeof(seen.dead_cmd), "%s", cmd);
+  snprintf(seen.dead_params, sizeof(seen.dead_params), "%s",
+           params ? params : "");
+  snprintf(seen.dead_tag, sizeof(seen.dead_tag), "%.*s",
+           (int)sizeof(seen.dead_tag) - 1, cli_msg_batch_tag(cptr));
+  return test_dead;
+}
+
+int multiline_tail_live(struct Client *cptr)
+{
   (void)cptr;
+  return test_tail;
+}
+
+int batch_meter_window(enum BatchMeterKind kind)
+{
+  return kind == BATCH_METER_MULTILINE ? test_window : 0;
+}
+
+int batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind)
+{
+  (void)cptr; (void)kind;
+  return 1000;
 }
 
 void bounce_record_activity(struct Client *cptr)
@@ -1514,6 +1560,221 @@ static void client_line_other_tags_flag(void **state)
   user_cap(CAP_LABELEDRESP, 0);
 }
 
+/* Dead lines (multiline_dead_line(): a PRIVMSG/NOTICE tagged with a
+ * reference that is not the open batch's, a BATCH - of a batch that is not
+ * open): dropped before the handler, charged by SIZE -- max(1,
+ * bytes/lagfactor) -- to the connection's multiline meter clock, never the
+ * ordinary clock, until that clock is a full window ahead; then charged on
+ * the ordinary clock as a line of its command is.  A label on one is
+ * answered ACK. */
+
+/** Lagged (factor 120), the meter's window 40, the connection's multiline
+ * clock empty, now 1000. */
+static void dead_setup(void)
+{
+  test_lagfactor = 120;
+  test_window = 40;
+  CurrentTime = 1000;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+}
+
+static void dead_teardown(void)
+{
+  test_dead = 0;
+  test_tail = 0;
+  test_window = 0;
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+  cli_batch_tail(&user) = 0;
+  cli_ml_batch_id(&user)[0] = '\0';
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+  CurrentTime = 0;
+}
+
+static void client_dead_line_is_not_dispatched(void **state)
+{
+  char line[400];
+  size_t len;
+
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  /* 303 + 15 = 318 bytes: a dead price of 318 / 120 = 2 seconds */
+  memcpy(line, "@batch=", 7);
+  memset(line + 7, 'g', 296);
+  strcpy(line + 303, " PRIVMSG #c :hi");
+  len = strlen(line);
+  test_dead = 1;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.dead_asks, 1);
+  assert_string_equal(seen.dead_cmd, "PRIVMSG");
+  assert_string_equal(seen.dead_params, "#c :hi");
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(cli_line_dead(&user), 1);
+  assert_int_equal(seen.charges, 0);                    /* not the ordinary clock */
+  assert_int_equal(cli_since(&user), 1000);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1000 + (time_t)(len / 120));
+  assert_int_equal(seen.numerics, 0);
+  assert_int_equal(seen.acks, 0);
+
+  /* the next line, not dead, is an ordinary one again */
+  test_dead = 0;
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_equal(cli_line_dead(&user), 0);
+  assert_int_equal(seen.handler_calls, 1);
+
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+static void client_dead_line_label_is_acked(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  user_cap(CAP_LABELEDRESP, 1);
+  test_dead = 1;
+  assert_int_equal(parse_client_copy(&user,
+                   "@label=D1;batch=gone PRIVMSG #c :hi"), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.acks, 1);
+  assert_string_equal(seen.ack_label, "D1");
+  assert_int_equal(seen.numerics, 0);
+  assert_string_equal(cli_label(&user), "");            /* gone with its line */
+
+  user_cap(CAP_LABELEDRESP, 0);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+static void client_dead_lines_past_the_window_pay_ordinary_lag(void **state)
+{
+  const char *line = "@batch=gone PRIVMSG #c :hi";
+
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  test_dead = 1;
+  /* a full window ahead: nothing more is absorbed */
+  cli_batch_meter(&user).since[BATCH_METER_MULTILINE] = 1000 + 40;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(cli_line_dead(&user), 1);
+  assert_int_equal(seen.charges, 1);
+  /* the command's usual lag: lagmin + parameters / lagfactor */
+  assert_int_equal(seen.charged_lag, 2 + strlen("#c :hi") / 120);
+  assert_int_equal(cli_since(&user), 1000 + 2 + strlen("#c :hi") / 120);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1000 + 40);
+
+  /* below the window again (a second later): absorbed, capped at the
+   * window */
+  CurrentTime = 1001;
+  cli_since(&user) = 1001;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.charges, 0);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1001 + 40);
+
+  /* the meter off (window 0): ordinary lag, as before the meter */
+  test_window = 0;
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 1);
+
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+static void client_dead_batch_end_is_dropped(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  user_cap(CAP_LABELEDRESP, 1);
+  test_dead = 1;
+  cli_batch_tail(&user) = 1 + BATCH_METER_MULTILINE;
+  cli_batch_tail_lines(&user) = 0;
+  assert_int_equal(parse_client_copy(&user, "@label=E1 BATCH -gone"), 0);
+  assert_string_equal(seen.dead_cmd, "BATCH");
+  assert_string_equal(seen.dead_params, "-gone");
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.numerics, 0);
+  assert_int_equal(seen.acks, 1);                       /* its label: ACK */
+  assert_string_equal(seen.ack_label, "E1");
+  assert_int_equal(seen.charges, 0);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1000 + 1);                           /* at least 1 s */
+  assert_int_equal(cli_batch_tail(&user), 0);           /* the tail ends */
+
+  /* a dead PRIVMSG counts in the tail; MULTILINE_MAX_LINES (100 here)
+   * of them end it */
+  cli_batch_tail(&user) = 1 + BATCH_METER_MULTILINE;
+  cli_batch_tail_lines(&user) = 98;
+  assert_int_equal(parse_client_copy(&user, "@batch=gone PRIVMSG #c :a"), 0);
+  assert_int_equal(cli_batch_tail(&user), 1 + BATCH_METER_MULTILINE);
+  assert_int_equal(cli_batch_tail_lines(&user), 99);
+  assert_int_equal(parse_client_copy(&user, "@batch=gone PRIVMSG #c :b"), 0);
+  assert_int_equal(cli_batch_tail(&user), 0);
+
+  user_cap(CAP_LABELEDRESP, 0);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+static void client_open_batch_own_line_is_not_dead(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  strcpy(cli_ml_batch_id(&user), "B1");
+  test_dead = 0;
+  assert_int_equal(parse_client_copy(&user, "@batch=B1 PRIVMSG #c :in it"), 0);
+  assert_int_equal(seen.dead_asks, 1);
+  assert_string_equal(seen.dead_tag, "B1");           /* the rule saw the tag */
+  assert_int_equal(cli_line_dead(&user), 0);
+  assert_int_equal(seen.handler_calls, 1);             /* to the batch */
+  assert_int_equal(seen.charges, 0);                   /* a member: exempt */
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE], 0);
+
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+/* The dead rule outlives the capability while the multiline tail is live:
+ * the batch= tag is read then too, so the rule can see it; once the tail
+ * has ended, a client without draft/multiline is an ordinary client. */
+static void client_tail_reads_the_batch_tag(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_BATCH, 1);                 /* draft/multiline dropped */
+  test_tail = 1;
+  assert_int_equal(parse_client_copy(&user, "@batch=r9 PRIVMSG #c :x"), 0);
+  assert_string_equal(seen.dead_tag, "r9");
+  test_tail = 0;
+  assert_int_equal(parse_client_copy(&user, "@batch=r9 PRIVMSG #c :x"), 0);
+  assert_string_equal(seen.dead_tag, "");
+  assert_int_equal(seen.handler_calls, 1);
+
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1547,6 +1808,12 @@ int main(void)
     cmocka_unit_test(client_line_figures_cut_line),
     cmocka_unit_test(client_line_figures_reset_each_line),
     cmocka_unit_test(client_line_other_tags_flag),
+    cmocka_unit_test(client_dead_line_is_not_dispatched),
+    cmocka_unit_test(client_dead_line_label_is_acked),
+    cmocka_unit_test(client_dead_lines_past_the_window_pay_ordinary_lag),
+    cmocka_unit_test(client_dead_batch_end_is_dropped),
+    cmocka_unit_test(client_open_batch_own_line_is_not_dead),
+    cmocka_unit_test(client_tail_reads_the_batch_tag),
   };
 
   return cmocka_run_group_tests(tests, group_setup, NULL);

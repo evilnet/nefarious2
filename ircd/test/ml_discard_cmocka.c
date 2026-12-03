@@ -1,18 +1,26 @@
 /*
- * ml_discard_cmocka.c - what becomes of an open client multiline batch
- * that is never ended
+ * ml_discard_cmocka.c - what becomes of a client multiline batch that
+ * ends without being delivered, and of the lines sent behind it
  *
- *  - draft/multiline goes inert at a CAP change while labeled-response
- *    stays in use (cap_dependents_drop()): the batch's label, parked in
- *    con_ml_label from its BATCH + line, is answered by a labeled ACK
- *    (multiline_discard_answer()) before the batch is discarded, and the
- *    CAP line's own label is left as it was;
+ *  - every such end goes through ml_batch_stopped(): its FAIL under the
+ *    batch's label (the line being handled keeps its own), what was read
+ *    for it charged once -- by size to the connection's multiline meter
+ *    clock, or its ordinary price to the ordinary clock once that clock is
+ *    a full window ahead -- and its tail begun;
+ *  - draft/multiline goes inert at a CAP change (cap_dependents_drop() ->
+ *    multiline_cap_dropped()): FAIL BATCH MULTILINE_INVALID <ref>, labeled
+ *    while labeled-response stays in use;
+ *  - a ghost's batch at its revive (multiline_discard_batch()): no socket,
+ *    nothing sent, still charged;
  *  - the client's Connection is freed with the batch open
  *    (dealloc_connection() -> multiline_free_connection()): its lines are
- *    freed with it;
+ *    freed with it, nothing charged;
  *  - a line of the batch was too long (parse_client() ->
- *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context) under the
- *    batch's label, not the cut line's, and the reference stays dead.
+ *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
+ *    under the batch's label, not the cut line's;
+ *  - the timeout, a member carrying a tag a member may not carry;
+ *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
+ *    after the capability is dropped.
  *
  * This includes the real m_batch.c, compiled with -ffunction-sections and
  * linked with --gc-sections, so the program keeps the functions under test
@@ -75,6 +83,33 @@ void send_fail(struct Client *to, const char *command, const char *code,
            cli_label(to)[0] && !cli_label_responded(to) ? cli_label(to) : "");
 }
 
+/* The mid-batch failures multiline_add_message() sends with a context
+ * (none reached here: their checks pass). */
+void send_fail_ctx(struct Client *to, const char *command, const char *code,
+                   const char *description, const char *ctx_fmt, ...)
+{
+  (void)ctx_fmt; (void)description;
+  send_fail(to, command, code, "?", "");
+}
+
+/* A member is kept (multiline_add_message()). */
+void *DoMalloc(size_t len, const char *type, const char *file, int line)
+{
+  void *p = malloc(len);
+
+  (void)type; (void)file; (void)line;
+  assert_non_null(p);
+  return p;
+}
+
+struct SLink *make_link(void)
+{
+  struct SLink *lp = calloc(1, sizeof(*lp));
+
+  assert_non_null(lp);
+  return lp;
+}
+
 /* list.c's free_link(): the links are this test's own. */
 static int links_freed;
 void free_link(struct SLink *lp)
@@ -94,6 +129,34 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   (void)subsys; (void)severity; (void)flags; (void)fmt;
 }
 
+/* The settings: the meter's window 40, a batch times out after 30 s, at
+ * most 100 lines and 4096 bytes. */
+int feature_int(enum Feature feat)
+{
+  switch (feat) {
+    case FEAT_MULTILINE_METER_WINDOW: return 40;
+    case FEAT_CLIENT_BATCH_TIMEOUT:   return 30;
+    case FEAT_MULTILINE_MAX_LINES:    return 100;
+    case FEAT_MULTILINE_MAX_BYTES:    return 4096;
+    default:                          return 0;
+  }
+}
+
+/* class.c: the default fake lag, 2 and 120. */
+int get_lag_min(struct Client *cptr)
+{
+  (void)cptr;
+  return 2;
+}
+
+int get_lag_factor(struct Client *cptr)
+{
+  (void)cptr;
+  return 120;
+}
+
+time_t CurrentTime;
+
 /* ------------------------------------------------------------------ */
 
 static struct Client cli;
@@ -107,20 +170,27 @@ static int setup(void **state)
   cli.cli_connect = &con;
   con.con_client = &cli;
   cli_status(&cli) = STAT_USER;
+  CapSet(cli_active_own(&cli), CAP_DRAFT_MULTILINE);
+  CapSet(cli_active_own(&cli), CAP_BATCH);
+  CurrentTime = 1000;
+  cli_since(&cli) = 1000;
   n_acked = 0;
   links_freed = 0;
   memset(&failed, 0, sizeof(failed));
   return 0;
 }
 
-/** An open multiline batch of @a n lines, labeled @a label ("" none). */
-static void open_batch(const char *ref, const char *label, int n)
+/** An open multiline batch of @a n lines, labeled @a label ("" none),
+ * whose members' dead price is @a dead and ordinary price @a cost. */
+static void open_batch_priced(const char *ref, const char *label, int n,
+                              int dead, int cost)
 {
   int i;
 
   ircd_strncpy(con_ml_batch_id(&con), ref, sizeof(con.con_ml_batch_id));
   ircd_strncpy(con_ml_target(&con), "#c", sizeof(con.con_ml_target));
   ircd_strncpy(con_ml_label(&con), label, sizeof(con.con_ml_label));
+  con_ml_is_notice(&con) = -1;
   for (i = 0; i < n; i++) {
     struct SLink *lp = calloc(1, sizeof(*lp));
     assert_non_null(lp);
@@ -131,42 +201,87 @@ static void open_batch(const char *ref, const char *label, int n)
     con_ml_messages(&con) = lp;
     con_ml_msg_count(&con)++;
   }
+  con_ml_dead_cost(&con) = dead;
+  con_ml_cost(&con) = cost;
 }
 
-/* A labeled batch: its label is ACKed, once, under its own label; the CAP
- * line's label is left as it was (still to be answered by its CAP ACK). */
-static void test_discard_answer_acks_the_batch_label(void **state)
+static void open_batch(const char *ref, const char *label, int n)
+{
+  open_batch_priced(ref, label, n, n, 2 * n);
+}
+
+static time_t ml_clock(void)
+{
+  return con_batch_meter(&con).since[BATCH_METER_MULTILINE];
+}
+
+static void assert_tail_live(void)
+{
+  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_MULTILINE);
+  assert_int_equal(con_batch_tail_lines(&con), 0);
+  assert_int_equal(con_batch_tail_at(&con), CurrentTime);
+}
+
+/* draft/multiline dropped while labels stay in use: the batch's FAIL, with
+ * its reference, under its label; the CAP line's own label left as it was
+ * (still to be answered by its CAP ACK).  Charged by size; its tail. */
+static void test_cap_dropped_fails_under_the_batch_label(void **state)
 {
   (void)state;
   open_batch("r1", "m1", 2);
   ircd_strncpy(cli_label(&cli), "c1", sizeof(con.con_label));
   cli_label_responded(&cli) = 0;
-  multiline_discard_answer(&cli);
-  assert_int_equal(n_acked, 1);
-  assert_string_equal(acked[0], "m1");
+  multiline_cap_dropped(&cli, 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_INVALID");
+  assert_string_equal(failed.context, "r1");
+  assert_string_equal(failed.label, "m1");
+  assert_int_equal(n_acked, 0);
   assert_string_equal(cli_label(&cli), "c1");
   assert_int_equal(cli_label_responded(&cli), 0);
-  multiline_discard_batch(&cli);
   assert_int_equal(links_freed, 2);
   assert_string_equal(con_ml_batch_id(&con), "");
   assert_null(con_ml_messages(&con));
-  /* discarded: no FAIL BATCH TIMEOUT later, no dead reference kept */
-  assert_string_equal(con_ml_dead_batch_id(&con), "");
+  assert_int_equal(ml_clock(), 1000 + 2);
+  assert_int_equal(cli_since(&cli), 1000);
+  assert_tail_live();
 }
 
-/* An unlabeled batch, or none open: nothing is answered. */
-static void test_discard_answer_nothing_to_answer(void **state)
+/* Labels going inert with it: an unlabeled FAIL.  None open: nothing. */
+static void test_cap_dropped_labels_inert(void **state)
 {
   (void)state;
-  multiline_discard_answer(&cli);
-  open_batch("r2", "", 1);
-  multiline_discard_answer(&cli);
-  assert_int_equal(n_acked, 0);
-  multiline_discard_batch(&cli);
+  multiline_cap_dropped(&cli, 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(con_batch_tail(&con), 0);
+  open_batch("r2", "m2", 1);
+  multiline_cap_dropped(&cli, 0);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.context, "r2");
+  assert_string_equal(failed.label, "");
   assert_int_equal(links_freed, 1);
 }
 
-/* The Connection freed with a batch open: its lines go with it. */
+/* A ghost's batch at its revive: no socket, nothing sent; the Connection
+ * lives on, so it is charged; its tail. */
+static void test_discard_batch_charges_without_a_word(void **state)
+{
+  (void)state;
+  multiline_discard_batch(&cli);                   /* none open: nothing */
+  assert_int_equal(ml_clock(), 0);
+  con_fd(&con) = -1;
+  open_batch_priced("r3", "m3", 3, 5, 6);
+  multiline_discard_batch(&cli);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(n_acked, 0);
+  assert_int_equal(links_freed, 3);
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(ml_clock(), 1000 + 5);
+  assert_tail_live();
+}
+
+/* The Connection freed with a batch open: its lines go with it; nothing
+ * sent, nothing charged (there is no one left to charge). */
 static void test_free_connection_frees_the_lines(void **state)
 {
   (void)state;
@@ -178,12 +293,15 @@ static void test_free_connection_frees_the_lines(void **state)
   assert_null(con_ml_messages(&con));
   assert_int_equal(con_ml_msg_count(&con), 0);
   assert_int_equal(n_acked, 0);                    /* nothing sent */
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(ml_clock(), 0);
   multiline_free_connection(NULL);
 }
 
 /* A labeled batch, one of its lines too long: the FAIL (no context, as
- * the multiline spec defines it) answers the batch's label -- not the cut line's own, which its 417
- * answered and which is left as it was. */
+ * the multiline spec defines it) answers the batch's label -- not the cut
+ * line's own, which its 417 answered and which is left as it was.  The
+ * batch stops: charged by size, its tail. */
 static void test_fail_batch_answers_the_batch_label(void **state)
 {
   (void)state;
@@ -200,7 +318,8 @@ static void test_fail_batch_answers_the_batch_label(void **state)
   assert_int_equal(links_freed, 2);
   assert_string_equal(con_ml_batch_id(&con), "");
   assert_string_equal(con_ml_label(&con), "");
-  assert_string_equal(con_ml_dead_batch_id(&con), "r4");  /* stays dead */
+  assert_int_equal(ml_clock(), 1000 + 2);
+  assert_tail_live();
 }
 
 /* An unlabeled batch: the FAIL is unlabeled, whatever the cut line's own
@@ -221,14 +340,170 @@ static void test_fail_batch_unlabeled(void **state)
   assert_int_equal(links_freed, 1);
 }
 
+/* What was read is charged once: the dead price on the connection's
+ * meter clock (never past one window ahead); a second stop charges
+ * nothing.  The ordinary clock is not touched. */
+static void test_stopped_charges_once(void **state)
+{
+  (void)state;
+  open_batch_priced("r6", "", 4, 7, 20);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(ml_clock(), 1000 + 7);
+  assert_int_equal(cli_since(&cli), 1000);
+  assert_int_equal(failed.n, 0);                   /* no code: no FAIL */
+  ml_batch_stopped(&cli, NULL, NULL, NULL);        /* nothing open now */
+  assert_int_equal(ml_clock(), 1000 + 7);
+  assert_int_equal(cli_since(&cli), 1000);
+
+  /* 7 + 40 is past the window: the clock stops at one window ahead */
+  open_batch_priced("r6b", "", 40, 40, 80);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(ml_clock(), 1000 + 40);
+  assert_int_equal(cli_since(&cli), 1000);
+}
+
+/* Once the connection's clock is a full window ahead, a batch thrown away
+ * puts its ordinary price on the ordinary clock: lagged like any
+ * flooder.  The meter's clock stays where it is. */
+static void test_stopped_past_the_window_charges_the_ordinary_clock(void **state)
+{
+  (void)state;
+  con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 40;
+  open_batch_priced("r7", "", 10, 10, 20);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(ml_clock(), 1000 + 40);
+  assert_int_equal(cli_since(&cli), 1000 + 20);
+}
+
+/* The timeout: FAIL BATCH TIMEOUT <ref> under the batch's label; it
+ * stops (charged, its tail). */
+static void test_timeout_stops_the_batch(void **state)
+{
+  (void)state;
+  open_batch("r8", "m8", 2);
+  con_ml_batch_start(&con) = 1000;
+  CurrentTime = 1029;
+  assert_int_equal(check_client_batch_timeout(&cli), 0);
+  CurrentTime = 1030;
+  assert_int_equal(check_client_batch_timeout(&cli), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "TIMEOUT");
+  assert_string_equal(failed.context, "r8");
+  assert_string_equal(failed.label, "m8");
+  assert_string_equal(cli_label(&cli), "");
+  assert_int_equal(ml_clock(), 1030 + 2);
+  assert_tail_live();
+}
+
+/* draft/multiline: a member may carry only batch and
+ * draft/multiline-concat.  One with another tag fails the batch: FAIL BATCH
+ * MULTILINE_INVALID <ref> under the batch's label; the member's own label
+ * is left unanswered (the parser ACKs it); the member is counted in what
+ * is charged. */
+static void test_member_with_another_tag_fails_the_batch(void **state)
+{
+  (void)state;
+  open_batch_priced("r9", "m9", 0, 0, 0);
+  cli_line_bytes(&cli) = 250;          /* dead price 250 / 120 = 2 */
+  cli_line_cost(&cli) = 4;
+  cli_line_other_tags(&cli) = 0;
+  assert_int_equal(multiline_add_message(&cli, "#c", "one", 0, 0), 0);
+  assert_int_equal(con_ml_msg_count(&con), 1);
+  cli_line_other_tags(&cli) = 1;
+  ircd_strncpy(cli_label(&cli), "x9", sizeof(con.con_label));
+  cli_label_responded(&cli) = 0;
+  assert_int_equal(multiline_add_message(&cli, "#c", "two", 0, 0), -1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_INVALID");
+  assert_string_equal(failed.context, "r9");
+  assert_string_equal(failed.label, "m9");
+  assert_string_equal(cli_label(&cli), "x9");      /* the member's own */
+  assert_int_equal(cli_label_responded(&cli), 0);  /* left to the ACK */
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(links_freed, 1);
+  assert_int_equal(ml_clock(), 1000 + 2 + 2);      /* both members, once */
+  assert_tail_live();
+  cli_line_other_tags(&cli) = 0;
+  cli_label(&cli)[0] = '\0';
+}
+
+/** multiline_dead_line() for @a line ("@batch=<tag> <CMD> <params>" or
+ * "<CMD> <params>"), split the way the parser hands it over. */
+static int dead(const char *tag, const char *cmd, const char *params)
+{
+  ircd_strncpy(cli_msg_batch_tag(&cli), tag, sizeof(con.con_msg_batch_tag));
+  return multiline_dead_line(&cli, cmd, params);
+}
+
+static void test_dead_line_rule(void **state)
+{
+  (void)state;
+  /* no batch open: any tagged PRIVMSG/NOTICE is dead, untagged is not */
+  assert_int_equal(dead("x", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("x", "NOTICE", "#c :a"), 1);
+  assert_int_equal(dead("", "PRIVMSG", "#c :a"), 0);
+  assert_int_equal(dead("x", "PING", ":a"), 0);       /* not the kind's */
+  assert_int_equal(dead("", "BATCH", "-x"), 1);       /* nothing open */
+  assert_int_equal(dead("", "BATCH", "+x draft/multiline #c"), 0);
+
+  /* B1 open: its own lines and its own end are not dead */
+  strcpy(con_ml_batch_id(&con), "B1");
+  assert_int_equal(dead("B1", "PRIVMSG", "#c :a"), 0);
+  assert_int_equal(dead("B2", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("b1", "PRIVMSG", "#c :a"), 1);  /* exact */
+  assert_int_equal(dead("", "PRIVMSG", "#c :a"), 0);
+  assert_int_equal(dead("", "BATCH", "-B1"), 0);
+  assert_int_equal(dead("", "BATCH", "  -B1"), 0);
+  assert_int_equal(dead("", "BATCH", ":-B1"), 0);
+  assert_int_equal(dead("", "BATCH", "-B1 more"), 0);
+  assert_int_equal(dead("", "BATCH", "-B12"), 1);
+  assert_int_equal(dead("", "BATCH", "-B"), 1);
+  assert_int_equal(dead("", "BATCH", "-B2"), 1);
+  assert_int_equal(dead("", "BATCH", "-"), 1);
+  assert_int_equal(dead("", "BATCH", NULL), 0);
+  con_ml_batch_id(&con)[0] = '\0';
+
+  /* not registered: not the rule's */
+  cli_status(&cli) = STAT_UNKNOWN_USER;
+  assert_int_equal(dead("x", "PRIVMSG", "#c :a"), 0);
+  cli_status(&cli) = STAT_USER;
+}
+
+/* Without draft/multiline (dropped): an ordinary client -- unless a tail
+ * is live, which keeps the rule until CLIENT_BATCH_TIMEOUT has passed. */
+static void test_dead_rule_outlives_the_capability_while_the_tail_lives(void **state)
+{
+  (void)state;
+  open_batch("rA", "", 1);
+  multiline_cap_dropped(&cli, 0);
+  CapClr(cli_active_own(&cli), CAP_DRAFT_MULTILINE);
+  assert_int_equal(multiline_tail_live(&cli), 1);
+  assert_int_equal(dead("rA", "PRIVMSG", "#c :a"), 1);
+  assert_int_equal(dead("", "BATCH", "-rA"), 1);
+  assert_int_equal(dead("", "PRIVMSG", "#c :a"), 0);
+  CurrentTime = 1000 + 29;
+  assert_int_equal(dead("rA", "PRIVMSG", "#c :a"), 1);
+  CurrentTime = 1000 + 30;
+  assert_int_equal(dead("rA", "PRIVMSG", "#c :a"), 0);
+  assert_int_equal(con_batch_tail(&con), 0);          /* ended */
+  assert_int_equal(multiline_tail_live(&cli), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
-    cmocka_unit_test_setup(test_discard_answer_acks_the_batch_label, setup),
-    cmocka_unit_test_setup(test_discard_answer_nothing_to_answer, setup),
+    cmocka_unit_test_setup(test_cap_dropped_fails_under_the_batch_label, setup),
+    cmocka_unit_test_setup(test_cap_dropped_labels_inert, setup),
+    cmocka_unit_test_setup(test_discard_batch_charges_without_a_word, setup),
     cmocka_unit_test_setup(test_free_connection_frees_the_lines, setup),
     cmocka_unit_test_setup(test_fail_batch_answers_the_batch_label, setup),
     cmocka_unit_test_setup(test_fail_batch_unlabeled, setup),
+    cmocka_unit_test_setup(test_stopped_charges_once, setup),
+    cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
+    cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
+    cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
+    cmocka_unit_test_setup(test_dead_line_rule, setup),
+    cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

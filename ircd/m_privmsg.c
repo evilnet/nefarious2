@@ -132,27 +132,15 @@ int m_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * add it to the batch instead of delivering immediately.
    * This must be checked BEFORE the empty-text check so that blank lines
    * in a multiline batch can reach multiline_add_message() for validation.
+   * A line tagged with any other reference never gets here: the parser
+   * drops it as a dead line (multiline_dead_line()).
    */
-  /* Lines tagged with a FAILed batch's ref are ignored per spec --
-   * without this they leaked into the target as ordinary messages. */
-  if (cli_msg_batch_tag(sptr)[0] != '\0'
-      && cli_ml_dead_batch_id(sptr)[0] != '\0'
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_dead_batch_id(sptr)) == 0
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) != 0)
-    return 0;
-
-  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0') {
-    if (strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
-      /* This PRIVMSG is part of an active multiline batch - add to batch.
-       * Target validation happens inside multiline_add_message(). */
-      return multiline_add_message(sptr, parv[1],
-               (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 0);
-    } else {
-      /* Batch tag doesn't match active batch - invalid */
-      send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
-                "Batch tag does not match active multiline batch");
-      return 0;
-    }
+  if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0'
+      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
+    /* This PRIVMSG is part of an active multiline batch - add to batch.
+     * Target validation happens inside multiline_add_message(). */
+    return multiline_add_message(sptr, parv[1],
+             (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 0);
   }
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
