@@ -46,6 +46,7 @@
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
+#include "m_batch.h"
 #include "metadata.h"
 #include "metadata_batch.h"
 #include "metadata_lww.h"
@@ -2283,14 +2284,13 @@ int metadata_batch_dead_line(struct Client *sptr)
 int metadata_batch_check_timeout(struct Client *cptr)
 {
   struct MdBatch *b;
-  int timeout;
 
   if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
     return 0;
   /* The period and the reply of a client multiline batch
-   * (check_client_batch_timeout()). */
-  timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
-  if (timeout <= 0 || CurrentTime - b->start < timeout)
+   * (check_client_batch_timeout()): client_batch_timeout(), never "no
+   * timeout" -- a setting below 1 acts as 1. */
+  if (CurrentTime - b->start < client_batch_timeout())
     return 0;
   metadata_batch_fail(cptr, NULL, "TIMEOUT", b->ref, "Batch timed out", 1);
   return 1;

@@ -19,7 +19,9 @@
  *    the BATCH - once) and prices the failure as a cooldown; a refusal
  *    before it, an ended or discarded batch, a multiline reference, a new
  *    opening and a dropped capability have none;
- *  - the batch timeout (CLIENT_BATCH_TIMEOUT) fails it with TIMEOUT <ref>;
+ *  - the batch timeout (CLIENT_BATCH_TIMEOUT, read through
+ *    client_batch_timeout(): below 1 it acts as 1, never "no timeout")
+ *    fails it with TIMEOUT <ref>;
  *  - a discard (CAP change, a revived ghost, a replacement) frees it,
  *    sends nothing and keeps no dead reference; the Connection freed with
  *    a batch open frees it;
@@ -59,6 +61,9 @@ static void counted_free(void *p)
 #undef DoFree
 #define DoFree(x, file, line) do { counted_free(x); (x) = 0; } while (0)
 
+/* client_batch_timeout() and CLIENT_BATCH_TIMEOUT_MIN, stubbed below. */
+#include "m_batch.h"
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcomment"
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -85,10 +90,21 @@ int feature_int(enum Feature feat)
   switch (feat) {
   case FEAT_METADATA_BATCH_MAX_LINES: return test_max_lines;
   case FEAT_METADATA_BATCH_MAX_BYTES: return test_max_bytes;
-  case FEAT_CLIENT_BATCH_TIMEOUT:     return timeout_setting;
   case FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT: return fail_discount;
   default:                            return 0;
   }
+}
+
+/* m_batch.c's client_batch_timeout(): CLIENT_BATCH_TIMEOUT, a setting
+ * below CLIENT_BATCH_TIMEOUT_MIN acting as it (the floor itself is
+ * ml_discard_cmocka's, on the real function).  m_metadata.c reads the
+ * setting only through it: the feature_int() above answers 0 for
+ * FEAT_CLIENT_BATCH_TIMEOUT, so a direct read would not see the setting
+ * test_timeout() sets. */
+int client_batch_timeout(void)
+{
+  return timeout_setting < CLIENT_BATCH_TIMEOUT_MIN ? CLIENT_BATCH_TIMEOUT_MIN
+                                                    : timeout_setting;
 }
 
 /* ircd_alloc.c: counted, so a case sees whether a line was copied. */
@@ -368,12 +384,17 @@ static void test_timeout(void **state)
   assert_string_equal(cli_dead_batch_id(&cli), "t1");
   assert_int_equal(metadata_batch_check_timeout(&cli), 0);   /* none open */
 
-  /* the timeout off */
+  /* CLIENT_BATCH_TIMEOUT 0 is not "no timeout": it acts as 1 second
+   * (client_batch_timeout()) -- open at 0 s, failed TIMEOUT at 1 s. */
   timeout_setting = 0;
   assert_int_equal(open_batch("t2", "*", ""), 1);
-  CurrentTime += 1000;
   assert_int_equal(metadata_batch_check_timeout(&cli), 0);
   assert_non_null(cli_md_batch(&cli));
+  CurrentTime += 1;
+  assert_int_equal(metadata_batch_check_timeout(&cli), 1);
+  assert_string_equal(failed.code, "TIMEOUT");
+  assert_string_equal(failed.context, "t2");
+  assert_null(cli_md_batch(&cli));
 }
 
 /* A discard: freed, nothing sent, no dead reference kept; a labeled

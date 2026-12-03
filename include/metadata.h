@@ -1176,10 +1176,11 @@ extern int metadata_batch_failed_line(struct Client *cptr, int parc,
  * @return 1 free, 0 charged as any command. */
 extern int metadata_batch_failed_end(struct Client *cptr);
 
-/** @a cptr's open metadata batch has been open CLIENT_BATCH_TIMEOUT
- * seconds or more: it fails with FAIL BATCH TIMEOUT <ref>, as a client
- * multiline batch does (check_client_batch_timeout()).
- * @return 1 it timed out, 0 not (or none open, or the timeout is off).
+/** @a cptr's open metadata batch has been open client_batch_timeout()
+ * seconds or more (CLIENT_BATCH_TIMEOUT; below 1 it acts as 1): it fails
+ * with FAIL BATCH TIMEOUT <ref>, as a client multiline batch does
+ * (check_client_batch_timeout()).
+ * @return 1 it timed out, 0 not (or none open).
  */
 extern int metadata_batch_check_timeout(struct Client *cptr);
 
