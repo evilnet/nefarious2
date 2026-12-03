@@ -411,9 +411,38 @@ sasl_list_has(const char *list, const char *name, size_t len)
   return 0;
 }
 
+/** Append each name of @a list that @a buf does not hold yet, whole
+ * names only (one that does not fit is left out).
+ * @param[in,out] buf The list built so far.
+ * @param[in] size Size of @a buf.
+ * @param[in] list A comma-separated list.
+ */
+static void
+sasl_list_append(char *buf, size_t size, const char *list)
+{
+  size_t used = strlen(buf);
+
+  while (*list) {
+    size_t n = strcspn(list, ",");
+
+    if (n && !sasl_list_has(buf, list, n)
+        && used + (used ? 1 : 0) + n < size) {
+      if (used)
+        buf[used++] = ',';
+      memcpy(buf + used, list, n);
+      used += n;
+      buf[used] = '\0';
+    }
+    list += n;
+    if (*list == ',')
+      list++;
+  }
+}
+
 /** The local tier's list followed by each mechanism of @a relay it does not
- * list, in @a relay's order (SASL_LOCAL_MERGE).  A mechanism that does not
- * fit whole is left out.
+ * list, in @a relay's order (SASL_LOCAL_MERGE).  At most what CAP LS can
+ * carry as a value (send_caplist_lines()'s "=<value>" in 128 bytes); a name that
+ * does not fit whole is left out.
  * @param[in] local The local tier's list.
  * @param[in] relay The list IAuth or services offer.
  * @return The merged list, in a static buffer.
@@ -421,26 +450,11 @@ sasl_list_has(const char *list, const char *name, size_t len)
 static const char *
 sasl_merge_mechanisms(const char *local, const char *relay)
 {
-  static char merged[512];
-  size_t used;
+  static char merged[SASL_MECHS_LEN - 1];
 
-  ircd_strncpy(merged, local, sizeof(merged));
-  used = strlen(merged);
-  while (*relay) {
-    size_t n = strcspn(relay, ",");
-
-    if (n && !sasl_list_has(local, relay, n)
-        && used + 1 + n < sizeof(merged)) {
-      if (used)
-        merged[used++] = ',';
-      memcpy(merged + used, relay, n);
-      used += n;
-      merged[used] = '\0';
-    }
-    relay += n;
-    if (*relay == ',')
-      relay++;
-  }
+  merged[0] = '\0';
+  sasl_list_append(merged, sizeof(merged), local);
+  sasl_list_append(merged, sizeof(merged), relay);
   return merged;
 }
 
@@ -465,8 +479,11 @@ cap_sasl_mechanisms(void)
   if (local_mechs) {
     const char *relay;
 
+    /* IAuth, when it handles SASL, takes every mechanism the tier does not
+     * (m_authenticate()): its own list, not one services stored. */
     if (feature_bool(FEAT_SASL_LOCAL_MERGE) && sasl_relay_available()
-        && (relay = sasl_relay_mechanisms()))
+        && (relay = auth_iauth_handles_sasl() ? auth_iauth_sasl_mechs()
+                                              : sasl_relay_mechanisms()))
       return sasl_merge_mechanisms(local_mechs, relay);
     return local_mechs;
   }
