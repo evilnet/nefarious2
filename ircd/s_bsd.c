@@ -1371,7 +1371,9 @@ static unsigned int recvq_normal(struct Client *cptr)
 
 /** The room a client batch in flight adds to @a cptr's receive queue: one
  * batch of draft/multiline as large as it can be on the wire
- * (batch_meter_room_multiline()) while, for a client using draft/multiline,
+ * (batch_meter_room_multiline(): MULTILINE_MAX_LINES largest legal members
+ * and the opening and closing lines, so a batch within the limits always
+ * fits) while, for a client using draft/multiline,
  * a multiline batch is open or its opening waits in the queue
  * (con_batch_wait), or while the multiline tail is live (a batch stopped
  * and its lines are still arriving, multiline_tail_live()).  Room for one
@@ -1386,8 +1388,7 @@ static unsigned int batch_room(struct Client *cptr)
       || (MultilineInUse(cptr)
           && (cli_ml_batch_id(cptr)[0]
               || cli_batch_wait(cptr) == 1 + BATCH_METER_MULTILINE)))
-    return batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES),
-                                      feature_int(FEAT_MULTILINE_MAX_BYTES));
+    return batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES));
   return 0;
 }
 

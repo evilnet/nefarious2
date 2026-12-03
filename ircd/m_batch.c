@@ -768,10 +768,9 @@ batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind)
   switch (kind) {
     case BATCH_METER_MULTILINE: {
       int max_lines = feature_int(FEAT_MULTILINE_MAX_LINES);
-      int max_bytes = feature_int(FEAT_MULTILINE_MAX_BYTES);
 
       return batch_meter_clamp(window, max_lines,
-                               batch_meter_room_multiline(max_lines, max_bytes),
+                               batch_meter_room_multiline(max_lines),
                                lagmin, lagfactor);
     }
     default:
@@ -808,7 +807,6 @@ clear_multiline_batch(struct Connection *con)
   con_ml_total_bytes(con) = 0;
   con_ml_cost(con) = 0;
   con_ml_dead_cost(con) = 0;
-  con_ml_wire_bytes(con) = 0;
   con_ml_batch_start(con) = 0;
   con_ml_is_notice(con) = -1;
 }
@@ -1130,9 +1128,8 @@ multiline_add_message(struct Client *sptr, const char *target,
 
   /* The meter's figures, for every member given, before any check below
    * (the member that fails the batch is counted too): its price alone as
-   * the parser computed it, its dead price and its size as received with
-   * its line ending (con_line_bytes leaves out the 2 of CR LF).  The
-   * batch is judged and charged on con_ml_cost at its close. */
+   * the parser computed it, and its dead price.  The batch is judged and
+   * charged on con_ml_cost at its close. */
   {
     int lagmin, lagfactor;
 
@@ -1140,7 +1137,6 @@ multiline_add_message(struct Client *sptr, const char *target,
     con_ml_cost(con) += cli_line_cost(sptr);
     con_ml_dead_cost(con) += batch_meter_dead_price(lagfactor,
                                                     cli_line_bytes(sptr));
-    con_ml_wire_bytes(con) += cli_line_bytes(sptr) + 2;
   }
 
   /* draft/multiline: "Clients MUST NOT send tags other than
@@ -1154,30 +1150,6 @@ multiline_add_message(struct Client *sptr, const char *target,
     ircd_snprintf(0, desc, sizeof(desc),
                   "A line of batch %s carried a tag other than batch and "
                   "draft/multiline-concat", con_ml_batch_id(con));
-    ml_batch_stopped(sptr, NULL, "MULTILINE_INVALID", desc);
-    return -1;
-  }
-
-  /* The batch's members as sent -- line endings, the two tags a member
-   * may carry, any (ignored) source prefix and padding included; not its
-   * opening line (where the draft puts client-only tags) nor its closing
-   * line -- may not add up to more than the room the receive queue keeps
-   * for one batch in flight (s_bsd.c, batch_room()): the largest batch the
-   * limits allow as it can look on the wire.  It bounds what the limits on
-   * lines, text and tags cannot see (padding, a long prefix).  This is not
-   * the draft's max-bytes, which counts only the members' last parameters
-   * ("not origin, command, or target"; MULTILINE_MAX_BYTES, below): the
-   * member that takes the total past the room fails the batch with the
-   * draft's code for a batch invalid in another way, FAIL BATCH
-   * MULTILINE_INVALID, no context parameter, the reference in the text,
-   * under the batch's label (ml_batch_stopped()). */
-  if (con_ml_wire_bytes(con)
-      > batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES),
-                                   feature_int(FEAT_MULTILINE_MAX_BYTES))) {
-    char desc[160];
-
-    ircd_snprintf(0, desc, sizeof(desc), "Batch %s is too large as sent",
-                  con_ml_batch_id(con));
     ml_batch_stopped(sptr, NULL, "MULTILINE_INVALID", desc);
     return -1;
   }
@@ -2740,7 +2712,7 @@ static int is_valid_batch_reftag(const char *tag)
   for (p = tag; *p; p++) {
     if (!IsAlnum(*p) && *p != '_' && *p != ':' && *p != '-')
       return 0;
-    if (++len > 64)
+    if (++len > BATCH_METER_REF_MAX)
       return 0;
   }
 
@@ -2778,9 +2750,6 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   con_ml_total_bytes(con) = 0;
   con_ml_cost(con) = 0;
   con_ml_dead_cost(con) = 0;
-  /* Its members' size as sent (multiline_add_message()): the opening line
-   * is not counted -- the draft puts client-only tags there. */
-  con_ml_wire_bytes(con) = 0;
   con_ml_batch_start(con) = CurrentTime;
   /* The batch's command is not known until its first line.  Only
    * clear_multiline_batch() set this to "not set" (-1); a new

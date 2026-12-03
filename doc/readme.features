@@ -103,18 +103,20 @@ input is read, before it is parsed.  One more allowance is made: while a
 client using draft/multiline has a batch in flight -- the batch is open,
 its BATCH + line waits in the receive buffer, or a batch just ended
 undelivered and its remaining lines are still arriving -- the buffer may
-also hold one batch as large as it can be on the wire
-(MULTILINE_MAX_LINES x 307 + MULTILINE_MAX_BYTES + 362 bytes, 47,446 at
-the defaults).  The allowance is for one batch: a client that sends
+also hold one batch as large as MULTILINE_MAX_LINES allows it to be on
+the wire: that many of the largest legal member (a 512-byte line with
+"@batch=<64-byte reference>;draft/multiline-concat " in front, 607
+bytes) plus 362 for the opening and closing lines -- MULTILINE_MAX_LINES
+x 607 + 362 bytes, 61,062 at the defaults -- so a batch within the
+limits always fits.  The allowance is for one batch: a client that sends
 several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
-A batch left open keeps that room at most CLIENT_BATCH_TIMEOUT seconds
-(plus the period of the check that notices it).
-The same figure limits a batch, apart from the draft's max-bytes
-(MULTILINE_MAX_BYTES, which counts only the text of its lines): a batch
-whose members as sent -- line endings, the two tags a member may carry,
-any ignored source prefix and padding included; not its opening or
-closing line -- add up to more fails with FAIL BATCH MULTILINE_INVALID.
+A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
+seconds, plus the period of the check that notices the timeout: the
+timeout fails the batch and starts a tail of the same length.
+There is no limit on a batch's total size as sent beyond
+MULTILINE_MAX_LINES and the draft's max-bytes (MULTILINE_MAX_BYTES,
+which counts only the text of its lines).
 
 SERVER_PORT
  * Type: integer

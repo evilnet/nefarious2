@@ -31,6 +31,9 @@
 #include <sys/types.h>      /* time_t */
 #define INCLUDED_sys_types_h
 #endif
+#ifndef INCLUDED_ircd_defs_h
+#include "ircd_defs.h"      /* BUFSIZE */
+#endif
 
 /** The kinds of client batch the meter keeps a clock for. */
 enum BatchMeterKind {
@@ -60,10 +63,28 @@ extern int batch_meter_price(int lagmin, int lagfactor, unsigned int bytes);
  * lagfactor <= 0. */
 extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
 
-/** The most wire bytes one maximum batch of each kind may carry, for
- * batch_meter_clamp(): max_lines*307 + max_bytes + 362 (multiline), and
- * max_lines*75 + max_bytes + 245 (metadata batch). */
-extern unsigned int batch_meter_room_multiline(int max_lines, int max_bytes);
+/** The longest batch reference a client may use (m_batch.c,
+ * is_valid_batch_reftag()). */
+#define BATCH_METER_REF_MAX 64
+
+/** The largest legal member of a draft/multiline batch as sent, its line
+ * ending included: the 512-byte line (BUFSIZE: 510 bytes and CR LF) plus
+ * the largest tag section a member may carry, "@batch=<reference>;"
+ * "draft/multiline-concat " (a reference of BATCH_METER_REF_MAX bytes and
+ * the space before the command): 512 + 95 = 607. */
+#define BATCH_METER_ML_MEMBER_MAX \
+  (BUFSIZE + (sizeof("@batch=") - 1) + BATCH_METER_REF_MAX \
+   + (sizeof(";draft/multiline-concat ") - 1))
+
+/** The most wire bytes one maximum batch of each kind may carry: the
+ * receive queue's room for one batch in flight (s_bsd.c, batch_room())
+ * and batch_meter_clamp()'s price of one.  Multiline: max_lines largest
+ * legal members (BATCH_METER_ML_MEMBER_MAX) + 362 for an untagged opening
+ * line and the closing line -- 61,062 at 100 lines; a batch within
+ * max-lines always fits, whatever its text (max-bytes counts only the
+ * text, so it cannot tighten this).  Metadata batch: max_lines*75 +
+ * max_bytes + 245. */
+extern unsigned int batch_meter_room_multiline(int max_lines);
 extern unsigned int batch_meter_room_metadata(int max_lines, int max_bytes);
 
 /** The largest a debt is ever taken to be: max(window, the price of one

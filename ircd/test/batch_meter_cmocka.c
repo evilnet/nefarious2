@@ -58,11 +58,19 @@ static void test_price(void **state)
 static void test_room(void **state)
 {
   (void)state;
-  assert_int_equal(batch_meter_room_multiline(100, 16384), 47446);
+  /* The largest legal member as sent: the 512-byte line (BUFSIZE, line
+   * ending included) plus "@batch=" (7), a 64-byte reference, ";" (1),
+   * "draft/multiline-concat" (22) and the space before the command (1):
+   * 512 + 95 = 607.  The room: 100 x 607 + 362 (an untagged opening line
+   * and the closing line) = 61,062. */
+  assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 607);
+  assert_int_equal(batch_meter_room_multiline(100), 61062);
+  assert_int_equal(batch_meter_room_multiline(24), 24 * 607 + 362);
   assert_int_equal(batch_meter_room_metadata(100, 32768), 40513);
-  assert_int_equal(batch_meter_clamp(360, 100, 47446, 2, 120), 695);
-  assert_int_equal(batch_meter_clamp(900, 100, 47446, 2, 120), 900);
-  assert_int_equal(batch_meter_clamp(360, 100, 47446, 2, 0), 360);
+  /* the clamp at the defaults: 100 x 2 + 61,062 / 120 (508) + 100 = 808 */
+  assert_int_equal(batch_meter_clamp(360, 100, 61062, 2, 120), 808);
+  assert_int_equal(batch_meter_clamp(900, 100, 61062, 2, 120), 900);
+  assert_int_equal(batch_meter_clamp(360, 100, 61062, 2, 0), 360);
 }
 
 /* Admitted while debt + cost stays within the window. */

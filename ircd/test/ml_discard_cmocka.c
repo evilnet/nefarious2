@@ -19,9 +19,7 @@
  *  - a line of the batch was too long (parse_client() ->
  *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
  *    under the batch's label, not the cut line's;
- *  - the timeout, a member carrying a tag a member may not carry, members
- *    whose size as sent passes the room for one batch (FAIL BATCH
- *    MULTILINE_INVALID, not the draft's max-bytes code);
+ *  - the timeout, a member carrying a tag a member may not carry;
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
  *    after the capability is dropped.
  *
@@ -497,59 +495,6 @@ static void test_member_with_another_tag_fails_the_batch(void **state)
   cli_label(&cli)[0] = '\0';
 }
 
-/* Apart from the draft's max-bytes (MULTILINE_MAX_BYTES: the members' last
- * parameters), a batch's members as sent -- each con_line_bytes + 2 (the
- * parser leaves out CR LF): tags, any ignored source prefix and padding
- * included; NOT its opening line (where the draft puts client-only tags),
- * nor its closing line -- are bounded by the room the receive queue keeps
- * for one batch in flight (batch_meter_room_multiline(): 100 x 307 + 4096
- * + 362 = 35,158 here).  The member whose size takes the total past it
- * fails the batch, FAIL BATCH MULTILINE_INVALID with no context parameter
- * (the draft's code for a batch invalid in another way; the description
- * names the reference), under the batch's label, though its text is far
- * inside max-bytes; a total of exactly the room is accepted, and the size
- * of the opening line does not move the boundary.  Charged, its tail
- * begun. */
-static void client_ml_batch_wire_limit(void **state)
-{
-  unsigned int room = batch_meter_room_multiline(100, 4096);
-  int i;
-
-  (void)state;
-  assert_int_equal(room, 35158);
-  /* a large opening line (4,000 bytes of client-only tags): not counted */
-  cli_label(&cli)[0] = '\0';
-  cli_line_bytes(&cli) = 4000;
-  ml_batch_begin(&cli, "rW", "#c");
-  ircd_strncpy(con_ml_label(&con), "mW", sizeof(con.con_ml_label));
-  assert_int_equal(con_ml_wire_bytes(&con), 0);
-  cli_line_cost(&cli) = 0;
-  cli_line_other_tags(&cli) = 0;
-  /* 70 members of 500 (502 with the line ending) and one of 16 (18):
-   * 35,140 + 18 = exactly the room */
-  cli_line_bytes(&cli) = 500;
-  for (i = 0; i < 70; i++)
-    assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), 0);
-  cli_line_bytes(&cli) = 16;
-  assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), 0);
-  assert_int_equal(con_ml_wire_bytes(&con), 35158);
-  assert_int_equal(con_ml_msg_count(&con), 71);
-  assert_int_equal(failed.n, 0);
-  /* one byte more (a member of 1 byte is 3 with its line ending): the
-   * batch fails at this member */
-  cli_line_bytes(&cli) = 1;
-  assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), -1);
-  assert_int_equal(failed.n, 1);
-  assert_string_equal(failed.code, "MULTILINE_INVALID");
-  assert_string_equal(failed.context, "");          /* the draft's form */
-  assert_non_null(strstr(failed.desc, "rW"));       /* named in the text */
-  assert_non_null(strstr(failed.desc, "too large as sent"));
-  assert_string_equal(failed.label, "mW");
-  assert_string_equal(con_ml_batch_id(&con), "");
-  assert_int_equal(links_freed, 71);
-  assert_tail_live();
-}
-
 static int dead(const char *tag, const char *cmd, const char *params);
 
 /* An opening (ml_batch_begin()) with the longest reference
@@ -738,7 +683,6 @@ int main(void)
     cmocka_unit_test_setup(test_label_arm_acks_the_end_line_label_first, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
-    cmocka_unit_test_setup(client_ml_batch_wire_limit, setup),
     cmocka_unit_test_setup(client_ml_batch_longest_ref_and_target, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
