@@ -242,7 +242,7 @@ static void test_window_zero(void **state)
   batch_meter_charge(&c, "bob", ML, 100, 0, CL, NOW);
   assert_memory_equal(&c, &before, sizeof(c));
   assert_int_equal(fresh_wait("bob", ML, 100, NOW), 40);   /* unchanged */
-  assert_int_equal(batch_meter_dead(&c, ML, 5, 0, NOW), 0);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, 0, CL, NOW), 0);
   assert_memory_equal(&c, &before, sizeof(c));
 }
 
@@ -256,17 +256,76 @@ static void test_dead(void **state)
   memset(&other, 0, sizeof(other));
   batch_meter_charge(&other, "bob", ML, 100, W, CL, NOW);
 
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, NOW), 1);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 1);
   assert_int_equal(c.since[ML], NOW + 5);
   c.since[ML] = NOW + 358;
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, NOW), 1);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 1);
   assert_int_equal(c.since[ML], NOW + 360);
   before = c;
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, NOW), 0);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 0);
   assert_memory_equal(&c, &before, sizeof(c));
   /* never the account's clock: bob's stays 100 ahead */
   assert_int_equal(fresh_wait("bob", ML, 300, NOW), 40);
   assert_int_equal(fresh_wait("bob", ML, 260, NOW), 0);
+}
+
+/* A wall clock stepped back: dead re-bases the connection's clock to the
+ * clamp, so dead lines are absorbed again within the clamp's seconds. */
+static void test_dead_clock_stepped_back(void **state)
+{
+  struct BatchMeterClocks c;
+  (void)state;
+
+  memset(&c, 0, sizeof(c));
+  batch_meter_charge(&c, NULL, ML, 100, W, CL, 100000);
+  assert_int_equal(c.since[ML], 100100);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 0);   /* 600 >= 360 */
+  assert_int_equal(c.since[ML], NOW + CL);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW + 241), 1);  /* 359 */
+  assert_int_equal(c.since[ML], NOW + 241 + W);
+  /* a legitimate debt between the window and the clamp stays put */
+  c.since[ML] = NOW + 500;
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 0);
+  assert_int_equal(c.since[ML], NOW + 500);
+}
+
+/* A wall clock stepped back: a wait re-bases the account's entry to the
+ * clamp, so the entry dies, and its slot is reused, within the clamp. */
+static void test_account_slot_freed_after_step_back(void **state)
+{
+  struct BatchMeterClocks bob, conns[FILL_MAX];
+  char names[FILL_MAX][16];
+  int i, slotted = 0, reused = -1;
+  time_t later = NOW + CL + 1;
+  (void)state;
+
+  memset(&bob, 0, sizeof(bob));
+  batch_meter_charge(&bob, "bob", ML, 100, W, CL, 100000);
+  assert_int_equal(fresh_wait("bob", ML, 10, NOW), 250);   /* re-bases it */
+
+  /* Fill the other three slots with entries live until NOW + 700 (charged
+   * at NOW + 300: within the clamp, so no read re-bases them). */
+  for (i = 0; i < FILL_MAX && slotted < 3; i++) {
+    snprintf(names[i], 16, "fill%d", i);
+    memset(&conns[i], 0, sizeof(conns[i]));
+    batch_meter_charge(&conns[i], names[i], ML, 400, W, CL, NOW + 300);
+    if (fresh_wait(names[i], ML, 300, NOW + 300) != 0)
+      slotted++;
+  }
+  assert_int_equal(slotted, 3);
+
+  /* bob's entry is dead now; the only slot that is not live is its. */
+  assert_int_equal(fresh_wait("bob", ML, 300, later), 0);
+  for (i = 0; i < FILL_MAX && reused < 0; i++) {
+    struct BatchMeterClocks c;
+
+    snprintf(names[i], 16, "new%d", i);
+    memset(&c, 0, sizeof(c));
+    batch_meter_charge(&c, names[i], ML, 100, W, CL, later);
+    if (fresh_wait(names[i], ML, 300, later) == 40)
+      reused = i;
+  }
+  assert_true(reused >= 0);
 }
 
 /* Each kind has its own clock. */
@@ -364,6 +423,8 @@ int main(void)
     cmocka_unit_test_setup(test_clock_stepped_back, setup),
     cmocka_unit_test_setup(test_window_zero, setup),
     cmocka_unit_test_setup(test_dead, setup),
+    cmocka_unit_test_setup(test_dead_clock_stepped_back, setup),
+    cmocka_unit_test_setup(test_account_slot_freed_after_step_back, setup),
     cmocka_unit_test_setup(test_kinds_apart, setup),
     cmocka_unit_test_setup(test_bound_random, setup),
     cmocka_unit_test_setup(test_opener_kind, setup),

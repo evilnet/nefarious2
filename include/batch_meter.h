@@ -63,7 +63,10 @@ extern int batch_meter_clamp(int window, int max_lines, unsigned int room,
 /** Would a batch of @a kind costing @a cost be admitted now?
  * The debt judged is the larger of @a account's and @a conn's, each read
  * as min(since - now, clamp), never below 0.  Admitted when window <= 0,
- * cost <= 0, the debt is 0, or debt + cost <= window.  Changes nothing.
+ * cost <= 0, the debt is 0, or debt + cost <= window.  Charges nothing and
+ * never writes @a conn; the account's clock of @a kind, when found more
+ * than @a clamp ahead (a wall clock stepped back), is re-based to
+ * now + clamp in the table, so its entry dies within @a clamp seconds.
  * @param[in] conn The connection's clocks.
  * @param[in] account The account name, or NULL / "" for none.
  * @return 0 when admitted, else the seconds until this same batch would
@@ -83,13 +86,16 @@ extern void batch_meter_charge(struct BatchMeterClocks *conn,
                                int cost, int window, int clamp, time_t now);
 
 /** Absorb a dead line's @a cost on the connection's clock only (never
- * the account's).  When window > 0 and the debt is below the window, the
- * clock moves to min(debt + cost, window) ahead of now and 1 is
- * returned; otherwise nothing changes and 0 is returned (the caller then
- * charges the ordinary fake-lag clock). */
+ * the account's).  When window > 0, the clock is first re-based to
+ * now + clamp if it stands further out (a wall clock stepped back); then,
+ * when the debt is below the window, it moves to min(debt + cost, window)
+ * ahead of now and 1 is returned; otherwise 0 is returned and the clock
+ * is left where it stands (the caller then charges the ordinary fake-lag
+ * clock).  A debt between the window and the clamp (after an oversize
+ * batch) is legitimate and still returns 0. */
 extern int batch_meter_dead(struct BatchMeterClocks *conn,
                             enum BatchMeterKind kind, int cost, int window,
-                            time_t now);
+                            int clamp, time_t now);
 
 /** Is @a line (of @a len bytes, not necessarily NUL-terminated) the
  * opening of a client batch the meter covers?

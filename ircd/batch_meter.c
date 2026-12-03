@@ -66,19 +66,24 @@ static int debt_of(time_t since, time_t now, int clamp)
   return d > (time_t)clamp ? clamp : (int)d;
 }
 
-/** Add @a cost to a clock: from now, or from where it stands when that is
- * ahead, or from @a clamp ahead when it stands further out than that. */
-static void advance(time_t *since, int cost, int clamp, time_t now)
+/** Re-base a clock standing more than @a clamp ahead of now to exactly
+ * @a clamp ahead.  Every function that reads a clock it may write does
+ * this, so the effect of a wall clock stepped back ends within @a clamp
+ * seconds wherever the clock is read, not only at the next charge. */
+static void rebase(time_t *since, int clamp, time_t now)
 {
-  time_t base = *since;
-
   if (clamp < 0)
     clamp = 0;
-  if (base < now)
-    base = now;
-  else if (base - now > (time_t)clamp)
-    base = now + clamp;
-  *since = base + cost;
+  if (*since > now && *since - now > (time_t)clamp)
+    *since = now + clamp;
+}
+
+/** Add @a cost to a clock: from now, or from where it stands when that is
+ * ahead, after re-basing it to the clamp. */
+static void advance(time_t *since, int cost, int clamp, time_t now)
+{
+  rebase(since, clamp, now);
+  *since = (*since < now ? now : *since) + cost;
 }
 
 /** Is @a m holding a debt at @a now? */
@@ -181,7 +186,7 @@ int batch_meter_wait(const struct BatchMeterClocks *conn, const char *account,
                      enum BatchMeterKind kind, int cost, int window, int clamp,
                      time_t now)
 {
-  const struct meter *m;
+  struct meter *m;
   long debt = 0;
 
   if (window <= 0 || cost <= 0 || !kind_ok(kind))
@@ -189,7 +194,12 @@ int batch_meter_wait(const struct BatchMeterClocks *conn, const char *account,
   if (conn)
     debt = debt_of(conn->since[kind], now, clamp);
   if (account && *account && (m = meter_find(account, now, 0))) {
-    int a = debt_of(m->since[kind], now, clamp);
+    int a;
+
+    /* The connection's clocks are the caller's and stay untouched; the
+     * account's entry is re-based so a stepped-back one frees its slot. */
+    rebase(&m->since[kind], clamp, now);
+    a = debt_of(m->since[kind], now, clamp);
 
     if (a > debt)
       debt = a;
@@ -214,12 +224,13 @@ void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
 }
 
 int batch_meter_dead(struct BatchMeterClocks *conn, enum BatchMeterKind kind,
-                     int cost, int window, time_t now)
+                     int cost, int window, int clamp, time_t now)
 {
   time_t debt, next;
 
   if (window <= 0 || !conn || !kind_ok(kind))
     return 0;
+  rebase(&conn->since[kind], clamp, now);
   debt = conn->since[kind] > now ? conn->since[kind] - now : 0;
   if (debt >= window)
     return 0;
