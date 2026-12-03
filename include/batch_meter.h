@@ -67,21 +67,27 @@ extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
  * is_valid_batch_reftag()). */
 #define BATCH_METER_REF_MAX 64
 
-/** The largest legal member of a draft/multiline batch as sent, its line
- * ending included: the 512-byte line (BUFSIZE: 510 bytes and CR LF) plus
- * the largest tag section a member may carry, "@batch=<reference>;"
+/** The largest member of a draft/multiline batch as the parser hands it
+ * to the handler, without its line ending (con_line_bytes): the largest
+ * tag section a member may carry, "@batch=<reference>;"
  * "draft/multiline-concat " (a reference of BATCH_METER_REF_MAX bytes and
- * the space before the command): 512 + 95 = 607.  A member longer than
- * this fails its batch (m_batch.c, multiline_add_message()). */
-#define BATCH_METER_ML_MEMBER_MAX \
-  (BUFSIZE + (sizeof("@batch=") - 1) + BATCH_METER_REF_MAX \
-   + (sizeof(";draft/multiline-concat ") - 1))
+ * the space before the command: 95), and a body of BUFSIZE bytes -- the
+ * bound recv_clip() and recv_line_overlong() (recv_classify.c) keep on a
+ * client line's body, line ending excluded, so a PRIVMSG the server
+ * accepts outside a batch fits in one: 95 + 512 = 607.  A member longer
+ * than this fails its batch (m_batch.c, multiline_add_message()). */
+#define BATCH_METER_ML_MEMBER_LINE \
+  ((sizeof("@batch=") - 1) + BATCH_METER_REF_MAX \
+   + (sizeof(";draft/multiline-concat ") - 1) + BUFSIZE)
+
+/** The same member as sent, its line ending (CR LF) included: 609. */
+#define BATCH_METER_ML_MEMBER_MAX (BATCH_METER_ML_MEMBER_LINE + 2)
 
 /** The most wire bytes one maximum batch of each kind may carry: the
  * receive queue's room for one batch in flight (s_bsd.c, batch_room())
- * and batch_meter_clamp()'s price of one.  Multiline: max_lines largest
- * legal members (BATCH_METER_ML_MEMBER_MAX) + 362 for an untagged opening
- * line and the closing line -- 61,062 at 100 lines; a batch within
+ * and batch_meter_clamp()'s price of one.  Multiline: max_lines of the
+ * largest member (BATCH_METER_ML_MEMBER_MAX) + 362 for an untagged opening
+ * line and the closing line -- 61,262 at 100 lines; a batch within
  * max-lines always fits, whatever its text (max-bytes counts only the
  * text, so it cannot tighten this).  Metadata batch: max_lines*75 +
  * max_bytes + 245. */

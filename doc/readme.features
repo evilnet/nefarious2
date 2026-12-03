@@ -104,10 +104,11 @@ client using draft/multiline has a batch in flight -- the batch is open,
 its BATCH + line waits in the receive buffer, or a batch just ended
 undelivered and its remaining lines are still arriving -- the buffer may
 also hold one batch as large as MULTILINE_MAX_LINES allows it to be on
-the wire: that many of the largest legal member (a 512-byte line with
-"@batch=<64-byte reference>;draft/multiline-concat " in front, 607
-bytes) plus 362 for the opening and closing lines -- MULTILINE_MAX_LINES
-x 607 + 362 bytes, 61,062 at the defaults -- so a batch within the
+the wire: that many of the largest member (the longest body a client
+line may have, 512 bytes, with "@batch=<64-byte reference>;"
+"draft/multiline-concat " in front and the line ending: 609 bytes) plus
+362 for the opening and closing lines -- MULTILINE_MAX_LINES x 609 + 362
+bytes, 61,262 at the defaults -- so a batch within the
 limits always fits.  The allowance is for one batch: a client that sends
 several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
@@ -117,7 +118,7 @@ timeout fails the batch and starts a tail of the same length.
 There is no limit on a batch's total size as sent beyond
 MULTILINE_MAX_LINES and the draft's max-bytes (MULTILINE_MAX_BYTES,
 which counts only the text of its lines).  A single member longer than a
-member can be (607 bytes with its line ending) fails the batch with FAIL
+member can be (609 bytes with its line ending) fails the batch with FAIL
 BATCH MULTILINE_INVALID.
 
 SERVER_PORT

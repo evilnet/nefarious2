@@ -497,9 +497,11 @@ static void test_member_with_another_tag_fails_the_batch(void **state)
 }
 
 /* A member as sent (con_line_bytes, without its line ending) may be as
- * long as the largest legal member: BATCH_METER_ML_MEMBER_MAX (607) less
- * the 2 of CR LF -- a 510-byte line with "@batch=<64-byte reference>;"
- * "draft/multiline-concat " in front.  Such a member is collected; one
+ * long as the largest member the parser hands over:
+ * BATCH_METER_ML_MEMBER_MAX (609) less the 2 of CR LF -- a body of 512
+ * bytes (what recv_clip() keeps; a PRIVMSG that long is accepted outside a
+ * batch) with "@batch=<64-byte reference>;draft/multiline-concat " in
+ * front: 607.  Such a member is collected; one
  * byte more fails the batch: FAIL BATCH MULTILINE_INVALID, no context
  * parameter (the description names the reference), under the batch's
  * label, nothing kept, its tail begun.  The tag rule checks keys only, so
@@ -532,16 +534,16 @@ static void assert_member_too_long(void)
 static void client_ml_member_largest_legal_size(void **state)
 {
   (void)state;
-  assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 607);
   open_member_batch();
-  cli_line_bytes(&cli) = BATCH_METER_ML_MEMBER_MAX - 2;   /* 605: legal */
+  cli_line_bytes(&cli) = 607;   /* full tags + a 512-byte body: collected */
   assert_int_equal(multiline_add_message(&cli, "#c", "x", 1, 0), 0);
   assert_int_equal(con_ml_msg_count(&con), 1);
   assert_int_equal(failed.n, 0);
-  cli_line_bytes(&cli) = BATCH_METER_ML_MEMBER_MAX - 1;   /* 606: one more */
+  cli_line_bytes(&cli) = 608;   /* one more */
   assert_int_equal(multiline_add_message(&cli, "#c", "x", 1, 0), -1);
   assert_member_too_long();
   assert_int_equal(links_freed, 1);
+  assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 609);
 }
 
 /* The parser passes a member repeating "batch" (every key a member may

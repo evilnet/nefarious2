@@ -1154,10 +1154,11 @@ multiline_add_message(struct Client *sptr, const char *target,
     return -1;
   }
 
-  /* No member is longer than a legal one can be: a 510-byte line with the
-   * two tags a member may carry in front, "@batch=<reference>;"
-   * "draft/multiline-concat " (BATCH_METER_ML_MEMBER_MAX, its line ending
-   * included; con_line_bytes leaves that out).  The tag rule above checks
+  /* No member is longer than one can be: the two tags a member may carry,
+   * "@batch=<reference>;draft/multiline-concat ", in front of the longest
+   * body the parser accepts (BATCH_METER_ML_MEMBER_LINE, without the line
+   * ending, as con_line_bytes counts; a PRIVMSG that long outside a batch
+   * is accepted, so it is inside one too).  The tag rule above checks
    * keys only, so without this a member repeating "batch", or giving the
    * concat tag a long value, could carry kilobytes of tags past the room
    * the receive queue keeps for one batch (s_bsd.c, batch_room(): max-lines
@@ -1165,7 +1166,7 @@ multiline_add_message(struct Client *sptr, const char *target,
    * draft's code for a batch invalid in another way; max-bytes counts only
    * the text), no context parameter, under the batch's label.  There is
    * no other limit on a batch's size as sent. */
-  if (cli_line_bytes(sptr) > BATCH_METER_ML_MEMBER_MAX - 2) {
+  if (cli_line_bytes(sptr) > BATCH_METER_ML_MEMBER_LINE) {
     char desc[160];
 
     ircd_snprintf(0, desc, sizeof(desc),
