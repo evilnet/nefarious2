@@ -67,6 +67,7 @@ CMOCKA_TESTPROGS = \
 	ipcheck_refund_cmocka \
 	ipcheck_cmocka \
 	fakelag_cmocka \
+	batch_meter_cmocka \
 	nick_delay_cmocka \
 	nick_request_cmocka \
 	iauth_respawn_cmocka \
@@ -193,6 +194,7 @@ DEP_SRC = \
 	ipcheck_refund_cmocka.c \
 	ipcheck_cmocka.c \
 	fakelag_cmocka.c \
+	batch_meter_cmocka.c \
 	nick_delay_cmocka.c \
 	nick_request_cmocka.c \
 	iauth_respawn_cmocka.c \
@@ -572,6 +574,17 @@ fakelag_cmocka.o: fakelag_cmocka.c ../../include/fakelag.h
 FAKELAG_CMOCKA_OBJS = fakelag_cmocka.o fakelag_test.o test_stub.o ../ircd_string.o
 fakelag_cmocka: $(FAKELAG_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(FAKELAG_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# client-batch meter (ircd/batch_meter.c), recompiled with a 4-slot table
+# probed 2 deep so a full table is reachable with arbitrary account names.
+# ircrandom() is stubbed in batch_meter_cmocka.c; ircd_string.o gives the
+# folding (ToLower, ircd_strncmp), test_stub.o its log_write.
+batch_meter_test.o: ../batch_meter.c ../../include/batch_meter.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -DBATCH_METER_SLOTS=4 -DBATCH_METER_PROBE=2 -c -o $@ ../batch_meter.c
+
+BATCH_METER_CMOCKA_OBJS = batch_meter_cmocka.o batch_meter_test.o test_stub.o ../ircd_string.o
+batch_meter_cmocka: $(BATCH_METER_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(BATCH_METER_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # NICKDELAY rule: header-only (include/nick_delay.h)
 NICK_DELAY_CMOCKA_OBJS = nick_delay_cmocka.o

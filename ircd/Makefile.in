@@ -96,6 +96,7 @@ UMKPASSWD_SRC = ${CRYPTO_SRC} \
 # default (keycloak-disabled) build fails to link against libcurl and
 # libjansson.  See configure.in's Keycloak block.
 IRCD_SRC = \
+	batch_meter.c \
 	bouncer_session.c \
 	IPcheck.c \
 	channel.c \
