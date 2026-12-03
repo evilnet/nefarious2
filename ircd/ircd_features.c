@@ -1270,6 +1270,7 @@ static struct FeatureDesc {
   F_S(SASL_DEFAULT_MECHANISMS, 0, "", 0),
   F_B(SASL_LOCAL, 0, 0, 0),
   F_S(SASL_LOCAL_MECHANISMS, 0, "PLAIN,OAUTHBEARER", 0),
+  F_B(SASL_LOCAL_MERGE, 0, 0, 0),
   F_S(SASL_TRUSTED_AUTHZID, FEAT_NULL, 0, 0),
   F_SC(SASL_REAUTH, 0, "any", 0, sasl_reauth_choices),
   F_I(SASL_MAX_FAILURES, 0, 5, 0),
