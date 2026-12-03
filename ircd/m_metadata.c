@@ -1590,9 +1590,11 @@ static int metadata_cmd_unsub(struct Client *sptr, int parc, char *parv[])
       continue;
     }
 
-    if (metadata_sub_del(sptr, key) == 0) {
-      send_reply(sptr, RPL_METADATAUNSUBOK, key);
-    }
+    /* draft/metadata-2: a key the client was not subscribed to MUST
+     * appear in a RPL_METADATAUNSUBOK too, so the result of the delete
+     * does not decide the reply. */
+    metadata_sub_del(sptr, key);
+    send_reply(sptr, RPL_METADATAUNSUBOK, key);
   }
 
   return 0;
