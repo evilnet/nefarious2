@@ -355,11 +355,13 @@ static void test_stopped_charges_once(void **state)
   assert_int_equal(ml_clock(), 1000 + 7);
   assert_int_equal(cli_since(&cli), 1000);
 
-  /* 7 + 40 is past the window: the clock stops at one window ahead */
+  /* 7 + 40 is past the window: the clock stops at one window ahead; 33
+   * of the 40 fit, and the unabsorbed share of its ordinary price, 80 x
+   * 7 / 40 = 14, lands on the ordinary clock */
   open_batch_priced("r6b", "", 40, 40, 80);
   ml_batch_stopped(&cli, NULL, NULL, NULL);
   assert_int_equal(ml_clock(), 1000 + 40);
-  assert_int_equal(cli_since(&cli), 1000);
+  assert_int_equal(cli_since(&cli), 1000 + 14);
 }
 
 /* Once the connection's clock is a full window ahead, a batch thrown away
@@ -373,6 +375,27 @@ static void test_stopped_past_the_window_charges_the_ordinary_clock(void **state
   ml_batch_stopped(&cli, NULL, NULL, NULL);
   assert_int_equal(ml_clock(), 1000 + 40);
   assert_int_equal(cli_since(&cli), 1000 + 20);
+}
+
+/* A batch that only partly fits under the window: the unabsorbed share of
+ * its ordinary price, rounded up, lands on the ordinary clock -- one
+ * second under the window does not let a whole batch through for free. */
+static void test_stopped_partly_fitting_charges_its_share(void **state)
+{
+  (void)state;
+  /* debt 39 of 40: of a dead cost of 10, 1 fits, 9 do not: 20 x 9 / 10 =
+   * 18 on the ordinary clock */
+  con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 39;
+  open_batch_priced("r7p", "", 10, 10, 20);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(ml_clock(), 1000 + 40);
+  assert_int_equal(cli_since(&cli), 1000 + 18);
+  /* rounded up: debt 38, dead 3, cost 7 -- 1 of 3 unabsorbed: 7/3 -> 3 */
+  cli_since(&cli) = 1000;
+  con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 38;
+  open_batch_priced("r7q", "", 3, 3, 7);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(cli_since(&cli), 1000 + 3);
 }
 
 /* The timeout: FAIL BATCH TIMEOUT <ref> under the batch's label; it
@@ -500,6 +523,7 @@ int main(void)
     cmocka_unit_test_setup(test_fail_batch_unlabeled, setup),
     cmocka_unit_test_setup(test_stopped_charges_once, setup),
     cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
+    cmocka_unit_test_setup(test_stopped_partly_fitting_charges_its_share, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),

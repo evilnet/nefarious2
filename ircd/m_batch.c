@@ -819,9 +819,9 @@ clear_multiline_batch(struct Connection *con)
  * timed out, replaced by another opening, dropped with its capability,
  * discarded at a revive, refused at its close -- ends in ml_batch_stopped(),
  * the one place it is charged: everything read for it, by SIZE, to the
- * connection's multiline meter clock (batch_meter_dead()), or, once that
- * clock is a full window ahead, its ordinary price on the ordinary fake-lag
- * clock.  The lines the client still sends behind it are dead lines
+ * connection's multiline meter clock (batch_meter_dead()) as far as it fits
+ * under the window, and the share of its ordinary price that did not fit
+ * on the ordinary fake-lag clock.  The lines the client still sends behind it are dead lines
  * (multiline_dead_line()), which the parser drops and charges the same way.
  */
 
@@ -908,27 +908,33 @@ multiline_dead_line(struct Client *cptr, const char *cmd, const char *params)
 
 /** Charge what was read for @a cptr's open multiline batch, which is
  * ending without being delivered, exactly once: its members' dead price
- * (con_ml_dead_cost) to the connection's multiline meter clock, or, when
- * that clock is already a full window ahead (or the meter is off), the
- * members' ordinary price (con_ml_cost) to the ordinary fake-lag clock, so
- * a connection that keeps sending batches that are thrown away is lagged
- * and flooded off like any flooder.  Both figures are then zeroed: a
- * second call charges nothing. */
+ * (con_ml_dead_cost) to the connection's multiline meter clock as far as
+ * it fits under the window, and the share of the members' ordinary price
+ * (con_ml_cost) that did NOT fit -- cost x unabsorbed / dead, rounded up
+ * -- to the ordinary fake-lag clock: so a connection that keeps sending
+ * batches that are thrown away is lagged and flooded off like any
+ * flooder, and pausing a second under the window lets no whole batch
+ * through for one second of meter.  The meter off: all of it on the
+ * ordinary clock.  Both figures are then zeroed: a second call charges
+ * nothing. */
 static void
 ml_batch_charge_dead(struct Client *cptr)
 {
   struct Connection *con = cli_connect(cptr);
   int dead = con_ml_dead_cost(con);
   int cost = con_ml_cost(con);
+  int unabsorbed;
 
   con_ml_dead_cost(con) = 0;
   con_ml_cost(con) = 0;
-  if (!batch_meter_dead(&con_batch_meter(con), BATCH_METER_MULTILINE, dead,
-                        batch_meter_window(BATCH_METER_MULTILINE),
-                        batch_meter_clamp_for(cptr, BATCH_METER_MULTILINE),
-                        CurrentTime)
-      && cost > 0)
-    cli_since(cptr) += cost;
+  unabsorbed = batch_meter_dead(&con_batch_meter(con), BATCH_METER_MULTILINE,
+                                dead, batch_meter_window(BATCH_METER_MULTILINE),
+                                batch_meter_clamp_for(cptr,
+                                                      BATCH_METER_MULTILINE),
+                                CurrentTime);
+  if (unabsorbed > 0 && dead > 0 && cost > 0)
+    cli_since(cptr) += (time_t)(((long long)cost * unabsorbed + dead - 1)
+                                / dead);
 }
 
 void

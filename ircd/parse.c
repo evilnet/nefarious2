@@ -1861,10 +1861,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
    * NOTICE tagged with a reference that is not the open batch's, or the
    * BATCH - of a batch that is not open): it is dropped -- its handler is
    * not called -- and charged by its SIZE to the connection's multiline
-   * meter clock (batch_meter_dead()).  Once that clock is a full window
-   * ahead (one window's worth of input read and thrown away), or with the
-   * meter off, it is charged on the ordinary clock exactly as a line of
-   * its command is, below.  It counts in the multiline tail, which a dead
+   * meter clock (batch_meter_dead()).  When it does not fit there whole
+   * -- the clock reaches one window ahead (one window's worth of input
+   * read and thrown away) -- or with the meter off, it is charged on the
+   * ordinary clock exactly as a line of its command is, below.  It counts in the multiline tail, which a dead
    * BATCH - or MULTILINE_MAX_LINES dead lines end. */
   if (multiline_dead_line(cptr, mptr->cmd, s)) {
     cli_line_dead(cptr) = 1;
@@ -1898,13 +1898,17 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * batch left open by a client that then dropped batch (or
      * draft/multiline) has been stopped (multiline_cap_dropped()).
      */
+    /* A dead line any part of whose price did not fit under the window
+     * (batch_meter_dead() returns that part) is charged whole on the
+     * ordinary clock: a line is not split, and what did not fit is never
+     * forgiven. */
     if (cli_line_dead(cptr)) {
-      if (!batch_meter_dead(&cli_batch_meter(cptr), BATCH_METER_MULTILINE,
-                            batch_meter_dead_price(lagfactor,
-                                                   cli_line_bytes(cptr)),
-                            batch_meter_window(BATCH_METER_MULTILINE),
-                            batch_meter_clamp_for(cptr, BATCH_METER_MULTILINE),
-                            CurrentTime))
+      if (batch_meter_dead(&cli_batch_meter(cptr), BATCH_METER_MULTILINE,
+                           batch_meter_dead_price(lagfactor,
+                                                  cli_line_bytes(cptr)),
+                           batch_meter_window(BATCH_METER_MULTILINE),
+                           batch_meter_clamp_for(cptr, BATCH_METER_MULTILINE),
+                           CurrentTime) > 0)
         cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
     }
     /* The PONG to a server PING an orphan hold sent (s_bsd.c): a line

@@ -1696,6 +1696,40 @@ static void client_dead_lines_past_the_window_pay_ordinary_lag(void **state)
   dead_teardown();
 }
 
+/* A dead line that only partly fits under the window: the part that does
+ * not fit is never forgiven -- the line is charged on the ordinary clock,
+ * whole, as a line of its command is (a line is not split); the meter's
+ * clock ends one window ahead. */
+static void client_dead_line_partly_fitting_pays_ordinary_lag(void **state)
+{
+  char line[400];
+  size_t len;
+
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  /* 303 + 15 = 318 bytes: a dead price of 2; one second of room */
+  memcpy(line, "@batch=", 7);
+  memset(line + 7, 'g', 296);
+  strcpy(line + 303, " PRIVMSG #c :hi");
+  len = strlen(line);
+  assert_int_equal(len / 120, 2);
+  test_dead = 1;
+  cli_batch_meter(&user).since[BATCH_METER_MULTILINE] = 1000 + 39;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 1);
+  assert_int_equal(seen.charged_lag, 2 + strlen("#c :hi") / 120);
+  assert_int_equal(cli_since(&user), 1000 + 2 + strlen("#c :hi") / 120);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1000 + 40);
+
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
 static void client_dead_batch_end_is_dropped(void **state)
 {
   (void)state;
@@ -1811,6 +1845,7 @@ int main(void)
     cmocka_unit_test(client_dead_line_is_not_dispatched),
     cmocka_unit_test(client_dead_line_label_is_acked),
     cmocka_unit_test(client_dead_lines_past_the_window_pay_ordinary_lag),
+    cmocka_unit_test(client_dead_line_partly_fitting_pays_ordinary_lag),
     cmocka_unit_test(client_dead_batch_end_is_dropped),
     cmocka_unit_test(client_open_batch_own_line_is_not_dead),
     cmocka_unit_test(client_tail_reads_the_batch_tag),

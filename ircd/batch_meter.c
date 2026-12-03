@@ -242,20 +242,24 @@ void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
 int batch_meter_dead(struct BatchMeterClocks *conn, enum BatchMeterKind kind,
                      int cost, int window, int clamp, time_t now)
 {
-  int debt;
+  int debt, room;
 
-  if (window <= 0 || !conn || !kind_ok(kind))
+  if (cost <= 0)
     return 0;
+  if (window <= 0 || !conn || !kind_ok(kind))
+    return cost;
   clamp = clamp_of(clamp, window);
   rebase(&conn->since[kind], clamp, now);
   debt = debt_of(conn->since[kind], now, clamp);
   if (debt >= window)
+    return cost;
+  room = window - debt;
+  if (cost <= room) {
+    conn->since[kind] = now + debt + cost;
     return 0;
-  if (cost < 0)
-    cost = 0;
-  /* min(debt + cost, window) ahead, without forming debt + cost */
-  conn->since[kind] = now + (cost >= window - debt ? window : debt + cost);
-  return 1;
+  }
+  conn->since[kind] = now + window;
+  return cost - room;
 }
 
 /** Does the token [@a p, @a e) equal @a name, case-insensitively? */

@@ -90,8 +90,9 @@ extern void multiline_discard_batch(struct Client *cptr);
  * Sends FAIL BATCH <code> <ref> :<text> under the batch's label when
  * @a code is non-NULL and there is a socket (@a ref NULL: the open
  * batch's); charges what was read for it once -- its members' dead price
- * to the connection's multiline meter clock, or, when that clock is already
- * a full window ahead, their ordinary price to the ordinary fake-lag clock;
+ * to the connection's multiline meter clock as far as it fits under the
+ * window, and the share of their ordinary price that did not fit to the
+ * ordinary fake-lag clock;
  * begins its tail (con_batch_tail); clears it. */
 extern void ml_batch_stopped(struct Client *cptr, const char *ref,
                              const char *code, const char *text);
