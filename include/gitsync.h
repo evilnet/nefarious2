@@ -59,6 +59,10 @@ struct GitsyncStats {
   char last_error[256];     /**< Last error message */
   char last_commit[64];     /**< Last synced commit hash */
   unsigned long stash_entries; /**< Entries in the checkout's git stash */
+  char cert_refused[320];   /**< Why the certificate pulled last was refused
+                                 (it would not load as the server's); empty
+                                 once the certificate in place is the one
+                                 pulled */
 };
 
 /** The file GitSync writes its configuration to (GITSYNC_CONF_FILE, or

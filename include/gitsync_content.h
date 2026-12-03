@@ -70,4 +70,12 @@ gitsync_checkout_action(int origin_matches, int marked);
 
 extern int gitsync_filemode_allowed(unsigned int mode);
 
+extern void gitsync_cert_check_files(const char *target,
+                                     const char *candidate,
+                                     const char *certfile,
+                                     const char *keyfile,
+                                     int candidate_has_key, const char *cwd,
+                                     const char **check_cert,
+                                     const char **check_key);
+
 #endif /* INCLUDED_gitsync_content_h */

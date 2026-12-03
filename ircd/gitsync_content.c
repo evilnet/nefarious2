@@ -124,6 +124,47 @@ gitsync_path_spell(const char *name, const char *cwd, char *buf, size_t size)
   return 0;
 }
 
+/** Whether \a a and \a b name the same file, as gitsync_path_spell()
+ * spells them against \a cwd ("ircd.pem", "./ircd.pem" and the absolute
+ * path in \a cwd are one file).  A name too long to spell, or any name
+ * when \a cwd is NULL (unknown), is compared as written. */
+static int
+gitsync_same_file(const char *a, const char *b, const char *cwd)
+{
+  char pa[PATH_MAX], pb[PATH_MAX];
+
+  if (!cwd || gitsync_path_spell(a, cwd, pa, sizeof(pa)) != 0
+      || gitsync_path_spell(b, cwd, pb, sizeof(pb)) != 0)
+    return 0 == strcmp(a, b);
+  return 0 == strcmp(pa, pb);
+}
+
+/** The files to check a pulled certificate as, before it replaces
+ * \a target: the pair the server boots from (\a certfile = SSL_CERTFILE,
+ * \a keyfile = SSL_KEYFILE) with \a candidate in the place of whichever of
+ * them is \a target.  A \a target that is neither (GITSYNC_CERT_FILE names
+ * a file the server context does not load) is checked alone: \a candidate
+ * as the chain, and as its own key if it has one (\a candidate_has_key).
+ * @param[out] check_cert The certificate chain to load.
+ * @param[out] check_key The key to load, or NULL for the chain alone. */
+void
+gitsync_cert_check_files(const char *target, const char *candidate,
+                         const char *certfile, const char *keyfile,
+                         int candidate_has_key, const char *cwd,
+                         const char **check_cert, const char **check_key)
+{
+  int is_cert = gitsync_same_file(target, certfile, cwd);
+  int is_key = gitsync_same_file(target, keyfile, cwd);
+
+  if (!is_cert && !is_key) {
+    *check_cert = candidate;
+    *check_key = candidate_has_key ? candidate : NULL;
+    return;
+  }
+  *check_cert = is_cert ? candidate : certfile;
+  *check_key = is_key ? candidate : keyfile;
+}
+
 /** Whether spelt path \a path is \a dir or lies below it (by whole
  * components: "/a/bc" is not below "/a/b"). */
 int

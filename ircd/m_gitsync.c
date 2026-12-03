@@ -532,6 +532,11 @@ int mo_gitsync(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :  Last error: %s",
                     sptr, stats->last_error);
     }
+
+    if (stats->cert_refused[0]) {
+      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :  Certificate refused: %s",
+                    sptr, stats->cert_refused);
+    }
   } else if (is_pubkey) {
     /* Show the public key for GitLab/GitHub setup
      * Usage:

@@ -737,6 +737,48 @@ static int ssl_take_error(char *ebuf, size_t len, const char *link)
   return n != 0;
 }
 
+/** Load a certificate chain and its key the way ssl_init_server_ctx()
+ * loads SSL_CERTFILE and SSL_KEYFILE, into a context of their own that is
+ * then thrown away.  Nothing the server is using changes.  For a file
+ * about to replace one the server boots from: a pair that does not load
+ * here makes ssl_init() fail, and the server does not start.
+ * @param certfile The certificate chain (PEM).
+ * @param keyfile Its private key (PEM), or NULL to load the chain alone.
+ * @param why Where to put the reason a pair is refused.
+ * @param whylen Size of \a why.
+ * @return 0 if the pair loads (and the key is the certificate's), -1 if
+ *   not; OpenSSL's error queue is left empty either way. */
+int ssl_check_cert_pair(const char *certfile, const char *keyfile,
+                        char *why, size_t whylen)
+{
+  SSL_CTX *ctx;
+  const char *step = NULL;
+  char reason[256];
+
+  ERR_clear_error();
+  if (!(ctx = SSL_CTX_new(TLS_server_method())))
+    step = "cannot make a TLS context";
+  else if (SSL_CTX_use_certificate_chain_file(ctx, certfile) <= 0)
+    step = "the certificate does not load";
+  else if (keyfile
+           && SSL_CTX_use_PrivateKey_file(ctx, keyfile, SSL_FILETYPE_PEM) <= 0)
+    step = "the private key does not load";
+  else if (keyfile && !SSL_CTX_check_private_key(ctx))
+    step = "the private key is not the certificate's";
+
+  if (ctx)
+    SSL_CTX_free(ctx);
+  if (!step) {
+    ERR_clear_error();
+    return 0;
+  }
+  if (ssl_take_error(reason, sizeof(reason), NULL))
+    ircd_snprintf(0, why, whylen, "%s (%s)", step, reason);
+  else
+    ircd_strncpy(why, step, whylen);
+  return -1;
+}
+
 void ssl_doerror(struct Client *cptr)
 {
   char ebuf[120];

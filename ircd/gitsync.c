@@ -1750,16 +1750,29 @@ gitsync_validate_pem(const char *content, size_t size)
   return 1;
 }
 
+/** The hash of the certificate content refused last (it would not load
+ * as the server's certificate): the same content is not written, checked
+ * or reported again until it changes.  Empty when none is. */
+static char gitsync_refused_cert_hash[GITSYNC_HASHLEN];
+
 /** Install a certificate to disk atomically.
- * Writes to a temp file, preserves permissions, renames atomically.
+ * Writes to a temp file, preserves permissions, and loads it as the
+ * server would at its next start (ssl_check_cert_pair(), with the key the
+ * server reads) before it renames it into place: content that would not
+ * load is refused and the certificate in place is left alone, so a bad
+ * push cannot stop the server from starting again.  Should the reload
+ * still fail after the rename, the previous certificate is put back.
  * Shared by both blob-tag and file-based cert update paths.
  * @param content Certificate PEM content
  * @param size Size of content in bytes
  * @param source_desc Human-readable description of cert source (for snomask)
+ * @param force Non-zero to check content refused before again (GITSYNC
+ *   FORCE), as gitsync_apply() does for configuration content.
  * @return 1 if certificate was updated, 0 if unchanged, -1 on error
  */
 static int
-gitsync_install_cert(const char *content, size_t size, const char *source_desc)
+gitsync_install_cert(const char *content, size_t size, const char *source_desc,
+                     int force)
 {
   const char *cert_file;
   char new_file[512];
@@ -1770,6 +1783,10 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc)
   FILE *fp;
   int had_backup = 0;
   mode_t old_mode = 0600;
+  char content_hash[GITSYNC_HASHLEN];
+  char cwd[PATH_MAX];
+  char why[320];
+  const char *check_cert, *check_key;
 
   /* Validate PEM content */
   if (!gitsync_validate_pem(content, size)) {
@@ -1803,11 +1820,22 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc)
   if (old_content && old_size == size &&
       memcmp(old_content, content, size) == 0) {
     MyFree(old_content);
+    gitsync_refused_cert_hash[0] = '\0';    /* the one in place is it */
+    gitsync_stats.cert_refused[0] = '\0';
     return 0;  /* Unchanged */
   }
 
   if (old_content)
     MyFree(old_content);
+
+  /* Refused before and not changed since: reported when it was refused. */
+  gitsync_content_hash(content, size, content_hash, sizeof(content_hash));
+  if (!force && gitsync_refused_cert_hash[0]
+      && 0 == strcmp(content_hash, gitsync_refused_cert_hash)) {
+    Debug((DEBUG_INFO, "GitSync: Certificate from %s refused before, "
+           "skipping", source_desc));
+    return 0;
+  }
 
   /* Build temp and backup filenames */
   ircd_snprintf(0, new_file, sizeof(new_file), "%s.new", cert_file);
@@ -1836,6 +1864,30 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc)
     old_mode &= 0700;
   chmod(new_file, old_mode | 0600);
 
+  /* Load it as the server would at its next start, with the key it reads
+   * (the new file itself where it is SSL_KEYFILE), before anything the
+   * server boots from is touched. */
+  gitsync_cert_check_files(cert_file, new_file,
+                           feature_str(FEAT_SSL_CERTFILE),
+                           feature_str(FEAT_SSL_KEYFILE),
+                           gitsync_pem_has_key(content, size),
+                           getcwd(cwd, sizeof(cwd)) ? cwd : NULL,
+                           &check_cert, &check_key);
+  if (ssl_check_cert_pair(check_cert, check_key, why, sizeof(why)) != 0) {
+    unlink(new_file);
+    ircd_strncpy(gitsync_refused_cert_hash, content_hash,
+                 sizeof(gitsync_refused_cert_hash));
+    ircd_strncpy(gitsync_stats.cert_refused, why,
+                 sizeof(gitsync_stats.cert_refused));
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "GitSync: Refused TLS certificate from %s: %s; "
+                         "%s left as it was", source_desc, why, cert_file);
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "GitSync: Refused TLS certificate from %s: %s; %s left as it "
+              "was", source_desc, why, cert_file);
+    return -1;
+  }
+
   /* Backup existing cert (it may hold the previous key: owner only) */
   if (stat(cert_file, &st) == 0) {
     unlink(bak_file);
@@ -1854,14 +1906,40 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc)
     return -1;
   }
 
+  /* Reload SSL certificates (0 = no extra snomask from ssl_reinit).  The
+   * pair loaded above; should the reload fail all the same (the files
+   * changed under us, an SNI certificate), put the previous certificate
+   * back so the next start finds what this one runs on. */
+  if (ssl_reinit(0) != 0) {
+    const char *undo;
+
+    ircd_strncpy(gitsync_refused_cert_hash, content_hash,
+                 sizeof(gitsync_refused_cert_hash));
+    ircd_strncpy(gitsync_stats.cert_refused, "it did not reload",
+                 sizeof(gitsync_stats.cert_refused));
+    if (had_backup)
+      undo = (rename(bak_file, cert_file) == 0)
+        ? "the previous one is back in place"
+        : "the previous one could not be put back";
+    else
+      undo = (unlink(cert_file) == 0) ? "removed again"
+        : "it could not be removed";
+    ssl_reinit(0);
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "GitSync: TLS certificate from %s did not reload; %s",
+                         source_desc, undo);
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "GitSync: TLS certificate from %s did not reload; %s",
+              source_desc, undo);
+    return -1;
+  }
+  gitsync_refused_cert_hash[0] = '\0';
+  gitsync_stats.cert_refused[0] = '\0';
+
   sendto_opmask_butone(0, SNO_OLDSNO,
                        "GitSync: Updated TLS certificate from %s", source_desc);
   log_write(LS_SYSTEM, L_INFO, 0,
             "GitSync: Updated TLS certificate from %s", source_desc);
-
-  /* Reload SSL certificates (0 = no extra snomask from ssl_reinit) */
-  ssl_reinit(0);
-
   return 1;
 }
 
@@ -1869,10 +1947,11 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc)
  * Resolves a git tag to a blob object and installs the cert atomically.
  * @param repo Repository
  * @param tag_name Name of tag containing certificate blob
+ * @param force Non-zero for GITSYNC FORCE (see gitsync_install_cert())
  * @return 1 if certificate was updated, 0 otherwise
  */
 static int
-gitsync_update_cert(git_repository *repo, const char *tag_name)
+gitsync_update_cert(git_repository *repo, const char *tag_name, int force)
 {
   git_object *obj = NULL;
   const git_blob *blob = NULL;
@@ -1919,7 +1998,7 @@ gitsync_update_cert(git_repository *repo, const char *tag_name)
   cert_size = git_blob_rawsize(blob);
 
   ircd_snprintf(0, source_desc, sizeof(source_desc), "tag %s", tag_name);
-  result = gitsync_install_cert(cert_content, cert_size, source_desc);
+  result = gitsync_install_cert(cert_content, cert_size, source_desc, force);
 
   git_object_free(obj);
   return (result > 0) ? 1 : 0;
@@ -1929,10 +2008,12 @@ gitsync_update_cert(git_repository *repo, const char *tag_name)
  * Reads the cert from <repo_path>/<cert_path> after fetch+reset.
  * @param repo_path Path to the local git repository
  * @param cert_path Relative path to cert file within the repository
+ * @param force Non-zero for GITSYNC FORCE (see gitsync_install_cert())
  * @return 1 if certificate was updated, 0 otherwise
  */
 static int
-gitsync_update_cert_from_file(const char *repo_path, const char *cert_path)
+gitsync_update_cert_from_file(const char *repo_path, const char *cert_path,
+                              int force)
 {
   struct stat st;
   char *content;
@@ -1970,7 +2051,7 @@ gitsync_update_cert_from_file(const char *repo_path, const char *cert_path)
   content[nread] = '\0';
 
   ircd_snprintf(0, source_desc, sizeof(source_desc), "file %s", cert_path);
-  result = gitsync_install_cert(content, nread, source_desc);
+  result = gitsync_install_cert(content, nread, source_desc, force);
 
   MyFree(content);
   return (result > 0) ? 1 : 0;
@@ -2261,9 +2342,9 @@ gitsync_run(struct Client *cptr, struct Client *sptr, int force, int *killed)
     const char *cert_tag = feature_str(FEAT_GITSYNC_CERT_TAG);
     const char *cert_path = feature_str(FEAT_GITSYNC_CERT_PATH);
     if (cert_tag && *cert_tag) {
-      gitsync_update_cert(repo, cert_tag);           /* Legacy blob-tag mode */
+      gitsync_update_cert(repo, cert_tag, force);    /* Legacy blob-tag mode */
     } else if (cert_path && *cert_path) {
-      gitsync_update_cert_from_file(repo_path, cert_path);  /* File-based mode */
+      gitsync_update_cert_from_file(repo_path, cert_path, force); /* File-based */
     }
   }
 #endif
@@ -2464,6 +2545,11 @@ gitsync_report_stats(struct Client *to, const struct StatDesc *sd, char *param)
   if (stats->last_error[0]) {
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Last error: %s",
                stats->last_error);
+  }
+
+  if (stats->cert_refused[0]) {
+    send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+               ":  Certificate refused: %s", stats->cert_refused);
   }
 }
 

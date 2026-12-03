@@ -414,6 +414,89 @@ static void layout_docker(void **state)
   assert_null(layout_check("/tmp/gitsync", 1));
 }
 
+/* ------------------------------------------------------------------ */
+/* Which files a pulled certificate is checked as                      */
+/* ------------------------------------------------------------------ */
+
+/** The pair the server boots from after \a target is replaced by
+ * "<target>.new": the candidate stands in for SSL_CERTFILE and/or
+ * SSL_KEYFILE wherever one of them is \a target, however it is spelled. */
+static void cert_check(const char *target, const char *certfile,
+                       const char *keyfile, int has_key,
+                       const char **cert, const char **key)
+{
+  gitsync_cert_check_files(target, "CANDIDATE", certfile, keyfile, has_key,
+                           "/home/nefarious/ircd", cert, key);
+}
+
+/** One file holds certificate and key (SSL_CERTFILE = SSL_KEYFILE), and
+ * it is the one replaced: the candidate is checked as both. */
+static void cert_check_combined_file(void **state)
+{
+  const char *cert, *key;
+
+  (void)state;
+  cert_check("ssl/ircd.pem", "ssl/ircd.pem", "ssl/ircd.pem", 1, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_string_equal("CANDIDATE", key);
+  /* Without a key of its own: still checked as the key file, and so
+   * refused there (the server would boot without a key). */
+  cert_check("ssl/ircd.pem", "ssl/ircd.pem", "ssl/ircd.pem", 0, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_string_equal("CANDIDATE", key);
+}
+
+/** The same file named three ways is one file. */
+static void cert_check_spellings(void **state)
+{
+  const char *cert, *key;
+
+  (void)state;
+  cert_check("./ssl/ircd.pem", "ssl//ircd.pem",
+             "/home/nefarious/ircd/ssl/ircd.pem", 1, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_string_equal("CANDIDATE", key);
+}
+
+/** Certificate and key in files of their own, the certificate replaced:
+ * the candidate with the key the server already has. */
+static void cert_check_separate_key(void **state)
+{
+  const char *cert, *key;
+
+  (void)state;
+  cert_check("fullchain.pem", "fullchain.pem", "privkey.pem", 0, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_string_equal("privkey.pem", key);
+}
+
+/** The key file replaced, the certificate apart: the certificate the
+ * server has with the candidate as its key. */
+static void cert_check_key_file_replaced(void **state)
+{
+  const char *cert, *key;
+
+  (void)state;
+  cert_check("privkey.pem", "fullchain.pem", "privkey.pem", 1, &cert, &key);
+  assert_string_equal("fullchain.pem", cert);
+  assert_string_equal("CANDIDATE", key);
+}
+
+/** A file the server context does not boot from (GITSYNC_CERT_FILE
+ * elsewhere): the candidate alone, with its own key if it has one. */
+static void cert_check_other_file(void **state)
+{
+  const char *cert, *key;
+
+  (void)state;
+  cert_check("other.pem", "ssl/ircd.pem", "ssl/ircd.pem", 1, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_string_equal("CANDIDATE", key);
+  cert_check("other.pem", "ssl/ircd.pem", "ssl/ircd.pem", 0, &cert, &key);
+  assert_string_equal("CANDIDATE", cert);
+  assert_null(key);
+}
+
 /** A commit's entries: regular files and trees only. */
 static void tree_entry_modes(void **state)
 {
@@ -436,6 +519,11 @@ int main(void)
     cmocka_unit_test(same_origin_fetched),
     cmocka_unit_test(other_origin_rules),
     cmocka_unit_test(tree_entry_modes),
+    cmocka_unit_test(cert_check_combined_file),
+    cmocka_unit_test(cert_check_spellings),
+    cmocka_unit_test(cert_check_separate_key),
+    cmocka_unit_test(cert_check_key_file_replaced),
+    cmocka_unit_test(cert_check_other_file),
     cmocka_unit_test_setup_teardown(links_to_dangerous_places_refused, link_setup, link_teardown),
     cmocka_unit_test_setup_teardown(final_link_refused, link_setup, link_teardown),
     cmocka_unit_test_setup_teardown(link_inside_to_harmless_place, link_setup, link_teardown),

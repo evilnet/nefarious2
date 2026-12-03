@@ -120,6 +120,7 @@ CMOCKA_TESTPROGS = \
 	db_api_fake_cmocka \
 	db_api_rocksdb_cmocka \
 	ssl_teardown_cmocka \
+	ssl_cert_check_cmocka \
 	close_connection_cmocka \
 	send_tags_cmocka \
 	log_async_cmocka \
@@ -1049,6 +1050,15 @@ SSL_TEARDOWN_CMOCKA_OBJS = ssl_teardown_cmocka.o ../ssl.o ../ircd_string.o \
 	../ircd_snprintf.o ../ircd_alloc.o
 ssl_teardown_cmocka: $(SSL_TEARDOWN_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(SSL_TEARDOWN_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# ssl_cert_check tests - a certificate and key are loaded as ssl_init()
+# would load them, into a context of their own, before GitSync replaces
+# the file the server boots from (ssl_check_cert_pair()).  Links the real
+# ssl.o; the certificates are made in the test, hence libssl.
+SSL_CERT_CHECK_CMOCKA_OBJS = ssl_cert_check_cmocka.o ../ssl.o ../ircd_string.o \
+	../ircd_snprintf.o ../ircd_alloc.o
+ssl_cert_check_cmocka: $(SSL_CERT_CHECK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SSL_CERT_CHECK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 
 # close_connection tests - a closed user socket tells iauth the client is
 # gone ("<fd> D") while the descriptor is still the client's, whichever

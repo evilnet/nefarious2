@@ -52,6 +52,8 @@ extern void ssl_abort(struct Client *cptr);
 extern int ssl_accept(struct Client *cptr);
 extern int ssl_want_write(struct Client *cptr);
 extern void ssl_clear_errors(const char *where);
+extern int ssl_check_cert_pair(const char *certfile, const char *keyfile,
+                               char *why, size_t whylen);
 
 extern IOResult ssl_recv(struct Socket *socket, struct Client *cptr, char* buf, unsigned int length, unsigned int* count_out);
 extern IOResult ssl_sendv(struct Socket *socket, struct Client *cptr, struct MsgQ* buf, unsigned int* count_in, unsigned int* count_out);
