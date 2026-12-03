@@ -1542,7 +1542,10 @@ static struct FeatureDesc {
   F_I(MULTILINE_BUFFER_SHRINK_DELAY,  0, 1800,  0),
   F_I(BATCH_RATE_LIMIT, 0, 10, 0),
   /* Seconds an open client batch may stay open, and a dead-line tail may
-   * last; below 1 acts as 1 (m_batch.c, client_batch_timeout()). */
+   * last; below 1 acts as 1 (m_batch.c, client_batch_timeout()): the floor
+   * only keeps a batch from staying open forever, it is not a recommended
+   * value; under 5 s is not sensible (a refused batch's remaining lines
+   * keep their Excess Flood room only this long). */
   F_I(CLIENT_BATCH_TIMEOUT, 0, 30, 0),
   F_B(WEBSOCKET, 0, 1, 0),
   F_A(DRAFT_WEBSOCKET, WEBSOCKET),

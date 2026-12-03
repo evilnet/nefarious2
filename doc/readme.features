@@ -2159,7 +2159,10 @@ yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
 nothing of it is delivered.  The same seconds bound how long the lines a
 client still sends behind a batch that ended undelivered are dropped
 quietly.  A value below 1 (0 and negatives included) acts as 1: there is
-no setting for "never".  The timeout is noticed at the periodic check of
+no setting for "never".  The floor only keeps a batch from staying open
+forever; it is not a recommended value.  A value under 5 seconds is not
+sensible: a refused batch's remaining lines keep their Excess Flood room
+(see CLIENT_FLOOD) only this long.  The timeout is noticed at the periodic check of
 client connections, so a batch may stay open up to that check's period
 longer.
 
