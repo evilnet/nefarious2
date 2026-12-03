@@ -546,10 +546,12 @@ static void client_ml_member_largest_legal_size(void **state)
   assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 609);
 }
 
-/* The parser passes a member repeating "batch" (every key a member may
- * carry: cli_line_other_tags stays 0) whatever its length up to the 4,095
- * bytes of tags: the size fails it.  The line is built and measured as
- * the parser measures it. */
+/* The parser passes a member repeating "batch" with cli_line_other_tags
+ * 0, whatever its length up to the 4,095 bytes of tags, and counts the
+ * whole line in cli_line_bytes: parse_line_cmocka,
+ * client_member_tag_rule_checks_keys_only, pins both (this suite does not
+ * run the parser).  Given those figures for a 923-byte line, the size
+ * fails the batch here. */
 static void client_ml_member_repeated_batch_tag(void **state)
 {
   char line[4200];

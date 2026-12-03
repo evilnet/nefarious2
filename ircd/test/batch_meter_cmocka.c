@@ -10,6 +10,7 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <cmocka.h>
 
@@ -62,16 +63,38 @@ static void test_room(void **state)
    * "@batch=" (7), a 64-byte reference, ";" (1), "draft/multiline-concat"
    * (22) and the space before the command (1) = 95 bytes of tags, a body
    * of BUFSIZE (512, the bound recv_clip() keeps, line ending excluded) and
-   * CR LF (2): 609.  The room: 100 x 609 + 362 (an untagged opening line
-   * and the closing line) = 61,262. */
+   * CR LF (2): 609.  An untagged opening line at its longest, "BATCH +" (7)
+   * + a 64-byte reference + " draft/multiline " (17) + a CHANNELLEN (200)
+   * target + CR LF = 290, and the closing line, "BATCH -" + 64 + CR LF =
+   * 73: 363.  The room: 100 x 609 + 363 = 61,263. */
   assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 609);
-  assert_int_equal(batch_meter_room_multiline(100), 61262);
-  assert_int_equal(batch_meter_room_multiline(24), 24 * 609 + 362);
+  assert_int_equal(BATCH_METER_ML_ENDS, 363);
+  assert_int_equal(batch_meter_room_multiline(100), 61263);
+  assert_int_equal(batch_meter_room_multiline(24), 24 * 609 + 363);
   assert_int_equal(batch_meter_room_metadata(100, 32768), 40513);
-  /* the clamp at the defaults: 100 x 2 + 61,262 / 120 (510) + 100 = 810 */
-  assert_int_equal(batch_meter_clamp(360, 100, 61262, 2, 120), 810);
-  assert_int_equal(batch_meter_clamp(900, 100, 61262, 2, 120), 900);
-  assert_int_equal(batch_meter_clamp(360, 100, 61262, 2, 0), 360);
+  /* the clamp at the defaults: 100 x 2 + 61,263 / 120 (510) + 100 = 810 */
+  assert_int_equal(batch_meter_clamp(360, 100, 61263, 2, 120), 810);
+  assert_int_equal(batch_meter_clamp(900, 100, 61263, 2, 120), 900);
+  assert_int_equal(batch_meter_clamp(360, 100, 61263, 2, 0), 360);
+}
+
+/* Every setting gives a room, and none wraps: a negative count counts as
+ * 0, and the room saturates at BATCH_METER_ROOM_MAX (UINT_MAX / 2), so the
+ * receive queue's cap (its normal size + the room) cannot wrap from it. */
+static void test_room_total(void **state)
+{
+  (void)state;
+  assert_int_equal(BATCH_METER_ROOM_MAX, UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_multiline(-1), 363);
+  assert_int_equal(batch_meter_room_multiline(-2000000000), 363);
+  assert_int_equal(batch_meter_room_multiline(0), 363);
+  assert_int_equal(batch_meter_room_multiline(3000000), 3000000u * 609u + 363u);
+  assert_int_equal(batch_meter_room_multiline(7100000), UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_multiline(INT_MAX), UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_metadata(-1, -1), 245);
+  assert_int_equal(batch_meter_room_metadata(-5, 100), 345);
+  assert_int_equal(batch_meter_room_metadata(INT_MAX, INT_MAX), UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_metadata(0, INT_MAX), UINT_MAX / 2);
 }
 
 /* Admitted while debt + cost stays within the window. */
@@ -586,6 +609,7 @@ int main(void)
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(test_price, setup),
     cmocka_unit_test_setup(test_room, setup),
+    cmocka_unit_test_setup(test_room_total, setup),
     cmocka_unit_test_setup(test_admit_and_refuse, setup),
     cmocka_unit_test_setup(test_empty_meter_admits_oversize, setup),
     cmocka_unit_test_setup(test_refusal_charges_nothing, setup),

@@ -1371,9 +1371,10 @@ static unsigned int recvq_normal(struct Client *cptr)
 
 /** The room a client batch in flight adds to @a cptr's receive queue: one
  * batch of draft/multiline as large as it can be on the wire
- * (batch_meter_room_multiline(): MULTILINE_MAX_LINES largest legal members
- * and the opening and closing lines, so a batch within the limits always
- * fits) while, for a client using draft/multiline,
+ * (batch_meter_room_multiline(): MULTILINE_MAX_LINES members at their
+ * largest and an untagged opening and closing line; tags on those two
+ * lines count against the normal size) while, for a client using
+ * draft/multiline,
  * a multiline batch is open or its opening waits in the queue
  * (con_batch_wait), or while the multiline tail is live (a batch stopped
  * and its lines are still arriving, multiline_tail_live()).  Room for one
@@ -1400,7 +1401,12 @@ static unsigned int batch_room(struct Client *cptr)
  * @return The cap in bytes. */
 static unsigned int recvq_cap(struct Client *cptr)
 {
-  return recvq_normal(cptr) + batch_room(cptr);
+  unsigned int normal = recvq_normal(cptr);
+  unsigned int room = batch_room(cptr);
+
+  /* The room is at most BATCH_METER_ROOM_MAX; the sum saturates too, so
+   * no setting of the class's recvq or MULTILINE_MAX_LINES wraps it. */
+  return room > ~0u - normal ? ~0u : normal + room;
 }
 
 /** dbuf_find_line()'s matcher: the opening of a draft/multiline batch

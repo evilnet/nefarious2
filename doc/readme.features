@@ -107,9 +107,11 @@ also hold one batch as large as MULTILINE_MAX_LINES allows it to be on
 the wire: that many of the largest member (the longest body a client
 line may have, 512 bytes, with "@batch=<64-byte reference>;"
 "draft/multiline-concat " in front and the line ending: 609 bytes) plus
-362 for the opening and closing lines -- MULTILINE_MAX_LINES x 609 + 362
-bytes, 61,262 at the defaults -- so a batch within the
-limits always fits.  The allowance is for one batch: a client that sends
+363 for an untagged opening line at its longest (a 64-byte reference, a
+200-byte target) and the closing line -- MULTILINE_MAX_LINES x 609 + 363
+bytes, 61,263 at the defaults.  Tags on the opening or closing line (the
+draft puts client-only tags and a label on the opening) count against
+the usual size above.  The allowance is for one batch: a client that sends
 several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT

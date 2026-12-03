@@ -1560,6 +1560,41 @@ static void client_line_other_tags_flag(void **state)
   user_cap(CAP_LABELEDRESP, 0);
 }
 
+/* The member tag rule (client_tag_member_ok()) checks keys only, as it
+ * does today: "batch" repeated, and draft/multiline-concat with a value,
+ * leave cli_line_other_tags at 0 however long the tag section -- the size
+ * of such a member is what bounds it (m_batch.c, multiline_add_message():
+ * BATCH_METER_ML_MEMBER_LINE).  cli_line_bytes is the whole line. */
+static void client_member_tag_rule_checks_keys_only(void **state)
+{
+  char longline[1024];
+  const char *lines[3];
+  size_t n = 0, i;
+  int k;
+
+  (void)state;
+  n += snprintf(longline + n, sizeof(longline) - n, "@batch=r");
+  for (k = 0; k < 100; k++)
+    n += snprintf(longline + n, sizeof(longline) - n, ";batch=r");
+  n += snprintf(longline + n, sizeof(longline) - n, " PING :x");
+  lines[0] = "@batch=r;batch=r;batch=r PING :x";
+  lines[1] = "@batch=r;draft/multiline-concat=x PING :x";
+  lines[2] = longline;
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  for (i = 0; i < 3; i++) {
+    assert_int_equal(parse_client_copy(&user, lines[i]), 0);
+    assert_int_equal(seen.handler_calls, 1);
+    if (cli_line_other_tags(&user) != 0)
+      fail_msg("\"%.40s...\": other tags %d, want 0", lines[i],
+               cli_line_other_tags(&user));
+    assert_int_equal(cli_line_bytes(&user), strlen(lines[i]));
+  }
+  assert_true(strlen(longline) > 607);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+}
+
 /* Dead lines (multiline_dead_line(): a PRIVMSG/NOTICE tagged with a
  * reference that is not the open batch's, a BATCH - of a batch that is not
  * open): dropped before the handler, charged by SIZE -- max(1,
@@ -1852,6 +1887,7 @@ int main(void)
     cmocka_unit_test(client_line_figures_cut_line),
     cmocka_unit_test(client_line_figures_reset_each_line),
     cmocka_unit_test(client_line_other_tags_flag),
+    cmocka_unit_test(client_member_tag_rule_checks_keys_only),
     cmocka_unit_test(client_dead_line_is_not_dispatched),
     cmocka_unit_test(client_dead_line_label_is_acked),
     cmocka_unit_test(client_dead_lines_past_the_window_pay_ordinary_lag),

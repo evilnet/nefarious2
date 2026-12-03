@@ -83,14 +83,31 @@ extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
 /** The same member as sent, its line ending (CR LF) included: 609. */
 #define BATCH_METER_ML_MEMBER_MAX (BATCH_METER_ML_MEMBER_LINE + 2)
 
+/** An untagged opening line at its longest and the closing line, line
+ * endings included: "BATCH +<reference> draft/multiline <target>" with a
+ * reference of BATCH_METER_REF_MAX and a target of CHANNELLEN bytes (290),
+ * and "BATCH -<reference>" (73): 363.  Tags on either line (the draft puts
+ * client-only tags and a label on the opening) are not counted: they fall
+ * into the receive queue's normal size. */
+#define BATCH_METER_ML_ENDS \
+  ((sizeof("BATCH +") - 1) + BATCH_METER_REF_MAX \
+   + (sizeof(" draft/multiline ") - 1) + CHANNELLEN + 2 \
+   + (sizeof("BATCH -") - 1) + BATCH_METER_REF_MAX + 2)
+
+/** The most a room is ever taken to be (UINT_MAX / 2): the functions
+ * below saturate there rather than wrap, whatever the settings. */
+#define BATCH_METER_ROOM_MAX (~0u / 2)
+
 /** The most wire bytes one maximum batch of each kind may carry: the
  * receive queue's room for one batch in flight (s_bsd.c, batch_room())
  * and batch_meter_clamp()'s price of one.  Multiline: max_lines of the
- * largest member (BATCH_METER_ML_MEMBER_MAX) + 362 for an untagged opening
- * line and the closing line -- 61,262 at 100 lines; a batch within
- * max-lines always fits, whatever its text (max-bytes counts only the
- * text, so it cannot tighten this).  Metadata batch: max_lines*75 +
- * max_bytes + 245. */
+ * largest member (BATCH_METER_ML_MEMBER_MAX) + BATCH_METER_ML_ENDS for an
+ * untagged opening line and the closing line -- 61,263 at 100 lines.  It
+ * covers the members at their largest, whatever their text (max-bytes
+ * counts only the text, so it cannot tighten this); tags on the opening
+ * or closing line count against the queue's normal size.  Metadata batch:
+ * max_lines*75 + max_bytes + 245.  A negative setting counts as 0, and
+ * either result saturates at BATCH_METER_ROOM_MAX instead of wrapping. */
 extern unsigned int batch_meter_room_multiline(int max_lines);
 extern unsigned int batch_meter_room_metadata(int max_lines, int max_bytes);
 

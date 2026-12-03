@@ -171,15 +171,29 @@ int batch_meter_dead_price(int lagfactor, unsigned int bytes)
   return p < 1 ? 1 : p;
 }
 
+/** @a room, at most BATCH_METER_ROOM_MAX. */
+static unsigned int room_saturate(unsigned long long room)
+{
+  return room > BATCH_METER_ROOM_MAX ? BATCH_METER_ROOM_MAX
+                                     : (unsigned int)room;
+}
+
 unsigned int batch_meter_room_multiline(int max_lines)
 {
-  return (unsigned int)max_lines * (unsigned int)BATCH_METER_ML_MEMBER_MAX
-         + 362u;
+  if (max_lines < 0)
+    max_lines = 0;
+  return room_saturate((unsigned long long)max_lines
+                       * BATCH_METER_ML_MEMBER_MAX + BATCH_METER_ML_ENDS);
 }
 
 unsigned int batch_meter_room_metadata(int max_lines, int max_bytes)
 {
-  return (unsigned int)max_lines * 75u + (unsigned int)max_bytes + 245u;
+  if (max_lines < 0)
+    max_lines = 0;
+  if (max_bytes < 0)
+    max_bytes = 0;
+  return room_saturate((unsigned long long)max_lines * 75u
+                       + (unsigned long long)max_bytes + 245u);
 }
 
 int batch_meter_clamp(int window, int max_lines, unsigned int room,
