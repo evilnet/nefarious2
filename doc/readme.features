@@ -110,9 +110,11 @@ several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
 A batch left open keeps that room at most CLIENT_BATCH_TIMEOUT seconds
 (plus the period of the check that notices it).
-The same figure limits a batch: one whose opening line and members, as
-sent, line endings included, add up to more fails with FAIL BATCH
-MULTILINE_MAX_BYTES.
+The same figure limits a batch, apart from the draft's max-bytes
+(MULTILINE_MAX_BYTES, which counts only the text of its lines): a batch
+whose members as sent -- line endings, the two tags a member may carry,
+any ignored source prefix and padding included; not its opening or
+closing line -- add up to more fails with FAIL BATCH MULTILINE_INVALID.
 
 SERVER_PORT
  * Type: integer

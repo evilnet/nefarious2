@@ -642,7 +642,7 @@ struct Connection
   time_t              con_ml_batch_start; /**< When batch was started (for timeout) */
   int                 con_ml_cost; /**< The open batch's price for the client-batch meter: the sum of its members' con_line_cost, each added as multiline_add_message() is given it (the member that fails the batch included); judged and charged at the batch's close */
   int                 con_ml_dead_cost; /**< The sum of its members' dead price, batch_meter_dead_price() of each member's con_line_bytes with the class's lag factor */
-  unsigned int        con_ml_wire_bytes; /**< Its size as received: its opening line and its members, each con_line_bytes + 2 (the line ending); not its closing line */
+  unsigned int        con_ml_wire_bytes; /**< Its members' size as received, each con_line_bytes + 2 (the line ending); not its opening or closing line.  More than the room for one batch fails it, FAIL BATCH MULTILINE_INVALID (not the draft's max-bytes, which counts only the text) */
   char                con_ml_label[64];   /**< Label from BATCH +id for labeled-response on WARN */
   char                con_ml_client_tags[512]; /**< Client-only tags from BATCH open command */
   /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */

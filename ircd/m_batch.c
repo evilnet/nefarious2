@@ -1158,24 +1158,27 @@ multiline_add_message(struct Client *sptr, const char *target,
     return -1;
   }
 
-  /* The batch's size as sent -- its opening line and its members, line
-   * endings, tags and any (ignored) source prefix included; not its closing
-   * line, which ends it -- may not pass the room the receive queue keeps
+  /* The batch's members as sent -- line endings, the two tags a member
+   * may carry, any (ignored) source prefix and padding included; not its
+   * opening line (where the draft puts client-only tags) nor its closing
+   * line -- may not add up to more than the room the receive queue keeps
    * for one batch in flight (s_bsd.c, batch_room()): the largest batch the
-   * limits allow as it can look on the wire.  It bounds what the limits on lines,
-   * text and tags cannot see (padding, a long prefix).  The member that
-   * takes the total past it fails the batch, FAIL BATCH
-   * MULTILINE_MAX_BYTES <max-bytes> -- the limit's form -- under the
-   * batch's label (ml_batch_stopped()). */
+   * limits allow as it can look on the wire.  It bounds what the limits on
+   * lines, text and tags cannot see (padding, a long prefix).  This is not
+   * the draft's max-bytes, which counts only the members' last parameters
+   * ("not origin, command, or target"; MULTILINE_MAX_BYTES, below): the
+   * member that takes the total past the room fails the batch with the
+   * draft's code for a batch invalid in another way, FAIL BATCH
+   * MULTILINE_INVALID, no context parameter, the reference in the text,
+   * under the batch's label (ml_batch_stopped()). */
   if (con_ml_wire_bytes(con)
       > batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES),
                                    feature_int(FEAT_MULTILINE_MAX_BYTES))) {
-    char limit[16];
+    char desc[160];
 
-    ircd_snprintf(0, limit, sizeof(limit), "%d",
-                  feature_int(FEAT_MULTILINE_MAX_BYTES));
-    ml_batch_stopped(sptr, limit, "MULTILINE_MAX_BYTES",
-                     "Multiline batch too large as sent");
+    ircd_snprintf(0, desc, sizeof(desc), "Batch %s is too large as sent",
+                  con_ml_batch_id(con));
+    ml_batch_stopped(sptr, NULL, "MULTILINE_INVALID", desc);
     return -1;
   }
 
@@ -2775,9 +2778,9 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   con_ml_total_bytes(con) = 0;
   con_ml_cost(con) = 0;
   con_ml_dead_cost(con) = 0;
-  /* Its size as sent begins with the opening line's, line ending
-   * included (con_line_bytes, of the line being parsed, leaves it out). */
-  con_ml_wire_bytes(con) = cli_line_bytes(sptr) + 2;
+  /* Its members' size as sent (multiline_add_message()): the opening line
+   * is not counted -- the draft puts client-only tags there. */
+  con_ml_wire_bytes(con) = 0;
   con_ml_batch_start(con) = CurrentTime;
   /* The batch's command is not known until its first line.  Only
    * clear_multiline_batch() set this to "not set" (-1); a new
