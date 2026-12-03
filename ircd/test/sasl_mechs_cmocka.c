@@ -11,7 +11,9 @@
  * A list services announce tells clients only what changes in what CAP LS
  * says: the effective value (cap_sasl_mechanisms()) and whether sasl is
  * offered at all.  With the server's own Keycloak tier healthy, that is
- * the tier's list whatever services announce, so nothing is sent.  A
+ * the tier's list whatever services announce, so nothing is sent --
+ * unless SASL_LOCAL_MERGE adds services' other mechanisms after it
+ * (merge_* cases).  A
  * server that never receives the line (IAuth's list, or none) is told
  * what it was told before.
  *
@@ -65,6 +67,7 @@ static int iauth_sasl;                 /* auth_iauth_handles_sasl() */
 static int iauth_policy_pending;       /* auth_iauth_policy_pending() */
 static const char *iauth_mechs;        /* auth_iauth_sasl_mechs() */
 static int cap_sasl_off;               /* FEAT_CAP_sasl off */
+static int merge_on;                   /* FEAT_SASL_LOCAL_MERGE */
 
 /* ====================================================================
  * What the code under test sent
@@ -110,6 +113,8 @@ int feature_bool(enum Feature feat)
     return 0;                          /* unlabeled replies */
   if (feat == FEAT_CAP_sasl)
     return !cap_sasl_off;
+  if (feat == FEAT_SASL_LOCAL_MERGE)
+    return merge_on;
   return 1;
 }
 int feature_int(enum Feature feat) { (void)feat; return 100; }
@@ -341,6 +346,7 @@ static int setup(void **state)
   iauth_mechs = NULL;
   iauth_policy_pending = 0;
   cap_sasl_off = 0;
+  merge_on = 0;
   nlog_linked = nlog_told = nlog_clearing = 0;
   log_told[0] = '\0';
   started = 0;
@@ -1618,6 +1624,191 @@ static void told_and_clearing_logged(void **state)
   assert_int_equal(nlog_clearing, 1);
 }
 
+/* ====================================================================
+ * SASL_LOCAL_MERGE: the tier's list, then what services (or IAuth)
+ * take that the tier does not
+ *
+ * A deploy whose tier takes only tokens (SASL_LOCAL_MECHANISMS
+ * "OAUTHBEARER") and leaves passwords to services: without the merge,
+ * CAP LS and 908 list only OAUTHBEARER, and a client choosing from that
+ * list never tries PLAIN, which services would take.
+ * ==================================================================== */
+
+/** Services announce a list: CAP LS gives the tier's list, then services'
+ * mechanisms the tier does not list, in services' order; clients are told
+ * once. */
+static void merge_services_list_follows_tier(void **state)
+{
+  (void)state;
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+
+  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0),
+                      ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER,PLAIN,EXTERNAL");
+}
+
+/** A mechanism both list is listed once, where the tier lists it (the
+ * tier takes it); the comparison ignores case. */
+static void merge_shared_mechanism_listed_once(void **state)
+{
+  (void)state;
+  merge_on = 1;
+  local_mechs = "PLAIN,OAUTHBEARER";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+
+  sasl_mechanisms_announced("plain,EXTERNAL,OAUTHBEARER");
+  assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER,EXTERNAL");
+
+  /* Nothing services add: the tier's list, nothing more told. */
+  nsent = 0;
+  sasl_mechanisms_announced("PLAIN");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,OAUTHBEARER");
+  nsent = 0;
+  sasl_mechanisms_announced("OAUTHBEARER,PLAIN");
+  assert_int_equal(nsent, 0);
+}
+
+/** The services server leaving takes its mechanisms out: one CAP NEW with
+ * the tier's list; linking again and announcing brings them back. */
+static void merge_services_leave_and_return(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  x3 = server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  nsent = 0;
+
+  server_leaves(x3);
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+  nsent = 0;
+
+  server_links("x3.test");
+  assert_int_equal(nsent, 0);
+  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0),
+                      ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+}
+
+/** A default list counts only while the server it names is linked, as it
+ * does for whether sasl is offered without the tier. */
+static void merge_default_only_with_services_linked(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  default_mechs = "PLAIN";
+  user302("n");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+
+  x3 = server_links("x3.test");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN");
+  nsent = 0;
+
+  server_leaves(x3);
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+}
+
+/** IAuth handling SASL with its own list: merged the same way. */
+static void merge_iauth_list(void **state)
+{
+  (void)state;
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  set_sasl_mechanisms("PLAIN");
+  user302("n");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN");
+}
+
+/** The tier going down leaves services' list alone; recovery puts the
+ * tier's list back in front. */
+static void merge_tier_health(void **state)
+{
+  (void)state;
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  nsent = 0;
+
+  local_mechs = NULL;
+  sasl_tell_now("health change");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL");
+  nsent = 0;
+
+  local_mechs = "OAUTHBEARER";
+  sasl_tell_now("health change");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0),
+                      ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+}
+
+/** Off (the default), the tier's list stands alone, as before. */
+static void merge_off_tier_list_alone(void **state)
+{
+  (void)state;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+}
+
+/** The longest list services can have stored follows the tier's whole. */
+static void merge_longest_services_list_whole(void **state)
+{
+  char svc[SASL_MECHS_LEN];
+  char want[SASL_MECHS_LEN + 16];
+  int i;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+  svc[0] = '\0';
+  for (i = 0; strlen(svc) + 20 <= SASL_MECHS_LEN - 2; i++) {
+    char one[32];
+    snprintf(one, sizeof(one), "%sMECH-%02d-XXXXXXXXXX", i ? "," : "", i);
+    strcat(svc, one);
+  }
+  sasl_mechanisms_announced(svc);
+  assert_string_equal(get_sasl_mechanisms(), svc);
+  snprintf(want, sizeof(want), "OAUTHBEARER,%s", svc);
+  assert_string_equal(cap_sasl_mechanisms(), want);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1678,6 +1869,14 @@ int main(void)
     T(rehash_waits_for_iauth_policy),
     T(rehash_after_iauth_removed_tells),
     T(told_and_clearing_logged),
+    T(merge_services_list_follows_tier),
+    T(merge_shared_mechanism_listed_once),
+    T(merge_services_leave_and_return),
+    T(merge_default_only_with_services_linked),
+    T(merge_iauth_list),
+    T(merge_tier_health),
+    T(merge_off_tier_list_alone),
+    T(merge_longest_services_list_whole),
 #undef T
   };
 

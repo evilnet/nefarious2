@@ -1377,6 +1377,21 @@ that is setup to handle SASL client authentication. When set to '*' the initial
 SASL request is broadcast to all servers and the first SASL provider to respond
 is used.
 
+SASL_LOCAL_MERGE
+ * Type: boolean
+ * Default: FALSE
+
+With SASL_LOCAL on and Keycloak reachable, CAP LS (sasl=) and RPL_SASLMECHS
+(908) list SASL_LOCAL_MECHANISMS alone by default, even though a mechanism that
+list does not name is still passed on to services (or IAuth) when a client asks
+for it. A client that picks its mechanism from the advertised list then never
+offers the others. When SASL_LOCAL_MERGE is on, the list is
+SASL_LOCAL_MECHANISMS followed by each mechanism services (or IAuth) offer that
+it does not name, while services can take it. For example, with
+SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL, clients
+see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords and
+certificates by X3.
+
 LISTDELAY
  * Type: integer
  * Default: 0

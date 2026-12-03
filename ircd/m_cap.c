@@ -339,49 +339,33 @@ void cap_notify_flush(void)
   cap_batch.count = 0;
 }
 
-/** The mechanisms the sasl capability advertises now (CAP LS 302's
- * sasl=<value>): the local Keycloak tier's, else the dynamic list (IAuth's,
- * or services'), else SASL_DEFAULT_MECHANISMS.  Also the list RPL_SASLMECHS
- * (908) gives, so that a client rebuilding its list from 908 keeps what CAP
- * offered.
- * @return Mechanism string, or NULL if none available.
+/** The mechanisms SASL relayed past the local Keycloak tier would offer:
+ * the dynamic list (IAuth's, or services'), else SASL_DEFAULT_MECHANISMS.
+ * @return Mechanism string, or NULL if none.
  */
-const char *
-cap_sasl_mechanisms(void)
+static const char *
+sasl_relay_mechanisms(void)
 {
-  /* Local Keycloak mechanisms take priority.
-   * This intentionally overrides any P10 SASL M broadcast from X3
-   * (stored by sasl_mechanisms_announced(), which then tells clients
-   * nothing: this value does not change). */
-  const char *local_mechs = sasl_local_mechanisms();
-  if (local_mechs)
-    return local_mechs;
-
   const char *mechs = get_sasl_mechanisms();
   if (mechs)
     return mechs;
 
   /* Fall back to configured default mechanisms (for legacy X3) */
-  const char *default_mechs = feature_str(FEAT_SASL_DEFAULT_MECHANISMS);
-  if (default_mechs && *default_mechs)
-    return default_mechs;
+  mechs = feature_str(FEAT_SASL_DEFAULT_MECHANISMS);
+  if (mechs && *mechs)
+    return mechs;
 
   return NULL;
 }
 
-/** Check if the SASL server is available.
- * @return 1 if SASL server is connected and mechanisms available, 0 otherwise.
+/** Whether SASL relayed past the local Keycloak tier (to IAuth or to
+ * services) can be taken now.
+ * @return 1 if it can, 0 otherwise.
  */
 static int
-sasl_server_available(void)
+sasl_relay_available(void)
 {
   const char *sasl_server;
-
-  /* Local Keycloak SASL — only if Keycloak is actually reachable.
-   * Per IRCv3 spec: "Servers MUST NOT advertise the sasl capability
-   * if the authentication layer is unavailable." */
-  if (sasl_local_available())
-    return 1;
 
   /* IAUTH can provide SASL independently of P10 services (supports fallback
    * when services disconnects). But we still require mechanisms - if IAUTH
@@ -393,7 +377,7 @@ sasl_server_available(void)
     return (auth_iauth_sasl_mechs() != NULL);
 
   /* No mechanisms = no SASL, regardless of server connectivity */
-  if (!cap_sasl_mechanisms())
+  if (!sasl_relay_mechanisms())
     return 0;
 
   sasl_server = feature_str(FEAT_SASL_SERVER);
@@ -405,6 +389,104 @@ sasl_server_available(void)
 
   /* Otherwise, check if the specific SASL server is connected */
   return (find_match_server((char *)sasl_server) != NULL);
+}
+
+/** Whether a comma-separated list names a mechanism (case ignored).
+ * @param[in] list The list.
+ * @param[in] name The mechanism's name.
+ * @param[in] len Its length (@a name need not end there).
+ */
+static int
+sasl_list_has(const char *list, const char *name, size_t len)
+{
+  while (*list) {
+    size_t n = strcspn(list, ",");
+
+    if (n == len && ircd_strncmp(list, name, len) == 0)
+      return 1;
+    list += n;
+    if (*list == ',')
+      list++;
+  }
+  return 0;
+}
+
+/** The local tier's list followed by each mechanism of @a relay it does not
+ * list, in @a relay's order (SASL_LOCAL_MERGE).  A mechanism that does not
+ * fit whole is left out.
+ * @param[in] local The local tier's list.
+ * @param[in] relay The list IAuth or services offer.
+ * @return The merged list, in a static buffer.
+ */
+static const char *
+sasl_merge_mechanisms(const char *local, const char *relay)
+{
+  static char merged[512];
+  size_t used;
+
+  ircd_strncpy(merged, local, sizeof(merged));
+  used = strlen(merged);
+  while (*relay) {
+    size_t n = strcspn(relay, ",");
+
+    if (n && !sasl_list_has(local, relay, n)
+        && used + 1 + n < sizeof(merged)) {
+      if (used)
+        merged[used++] = ',';
+      memcpy(merged + used, relay, n);
+      used += n;
+      merged[used] = '\0';
+    }
+    relay += n;
+    if (*relay == ',')
+      relay++;
+  }
+  return merged;
+}
+
+/** The mechanisms the sasl capability advertises now (CAP LS 302's
+ * sasl=<value>): the local Keycloak tier's, else the dynamic list (IAuth's,
+ * or services'), else SASL_DEFAULT_MECHANISMS.  With SASL_LOCAL_MERGE the
+ * tier's list is followed by what IAuth or services take that the tier
+ * does not (while they can take it: sasl_relay_available()), since
+ * m_authenticate() passes a mechanism the tier does not take on to them.
+ * Also the list RPL_SASLMECHS (908) gives, so that a client rebuilding
+ * its list from 908 keeps what CAP offered.
+ * @return Mechanism string, or NULL if none available.
+ */
+const char *
+cap_sasl_mechanisms(void)
+{
+  /* Local Keycloak mechanisms take priority.
+   * Without SASL_LOCAL_MERGE this overrides any P10 SASL M broadcast from
+   * X3 (stored by sasl_mechanisms_announced(), which then tells clients
+   * nothing: this value does not change). */
+  const char *local_mechs = sasl_local_mechanisms();
+  if (local_mechs) {
+    const char *relay;
+
+    if (feature_bool(FEAT_SASL_LOCAL_MERGE) && sasl_relay_available()
+        && (relay = sasl_relay_mechanisms()))
+      return sasl_merge_mechanisms(local_mechs, relay);
+    return local_mechs;
+  }
+
+  return sasl_relay_mechanisms();
+}
+
+/** Check if the SASL server is available.
+ * @return 1 if SASL server is connected and mechanisms available, 0 otherwise.
+ */
+static int
+sasl_server_available(void)
+{
+  /* Local Keycloak SASL — only if Keycloak is actually reachable.
+   * Per IRCv3 spec: "Servers MUST NOT advertise the sasl capability
+   * if the authentication layer is unavailable." */
+  if (sasl_local_available())
+    return 1;
+
+  return sasl_relay_available();
 }
 
 /** Does CAP LS offer the sasl capability (its feature on, and SASL
