@@ -19,7 +19,8 @@
  *  - a line of the batch was too long (parse_client() ->
  *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
  *    under the batch's label, not the cut line's;
- *  - the timeout, a member carrying a tag a member may not carry;
+ *  - the timeout, a member carrying a tag a member may not carry, a member
+ *    longer than the largest legal member (FAIL BATCH MULTILINE_INVALID);
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
  *    after the capability is dropped.
  *
@@ -495,6 +496,76 @@ static void test_member_with_another_tag_fails_the_batch(void **state)
   cli_label(&cli)[0] = '\0';
 }
 
+/* A member as sent (con_line_bytes, without its line ending) may be as
+ * long as the largest legal member: BATCH_METER_ML_MEMBER_MAX (607) less
+ * the 2 of CR LF -- a 510-byte line with "@batch=<64-byte reference>;"
+ * "draft/multiline-concat " in front.  Such a member is collected; one
+ * byte more fails the batch: FAIL BATCH MULTILINE_INVALID, no context
+ * parameter (the description names the reference), under the batch's
+ * label, nothing kept, its tail begun.  The tag rule checks keys only, so
+ * this is what stops a member that repeats "batch" (or gives the concat
+ * tag a long value) to carry kilobytes past the room
+ * batch_meter_room_multiline() keeps for a batch. */
+static void open_member_batch(void)
+{
+  cli_label(&cli)[0] = '\0';
+  cli_line_bytes(&cli) = 40;
+  ml_batch_begin(&cli, "rM", "#c");
+  ircd_strncpy(con_ml_label(&con), "mM", sizeof(con.con_ml_label));
+  cli_line_cost(&cli) = 0;
+  cli_line_other_tags(&cli) = 0;
+}
+
+static void assert_member_too_long(void)
+{
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_INVALID");
+  assert_string_equal(failed.context, "");          /* the draft's form */
+  assert_non_null(strstr(failed.desc, "rM"));       /* named in the text */
+  assert_non_null(strstr(failed.desc, "longer than a batch line can be"));
+  assert_string_equal(failed.label, "mM");
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_null(con_ml_messages(&con));
+  assert_tail_live();
+}
+
+static void client_ml_member_largest_legal_size(void **state)
+{
+  (void)state;
+  assert_int_equal(BATCH_METER_ML_MEMBER_MAX, 607);
+  open_member_batch();
+  cli_line_bytes(&cli) = BATCH_METER_ML_MEMBER_MAX - 2;   /* 605: legal */
+  assert_int_equal(multiline_add_message(&cli, "#c", "x", 1, 0), 0);
+  assert_int_equal(con_ml_msg_count(&con), 1);
+  assert_int_equal(failed.n, 0);
+  cli_line_bytes(&cli) = BATCH_METER_ML_MEMBER_MAX - 1;   /* 606: one more */
+  assert_int_equal(multiline_add_message(&cli, "#c", "x", 1, 0), -1);
+  assert_member_too_long();
+  assert_int_equal(links_freed, 1);
+}
+
+/* The parser passes a member repeating "batch" (every key a member may
+ * carry: cli_line_other_tags stays 0) whatever its length up to the 4,095
+ * bytes of tags: the size fails it.  The line is built and measured as
+ * the parser measures it. */
+static void client_ml_member_repeated_batch_tag(void **state)
+{
+  char line[4200];
+  int n = 0, i;
+
+  (void)state;
+  n += snprintf(line + n, sizeof(line) - n, "@batch=rM");
+  for (i = 0; i < 100; i++)                /* 923 bytes in all */
+    n += snprintf(line + n, sizeof(line) - n, ";batch=rM");
+  n += snprintf(line + n, sizeof(line) - n, " PRIVMSG #c :x");
+  assert_true(n > BATCH_METER_ML_MEMBER_MAX - 2);
+  open_member_batch();
+  cli_line_bytes(&cli) = (unsigned int)n;
+  assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), -1);
+  assert_member_too_long();
+  assert_int_equal(links_freed, 0);
+}
+
 static int dead(const char *tag, const char *cmd, const char *params);
 
 /* An opening (ml_batch_begin()) with the longest reference
@@ -683,6 +754,8 @@ int main(void)
     cmocka_unit_test_setup(test_label_arm_acks_the_end_line_label_first, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
+    cmocka_unit_test_setup(client_ml_member_largest_legal_size, setup),
+    cmocka_unit_test_setup(client_ml_member_repeated_batch_tag, setup),
     cmocka_unit_test_setup(client_ml_batch_longest_ref_and_target, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),

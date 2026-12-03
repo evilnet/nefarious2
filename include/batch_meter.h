@@ -71,7 +71,8 @@ extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
  * ending included: the 512-byte line (BUFSIZE: 510 bytes and CR LF) plus
  * the largest tag section a member may carry, "@batch=<reference>;"
  * "draft/multiline-concat " (a reference of BATCH_METER_REF_MAX bytes and
- * the space before the command): 512 + 95 = 607. */
+ * the space before the command): 512 + 95 = 607.  A member longer than
+ * this fails its batch (m_batch.c, multiline_add_message()). */
 #define BATCH_METER_ML_MEMBER_MAX \
   (BUFSIZE + (sizeof("@batch=") - 1) + BATCH_METER_REF_MAX \
    + (sizeof(";draft/multiline-concat ") - 1))

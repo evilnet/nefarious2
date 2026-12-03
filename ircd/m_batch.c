@@ -1154,6 +1154,27 @@ multiline_add_message(struct Client *sptr, const char *target,
     return -1;
   }
 
+  /* No member is longer than a legal one can be: a 510-byte line with the
+   * two tags a member may carry in front, "@batch=<reference>;"
+   * "draft/multiline-concat " (BATCH_METER_ML_MEMBER_MAX, its line ending
+   * included; con_line_bytes leaves that out).  The tag rule above checks
+   * keys only, so without this a member repeating "batch", or giving the
+   * concat tag a long value, could carry kilobytes of tags past the room
+   * the receive queue keeps for one batch (s_bsd.c, batch_room(): max-lines
+   * such members).  It fails the batch, FAIL BATCH MULTILINE_INVALID (the
+   * draft's code for a batch invalid in another way; max-bytes counts only
+   * the text), no context parameter, under the batch's label.  There is
+   * no other limit on a batch's size as sent. */
+  if (cli_line_bytes(sptr) > BATCH_METER_ML_MEMBER_MAX - 2) {
+    char desc[160];
+
+    ircd_snprintf(0, desc, sizeof(desc),
+                  "A line of batch %s is longer than a batch line can be",
+                  con_ml_batch_id(con));
+    ml_batch_stopped(sptr, NULL, "MULTILINE_INVALID", desc);
+    return -1;
+  }
+
   /* A FAIL below ends the batch: it answers the batch's label (the line it
    * is sent on has none of its own) -- disarmed again when the line is
    * taken.  Each failure then stops the batch (ml_batch_stopped()), which

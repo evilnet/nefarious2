@@ -116,7 +116,9 @@ seconds, plus the period of the check that notices the timeout: the
 timeout fails the batch and starts a tail of the same length.
 There is no limit on a batch's total size as sent beyond
 MULTILINE_MAX_LINES and the draft's max-bytes (MULTILINE_MAX_BYTES,
-which counts only the text of its lines).
+which counts only the text of its lines).  A single member longer than a
+member can be (607 bytes with its line ending) fails the batch with FAIL
+BATCH MULTILINE_INVALID.
 
 SERVER_PORT
  * Type: integer
