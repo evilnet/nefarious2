@@ -838,24 +838,29 @@ ml_tail_start(struct Connection *con)
 }
 
 int
+client_batch_timeout(void)
+{
+  int timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
+
+  return timeout < CLIENT_BATCH_TIMEOUT_MIN ? CLIENT_BATCH_TIMEOUT_MIN
+                                            : timeout;
+}
+
+int
 multiline_tail_live(struct Client *cptr)
 {
   struct Connection *con;
-  int timeout;
 
   if (!cptr || !MyConnect(cptr))
     return 0;
   con = cli_connect(cptr);
   if (con_batch_tail(con) != 1 + BATCH_METER_MULTILINE)
     return 0;
-  /* With CLIENT_BATCH_TIMEOUT 0 (open batches never time out) a tail
-   * still ends by time, after 30 s (the feature's default): a client that
-   * dropped draft/multiline must not have its tagged lines dropped
-   * indefinitely because it sends no BATCH - and no BATCH +. */
-  timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
-  if (timeout <= 0)
-    timeout = 30;
-  if (CurrentTime - con_batch_tail_at(con) >= timeout) {
+  /* A tail ends by time like an open batch (client_batch_timeout(), never
+   * "no timeout"): a client that dropped draft/multiline must not have its
+   * tagged lines dropped indefinitely because it sends no BATCH - and no
+   * BATCH +. */
+  if (CurrentTime - con_batch_tail_at(con) >= client_batch_timeout()) {
     con_batch_tail(con) = 0;
     return 0;
   }
@@ -1077,7 +1082,6 @@ int
 check_client_batch_timeout(struct Client *cptr)
 {
   struct Connection *con;
-  time_t timeout;
 
   if (!MyConnect(cptr))
     return 0;
@@ -1086,11 +1090,10 @@ check_client_batch_timeout(struct Client *cptr)
   if (!con_ml_batch_id(con)[0])
     return 0; /* No active batch */
 
-  timeout = feature_int(FEAT_CLIENT_BATCH_TIMEOUT);
-  if (timeout <= 0)
-    return 0; /* Timeout disabled */
-
-  if (CurrentTime - con_ml_batch_start(con) < timeout)
+  /* Never "no timeout" (client_batch_timeout()): an open batch keeps its
+   * stored lines and its connection's room in the receive queue (s_bsd.c,
+   * batch_room()) only so long. */
+  if (CurrentTime - con_ml_batch_start(con) < client_batch_timeout())
     return 0; /* Not timed out yet */
 
   /* Batch has timed out: FAIL BATCH TIMEOUT <ref>, under the batch's

@@ -108,6 +108,8 @@ also hold one batch as large as it can be on the wire
 the defaults).  The allowance is for one batch: a client that sends
 several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
+A batch left open keeps that room at most CLIENT_BATCH_TIMEOUT seconds
+(plus the period of the check that notices it).
 The same figure limits a batch: one whose opening line and members, as
 sent, line endings included, add up to more fails with FAIL BATCH
 MULTILINE_MAX_BYTES.
@@ -2147,6 +2149,19 @@ MULTILINE_COOLDOWN_DISCOUNT
 Obsolete.  It set the share of the multiline cooldown that applied; the
 cooldown is gone (see MULTILINE_METER_WINDOW), and the setting is
 accepted and ignored so existing configurations still load.
+
+CLIENT_BATCH_TIMEOUT
+ * Type: integer
+ * Default: 30
+
+Seconds a client batch may stay open (its BATCH + read, its BATCH - not
+yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
+nothing of it is delivered.  The same seconds bound how long the lines a
+client still sends behind a batch that ended undelivered are dropped
+quietly.  A value below 1 (0 and negatives included) acts as 1: there is
+no setting for "never".  The timeout is noticed at the periodic check of
+client connections, so a batch may stay open up to that check's period
+longer.
 
 CAP_draft_event_playback
  * Type: boolean

@@ -663,7 +663,8 @@ struct Connection
    * rule holds for the connection even without the batch's capability, so
    * the lines the client still sends behind it are dropped, never run as
    * plain commands.  It ends at the first dead BATCH -, the next BATCH +,
-   * CLIENT_BATCH_TIMEOUT seconds after it began, or once the kind's
+   * CLIENT_BATCH_TIMEOUT seconds after it began (client_batch_timeout():
+   * below 1 acts as 1), or once the kind's
    * maximum line count of dead lines has been seen. */
   unsigned char       con_batch_tail;       /**< 1 + the BatchMeterKind of the live tail, 0 none */
   int                 con_batch_tail_lines; /**< Dead lines seen since it began */

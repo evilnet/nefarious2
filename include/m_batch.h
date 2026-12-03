@@ -109,8 +109,17 @@ extern int multiline_dead_line(struct Client *cptr, const char *cmd,
                                const char *params);
 
 /** Is @a cptr's multiline tail live (con_batch_tail; it is ended here once
- * CLIENT_BATCH_TIMEOUT has passed)? */
+ * client_batch_timeout() seconds have passed)? */
 extern int multiline_tail_live(struct Client *cptr);
+
+/** The least CLIENT_BATCH_TIMEOUT acts as: a setting below it (0 and
+ * negatives included) acts as it, so no setting means "never". */
+#define CLIENT_BATCH_TIMEOUT_MIN 1
+
+/** Seconds an open client batch may stay open, and a dead-line tail may
+ * last: CLIENT_BATCH_TIMEOUT, or CLIENT_BATCH_TIMEOUT_MIN when that is
+ * below it.  The setting itself is not rewritten. */
+extern int client_batch_timeout(void);
 
 /** draft/multiline goes inert for @a cptr (cap_dependents_drop(), before
  * the CAP ACK) with a batch open: FAIL BATCH MULTILINE_INVALID (no context

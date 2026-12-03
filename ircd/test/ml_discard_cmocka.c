@@ -623,7 +623,8 @@ static void test_dead_line_rule(void **state)
 }
 
 /* Without draft/multiline (dropped): an ordinary client -- unless a tail
- * is live, which keeps the rule until CLIENT_BATCH_TIMEOUT has passed. */
+ * is live, which keeps the rule until CLIENT_BATCH_TIMEOUT (at least 1,
+ * client_batch_timeout()) has passed. */
 static void test_dead_rule_outlives_the_capability_while_the_tail_lives(void **state)
 {
   (void)state;
@@ -642,20 +643,40 @@ static void test_dead_rule_outlives_the_capability_while_the_tail_lives(void **s
   assert_int_equal(multiline_tail_live(&cli), 0);
 }
 
-/* CLIENT_BATCH_TIMEOUT 0 (batches never time out) still ends a tail by
- * time: after 30 s. */
-static void test_tail_ends_by_time_with_no_batch_timeout(void **state)
+/* CLIENT_BATCH_TIMEOUT below 1 (0 and negatives) acts as 1
+ * (client_batch_timeout(), CLIENT_BATCH_TIMEOUT_MIN): no setting means
+ * "never".  With 0 an open batch is failed TIMEOUT once 1 s has passed and
+ * not before, and a tail is live at 0 s and over at 1 s; 2 is 2, 30 is 30. */
+static void test_batch_timeout_floor(void **state)
 {
+  static const int setting[] = { 0, -5, 1, 2, 30 };
+  static const int acts[] =    { 1,  1, 1, 2, 30 };
+  size_t i;
+
   (void)state;
-  test_timeout = 0;
-  open_batch("rT", "", 1);
-  multiline_cap_dropped(&cli, 0);
-  assert_int_equal(multiline_tail_live(&cli), 1);
-  CurrentTime = 1000 + 29;
-  assert_int_equal(multiline_tail_live(&cli), 1);
-  CurrentTime = 1000 + 30;
-  assert_int_equal(multiline_tail_live(&cli), 0);
-  assert_int_equal(con_batch_tail(&con), 0);
+  for (i = 0; i < sizeof(setting) / sizeof(setting[0]); i++) {
+    time_t t0 = 1000 + 100 * (time_t)i, stop;
+
+    test_timeout = setting[i];
+    memset(&failed, 0, sizeof(failed));
+    open_batch("rT", "", 1);
+    con_ml_batch_start(&con) = t0;
+    CurrentTime = t0 + acts[i] - 1;
+    assert_int_equal(check_client_batch_timeout(&cli), 0);
+    assert_int_equal(failed.n, 0);
+    stop = CurrentTime = t0 + acts[i];
+    assert_int_equal(check_client_batch_timeout(&cli), 1);
+    assert_string_equal(failed.code, "TIMEOUT");
+    assert_string_equal(con_ml_batch_id(&con), "");
+    /* its tail: live for the same seconds */
+    assert_int_equal(con_batch_tail_at(&con), stop);
+    CurrentTime = stop + acts[i] - 1;
+    assert_int_equal(multiline_tail_live(&cli), 1);
+    CurrentTime = stop + acts[i];
+    assert_int_equal(multiline_tail_live(&cli), 0);
+    assert_int_equal(con_batch_tail(&con), 0);
+    assert_int_equal(client_batch_timeout(), acts[i]);
+  }
 }
 
 /* Arming the batch's label for its answer when the BATCH - line carries a
@@ -706,7 +727,7 @@ int main(void)
     cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
     cmocka_unit_test_setup(test_stopped_partly_fitting_charges_its_share, setup),
     cmocka_unit_test_setup(test_stopped_at_the_top_of_the_meter_is_not_lagged, setup),
-    cmocka_unit_test_setup(test_tail_ends_by_time_with_no_batch_timeout, setup),
+    cmocka_unit_test_setup(test_batch_timeout_floor, setup),
     cmocka_unit_test_setup(test_label_arm_acks_the_end_line_label_first, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
