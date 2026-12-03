@@ -15,7 +15,15 @@
 
 BASECONFDIST=/home/nefarious/ircd/base.conf-dist
 BASECONF=/home/nefarious/ircd/base.conf
-IRCDPEM=/home/nefarious/ircd/ircd.pem
+# The certificate and key: SSL_CERTFILE and SSL_KEYFILE in base.conf-dist.
+# The file sits in a directory so that a volume goes on the directory (a
+# file mount cannot be replaced by a rename, which is how GitSync installs
+# a certificate).  Before this image it was /home/nefarious/ircd/ircd.pem.
+IRCDPEM=/home/nefarious/ircd/ssl/ircd.pem
+OLDIRCDPEM=/home/nefarious/ircd/ircd.pem
+# The file GitSync writes (GITSYNC_CONF_FILE in base.conf-dist), which
+# ircd.conf includes.
+GITSYNCCONF=/home/nefarious/ircd/gitsync/gitsync.conf
 
 # Set defaults for required variables (can be overridden by environment).
 # "${VAR:=default}" applies when VAR is unset OR set to the empty string: a
@@ -272,17 +280,42 @@ fi
 
 #If cmd is the ircd...
 if [ "$1" == "/home/nefarious/bin/ircd" ]; then
-    # Generate a pem file if there isnt one.  An empty one counts as none:
-    # to bind-mount ircd.pem as a single file it has to exist on the host
-    # first, and there it starts out empty.  The file is named by its full
-    # path, not relative to the working directory: the ircd reads ircd.pem
-    # from its own directory whatever directory the container is run in.
+    # ircd.conf includes GitSync's file, and a missing include stops the
+    # ircd unless GitSync is enabled and names that very file.  With
+    # GitSync off (the default) an empty one stands in; GitSync's first
+    # sync replaces it.  A volume mounted on gitsync/ that is new and empty
+    # gets one here as well.
+    if [ ! -e "$GITSYNCCONF" ]; then
+        if mkdir -p "$(dirname "$GITSYNCCONF")" 2>/dev/null \
+            && printf '%s\n' '# GitSync configuration placeholder' \
+                '# This file will be populated when gitsync runs' > "$GITSYNCCONF"; then
+            echo "Created an empty $GITSYNCCONF (GitSync's file, included by ircd.conf)"
+        else
+            echo "dockerentrypoint: WARNING: could not create $GITSYNCCONF; ircd.conf includes it, so the ircd does not start without it unless GitSync is enabled (is the gitsync/ volume writable by uid $(id -u)?)" >&2
+        fi
+    fi
+
+    # The certificate moved into ssl/.  One left at the old place is not
+    # read any more; say so once per start rather than start silently on a
+    # self-signed one.
+    if [ -s "$OLDIRCDPEM" ] && [ ! "$OLDIRCDPEM" -ef "$IRCDPEM" ]; then
+        echo "dockerentrypoint: NOTE: $OLDIRCDPEM is not used: the certificate is read from $IRCDPEM (SSL_CERTFILE, SSL_KEYFILE). Mount a directory holding ircd.pem on $(dirname "$IRCDPEM") instead." >&2
+    fi
+
+    # Generate a pem file if there isnt one.  An empty one counts as none
+    # (a file made ahead of time, e.g. with touch).  The file is named by
+    # its full path, not relative to the working directory: the ircd reads
+    # ssl/ircd.pem from its own directory whatever directory the container
+    # is run in.  When GitSync distributes the certificate, this
+    # self-signed one is what the server runs on until the first sync that
+    # reaches the repository replaces it.
     if [ ! -s "$IRCDPEM" ] || [ ! -f "$IRCDPEM" ]; then
-        echo "Generating self signed ssl key for ircd.pem"
+        echo "Generating self signed ssl key for $IRCDPEM"
+        mkdir -p "$(dirname "$IRCDPEM")" 2>/dev/null
         if openssl req -new --x509 -days 365 -nodes -out "$IRCDPEM" -newkey rsa:4096 -keyout "$IRCDPEM" -subj "/CN=$IRCD_GENERAL_NAME/"; then
             openssl x509 -subject -dates -fingerprint -noout -in "$IRCDPEM"
         else
-            echo "dockerentrypoint: WARNING: could not generate $IRCDPEM; the ircd does not start without a certificate there unless its conf names another (SSL_CERTFILE, SSL_KEYFILE)" >&2
+            echo "dockerentrypoint: WARNING: could not generate $IRCDPEM; the ircd does not start without a certificate there unless its conf names another (SSL_CERTFILE, SSL_KEYFILE). Is the ssl/ volume writable by uid $(id -u)?" >&2
         fi
     fi
 fi

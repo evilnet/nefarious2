@@ -106,7 +106,8 @@ FROM libs AS runtime
 RUN groupadd -g 1234 nefarious && \
     useradd -u 1234 -g 1234 nefarious && \
     mkdir -p /home/nefarious/ircd/history /home/nefarious/ircd/metadata \
-             /home/nefarious/ircd/webpush /home/nefarious/ircd/cores && \
+             /home/nefarious/ircd/webpush /home/nefarious/ircd/cores \
+             /home/nefarious/ircd/ssl /home/nefarious/ircd/gitsync && \
     chown -R nefarious:nefarious /home/nefarious
 
 # Copy built ircd artifacts from build stage
@@ -143,11 +144,20 @@ COPY tools/docker/ircd-docker.conf /home/nefarious/ircd/ircd-docker.conf
 COPY tools/docker/base.conf-dist /home/nefarious/ircd/base.conf-dist
 COPY tools/docker/ircd.conf /home/nefarious/ircd/ircd.conf
 COPY tools/docker/linesync.conf /home/nefarious/ircd/linesync.conf
+# GitSync's file (GITSYNC_CONF_FILE in base.conf-dist), included by
+# ircd.conf: an empty one until GitSync's first sync writes it.  The
+# entrypoint makes one when a volume on gitsync/ hides this.
+COPY --chown=nefarious:nefarious tools/docker/gitsync.conf /home/nefarious/ircd/gitsync/gitsync.conf
+# ircd.conf includes local.conf: an empty one, so the image starts without
+# one mounted.  Mount yours over it.
+RUN touch /home/nefarious/ircd/local.conf
 
 # Run entrypoint (volume permissions fixed by init container in docker-compose)
 ENTRYPOINT ["/home/nefarious/dockerentrypoint.sh"]
 
 # Run IRCd in foreground with debug logging
 # Set NEFARIOUS_VALGRIND=1 in environment to run under Valgrind
-# Uses ircd.conf which includes local.conf (bind-mount your config there)
+# Uses ircd.conf which includes local.conf (bind-mount your config there).
+# Mount volumes on ssl/ (certificate and key), gitsync/ (GitSync's file and
+# deploy key) and history/, metadata/, webpush/ (the databases).
 CMD ["/home/nefarious/bin/ircd", "-n", "-x", "5", "-f", "ircd.conf"]

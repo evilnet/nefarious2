@@ -3,12 +3,16 @@ services:
     image: ghcr.io/evilnet/nefarious2:latest
     container_name: nefarious
     restart: unless-stopped
+    # docker stop sends SIGTERM; the ircd closes its databases before it
+    # exits.  Give it time to.
+    stop_grace_period: 30s
     ports:
       - "6667:6667"   # IRC (plaintext)
       - "6697:6697"   # IRC (SSL)
       - "7000:7000"   # IRC (plaintext)
+      - "9998:9998"   # IRC (SSL), a second client port
+      - "8443:8443"   # WebSocket (SSL)
       - "4497:4497"   # Server link (SSL)
-      - "9998:9998"   # Services link (SSL)
     environment:
       IRCD_GENERAL_NAME: irc.example.com
       IRCD_GENERAL_DESCRIPTION: "My IRC Server"
@@ -22,12 +26,43 @@ services:
       # saved as base.conf.pre-regenerate.<UTC time> first.
       # IRCD_CONF_REGENERATE: 1
     volumes:
-      # Persist SSL certificate. Create the file first (touch ircd.pem), or
-      # Docker makes a directory of that name; an empty file is filled with
-      # a self-signed certificate on the first start.
-      - ./ircd.pem:/home/nefarious/ircd/ircd.pem
-      # Custom configuration (optional)
+      # Your configuration: operators, links, features.  Create the file
+      # first (it may be empty): for a host path that does not exist,
+      # Docker makes a directory, and the ircd cannot include that.  Leave
+      # the line out to use the image's empty one.
       - ./local.conf:/home/nefarious/ircd/local.conf
+      # The certificate and its key, ssl/ircd.pem.  A directory, not the
+      # file: GitSync installs a new certificate by renaming it into place.
+      # Empty on a first start, it gets a self-signed one.
+      #
+      # PATH CHANGE: the certificate used to be /home/nefarious/ircd/ircd.pem
+      # (mounted as ./ircd.pem).  It is now ssl/ircd.pem; a file at the old
+      # place is not read.  Put your ircd.pem in a directory and mount that
+      # here (a host directory must be owned by uid 1234).
+      - ssl:/home/nefarious/ircd/ssl
+      # GitSync's file (included by ircd.conf) and its SSH deploy key.  Its
+      # checkout is elsewhere (/tmp/gitsync), never in here.
+      - gitsync:/home/nefarious/ircd/gitsync
+      # The databases: chathistory, metadata (read markers, bouncer
+      # sessions), web push.  Without volumes they are lost whenever the
+      # container is recreated, an image upgrade included.
+      - history:/home/nefarious/ircd/history
+      - metadata:/home/nefarious/ircd/metadata
+      - webpush:/home/nefarious/ircd/webpush
+
+  # GitSync - the configuration (and optionally the certificate) from a git
+  # repository, built into the ircd.  In local.conf:
+  #
+  #   Features {
+  #     "GITSYNC_ENABLE" = "TRUE";
+  #     "GITSYNC_REPOSITORY" = "git@github.com:yourorg/linesync-data.git";
+  #     # "GITSYNC_CERT_TAG" = "myserver-cert";  # key + certificate
+  #   };
+  #
+  # The first sync makes the deploy key in the gitsync volume; /GITSYNC
+  # pubkey shows it.  Add it to the repository as a read-only deploy key,
+  # then /GITSYNC force.  The key stays in the volume across restarts and
+  # upgrades.
 
   # Linesync Sidecar - Git-based configuration sync
   # Uncomment to enable automatic config updates from a git repository
@@ -62,3 +97,9 @@ services:
   #     # Optional: sync SSL certs from git tag
   #     # CERT_TAG: myserver-cert
 
+volumes:
+  ssl:
+  gitsync:
+  history:
+  metadata:
+  webpush:

@@ -14,6 +14,28 @@ Features {
 
      # PM Chathistory
      "CHATHISTORY_PRIVATE" = "TRUE";
+
+     # The server's TLS certificate and its key, in one file in the ssl/
+     # directory: mount a volume on the directory, not on the file.
+     # GitSync, when it distributes the certificate, puts a new one in
+     # place by renaming it over this file, which cannot be done to a file
+     # that is itself a mount.  The entrypoint makes a self-signed one here
+     # on a first start.
+     "SSL_CERTFILE" = "ssl/ircd.pem";
+     "SSL_KEYFILE" = "ssl/ircd.pem";
+
+     # GitSync -- off until local.conf sets GITSYNC_ENABLE and
+     # GITSYNC_REPOSITORY.  The file it writes the configuration it pulls
+     # into (ircd.conf includes it) and its SSH deploy key, made on its
+     # first sync, live in the gitsync/ directory: mount a volume there.
+     # Its checkout is somewhere else, never in that directory: a sync
+     # resets the checkout to the repository, so files of the server's own
+     # in it would be edits to the repository's working tree.  /tmp/gitsync
+     # is in the container's own layer; after the container is recreated,
+     # the first sync clones again.
+     "GITSYNC_CONF_FILE" = "gitsync/gitsync.conf";
+     "GITSYNC_SSH_KEY" = "gitsync/gitsync_key";
+     "GITSYNC_LOCAL_PATH" = "/tmp/gitsync";
 };
 
 Admin {
@@ -114,6 +136,7 @@ Port {
      ssl = yes;
 };
 
+# A second TLS port for clients.
 Port {
      port = 9998;
      ssl = yes;
