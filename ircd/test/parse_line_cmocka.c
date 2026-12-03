@@ -81,6 +81,8 @@ static struct {
   int ml_fails;            /* multiline_fail_batch() */
   int auth_too_long;       /* authenticate_too_long() */
   char reply_label[64];    /* the label the last send_reply() went under */
+  int charges;             /* fakelag_charge_client() calls */
+  int charged_lag;         /* the lag the last of them was asked for */
 } seen;
 
 static void record_handler(const char *cmd, int parc, char *parv[])
@@ -349,6 +351,8 @@ int get_lag_factor(struct Client *cptr)
 int fakelag_charge_client(struct Client *cptr, const char *cmd, int lag)
 {
   (void)cmd;
+  seen.charges++;
+  seen.charged_lag = lag;
   return fakelag_charge(&cli_lagcredit(cptr), lag);
 }
 
@@ -1326,6 +1330,190 @@ static void client_batch_fakelag_only_its_own_lines(void **state)
   user_cap(CAP_BATCH, 0);
 }
 
+/* The client-batch meter's figures (batch_meter.h): for every client line
+ * the parser keeps the line's size as sent (tags, command and all, without
+ * the line ending) and its price, lagmin + bytes/lagfactor -- the class's
+ * figures as the ordinary charge site resolves them, or 2 and 120 before
+ * registration -- whatever the ordinary fake-lag charge then makes of the
+ * line, which these figures do not change. */
+
+/** Parse @a line (copied, so the parser may write into it) as @a cptr's. */
+static int parse_client_copy(struct Client *cptr, const char *line)
+{
+  static char buf[1024];
+  size_t len = strlen(line);
+
+  assert_true(len < sizeof(buf));
+  memcpy(buf, line, len + 1);
+  memset(&seen, 0, sizeof(seen));
+  return parse_client(cptr, buf, buf + len);
+}
+
+/** "@a=<300 bytes> PRIVMSG #c :hi" in @a buf. */
+static const char *line_with_big_tag(char *buf, size_t size)
+{
+  assert_true(size > 3 + 300 + 16);
+  memcpy(buf, "@a=", 3);
+  memset(buf + 3, 'v', 300);
+  strcpy(buf + 303, " PRIVMSG #c :hi");
+  return buf;
+}
+
+static void client_line_figures_count_tags(void **state)
+{
+  char line[400];
+  size_t len;
+
+  (void)state;
+  line_with_big_tag(line, sizeof(line));
+  len = strlen(line);
+  test_lagfactor = 120;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(cli_line_bytes(&user), len);
+  assert_int_equal(cli_line_cost(&user), 2 + len / 120);
+  assert_true(cli_line_cost(&user) > 2);   /* the tag region counted */
+  /* The ordinary charge is unchanged: parameters only. */
+  assert_int_equal(seen.charges, 1);
+  assert_int_equal(seen.charged_lag, 2 + strlen("#c :hi") / 120);
+  assert_int_equal(cli_since(&user), 1000 + 2 + strlen("#c :hi") / 120);
+
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+}
+
+static void client_line_figures_before_registration(void **state)
+{
+  char line[400];
+  size_t len;
+
+  (void)state;
+  /* Unregistered: the class's lag factor is the cached 0 of a zeroed
+   * connection, so the ordinary charge makes nothing of the line. */
+  cli_status(&user) = STAT_UNKNOWN_USER;
+  con_handler(&user_con) = UNREGISTERED_HANDLER;
+  test_lagfactor = 0;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+
+  memcpy(line, "PING :", 6);
+  memset(line + 6, 'x', 250);
+  line[256] = '\0';
+  len = strlen(line);
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 1);
+  assert_int_equal(cli_line_bytes(&user), len);
+  assert_int_equal(cli_line_cost(&user), 2 + len / 120);
+  assert_int_equal(seen.charges, 0);
+  assert_int_equal(cli_since(&user), 1000);
+
+  cli_status(&user) = STAT_USER;
+  con_handler(&user_con) = CLIENT_HANDLER;
+  cli_since(&user) = 0;
+}
+
+static void client_line_figures_lagfactor_zero(void **state)
+{
+  const char *line = "PRIVMSG #c :hi";
+
+  (void)state;
+  test_lagfactor = 0;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(cli_line_bytes(&user), strlen(line));
+  assert_int_equal(cli_line_cost(&user), 0);
+}
+
+static void client_line_figures_cut_line(void **state)
+{
+  char line[600];
+
+  (void)state;
+  test_lagfactor = 120;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  /* figures from an earlier line first, so 0 below is a reset */
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_not_equal(cli_line_bytes(&user), 0);
+  assert_int_not_equal(cli_line_cost(&user), 0);
+
+  memcpy(line, "PING :", 6);
+  memset(line + 6, 'x', 507);
+  line[513] = '\0';
+  assert_int_equal(parse_client_copy(&user, line), -1);
+  assert_int_equal(seen.last_numeric, ERR_INPUTTOOLONG);
+  assert_int_equal(cli_line_bytes(&user), 0);
+  assert_int_equal(cli_line_cost(&user), 0);
+  /* still charged on the ordinary clock, as a full-body line */
+  assert_int_equal(seen.charges, 1);
+  assert_int_equal(seen.charged_lag, 2 + BUFSIZE / 120);
+
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+}
+
+static void client_line_figures_reset_each_line(void **state)
+{
+  char line[400];
+  const char *second = "PRIVMSG #c :hi";
+
+  (void)state;
+  test_lagfactor = 120;
+  cli_since(&user) = 1000;
+  cli_lagcredit(&user) = 0;
+  line_with_big_tag(line, sizeof(line));
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(cli_line_bytes(&user), strlen(line));
+  assert_int_equal(cli_line_cost(&user), 2 + strlen(line) / 120);
+
+  assert_int_equal(parse_client_copy(&user, second), 0);
+  assert_int_equal(cli_line_bytes(&user), strlen(second));
+  assert_int_equal(cli_line_cost(&user), 2 + strlen(second) / 120);
+
+  test_lagfactor = 0;
+  cli_since(&user) = 0;
+}
+
+/* The flag for tags a batch member may not carry: any tag but batch and
+ * draft/multiline-concat, whether or not the parser acts on it, and
+ * whatever capabilities are negotiated. */
+static void client_line_other_tags_flag(void **state)
+{
+  static const struct { const char *line; int other; } cases[] = {
+    { "PING :none", 0 },
+    { "@batch=r PING :x", 0 },
+    { "@batch=r;draft/multiline-concat PING :x", 0 },
+    { "@batch=r;label=x PING :x", 1 },
+    { "@+a=b;batch=r PING :x", 1 },
+    { "@zzz;batch=r PING :x", 1 },
+    { "@label=x PING :x", 1 },
+    { "PING :none again", 0 },
+  };
+  size_t i;
+  int pass;
+
+  (void)state;
+  for (pass = 0; pass < 2; pass++) {
+    /* pass 0: message-tags only; pass 1: multiline, batch and
+     * labeled-response in use too */
+    if (pass == 1) {
+      user_cap(CAP_DRAFT_MULTILINE, 1);
+      user_cap(CAP_BATCH, 1);
+      user_cap(CAP_LABELEDRESP, 1);
+    }
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      assert_int_equal(parse_client_copy(&user, cases[i].line), 0);
+      assert_int_equal(seen.handler_calls, 1);
+      if (cli_line_other_tags(&user) != cases[i].other)
+        fail_msg("pass %d, \"%s\": other tags %d, want %d", pass,
+                 cases[i].line, cli_line_other_tags(&user), cases[i].other);
+    }
+  }
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  user_cap(CAP_LABELEDRESP, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1353,6 +1541,12 @@ int main(void)
     cmocka_unit_test(client_overlong_line_417_label),
     cmocka_unit_test(client_cannot_set_fallback_mark),
     cmocka_unit_test(server_bx_line_fills_the_stash),
+    cmocka_unit_test(client_line_figures_count_tags),
+    cmocka_unit_test(client_line_figures_before_registration),
+    cmocka_unit_test(client_line_figures_lagfactor_zero),
+    cmocka_unit_test(client_line_figures_cut_line),
+    cmocka_unit_test(client_line_figures_reset_each_line),
+    cmocka_unit_test(client_line_other_tags_flag),
   };
 
   return cmocka_run_group_tests(tests, group_setup, NULL);

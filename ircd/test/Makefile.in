@@ -1115,8 +1115,14 @@ send_tags_cmocka: $(SEND_TAGS_CMOCKA_OBJS)
 parse_line_cmocka.o: ${srcdir}/parse_line_cmocka.c ../parse.c
 	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/parse_line_cmocka.c
 
+# The real batch_meter_price(), with which parse_client() keeps each line's
+# price, compiled for --gc-sections like parse.c: the meter's account
+# table and the ircrandom() it seeds from are not linked.
+batch_meter_parse.o: ../batch_meter.c ../../include/batch_meter.h
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../batch_meter.c
+
 # The orphan hold's pure rules (parse_client() asks whether a PONG is free).
-PARSE_LINE_CMOCKA_OBJS = parse_line_cmocka.o ../ircd_string.o ../recv_classify.o input_hold_test.o
+PARSE_LINE_CMOCKA_OBJS = parse_line_cmocka.o ../ircd_string.o ../recv_classify.o input_hold_test.o batch_meter_parse.o
 parse_line_cmocka: $(PARSE_LINE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(PARSE_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

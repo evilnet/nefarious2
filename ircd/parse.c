@@ -31,6 +31,7 @@
 #include "class.h"
 #include "crdt_hlc.h"
 #include "authtoken.h"
+#include "batch_meter.h"
 #include "client.h"
 #include "forwarded_label.h"
 #include "channel.h"
@@ -1527,6 +1528,20 @@ static int batch_end_names(const char *params, const char *ref)
   return *params == '\0';
 }
 
+/** Is the client tag @a tag (@a len bytes, "key" or "key=value") one a
+ * batch member may carry -- batch or draft/multiline-concat?  An empty
+ * item (";;") is no tag and counts as one that may be carried. */
+static int client_tag_member_ok(const char *tag, size_t len)
+{
+  const char *eq = memchr(tag, '=', len);
+  size_t key = eq ? (size_t)(eq - tag) : len;
+
+  if (len == 0)
+    return 1;
+  return (key == 5 && 0 == strncmp(tag, "batch", 5))
+      || (key == 22 && 0 == strncmp(tag, "draft/multiline-concat", 22));
+}
+
 /** The body of parse_client(): one line from a user. */
 static int
 parse_client_line(struct Client *cptr, char *buffer, char *bufend)
@@ -1543,6 +1558,12 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   MessageHandler  handler = 0;
 
   Debug((DEBUG_DEBUG, "Client Parsing: %s", buffer));
+
+  /* The client-batch meter's figures for this line (batch_meter.h): none
+   * until the line is known to be whole, below. */
+  cli_line_bytes(cptr) = 0;
+  cli_line_cost(cptr) = 0;
+  cli_line_other_tags(cptr) = 0;
 
   if (IsDead(cptr))
     return 0;
@@ -1564,7 +1585,8 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
    * its tags gets an unlabeled 417.  It is charged as a line with a full body, or a client
    * could have 417s answered at wire speed.  An open multiline batch
    * fails: the cut line may have been one of its lines, and delivering
-   * the rest would change the message. */
+   * the rest would change the message.  Its batch-meter figures stay 0:
+   * it is charged here, on the ordinary clock, and never joins a batch. */
   if (!IsServer(cptr) && !IsHandshake(cptr)
       && recv_line_overlong(cptr, buffer, bufend - buffer)) {
     int is_auth = overlong_line_is_authenticate(buffer, bufend);
@@ -1595,6 +1617,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
       return CPTR_KILLED;
     return -1;
   }
+
+  /* The line as it reached us, tags, any prefix and leading spaces
+   * included -- taken before anything below writes into the buffer. */
+  cli_line_bytes(cptr) = bufend - buffer;
 
   para[0] = cli_name(from);
   for (ch = buffer; *ch == ' '; ch++);  /* Eat leading spaces */
@@ -1675,6 +1701,11 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
         while (next_semi < tag_end && *next_semi != ';')
           next_semi++;
         tag_len = next_semi - tag_name;
+
+        /* For the batch meter: a tag a batch member may not carry, seen
+         * whether or not the branches below act on it. */
+        if (!client_tag_member_ok(tag_name, tag_len))
+          cli_line_other_tags(cptr) = 1;
 
         /* Check for label= tag */
         if (strncmp(tag_name, "label=", 6) == 0) {
@@ -1814,6 +1845,14 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
     lagmin = 2;
   if (lagfactor < 0)
     lagfactor = 120;
+  /* The line's price alone for the batch meter, over the whole line as
+   * received: the raw figure, before the oper / MFLG_SLOW exemption and
+   * any credit below.  Before registration the class's figures are not
+   * in force (the cached 0 makes the ordinary charge nothing), so the
+   * defaults apply. */
+  cli_line_cost(cptr) = IsUser(cptr)
+      ? batch_meter_price(lagmin, lagfactor, cli_line_bytes(cptr))
+      : batch_meter_price(2, 120, cli_line_bytes(cptr));
   if (((mptr->flags & MFLG_SLOW) || !IsAnOper(cptr)) && lagfactor > 0) {
     int lag = lagmin + i / lagfactor;
     /*

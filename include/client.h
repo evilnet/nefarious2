@@ -62,6 +62,9 @@
 #ifndef INCLUDED_websocket_h
 #include "websocket.h"          /* WS_MAX_FRAME */
 #endif
+#ifndef INCLUDED_batch_meter_h
+#include "batch_meter.h"        /* struct BatchMeterClocks */
+#endif
 
 struct ConfItem;
 struct Listener;
@@ -651,6 +654,12 @@ struct Connection
   /* Current message @batch tag for PRIVMSG interception */
   char                con_msg_batch_tag[65]; /**< @batch tag from current message (IRCv3 allows up to 64 chars) */
   unsigned char       con_msg_concat; /**< draft/multiline-concat tag present */
+  /* The current line's figures for the client-batch meter (parse_client(),
+   * zeroed at the start of every line; both 0 for a cut, overlong line). */
+  unsigned int        con_line_bytes; /**< The line as received: tags, any prefix, command and parameters, without the line ending */
+  int                 con_line_cost;  /**< Its price alone, batch_meter_price() of con_line_bytes with the class's lag minimum and factor as the fake-lag charge resolves them (2 and 120 before registration); before any oper or MFLG_SLOW exemption and any credit */
+  unsigned char       con_line_other_tags; /**< 1 when its tag region held a tag other than batch and draft/multiline-concat (read or not, whatever capabilities are negotiated) */
+  struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
   unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
   struct ForwardedLabel con_fwd_labels[MAX_FORWARDED_LABELS]; /**< Forwarded label FIFO */
@@ -1259,6 +1268,24 @@ struct Client {
 #define con_line_seq(con)	((con)->con_line_seq)
 /** Get the number of lines parsed from a client. */
 #define cli_line_seq(cli)	con_line_seq(cli_connect(cli))
+/** Get the size of a connection's current line as received. */
+#define con_line_bytes(con)	((con)->con_line_bytes)
+/** Get the size of a client's current line as received. */
+#define cli_line_bytes(cli)	con_line_bytes(cli_connect(cli))
+/** Get the price of a connection's current line alone (batch meter). */
+#define con_line_cost(con)	((con)->con_line_cost)
+/** Get the price of a client's current line alone (batch meter). */
+#define cli_line_cost(cli)	con_line_cost(cli_connect(cli))
+/** Did a connection's current line carry a tag other than batch and
+ * draft/multiline-concat? */
+#define con_line_other_tags(con)	((con)->con_line_other_tags)
+/** Did a client's current line carry a tag other than batch and
+ * draft/multiline-concat? */
+#define cli_line_other_tags(cli)	con_line_other_tags(cli_connect(cli))
+/** Get a connection's client-batch meter clocks. */
+#define con_batch_meter(con)	((con)->con_batch_meter)
+/** Get a client's connection's client-batch meter clocks. */
+#define cli_batch_meter(cli)	con_batch_meter(cli_connect(cli))
 #define con_token_auth(con)	((con)->con_token_auth)
 /** Get the client-only tags buffer for TAGMSG relay. */
 #define con_client_tags(con)	((con)->con_client_tags)
