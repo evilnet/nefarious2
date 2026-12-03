@@ -123,15 +123,15 @@ int m_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     bounce_record_activity(sptr);
   }
 
-  if (parc < 2 || EmptyString(parv[1]))
-    return send_reply(sptr, ERR_NORECIPIENT, MSG_PRIVATE);
-
   /*
    * Check for multiline batch interception (draft/multiline).
    * If this message has a @batch tag matching an active multiline batch,
    * add it to the batch instead of delivering immediately.
-   * This must be checked BEFORE the empty-text check so that blank lines
-   * in a multiline batch can reach multiline_add_message() for validation.
+   * This must be checked BEFORE the no-recipient and empty-text checks:
+   * a member with no target fails the batch (MULTILINE_INVALID_TARGET,
+   * charged with it) rather than draw a 411 -- the parser exempts a
+   * member from the ordinary clock, so a 411 here would be an uncharged
+   * command -- and a blank line must reach multiline_add_message().
    * A line tagged with any other reference never gets here: the parser
    * drops it as a dead line (multiline_dead_line()).
    */
@@ -139,9 +139,13 @@ int m_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
     /* This PRIVMSG is part of an active multiline batch - add to batch.
      * Target validation happens inside multiline_add_message(). */
-    return multiline_add_message(sptr, parv[1],
+    return multiline_add_message(sptr,
+             (parc >= 2 && !EmptyString(parv[1])) ? parv[1] : "",
              (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 0);
   }
+
+  if (parc < 2 || EmptyString(parv[1]))
+    return send_reply(sptr, ERR_NORECIPIENT, MSG_PRIVATE);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);
@@ -246,20 +250,25 @@ int mo_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     bounce_record_activity(sptr);
   }
 
+  /*
+   * Check for multiline batch interception (draft/multiline), before the
+   * no-recipient and empty-text checks, as m_privmsg() does: a member with
+   * no target fails the batch, and an oper's blank member line stays in
+   * its batch.
+   */
+  if (cli_msg_batch_tag(sptr)[0] != '\0' &&
+      cli_ml_batch_id(sptr)[0] != '\0' &&
+      strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
+    return multiline_add_message(sptr,
+             (parc >= 2 && !EmptyString(parv[1])) ? parv[1] : "",
+             (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 0);
+  }
+
   if (parc < 2 || EmptyString(parv[1]))
     return send_reply(sptr, ERR_NORECIPIENT, MSG_PRIVATE);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);
-
-  /*
-   * Check for multiline batch interception (draft/multiline).
-   */
-  if (cli_msg_batch_tag(sptr)[0] != '\0' &&
-      cli_ml_batch_id(sptr)[0] != '\0' &&
-      strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0) {
-    return multiline_add_message(sptr, parv[1], parv[parc - 1], cli_msg_concat(sptr), 0);
-  }
 
   count = unique_name_vector(parv[1], ',', vector, MAXTARGETS);
 

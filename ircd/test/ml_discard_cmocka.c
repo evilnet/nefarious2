@@ -69,13 +69,16 @@ static struct {
   int n;
   char code[64];
   char context[64];
+  char desc[160];
   char label[64];
 } failed;
 void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description)
 {
-  (void)command; (void)description;
+  (void)command;
   failed.n++;
+  snprintf(failed.desc, sizeof(failed.desc), "%s",
+           description ? description : "");
   snprintf(failed.code, sizeof(failed.code), "%s", code);
   snprintf(failed.context, sizeof(failed.context), "%s",
            context ? context : "");
@@ -129,13 +132,14 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   (void)subsys; (void)severity; (void)flags; (void)fmt;
 }
 
-/* The settings: the meter's window 40, a batch times out after 30 s, at
- * most 100 lines and 4096 bytes. */
+/* The settings: the meter's window 40, a batch times out after
+ * test_timeout seconds (30), at most 100 lines and 4096 bytes. */
+static int test_timeout = 30;
 int feature_int(enum Feature feat)
 {
   switch (feat) {
     case FEAT_MULTILINE_METER_WINDOW: return 40;
-    case FEAT_CLIENT_BATCH_TIMEOUT:   return 30;
+    case FEAT_CLIENT_BATCH_TIMEOUT:   return test_timeout;
     case FEAT_MULTILINE_MAX_LINES:    return 100;
     case FEAT_MULTILINE_MAX_BYTES:    return 4096;
     default:                          return 0;
@@ -157,6 +161,18 @@ int get_lag_factor(struct Client *cptr)
 
 time_t CurrentTime;
 
+/* fakelag.c: a batch's overflow goes through the same charge as a single
+ * line's (its credit and borrow); noted, then charged whole. */
+static int lag_charges;
+static char lag_cmd[16];
+int fakelag_charge_client(struct Client *cptr, const char *cmd, int lag)
+{
+  (void)cptr;
+  lag_charges++;
+  snprintf(lag_cmd, sizeof(lag_cmd), "%s", cmd);
+  return lag;
+}
+
 /* ------------------------------------------------------------------ */
 
 static struct Client cli;
@@ -174,6 +190,9 @@ static int setup(void **state)
   CapSet(cli_active_own(&cli), CAP_BATCH);
   CurrentTime = 1000;
   cli_since(&cli) = 1000;
+  test_timeout = 30;
+  lag_charges = 0;
+  lag_cmd[0] = '\0';
   n_acked = 0;
   links_freed = 0;
   memset(&failed, 0, sizeof(failed));
@@ -234,7 +253,8 @@ static void test_cap_dropped_fails_under_the_batch_label(void **state)
   multiline_cap_dropped(&cli, 1);
   assert_int_equal(failed.n, 1);
   assert_string_equal(failed.code, "MULTILINE_INVALID");
-  assert_string_equal(failed.context, "r1");
+  assert_string_equal(failed.context, "");          /* the draft's form */
+  assert_non_null(strstr(failed.desc, "r1"));       /* named in the text */
   assert_string_equal(failed.label, "m1");
   assert_int_equal(n_acked, 0);
   assert_string_equal(cli_label(&cli), "c1");
@@ -257,13 +277,15 @@ static void test_cap_dropped_labels_inert(void **state)
   open_batch("r2", "m2", 1);
   multiline_cap_dropped(&cli, 0);
   assert_int_equal(failed.n, 1);
-  assert_string_equal(failed.context, "r2");
+  assert_string_equal(failed.context, "");
+  assert_non_null(strstr(failed.desc, "r2"));
   assert_string_equal(failed.label, "");
   assert_int_equal(links_freed, 1);
 }
 
 /* A ghost's batch at its revive: no socket, nothing sent; the Connection
- * lives on, so it is charged; its tail. */
+ * lives on, so it is charged by size; no tail (the next socket on that
+ * Connection sends none of the old batch's lines). */
 static void test_discard_batch_charges_without_a_word(void **state)
 {
   (void)state;
@@ -277,7 +299,7 @@ static void test_discard_batch_charges_without_a_word(void **state)
   assert_int_equal(links_freed, 3);
   assert_string_equal(con_ml_batch_id(&con), "");
   assert_int_equal(ml_clock(), 1000 + 5);
-  assert_tail_live();
+  assert_int_equal(con_batch_tail(&con), 0);
 }
 
 /* The Connection freed with a batch open: its lines go with it; nothing
@@ -370,11 +392,30 @@ static void test_stopped_charges_once(void **state)
 static void test_stopped_past_the_window_charges_the_ordinary_clock(void **state)
 {
   (void)state;
+  /* one window of thrown-away input already: the batch's whole ordinary
+   * price, through the ordinary charge of its command */
+  con_batch_meter(&con).waste[BATCH_METER_MULTILINE] = 1000 + 40;
   con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 40;
   open_batch_priced("r7", "", 10, 10, 20);
   ml_batch_stopped(&cli, NULL, NULL, NULL);
   assert_int_equal(ml_clock(), 1000 + 40);
   assert_int_equal(cli_since(&cli), 1000 + 20);
+  assert_int_equal(lag_charges, 1);
+  assert_string_equal(lag_cmd, "PRIVMSG");
+}
+
+/* The meter at its top from DELIVERED batches, nothing thrown away: a
+ * refused batch's size is absorbed whole (waste clock) -- an honest
+ * client's refusal lands nothing on the ordinary clock. */
+static void test_stopped_at_the_top_of_the_meter_is_not_lagged(void **state)
+{
+  (void)state;
+  con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 40;
+  open_batch_priced("r7h", "", 20, 20, 40);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  assert_int_equal(cli_since(&cli), 1000);
+  assert_int_equal(lag_charges, 0);
+  assert_int_equal(con_batch_meter(&con).waste[BATCH_METER_MULTILINE], 1000 + 20);
 }
 
 /* A batch that only partly fits under the window: the unabsorbed share of
@@ -383,16 +424,17 @@ static void test_stopped_past_the_window_charges_the_ordinary_clock(void **state
 static void test_stopped_partly_fitting_charges_its_share(void **state)
 {
   (void)state;
-  /* debt 39 of 40: of a dead cost of 10, 1 fits, 9 do not: 20 x 9 / 10 =
+  /* 39 of 40 thrown away: of a dead cost of 10, 1 fits, 9 do not: 20 x 9 / 10 =
    * 18 on the ordinary clock */
+  con_batch_meter(&con).waste[BATCH_METER_MULTILINE] = 1000 + 39;
   con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 39;
   open_batch_priced("r7p", "", 10, 10, 20);
   ml_batch_stopped(&cli, NULL, NULL, NULL);
   assert_int_equal(ml_clock(), 1000 + 40);
   assert_int_equal(cli_since(&cli), 1000 + 18);
-  /* rounded up: debt 38, dead 3, cost 7 -- 1 of 3 unabsorbed: 7/3 -> 3 */
+  /* rounded up: 38 thrown away, dead 3, cost 7 -- 1 of 3 unabsorbed: 7/3 -> 3 */
   cli_since(&cli) = 1000;
-  con_batch_meter(&con).since[BATCH_METER_MULTILINE] = 1000 + 38;
+  con_batch_meter(&con).waste[BATCH_METER_MULTILINE] = 1000 + 38;
   open_batch_priced("r7q", "", 3, 3, 7);
   ml_batch_stopped(&cli, NULL, NULL, NULL);
   assert_int_equal(cli_since(&cli), 1000 + 3);
@@ -438,7 +480,8 @@ static void test_member_with_another_tag_fails_the_batch(void **state)
   assert_int_equal(multiline_add_message(&cli, "#c", "two", 0, 0), -1);
   assert_int_equal(failed.n, 1);
   assert_string_equal(failed.code, "MULTILINE_INVALID");
-  assert_string_equal(failed.context, "r9");
+  assert_string_equal(failed.context, "");
+  assert_non_null(strstr(failed.desc, "r9"));
   assert_string_equal(failed.label, "m9");
   assert_string_equal(cli_label(&cli), "x9");      /* the member's own */
   assert_int_equal(cli_label_responded(&cli), 0);  /* left to the ACK */
@@ -512,6 +555,57 @@ static void test_dead_rule_outlives_the_capability_while_the_tail_lives(void **s
   assert_int_equal(multiline_tail_live(&cli), 0);
 }
 
+/* CLIENT_BATCH_TIMEOUT 0 (batches never time out) still ends a tail by
+ * time: after 30 s. */
+static void test_tail_ends_by_time_with_no_batch_timeout(void **state)
+{
+  (void)state;
+  test_timeout = 0;
+  open_batch("rT", "", 1);
+  multiline_cap_dropped(&cli, 0);
+  assert_int_equal(multiline_tail_live(&cli), 1);
+  CurrentTime = 1000 + 29;
+  assert_int_equal(multiline_tail_live(&cli), 1);
+  CurrentTime = 1000 + 30;
+  assert_int_equal(multiline_tail_live(&cli), 0);
+  assert_int_equal(con_batch_tail(&con), 0);
+}
+
+/* Arming the batch's label for its answer when the BATCH - line carries a
+ * label of its own: that label is ACKed first (it has no other answer),
+ * then the batch's is armed.  No label of its own: armed directly. */
+static void test_label_arm_acks_the_end_line_label_first(void **state)
+{
+  int armed;
+
+  (void)state;
+  open_batch("rL", "A1", 1);
+  ircd_strncpy(cli_label(&cli), "B1", sizeof(con.con_label));
+  cli_label_responded(&cli) = 0;
+  armed = ml_label_arm(&cli);
+  assert_int_equal(armed, 1);
+  assert_int_equal(n_acked, 1);
+  assert_string_equal(acked[0], "B1");
+  assert_string_equal(cli_label(&cli), "A1");
+  assert_int_equal(cli_label_responded(&cli), 0);
+  ml_label_disarm(&cli, armed);
+
+  /* no label of its own */
+  armed = ml_label_arm(&cli);
+  assert_int_equal(armed, 1);
+  assert_int_equal(n_acked, 1);
+  assert_string_equal(cli_label(&cli), "A1");
+  ml_label_disarm(&cli, armed);
+
+  /* no batch label: nothing armed, the line's own label left alone */
+  con_ml_label(&con)[0] = '\0';
+  ircd_strncpy(cli_label(&cli), "B2", sizeof(con.con_label));
+  assert_int_equal(ml_label_arm(&cli), 0);
+  assert_int_equal(n_acked, 1);
+  assert_string_equal(cli_label(&cli), "B2");
+  multiline_free_connection(&con);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -524,6 +618,9 @@ int main(void)
     cmocka_unit_test_setup(test_stopped_charges_once, setup),
     cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
     cmocka_unit_test_setup(test_stopped_partly_fitting_charges_its_share, setup),
+    cmocka_unit_test_setup(test_stopped_at_the_top_of_the_meter_is_not_lagged, setup),
+    cmocka_unit_test_setup(test_tail_ends_by_time_with_no_batch_timeout, setup),
+    cmocka_unit_test_setup(test_label_arm_acks_the_end_line_label_first, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),

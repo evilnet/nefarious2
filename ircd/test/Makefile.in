@@ -1285,7 +1285,7 @@ ml_discard_cmocka.o: ${srcdir}/ml_discard_cmocka.c ../m_batch.c
 
 # batch_meter_parse.o: the meter's pure functions (ml_batch_stopped()
 # charges through batch_meter_dead()), for --gc-sections like m_batch.c.
-ML_DISCARD_CMOCKA_OBJS = ml_discard_cmocka.o ../ircd_string.o batch_meter_parse.o
+ML_DISCARD_CMOCKA_OBJS = ml_discard_cmocka.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 ml_discard_cmocka: $(ML_DISCARD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_DISCARD_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

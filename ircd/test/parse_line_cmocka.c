@@ -1663,8 +1663,17 @@ static void client_dead_lines_past_the_window_pay_ordinary_lag(void **state)
   user_cap(CAP_DRAFT_MULTILINE, 1);
   user_cap(CAP_BATCH, 1);
   test_dead = 1;
-  /* a full window ahead: nothing more is absorbed */
+  /* the meter clock a full window ahead from DELIVERED batches, nothing
+   * thrown away yet: absorbed (the waste clock), no ordinary charge */
   cli_batch_meter(&user).since[BATCH_METER_MULTILINE] = 1000 + 40;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 0);
+  assert_int_equal(cli_since(&user), 1000);
+  assert_int_equal(cli_batch_meter(&user).waste[BATCH_METER_MULTILINE],
+                   1000 + 1);
+  /* a full window of thrown-away input: nothing more is absorbed */
+  cli_batch_meter(&user).waste[BATCH_METER_MULTILINE] = 1000 + 40;
   assert_int_equal(parse_client_copy(&user, line), 0);
   assert_int_equal(seen.handler_calls, 0);
   assert_int_equal(cli_line_dead(&user), 1);
@@ -1681,7 +1690,7 @@ static void client_dead_lines_past_the_window_pay_ordinary_lag(void **state)
   cli_since(&user) = 1001;
   assert_int_equal(parse_client_copy(&user, line), 0);
   assert_int_equal(seen.charges, 0);
-  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+  assert_int_equal(cli_batch_meter(&user).waste[BATCH_METER_MULTILINE],
                    1001 + 40);
 
   /* the meter off (window 0): ordinary lag, as before the meter */
@@ -1717,6 +1726,7 @@ static void client_dead_line_partly_fitting_pays_ordinary_lag(void **state)
   assert_int_equal(len / 120, 2);
   test_dead = 1;
   cli_batch_meter(&user).since[BATCH_METER_MULTILINE] = 1000 + 39;
+  cli_batch_meter(&user).waste[BATCH_METER_MULTILINE] = 1000 + 39;
   assert_int_equal(parse_client_copy(&user, line), 0);
   assert_int_equal(seen.handler_calls, 0);
   assert_int_equal(seen.charges, 1);

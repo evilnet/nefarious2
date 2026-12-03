@@ -242,24 +242,30 @@ void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
 int batch_meter_dead(struct BatchMeterClocks *conn, enum BatchMeterKind kind,
                      int cost, int window, int clamp, time_t now)
 {
-  int debt, room;
+  int debt, wasted, absorbed;
 
   if (cost <= 0)
     return 0;
   if (window <= 0 || !conn || !kind_ok(kind))
     return cost;
   clamp = clamp_of(clamp, window);
+
+  /* (1) The meter clock: the connection's own next batch waits for what it
+   * threw away, up to one window -- never pulled back from beyond it (an
+   * oversize batch admitted on an empty meter). */
   rebase(&conn->since[kind], clamp, now);
   debt = debt_of(conn->since[kind], now, clamp);
-  if (debt >= window)
-    return cost;
-  room = window - debt;
-  if (cost <= room) {
-    conn->since[kind] = now + debt + cost;
-    return 0;
-  }
-  conn->since[kind] = now + window;
-  return cost - room;
+  if (debt < window)
+    conn->since[kind] = now + (cost >= window - debt ? window : debt + cost);
+
+  /* (2) The waste clock: thrown-away input alone, one window of it
+   * absorbed; the rest is returned. */
+  rebase(&conn->waste[kind], window, now);
+  wasted = debt_of(conn->waste[kind], now, window);
+  absorbed = cost < window - wasted ? cost : window - wasted;
+  if (absorbed > 0)
+    conn->waste[kind] = now + wasted + absorbed;
+  return cost - absorbed;
 }
 
 /** Does the token [@a p, @a e) equal @a name, case-insensitively? */

@@ -188,20 +188,23 @@ int m_notice(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   ClrFlag(sptr, FLAG_TS8);
 
-  if (parc < 2 || EmptyString(parv[1]))
-    return send_reply(sptr, ERR_NORECIPIENT, MSG_NOTICE);
-
   /*
    * Check for multiline batch interception (draft/multiline).
-   * Must be checked BEFORE the empty-text check so that blank lines
-   * in a multiline batch can reach multiline_add_message() for validation.
+   * Must be checked BEFORE the no-recipient and empty-text checks: a member
+   * with no target fails the batch (MULTILINE_INVALID_TARGET, charged with
+   * it) rather than draw an uncharged 411, and blank lines in a multiline
+   * batch must reach multiline_add_message() for validation.
    */
   /* A line tagged with another reference never gets here: the parser
    * drops it as a dead line (multiline_dead_line()). */
   if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0'
       && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0)
-    return multiline_add_message(sptr, parv[1],
+    return multiline_add_message(sptr,
+             (parc >= 2 && !EmptyString(parv[1])) ? parv[1] : "",
              (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
+
+  if (parc < 2 || EmptyString(parv[1]))
+    return send_reply(sptr, ERR_NORECIPIENT, MSG_NOTICE);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);
@@ -357,16 +360,17 @@ int mo_notice(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   ClrFlag(sptr, FLAG_TS8);
 
-  if (parc < 2 || EmptyString(parv[1]))
-    return send_reply(sptr, ERR_NORECIPIENT, MSG_NOTICE);
-
-  /* Multiline batch interception for NOTICE */
-  /* A line tagged with another reference never gets here: the parser
-   * drops it as a dead line (multiline_dead_line()). */
+  /* Multiline batch interception for NOTICE, before the no-recipient
+   * check (m_notice()).  A line tagged with another reference never gets
+   * here: the parser drops it as a dead line (multiline_dead_line()). */
   if (cli_msg_batch_tag(sptr)[0] != '\0' && cli_ml_batch_id(sptr)[0] != '\0'
       && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) == 0)
-    return multiline_add_message(sptr, parv[1],
+    return multiline_add_message(sptr,
+             (parc >= 2 && !EmptyString(parv[1])) ? parv[1] : "",
              (parc >= 3) ? parv[parc - 1] : NULL, cli_msg_concat(sptr), 1);
+
+  if (parc < 2 || EmptyString(parv[1]))
+    return send_reply(sptr, ERR_NORECIPIENT, MSG_NOTICE);
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);

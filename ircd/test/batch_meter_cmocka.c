@@ -243,13 +243,16 @@ static void test_window_zero(void **state)
   batch_meter_charge(&c, "bob", ML, 100, 0, CL, NOW);
   assert_memory_equal(&c, &before, sizeof(c));
   assert_int_equal(fresh_wait("bob", ML, 100, NOW), 40);   /* unchanged */
-  /* off: nothing absorbed, all 5 returned */
+  /* off: nothing absorbed, all 5 returned, neither clock moved */
   assert_int_equal(batch_meter_dead(&c, ML, 5, 0, CL, NOW), 5);
   assert_memory_equal(&c, &before, sizeof(c));
+  assert_int_equal(c.waste[ML], 0);
 }
 
-/* Dead lines fill the connection's clock up to the window, then stop; what
- * does not fit is returned (the caller charges the ordinary clock). */
+/* Dead charges move the connection's meter clock up to the window (that
+ * only delays its own next batch) and fill the connection's WASTE clock --
+ * thrown-away input alone -- up to the window; what does not fit there is
+ * returned (the caller charges the ordinary clock). */
 static void test_dead(void **state)
 {
   struct BatchMeterClocks c, other, before;
@@ -261,12 +264,16 @@ static void test_dead(void **state)
 
   assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 0);
   assert_int_equal(c.since[ML], NOW + 5);
-  c.since[ML] = NOW + 358;
+  assert_int_equal(c.waste[ML], NOW + 5);
+  c.waste[ML] = NOW + 358;
   assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 3);   /* 2 fit */
-  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 360);
+  assert_int_equal(c.since[ML], NOW + 10);
   before = c;
   assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 5);
-  assert_memory_equal(&c, &before, sizeof(c));
+  assert_int_equal(c.waste[ML], NOW + 360);
+  assert_int_equal(c.since[ML], NOW + 15);   /* the meter clock still moves */
+  c = before;
   assert_int_equal(batch_meter_dead(&c, ML, 0, W, CL, NOW), 0);   /* nothing */
   assert_int_equal(batch_meter_dead(&c, ML, -3, W, CL, NOW), 0);
   assert_memory_equal(&c, &before, sizeof(c));
@@ -274,53 +281,86 @@ static void test_dead(void **state)
   assert_int_equal(fresh_wait("bob", ML, 300, NOW), 40);
   assert_int_equal(fresh_wait("bob", ML, 260, NOW), 0);
   /* a clamp below the window is taken as the window: a clamp of 0 neither
-   * erases the debt of 358 nor lets the clock past it */
-  c.since[ML] = NOW + 358;
+   * erases the waste of 358 nor lets the clock past it */
+  c.waste[ML] = NOW + 358;
   assert_int_equal(batch_meter_dead(&c, ML, 5, W, 0, NOW), 3);
-  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 360);
 }
 
-/* The part of a dead charge that does not fit under the window is
- * returned, never forgiven: a clock just under the window absorbs only up
- * to it. */
+/* The waste clock is the dead charges' own: an admitted batch fills the
+ * meter clock, not it, so a refusal at the top of the meter is absorbed
+ * whole; only a window's worth of THROWN-AWAY input overflows.  charge()
+ * and wait() never read or move it. */
+static void test_dead_uses_its_own_clock(void **state)
+{
+  struct BatchMeterClocks c;
+  (void)state;
+
+  memset(&c, 0, sizeof(c));
+  batch_meter_charge(&c, NULL, ML, 350, W, CL, NOW);
+  assert_int_equal(c.waste[ML], 0);                  /* charge: not touched */
+  assert_int_equal(batch_meter_dead(&c, ML, 100, W, CL, NOW), 0);
+  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 100);
+  assert_int_equal(batch_meter_dead(&c, ML, 300, W, CL, NOW), 40);
+  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 360);
+  assert_int_equal(batch_meter_dead(&c, ML, 10, W, CL, NOW + 1), 9);
+  assert_int_equal(c.waste[ML], NOW + 1 + 360);
+  /* wait() and charge() leave it where it is */
+  assert_true(batch_meter_wait(&c, NULL, ML, 10, W, CL, NOW + 1) > 0);
+  assert_int_equal(c.waste[ML], NOW + 1 + 360);
+  batch_meter_charge(&c, NULL, ML, 10, W, CL, NOW + 1);
+  assert_int_equal(c.waste[ML], NOW + 1 + 360);
+  /* a meter clock past the window (an oversize batch admitted) is never
+   * pulled back by a dead charge */
+  memset(&c, 0, sizeof(c));
+  batch_meter_charge(&c, NULL, ML, 500, W, CL, NOW);
+  assert_int_equal(batch_meter_dead(&c, ML, 10, W, CL, NOW), 0);
+  assert_int_equal(c.since[ML], NOW + 500);
+  assert_int_equal(c.waste[ML], NOW + 10);
+}
+
+/* The part of a dead charge that does not fit under the window of the
+ * waste clock is returned, never forgiven. */
 static void test_dead_overflow_is_returned(void **state)
 {
   struct BatchMeterClocks c;
   (void)state;
 
   memset(&c, 0, sizeof(c));
-  c.since[ML] = NOW + 350;
+  c.waste[ML] = NOW + 350;
   assert_int_equal(batch_meter_dead(&c, ML, 100, W, CL, NOW), 90);
-  assert_int_equal(c.since[ML], NOW + 360);
-  /* a second later: debt 359, one second of room */
+  assert_int_equal(c.waste[ML], NOW + 360);
+  /* a second later: 359 thrown away, one second of room */
   assert_int_equal(batch_meter_dead(&c, ML, 100, W, CL, NOW + 1), 99);
-  assert_int_equal(c.since[ML], NOW + 1 + 360);
+  assert_int_equal(c.waste[ML], NOW + 1 + 360);
   memset(&c, 0, sizeof(c));
   assert_int_equal(batch_meter_dead(&c, ML, 360, W, CL, NOW), 0);
-  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 360);
   memset(&c, 0, sizeof(c));
   assert_int_equal(batch_meter_dead(&c, ML, 361, W, CL, NOW), 1);
-  assert_int_equal(c.since[ML], NOW + 360);
+  assert_int_equal(c.waste[ML], NOW + 360);
 }
 
-/* A wall clock stepped back: dead re-bases the connection's clock to the
- * clamp, so dead lines are absorbed again within the clamp's seconds. */
+/* A wall clock stepped back: the waste clock is re-based to the window
+ * (its clamp), so thrown-away input is absorbed again within a window. */
 static void test_dead_clock_stepped_back(void **state)
 {
   struct BatchMeterClocks c;
   (void)state;
 
   memset(&c, 0, sizeof(c));
+  c.waste[ML] = 100100;
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 5);   /* re-based: 360 */
+  assert_int_equal(c.waste[ML], NOW + W);
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW + 1), 4);  /* 359: 1 fits */
+  assert_int_equal(c.waste[ML], NOW + 1 + W);
+  /* the meter clock re-bases to its clamp, as before */
+  memset(&c, 0, sizeof(c));
   batch_meter_charge(&c, NULL, ML, 100, W, CL, 100000);
-  assert_int_equal(c.since[ML], 100100);
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 5);   /* 600 >= 360 */
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 0);
   assert_int_equal(c.since[ML], NOW + CL);
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW + 241), 4);  /* 359: 1 fits */
-  assert_int_equal(c.since[ML], NOW + 241 + W);
-  /* a legitimate debt between the window and the clamp stays put */
-  c.since[ML] = NOW + 500;
-  assert_int_equal(batch_meter_dead(&c, ML, 5, W, CL, NOW), 5);
-  assert_int_equal(c.since[ML], NOW + 500);
 }
 
 /* A wall clock stepped back: a wait re-bases the account's entry to the
@@ -549,6 +589,7 @@ int main(void)
     cmocka_unit_test_setup(test_dead, setup),
     cmocka_unit_test_setup(test_dead_clock_stepped_back, setup),
     cmocka_unit_test_setup(test_dead_overflow_is_returned, setup),
+    cmocka_unit_test_setup(test_dead_uses_its_own_clock, setup),
     cmocka_unit_test_setup(test_wait_rebases_connection_clock, setup),
     cmocka_unit_test_setup(test_own_dead_slot_reused, setup),
     cmocka_unit_test_setup(test_account_slot_freed_after_step_back, setup),

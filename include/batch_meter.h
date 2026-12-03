@@ -39,10 +39,17 @@ enum BatchMeterKind {
   BATCH_METER_KINDS     = 2
 };
 
-/** A connection's clocks, one per kind (zeroed = no debt).  A clock
+/** A connection's clocks, one pair per kind (zeroed = no debt).  A clock
  * ahead of now is a debt. */
 struct BatchMeterClocks {
-  time_t since[BATCH_METER_KINDS];
+  time_t since[BATCH_METER_KINDS];  /**< the meter's: batches judged and
+                                     * charged, dead charges too (they delay
+                                     * the connection's own next batch) */
+  time_t waste[BATCH_METER_KINDS];  /**< thrown-away input alone (dead
+                                     * charges): bounds what is absorbed
+                                     * without the ordinary clock to one
+                                     * window's worth; never read or moved
+                                     * by wait() or charge() */
 };
 
 /** What a line costs alone: lagmin + bytes/lagfactor whole seconds, 0
@@ -93,18 +100,19 @@ extern void batch_meter_charge(struct BatchMeterClocks *conn,
                                const char *account, enum BatchMeterKind kind,
                                int cost, int window, int clamp, time_t now);
 
-/** Absorb a dead charge of @a cost on the connection's clock only (never
- * the account's), as far as it fits under the window.  When window > 0,
- * the clock is first re-based to now + clamp if it stands further out (a
- * wall clock stepped back); then, when the debt is below the window, it
- * moves to min(debt + cost, window) ahead of now.
- * @return The part of @a cost NOT absorbed, never forgiven (the caller
- *   charges the ordinary fake-lag clock for it): 0 when all of it fit;
- *   cost - (window - debt) when only part fit (the clock ends exactly one
- *   window ahead); cost when the clock was already a full window ahead or
- *   the window is <= 0 (nothing changes then).  0 for cost <= 0.  A debt
- *   between the window and the clamp (after an oversize batch) is
- *   legitimate: nothing fits under it. */
+/** Charge a dead charge of @a cost (input read and thrown away) to the
+ * connection only (never the account).  When window > 0 and cost > 0:
+ * (1) the meter clock (since[kind], re-based to @a clamp) moves to
+ * min(debt + cost, window) ahead of now when it stands below the window
+ * (never pulled back from beyond it) -- this delays only the connection's
+ * own next batch and has no bearing on the return; (2) the waste clock
+ * (waste[kind], re-based to the window, its clamp) absorbs
+ * min(cost, window - its debt) and moves by that much.
+ * @return The part of @a cost the waste clock did NOT absorb -- what
+ *   exceeds one window's worth of thrown-away input, never forgiven (the
+ *   caller charges the ordinary fake-lag clock for it): 0 when all fit;
+ *   cost when the window is <= 0 (nothing changes then).  0 for
+ *   cost <= 0. */
 extern int batch_meter_dead(struct BatchMeterClocks *conn,
                             enum BatchMeterKind kind, int cost, int window,
                             int clamp, time_t now);
