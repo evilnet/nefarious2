@@ -1127,7 +1127,8 @@ multiline_add_message(struct Client *sptr, const char *target,
 
   /* The meter's figures, for every member given, before any check below
    * (the member that fails the batch is counted too): its price alone as
-   * the parser computed it, its dead price and its size as received.  The
+   * the parser computed it, its dead price and its size as received with
+   * its line ending (con_line_bytes leaves out the 2 of CR LF).  The
    * batch is judged and charged on con_ml_cost at its close. */
   {
     int lagmin, lagfactor;
@@ -1136,7 +1137,7 @@ multiline_add_message(struct Client *sptr, const char *target,
     con_ml_cost(con) += cli_line_cost(sptr);
     con_ml_dead_cost(con) += batch_meter_dead_price(lagfactor,
                                                     cli_line_bytes(sptr));
-    con_ml_wire_bytes(con) += cli_line_bytes(sptr);
+    con_ml_wire_bytes(con) += cli_line_bytes(sptr) + 2;
   }
 
   /* draft/multiline: "Clients MUST NOT send tags other than
@@ -1154,10 +1155,11 @@ multiline_add_message(struct Client *sptr, const char *target,
     return -1;
   }
 
-  /* The batch's size as sent: its members, tags and any (ignored) source
-   * prefix included, may not pass the room the receive queue keeps for one
-   * batch in flight (s_bsd.c, batch_room()): the largest batch the limits
-   * allow as it can look on the wire.  It bounds what the limits on lines,
+  /* The batch's size as sent -- its opening line and its members, line
+   * endings, tags and any (ignored) source prefix included; not its closing
+   * line, which ends it -- may not pass the room the receive queue keeps
+   * for one batch in flight (s_bsd.c, batch_room()): the largest batch the
+   * limits allow as it can look on the wire.  It bounds what the limits on lines,
    * text and tags cannot see (padding, a long prefix).  The member that
    * takes the total past it fails the batch, FAIL BATCH
    * MULTILINE_MAX_BYTES <max-bytes> -- the limit's form -- under the
@@ -2770,7 +2772,9 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   con_ml_total_bytes(con) = 0;
   con_ml_cost(con) = 0;
   con_ml_dead_cost(con) = 0;
-  con_ml_wire_bytes(con) = 0;
+  /* Its size as sent begins with the opening line's, line ending
+   * included (con_line_bytes, of the line being parsed, leaves it out). */
+  con_ml_wire_bytes(con) = cli_line_bytes(sptr) + 2;
   con_ml_batch_start(con) = CurrentTime;
   /* The batch's command is not known until its first line.  Only
    * clear_multiline_batch() set this to "not set" (-1); a new

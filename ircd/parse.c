@@ -1860,11 +1860,13 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   /* A dead line of a multiline batch (multiline_dead_line(): a PRIVMSG or
    * NOTICE tagged with a reference that is not the open batch's, or the
    * BATCH - of a batch that is not open): it is dropped -- its handler is
-   * not called -- and charged by its SIZE to the connection's multiline
-   * meter clock (batch_meter_dead()).  When it does not fit there whole
-   * -- the clock reaches one window ahead (one window's worth of input
-   * read and thrown away) -- or with the meter off, it is charged on the
-   * ordinary clock exactly as a line of its command is, below.  It counts in the multiline tail, which a dead
+   * not called -- and charged by its SIZE through batch_meter_dead(): to
+   * the connection's multiline meter clock (capped at one window, with no
+   * consequence but the wait of its own next batch) and to its separate
+   * clock for thrown-away input.  When any of it is over one window's worth
+   * of thrown-away input (what batch_meter_dead() returns) -- or with the
+   * meter off -- it is charged on the ordinary clock exactly as a line of
+   * its command is, below.  It counts in the multiline tail, which a dead
    * BATCH - or MULTILINE_MAX_LINES dead lines end. */
   if (multiline_dead_line(cptr, mptr->cmd, s)) {
     cli_line_dead(cptr) = 1;

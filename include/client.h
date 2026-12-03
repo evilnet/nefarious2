@@ -642,7 +642,7 @@ struct Connection
   time_t              con_ml_batch_start; /**< When batch was started (for timeout) */
   int                 con_ml_cost; /**< The open batch's price for the client-batch meter: the sum of its members' con_line_cost, each added as multiline_add_message() is given it (the member that fails the batch included); judged and charged at the batch's close */
   int                 con_ml_dead_cost; /**< The sum of its members' dead price, batch_meter_dead_price() of each member's con_line_bytes with the class's lag factor */
-  unsigned int        con_ml_wire_bytes; /**< The sum of its members' con_line_bytes: the lines as received */
+  unsigned int        con_ml_wire_bytes; /**< Its size as received: its opening line and its members, each con_line_bytes + 2 (the line ending); not its closing line */
   char                con_ml_label[64];   /**< Label from BATCH +id for labeled-response on WARN */
   char                con_ml_client_tags[512]; /**< Client-only tags from BATCH open command */
   /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
@@ -671,7 +671,8 @@ struct Connection
   /* A client batch's opening line found waiting in the unparsed receive
    * queue (s_bsd.c, read_packet()): while it is remembered the queue has
    * room for one batch of that kind (recvq_cap()).  Cleared when the
-   * parser takes a batch's opening line and when the queue is wiped. */
+   * parser takes a batch's opening line, when the queue is wiped, and when
+   * the hold's QUIT scan drops the lines ahead of a QUIT. */
   unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
   unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */

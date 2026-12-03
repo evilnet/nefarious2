@@ -108,8 +108,9 @@ also hold one batch as large as it can be on the wire
 the defaults).  The allowance is for one batch: a client that sends
 several full batches at once can still be dropped.  With no batch in
 flight the usual size applies, whatever capabilities the client has.
-The same figure limits a batch: one whose lines, as sent, add up to more
-fails with FAIL BATCH MULTILINE_MAX_BYTES.
+The same figure limits a batch: one whose opening line and members, as
+sent, line endings included, add up to more fails with FAIL BATCH
+MULTILINE_MAX_BYTES.
 
 SERVER_PORT
  * Type: integer

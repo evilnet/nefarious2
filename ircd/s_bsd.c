@@ -1514,6 +1514,8 @@ static int input_held(struct Client *cptr)
                 "its input is held: the %u bytes queued before its QUIT are "
                 "dropped", cli_yxx(&me), cli_yxx(cptr), cli_name(cptr), off);
     dbuf_delete(&(cli_recvQ(cptr)), off);
+    if (off)
+      cli_batch_wait(cptr) = 0;   /* an opening it held may be gone */
     return 0;
   }
   /* A long hold: a server PING now and then, so that a client whose
