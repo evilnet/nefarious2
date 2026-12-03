@@ -2750,6 +2750,55 @@ static void ml_opening_refused(struct Connection *con, const char *type)
     ml_tail_start(con);
 }
 
+/** Open @a sptr's client multiline batch: reference @a ref (without
+ * its "+"), target @a target, and the opening line's label and client-only
+ * tags. */
+static void ml_batch_begin(struct Client *sptr, const char *ref,
+                           const char *target)
+{
+  struct Connection *con = cli_connect(sptr);
+
+  /* ircd_strncpy() is strlcpy(): given the buffer's size it keeps one
+   * byte less than that, which is the longest value accepted -- a 64-byte
+   * reference (is_valid_batch_reftag()), a CHANNELLEN-byte target.  Given
+   * one less, it cut each by a byte, and no member's tag matched. */
+  ircd_strncpy(con_ml_batch_id(con), ref, sizeof(con->con_ml_batch_id));
+  ircd_strncpy(con_ml_target(con), target, sizeof(con->con_ml_target));
+
+  con_ml_messages(con) = NULL;
+  con_ml_msg_count(con) = 0;
+  con_ml_total_bytes(con) = 0;
+  con_ml_cost(con) = 0;
+  con_ml_dead_cost(con) = 0;
+  con_ml_wire_bytes(con) = 0;
+  con_ml_batch_start(con) = CurrentTime;
+  /* The batch's command is not known until its first line.  Only
+   * clear_multiline_batch() set this to "not set" (-1); a new
+   * Connection is zeroed, which reads as PRIVMSG, so a connection's
+   * first batch could not be a NOTICE batch ("Cannot mix PRIVMSG and
+   * NOTICE").  Every batch starts unset. */
+  con_ml_is_notice(con) = -1;
+
+  /* Save the label from BATCH +id for labeled-response echo.
+   * Suppress generic ACK — the label will be attached to the echo batch
+   * when process_multiline_batch() delivers the content. */
+  if (cli_label(sptr)[0]) {
+    ircd_strncpy(con_ml_label(con), cli_label(sptr),
+                 sizeof(con->con_ml_label));   /* the whole label */
+    cli_label_responded(sptr) = 1;  /* Suppress generic ACK */
+  } else {
+    con_ml_label(con)[0] = '\0';
+  }
+
+  /* Save client-only tags from BATCH open for relay to recipients */
+  if (cli_client_tags(sptr)[0]) {
+    ircd_strncpy(con_ml_client_tags(con), cli_client_tags(sptr),
+                 sizeof(con->con_ml_client_tags));
+  } else {
+    con_ml_client_tags(con)[0] = '\0';
+  }
+}
+
 int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Connection *con;
@@ -2877,48 +2926,7 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
     con_batch_tail(con) = 0;   /* this opening is the client's next step */
 
-    /* Start new multiline batch */
-    ircd_strncpy(con_ml_batch_id(con), batch_ref,
-                 sizeof(con->con_ml_batch_id) - 1);
-    con_ml_batch_id(con)[sizeof(con->con_ml_batch_id) - 1] = '\0';
-
-    ircd_strncpy(con_ml_target(con), target,
-                 sizeof(con->con_ml_target) - 1);
-    con_ml_target(con)[sizeof(con->con_ml_target) - 1] = '\0';
-
-    con_ml_messages(con) = NULL;
-    con_ml_msg_count(con) = 0;
-    con_ml_total_bytes(con) = 0;
-    con_ml_cost(con) = 0;
-    con_ml_dead_cost(con) = 0;
-    con_ml_wire_bytes(con) = 0;
-    con_ml_batch_start(con) = CurrentTime;
-    /* The batch's command is not known until its first line.  Only
-     * clear_multiline_batch() set this to "not set" (-1); a new
-     * Connection is zeroed, which reads as PRIVMSG, so a connection's
-     * first batch could not be a NOTICE batch ("Cannot mix PRIVMSG and
-     * NOTICE").  Every batch starts unset. */
-    con_ml_is_notice(con) = -1;
-
-    /* Save the label from BATCH +id for labeled-response echo.
-     * Suppress generic ACK — the label will be attached to the echo batch
-     * when process_multiline_batch() delivers the content. */
-    if (cli_label(sptr)[0]) {
-      ircd_strncpy(con_ml_label(con), cli_label(sptr),
-                   sizeof(con->con_ml_label) - 1);
-      con_ml_label(con)[sizeof(con->con_ml_label) - 1] = '\0';
-      cli_label_responded(sptr) = 1;  /* Suppress generic ACK */
-    } else {
-      con_ml_label(con)[0] = '\0';
-    }
-
-    /* Save client-only tags from BATCH open for relay to recipients */
-    if (cli_client_tags(sptr)[0]) {
-      ircd_strncpy(con_ml_client_tags(con), cli_client_tags(sptr),
-                   sizeof(con->con_ml_client_tags));
-    } else {
-      con_ml_client_tags(con)[0] = '\0';
-    }
+    ml_batch_begin(sptr, batch_ref, target);
   }
   else {
     /* End batch.  The end of a batch that is not open never gets here:

@@ -533,6 +533,43 @@ static void client_ml_batch_wire_limit(void **state)
   assert_tail_live();
 }
 
+static int dead(const char *tag, const char *cmd, const char *params);
+
+/* An opening (ml_batch_begin()) with the longest reference
+ * is_valid_batch_reftag() accepts (64 bytes), a target of CHANNELLEN bytes
+ * and the longest label the parser keeps (63): all kept whole, so a member
+ * tagged with that reference is the open batch's, collected -- not a dead
+ * line -- and its target matches. */
+static void client_ml_batch_longest_ref_and_target(void **state)
+{
+  char ref[65], target[CHANNELLEN + 1], label[64];
+
+  (void)state;
+  memset(ref, 'r', 64);
+  ref[64] = '\0';
+  target[0] = '#';
+  memset(target + 1, 'c', CHANNELLEN - 1);
+  target[CHANNELLEN] = '\0';
+  memset(label, 'l', 63);                  /* the longest label kept */
+  label[63] = '\0';
+  ircd_strncpy(cli_label(&cli), label, sizeof(con.con_label));
+  cli_label_responded(&cli) = 0;
+  ml_batch_begin(&cli, ref, target);
+  assert_string_equal(con_ml_batch_id(&con), ref);
+  assert_string_equal(con_ml_target(&con), target);
+  assert_string_equal(con_ml_label(&con), label);
+  /* a member naming it: the open batch's own line, collected */
+  cli_label(&cli)[0] = '\0';
+  assert_int_equal(dead(ref, "PRIVMSG", "#c :a"), 0);
+  cli_line_bytes(&cli) = 100;
+  cli_line_cost(&cli) = 0;
+  cli_line_other_tags(&cli) = 0;
+  assert_int_equal(multiline_add_message(&cli, target, "a", 0, 0), 0);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(con_ml_msg_count(&con), 1);
+  multiline_free_connection(&con);
+}
+
 /** multiline_dead_line() for @a line ("@batch=<tag> <CMD> <params>" or
  * "<CMD> <params>"), split the way the parser hands it over. */
 static int dead(const char *tag, const char *cmd, const char *params)
@@ -664,6 +701,7 @@ int main(void)
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
     cmocka_unit_test_setup(client_ml_batch_wire_limit, setup),
+    cmocka_unit_test_setup(client_ml_batch_longest_ref_and_target, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
   };
