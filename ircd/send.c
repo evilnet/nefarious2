@@ -5623,7 +5623,8 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
  *    suspended catch-up's) and the replay goes on unframed, its row types
  *    as decided (replay_batch_drop());
  *  - draft/multiline going inert: the open client batch fails, FAIL BATCH
- *    MULTILINE_INVALID <ref>, nothing delivered, and stops
+ *    MULTILINE_INVALID (no context parameter; the description names its
+ *    reference), nothing delivered, and stops
  *    (multiline_cap_dropped()): charged by size, its tail begun, so the
  *    lines the client sends behind it are dropped, not delivered plain.
  *    The FAIL carries the batch's label while labeled-response stays in

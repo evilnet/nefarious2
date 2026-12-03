@@ -24,6 +24,7 @@
 #include "config.h"
 
 #include "s_bsd.h"
+#include "batch_meter.h"
 #include "bouncer_session.h"
 #include "capab.h"
 #include "client.h"
@@ -43,6 +44,7 @@
 #include "ircd.h"
 #include "list.h"
 #include "listener.h"
+#include "m_batch.h"
 #include "recv_classify.h"
 #include "msg.h"
 #include "msgq.h"
@@ -914,6 +916,7 @@ void close_connection(struct Client *cptr)
   MsgQClear(&(cli_sendQ(cptr)));
   client_drop_sendq(cli_connect(cptr));
   DBufClear(&(cli_recvQ(cptr)));
+  cli_batch_wait(cptr) = 0;     /* an opening it held is gone with it */
   /* The queue a hold kept is gone with the socket: so is the hold, and its
    * allowance (a held ghost keeps its Connection; a revive onto it must
    * find neither). */
@@ -1343,7 +1346,8 @@ static int ws_frag_feed(struct Client *cptr, int opcode, int is_fin,
 #error "INPUT_HOLD_MAX must outlast the orphan sweep's window"
 #endif
 
-/** One queued line of a held connection, for the QUIT scan. */
+/** One queued line, for the scans of the queue: a held connection's QUIT
+ * (input_held()), a batch's waiting opening (batch_opener_waits()). */
 static char heldscan[FULL_MSG_SIZE];
 
 /** dbuf_find_line()'s matcher: a QUIT (input_hold_is_quit()). */
@@ -1353,16 +1357,83 @@ static int line_is_quit(const char *line, void *ctx)
   return input_hold_is_quit(line);
 }
 
-/** How much a user connection's receive queue may hold before it is an
- * excess flood (input_hold_cap(): its class's recvq plus one message of
- * the largest size; twice that while held and a while after).
+/** The normal size of a user connection's receive queue
+ * (input_hold_cap(): its class's recvq plus one message of the largest
+ * size; twice that while held and a while after).
  * @param[in] cptr A local client.
- * @return The cap in bytes. */
-static unsigned int recvq_cap(struct Client *cptr)
+ * @return The size in bytes. */
+static unsigned int recvq_normal(struct Client *cptr)
 {
   return input_hold_cap(&con_input_hold(cli_connect(cptr)),
                         get_recvq(cptr) + FULL_MSG_SIZE,
                         DBufLength(&(cli_recvQ(cptr))), CurrentTime);
+}
+
+/** The room a client batch in flight adds to @a cptr's receive queue: one
+ * batch of draft/multiline as large as it can be on the wire
+ * (batch_meter_room_multiline()) while, for a client using draft/multiline,
+ * a multiline batch is open or its opening waits in the queue
+ * (con_batch_wait), or while the multiline tail is live (a batch stopped
+ * and its lines are still arriving, multiline_tail_live()).  Room for one
+ * batch only: batches sent together are not given room each.
+ * @param[in] cptr A local client.
+ * @return The room in bytes, 0 with no batch in flight. */
+static unsigned int batch_room(struct Client *cptr)
+{
+  if (!IsUser(cptr))
+    return 0;
+  if (multiline_tail_live(cptr)
+      || (MultilineInUse(cptr)
+          && (cli_ml_batch_id(cptr)[0]
+              || cli_batch_wait(cptr) == 1 + BATCH_METER_MULTILINE)))
+    return batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES),
+                                      feature_int(FEAT_MULTILINE_MAX_BYTES));
+  return 0;
+}
+
+/** How much a user connection's receive queue may hold before it is an
+ * excess flood: its normal size (recvq_normal()), plus the room for one
+ * client batch while one is in flight (batch_room()).  With no batch in
+ * flight the normal size applies, whatever capabilities are negotiated.
+ * @param[in] cptr A local client.
+ * @return The cap in bytes. */
+static unsigned int recvq_cap(struct Client *cptr)
+{
+  return recvq_normal(cptr) + batch_room(cptr);
+}
+
+/** dbuf_find_line()'s matcher: the opening of a draft/multiline batch
+ * (batch_meter_opener_kind()). */
+static int line_is_ml_opener(const char *line, void *ctx)
+{
+  (void)ctx;
+  return batch_meter_opener_kind(line, strlen(line))
+         == 1 + BATCH_METER_MULTILINE;
+}
+
+/** @a cptr's receive queue is over its cap with no batch in flight: does
+ * the opening of a draft/multiline batch wait in it?  One scan of the
+ * queue, for a client using draft/multiline, for the first such line; it
+ * counts only when it starts within the normal size of the queue's head
+ * (what is queued ahead of it is held to the normal size).  Found, it is
+ * remembered (con_batch_wait) until the parser takes it or the queue is
+ * wiped, and the queue has room for that batch (batch_room()).  Not found,
+ * the client is an excess flood as before.  Nothing is scanned while a
+ * batch is in flight: its room is already counted.
+ * @param[in] cptr A local client.
+ * @return Non-zero when an opening was found and remembered. */
+static int batch_opener_waits(struct Client *cptr)
+{
+  unsigned int off = 0;
+
+  if (!IsUser(cptr) || !MultilineInUse(cptr) || batch_room(cptr))
+    return 0;
+  if (!dbuf_find_line(&(cli_recvQ(cptr)), heldscan, sizeof(heldscan),
+                      line_is_ml_opener, NULL, &off)
+      || off > recvq_normal(cptr))
+    return 0;
+  cli_batch_wait(cptr) = 1 + BATCH_METER_MULTILINE;
+  return 1;
 }
 
 /** Is @a cptr a holdable orphan: a registered bouncer device of ours with
@@ -1919,14 +1990,22 @@ ssl_read_again:
      * PRIVMSG) at this point because the parse loop below runs AFTER
      * this check.  No per-CAP arithmetic: every client gets the same
      * one-message-worth of headroom regardless of which caps are
-     * active.  Multiline batches are budgeted at the parser layer
-     * (FEAT_MULTILINE_MAX_BYTES in m_batch.c) — recv path stays out.
-     * A connection whose input is held (input_held()) may queue twice
-     * that while held and for at most INPUT_HOLD_GRACE seconds after its
-     * release (recvq_cap()).
+     * active.  A connection whose input is held (input_held()) may queue
+     * twice that while held and for at most INPUT_HOLD_GRACE seconds after
+     * its release (recvq_normal()).  The one other allowance is room for
+     * ONE client batch while one is in flight (batch_room()): a batch can
+     * be several times this size on the wire and waits here like any line
+     * when the client is lagged, or arrives in one read.  Over the cap with
+     * none in flight, one scan of the queue looks for a batch's waiting
+     * opening (batch_opener_waits()); found, its room counts and the check
+     * is made again; not found, the client is dropped as before.
      */
     {
-      if (DBufLength(&(cli_recvQ(cptr))) > recvq_cap(cptr))
+      unsigned int cap = recvq_cap(cptr);
+
+      if (DBufLength(&(cli_recvQ(cptr))) > cap && batch_opener_waits(cptr))
+        cap = recvq_cap(cptr);
+      if (DBufLength(&(cli_recvQ(cptr))) > cap)
         return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood");
     }
 
@@ -1940,6 +2019,13 @@ ssl_read_again:
            (IsTrusted(cptr) || cli_since(cptr) - CurrentTime < 10))
     {
       dolen = dbuf_getmsg(&(cli_recvQ(cptr)), cli_buffer(cptr), FULL_MSG_SIZE);
+      /* The parser takes a batch's opening line: the opening remembered
+       * waiting (batch_opener_waits()) is no longer waiting -- whatever
+       * becomes of the line (an opened batch, a refused opening and its
+       * tail, a line cut too long), batch_room() now goes by that. */
+      if (dolen && cli_batch_wait(cptr)
+          && batch_meter_opener_kind(cli_buffer(cptr), dolen))
+        cli_batch_wait(cptr) = 0;
       /*
        * If a client sends a long message without CR/LF, dbuf_getmsg
        * returns 0.  Allow up to FULL_MSG_SIZE (IRCv3 tags + command).
@@ -1952,6 +2038,7 @@ ssl_read_again:
         {
           /* Exceeds IRCv3 maximum message size — drop and warn */
           DBufClear(&(cli_recvQ(cptr)));
+          cli_batch_wait(cptr) = 0;
           send_reply(cptr, ERR_INPUTTOOLONG);
         }
       }

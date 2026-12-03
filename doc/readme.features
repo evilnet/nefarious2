@@ -96,6 +96,21 @@ processed, and the size of its receive buffer reaches this value, the
 client is dropped with the error "Excess flood."  A reasonable value
 is 1024 bytes.  The maximum size is 8000 bytes.
 
+This value is used for a client whose connection class sets no recvq.
+The receive buffer may hold that much plus one message of the largest
+size (8,703 bytes) before the client is dropped; the check is made when
+input is read, before it is parsed.  One more allowance is made: while a
+client using draft/multiline has a batch in flight -- the batch is open,
+its BATCH + line waits in the receive buffer, or a batch just ended
+undelivered and its remaining lines are still arriving -- the buffer may
+also hold one batch as large as it can be on the wire
+(MULTILINE_MAX_LINES x 307 + MULTILINE_MAX_BYTES + 362 bytes, 47,446 at
+the defaults).  The allowance is for one batch: a client that sends
+several full batches at once can still be dropped.  With no batch in
+flight the usual size applies, whatever capabilities the client has.
+The same figure limits a batch: one whose lines, as sent, add up to more
+fails with FAIL BATCH MULTILINE_MAX_BYTES.
+
 SERVER_PORT
  * Type: integer
  * Default: 4400

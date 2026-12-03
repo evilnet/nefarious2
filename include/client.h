@@ -668,6 +668,11 @@ struct Connection
   unsigned char       con_batch_tail;       /**< 1 + the BatchMeterKind of the live tail, 0 none */
   int                 con_batch_tail_lines; /**< Dead lines seen since it began */
   time_t              con_batch_tail_at;    /**< When it began */
+  /* A client batch's opening line found waiting in the unparsed receive
+   * queue (s_bsd.c, read_packet()): while it is remembered the queue has
+   * room for one batch of that kind (recvq_cap()).  Cleared when the
+   * parser takes a batch's opening line and when the queue is wiped. */
+  unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
   unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */
@@ -1307,6 +1312,10 @@ struct Client {
 /** Get when a connection's batch tail began. */
 #define con_batch_tail_at(con)	((con)->con_batch_tail_at)
 #define cli_batch_tail_at(cli)	con_batch_tail_at(cli_connect(cli))
+/** Get the kind (1 + BatchMeterKind) of the batch opening waiting in a
+ * connection's receive queue, 0 none. */
+#define con_batch_wait(con)	((con)->con_batch_wait)
+#define cli_batch_wait(cli)	con_batch_wait(cli_connect(cli))
 /** Get a connection's client-batch meter clocks. */
 #define con_batch_meter(con)	((con)->con_batch_meter)
 /** Get a client's connection's client-batch meter clocks. */

@@ -87,12 +87,13 @@ extern void multiline_fail_batch(struct Client *cptr);
 extern void multiline_discard_batch(struct Client *cptr);
 
 /** The one way a client multiline batch ends without being delivered.
- * Sends FAIL BATCH <code> <ref> :<text> under the batch's label when
- * @a code is non-NULL and there is a socket (@a ref NULL: the open
- * batch's); charges what was read for it once -- its members' dead price
- * to the connection's multiline meter clock as far as it fits under the
- * window, and the share of their ordinary price that did not fit to the
- * ordinary fake-lag clock;
+ * Sends FAIL BATCH <code> [<ref>] :<text> under the batch's label when
+ * @a code is non-NULL and there is a socket: @a ref is the FAIL's context
+ * parameter (a reference, a limit), NULL for none; charges what was read
+ * for it once -- its members' dead price through batch_meter_dead() (the
+ * connection's multiline meter clock, and its clock for thrown-away input,
+ * which absorbs one window's worth), and the share of their ordinary
+ * price that clock did not absorb to the ordinary fake-lag clock;
  * begins its tail (con_batch_tail); clears it. */
 extern void ml_batch_stopped(struct Client *cptr, const char *ref,
                              const char *code, const char *text);
@@ -112,8 +113,9 @@ extern int multiline_dead_line(struct Client *cptr, const char *cmd,
 extern int multiline_tail_live(struct Client *cptr);
 
 /** draft/multiline goes inert for @a cptr (cap_dependents_drop(), before
- * the CAP ACK) with a batch open: FAIL BATCH MULTILINE_INVALID <ref>,
- * under the batch's label when @a labels_stay, and the batch stops. */
+ * the CAP ACK) with a batch open: FAIL BATCH MULTILINE_INVALID (no context
+ * parameter; the description names the reference), under the batch's
+ * label when @a labels_stay, and the batch stops. */
 extern void multiline_cap_dropped(struct Client *cptr, int labels_stay);
 
 /** Free the lines of a multiline batch a freed Connection still had open

@@ -819,10 +819,11 @@ clear_multiline_batch(struct Connection *con)
  * A multiline batch that ends without being delivered -- failed part-way,
  * timed out, replaced by another opening, dropped with its capability,
  * discarded at a revive, refused at its close -- ends in ml_batch_stopped(),
- * the one place it is charged: everything read for it, by SIZE, to the
- * connection's multiline meter clock (batch_meter_dead()) as far as it fits
- * under the window, and the share of its ordinary price that did not fit
- * on the ordinary fake-lag clock.  The lines the client still sends behind it are dead lines
+ * the one place it is charged: everything read for it, by SIZE, through
+ * batch_meter_dead() -- the connection's multiline meter clock, and its
+ * clock for thrown-away input, which absorbs one window's worth -- and the
+ * share of its ordinary price that clock did not absorb on the ordinary
+ * fake-lag clock.  The lines the client still sends behind it are dead lines
  * (multiline_dead_line()), which the parser drops and charges the same way.
  */
 
@@ -1032,8 +1033,9 @@ void multiline_fail_batch(struct Client *cptr)
 
 /** draft/multiline goes inert for @a cptr (cap_dependents_drop(), before
  * the CAP ACK) with a batch open: the batch fails, FAIL BATCH
- * MULTILINE_INVALID <ref>, under its label while labeled-response stays in
- * use (@a labels_stay) -- else unlabeled, its label inert with the
+ * MULTILINE_INVALID :<description> (no context parameter; the description
+ * names the batch's reference), under its label while labeled-response
+ * stays in use (@a labels_stay) -- else unlabeled, its label inert with the
  * capability -- and stops (ml_batch_stopped()); its tail keeps the lines
  * the client sends behind it from being delivered as plain messages.
  * No-op without an open batch. */
@@ -1149,6 +1151,26 @@ multiline_add_message(struct Client *sptr, const char *target,
                   "A line of batch %s carried a tag other than batch and "
                   "draft/multiline-concat", con_ml_batch_id(con));
     ml_batch_stopped(sptr, NULL, "MULTILINE_INVALID", desc);
+    return -1;
+  }
+
+  /* The batch's size as sent: its members, tags and any (ignored) source
+   * prefix included, may not pass the room the receive queue keeps for one
+   * batch in flight (s_bsd.c, batch_room()): the largest batch the limits
+   * allow as it can look on the wire.  It bounds what the limits on lines,
+   * text and tags cannot see (padding, a long prefix).  The member that
+   * takes the total past it fails the batch, FAIL BATCH
+   * MULTILINE_MAX_BYTES <max-bytes> -- the limit's form -- under the
+   * batch's label (ml_batch_stopped()). */
+  if (con_ml_wire_bytes(con)
+      > batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES),
+                                   feature_int(FEAT_MULTILINE_MAX_BYTES))) {
+    char limit[16];
+
+    ircd_snprintf(0, limit, sizeof(limit), "%d",
+                  feature_int(FEAT_MULTILINE_MAX_BYTES));
+    ml_batch_stopped(sptr, limit, "MULTILINE_MAX_BYTES",
+                     "Multiline batch too large as sent");
     return -1;
   }
 
@@ -2842,7 +2864,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
 
     /* A batch still open is replaced: it fails, FAIL BATCH
-     * MULTILINE_INVALID <its reference>, under its own label, and stops
+     * MULTILINE_INVALID :<description> (no context parameter; the
+     * description names its reference), under its own label, and stops
      * (ml_batch_stopped()); the lines still tagged with it are dead. */
     if (con_ml_batch_id(con)[0]) {
       char desc[160];

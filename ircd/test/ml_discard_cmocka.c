@@ -8,8 +8,9 @@
  *    clock, or its ordinary price to the ordinary clock once that clock is
  *    a full window ahead -- and its tail begun;
  *  - draft/multiline goes inert at a CAP change (cap_dependents_drop() ->
- *    multiline_cap_dropped()): FAIL BATCH MULTILINE_INVALID <ref>, labeled
- *    while labeled-response stays in use;
+ *    multiline_cap_dropped()): FAIL BATCH MULTILINE_INVALID (no context;
+ *    the description names the reference), labeled while labeled-response
+ *    stays in use;
  *  - a ghost's batch at its revive (multiline_discard_batch()): no socket,
  *    nothing sent, still charged;
  *  - the client's Connection is freed with the batch open
@@ -18,7 +19,8 @@
  *  - a line of the batch was too long (parse_client() ->
  *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
  *    under the batch's label, not the cut line's;
- *  - the timeout, a member carrying a tag a member may not carry;
+ *  - the timeout, a member carrying a tag a member may not carry, members
+ *    whose size as sent passes the room for one batch;
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
  *    after the capability is dropped.
  *
@@ -462,7 +464,8 @@ static void test_timeout_stops_the_batch(void **state)
 
 /* draft/multiline: a member may carry only batch and
  * draft/multiline-concat.  One with another tag fails the batch: FAIL BATCH
- * MULTILINE_INVALID <ref> under the batch's label; the member's own label
+ * MULTILINE_INVALID (no context; the description names the reference)
+ * under the batch's label; the member's own label
  * is left unanswered (the parser ACKs it); the member is counted in what
  * is charged. */
 static void test_member_with_another_tag_fails_the_batch(void **state)
@@ -491,6 +494,43 @@ static void test_member_with_another_tag_fails_the_batch(void **state)
   assert_tail_live();
   cli_line_other_tags(&cli) = 0;
   cli_label(&cli)[0] = '\0';
+}
+
+/* The batch's size as sent is bounded by the room the receive queue keeps
+ * for one batch in flight (batch_meter_room_multiline(): 100 x 307 + 4096
+ * + 362 = 35,158 here): the member whose size takes the members' total
+ * past it fails the batch, FAIL BATCH MULTILINE_MAX_BYTES <max-bytes>
+ * under the batch's label, though its text is far inside max-bytes; a
+ * total of exactly the room is accepted.  Charged, its tail begun. */
+static void client_ml_batch_wire_limit(void **state)
+{
+  unsigned int room = batch_meter_room_multiline(100, 4096);
+  int i;
+
+  (void)state;
+  assert_int_equal(room, 35158);
+  open_batch_priced("rW", "mW", 0, 0, 0);
+  cli_line_cost(&cli) = 0;
+  cli_line_other_tags(&cli) = 0;
+  /* 70 members of 500 bytes and one of 158: exactly the room */
+  cli_line_bytes(&cli) = 500;
+  for (i = 0; i < 70; i++)
+    assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), 0);
+  cli_line_bytes(&cli) = 158;
+  assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), 0);
+  assert_int_equal(con_ml_wire_bytes(&con), 35158);
+  assert_int_equal(con_ml_msg_count(&con), 71);
+  assert_int_equal(failed.n, 0);
+  /* one byte more: the batch fails at this member */
+  cli_line_bytes(&cli) = 1;
+  assert_int_equal(multiline_add_message(&cli, "#c", "x", 0, 0), -1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_MAX_BYTES");
+  assert_string_equal(failed.context, "4096");     /* the limit, as today */
+  assert_string_equal(failed.label, "mW");
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(links_freed, 71);
+  assert_tail_live();
 }
 
 /** multiline_dead_line() for @a line ("@batch=<tag> <CMD> <params>" or
@@ -623,6 +663,7 @@ int main(void)
     cmocka_unit_test_setup(test_label_arm_acks_the_end_line_label_first, setup),
     cmocka_unit_test_setup(test_timeout_stops_the_batch, setup),
     cmocka_unit_test_setup(test_member_with_another_tag_fails_the_batch, setup),
+    cmocka_unit_test_setup(client_ml_batch_wire_limit, setup),
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
   };
