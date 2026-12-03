@@ -152,6 +152,19 @@ COPY --chown=nefarious:nefarious tools/docker/gitsync.conf /home/nefarious/ircd/
 # one mounted.  Mount yours over it.
 RUN touch /home/nefarious/ircd/local.conf
 
+# The server's data: its databases, and ssl/ and gitsync/, which hold its
+# identity (the TLS key, GitSync's deploy key).  A container started with
+# nothing mounted on one of them gets an anonymous volume there instead of
+# keeping it in its own layer: docker compose reuses that volume when it
+# recreates the container (an image upgrade), and a container removed
+# without -v leaves it behind to be recovered.  Mount named volumes or
+# directories on them all the same (docker-compose.yml-example): a new
+# container that is not a recreate (compose down and up, a new docker run)
+# gets new, empty anonymous volumes.
+VOLUME ["/home/nefarious/ircd/history", "/home/nefarious/ircd/metadata", \
+        "/home/nefarious/ircd/webpush", "/home/nefarious/ircd/ssl", \
+        "/home/nefarious/ircd/gitsync"]
+
 # Run entrypoint (volume permissions fixed by init container in docker-compose)
 ENTRYPOINT ["/home/nefarious/dockerentrypoint.sh"]
 
