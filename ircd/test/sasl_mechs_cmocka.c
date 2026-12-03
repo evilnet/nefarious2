@@ -164,8 +164,8 @@ void metadata_sub_free(struct Client *cptr) { (void)cptr; }
 const char *metadata_batch_ref(struct Client *cptr) { (void)cptr; return ""; }
 void metadata_batch_fail(struct Client *sptr, const char *ref,
                          const char *code, const char *context,
-                         const char *description, int window)
-{ (void)sptr; (void)ref; (void)code; (void)context; (void)description; (void)window; }
+                         const char *description)
+{ (void)sptr; (void)ref; (void)code; (void)context; (void)description; }
 int labeled_batch_start(struct Client *sptr) { (void)sptr; return 0; }
 void labeled_batch_end(struct Client *sptr) { (void)sptr; }
 const char *batch_current_id(struct Client *cli) { (void)cli; return ""; }

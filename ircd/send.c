@@ -5687,10 +5687,11 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
  *    client batch reference (con_dead_batch_id) is cleared, with or
  *    without a batch open;
  *  - evilnet.github.io/metadata-batch going out of use: the open metadata
- *    batch is discarded (metadata_batch_discard()), nothing applied; a
- *    labeled one is answered by a labeled ACK first when labeled-response
- *    stays in use (metadata_batch_discard_answer()) -- else its label is
- *    inert with it.
+ *    batch fails, FAIL BATCH METADATA_BATCH_INVALID (no context parameter;
+ *    the description names its reference), nothing applied, and stops
+ *    (metadata_cap_dropped(), md_batch_stopped()): charged by size, its
+ *    tail begun.  The FAIL carries the batch's label while labeled-response
+ *    stays in use -- else that label is inert with it.
  * Labels saved by requests still in flight are not cleared here: each is
  * used only under LabeledResponseInUse() when its answer is sent. */
 void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
@@ -5718,29 +5719,25 @@ void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
       && !(CapHas(after, CAP_DRAFT_MULTILINE) && CapHas(after, CAP_BATCH))) {
     /* Its FAIL before the CAP ACK, labeled while labels stay in use. */
     multiline_cap_dropped(cptr, CapSetLabeledResponseInUse(after));
-    /* No dead client batch reference outlives the capability: the
-     * stopped batch's (recorded as it was cleared) or any other, a
-     * metadata batch's and its window included -- as the discard here
-     * did.  Multiline reads none (its tail bounds the dead lines); a
-     * client still reading batch tags for the metadata batch would
-     * otherwise have its PRIVMSG/NOTICE with that reference dropped for
-     * good (m_privmsg(), m_notice()). */
+    /* No dead client batch reference outlives the capability (the slot
+     * is the metadata batch's: con_dead_batch_id).  Multiline reads none
+     * (its tail bounds the dead lines); a client still reading batch tags
+     * for the metadata batch would otherwise have its PRIVMSG/NOTICE with
+     * that reference dropped (m_privmsg(), m_notice()) once multiline's
+     * dead-line rule no longer holds for it. */
     con_dead_batch_clear(cli_connect(cptr));
   }
 
   /* evilnet.github.io/metadata-batch going out of use (it, the metadata
    * capability or batch dropped -- MetadataBatchInUse()): the open
-   * metadata batch is discarded the same way, nothing applied; a labeled
-   * one is answered by a labeled ACK first while labels stay in use. */
+   * metadata batch fails the same way, nothing applied, labeled while
+   * labels stay in use. */
   if (CapHas(before, CAP_EVILNET_METADATA_BATCH)
       && MetadataCapIn(before) && CapHas(before, CAP_BATCH)
       && !(CapHas(after, CAP_EVILNET_METADATA_BATCH)
            && MetadataCapIn(after) && CapHas(after, CAP_BATCH))
-      && metadata_batch_ref(cptr)[0]) {
-    if (CapSetLabeledResponseInUse(after))
-      metadata_batch_discard_answer(cptr);
-    metadata_batch_discard(cptr);
-  }
+      && metadata_batch_ref(cptr)[0])
+    metadata_cap_dropped(cptr, CapSetLabeledResponseInUse(after));
 }
 
 /**

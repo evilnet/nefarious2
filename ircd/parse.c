@@ -1564,34 +1564,6 @@ static int md_batch_own_line(struct Client *cptr, const char *cmd,
          && batch_end_names(params, ref);
 }
 
-/** What the line being handled is to a FAILED metadata batch whose free
- * window is open (metadata_batch_failed_ref(): one that got past the
- * BATCH_RATE_LIMIT block and failed, the capability in use).
- * MD_FAILED_LINE: a METADATA line tagged with its reference -- whether it
- * is free is decided once its parameters are split, so its bytes are
- * counted as the batch counts a held line (metadata_batch_failed_line()).
- * MD_FAILED_END: its "BATCH -<ref>", free once (the window is closed by
- * it: metadata_batch_failed_end(), called here).  MD_FAILED_NONE: neither
- * -- every other command tagged with the reference, and every line once
- * the window is closed, is charged as any. */
-enum md_failed_kind { MD_FAILED_NONE, MD_FAILED_LINE, MD_FAILED_END };
-
-static enum md_failed_kind md_failed_batch_line(struct Client *cptr,
-                                                const char *cmd,
-                                                const char *params)
-{
-  if (!metadata_batch_failed_ref(cptr))
-    return MD_FAILED_NONE;
-  if (0 == strcmp(cmd, MSG_METADATA))
-    return 0 == strcmp(cli_msg_batch_tag(cptr), cli_dead_batch_id(cptr))
-           ? MD_FAILED_LINE : MD_FAILED_NONE;
-  if (0 == strcmp(cmd, MSG_BATCH_CMD) && params
-      && batch_end_names(params, cli_dead_batch_id(cptr))
-      && metadata_batch_failed_end(cptr))
-    return MD_FAILED_END;
-  return MD_FAILED_NONE;
-}
-
 /** A line tagged with the reference of @a cptr's open metadata batch that
  * is not a METADATA command (@a cmd, the command as known, or as the
  * client wrote it when no command has that name) is a command the batch
@@ -1612,7 +1584,7 @@ static int md_batch_foreign_line(struct Client *cptr, const char *cmd)
   if (cmd && 0 == ircd_strcmp(cmd, MSG_METADATA))
     return 0;
   metadata_batch_fail(cptr, NULL, "METADATA_BATCH_INVALID", NULL,
-                      "Invalid metadata batch", 1);
+                      "Invalid metadata batch");
   /* The line's own label, if it had one, is answered as for a line that
    * sent nothing. */
   send_labeled_ack(cptr);
@@ -1633,8 +1605,6 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   int             lagfactor = -1;
   struct Message* mptr;
   MessageHandler  handler = 0;
-  enum md_failed_kind md_failed;
-  int             md_failed_lag = 0;
 
   Debug((DEBUG_DEBUG, "Client Parsing: %s", buffer));
 
@@ -1643,6 +1613,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   cli_line_bytes(cptr) = 0;
   cli_line_cost(cptr) = 0;
   cli_line_other_tags(cptr) = 0;
+  cli_line_concat_tag(cptr) = 0;
   cli_line_dead(cptr) = 0;
 
   if (IsDead(cptr))
@@ -1680,7 +1651,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * been one of its lines, and its answer would lack that line's. */
     if (metadata_batch_ref(cptr)[0])
       metadata_batch_fail(cptr, NULL, "METADATA_BATCH_INVALID", NULL,
-                          "A line of the metadata batch was too long", 1);
+                          "A line of the metadata batch was too long");
     if (!IsAnOper(cptr)) {
       lagmin = get_lag_min(cptr);
       lagfactor = get_lag_factor(cptr);
@@ -1791,6 +1762,11 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
          * whether or not the branches below act on it. */
         if (!client_tag_member_ok(tag_name, tag_len))
           cli_line_other_tags(cptr) = 1;
+        /* draft/multiline-concat, valued or not, read or not: a tag a
+         * member of a metadata batch may not carry (metadata_batch_take()). */
+        if (tag_len >= 22 && 0 == strncmp(tag_name, "draft/multiline-concat", 22)
+            && (tag_len == 22 || tag_name[22] == '='))
+          cli_line_concat_tag(cptr) = 1;
 
         /* Check for label= tag */
         if (strncmp(tag_name, "label=", 6) == 0) {
@@ -1808,9 +1784,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
            * out as the plain message it is.  Also while a multiline tail
            * is live (a batch stopped, the capability dropped since): the
            * lines behind the batch are still dead lines
-           * (multiline_dead_line()). */
+           * (multiline_dead_line()); a metadata tail the same
+           * (metadata_dead_line()). */
           if (MultilineInUse(cptr) || multiline_tail_live(cptr)
-              || MetadataBatchInUse(cptr)) {
+              || MetadataBatchInUse(cptr) || metadata_tail_live(cptr)) {
             char *batch_val = tag_name + 6;
             size_t batch_len = next_semi - batch_val;
             if (batch_len >= sizeof(cli_msg_batch_tag(cptr)))
@@ -1948,28 +1925,31 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   cli_line_cost(cptr) = IsUser(cptr)
       ? batch_meter_price(lagmin, lagfactor, cli_line_bytes(cptr))
       : batch_meter_price(2, 120, cli_line_bytes(cptr));
-  /* A dead line of a multiline batch (multiline_dead_line(): a PRIVMSG or
-   * NOTICE tagged with a reference that is not the open batch's, or the
-   * BATCH - of a batch that is not open): it is dropped -- its handler is
-   * not called -- and charged by its SIZE through batch_meter_dead(): to
-   * the connection's multiline meter clock (capped at one window, with no
+  /* A dead line of a client batch -- multiline's (multiline_dead_line(): a
+   * PRIVMSG or NOTICE tagged with a reference that is not the open batch's,
+   * or the BATCH - of a batch that is not open) or the metadata batch's
+   * (metadata_dead_line(): a METADATA line tagged with a reference that is
+   * not the open metadata batch's, or a dead BATCH - while its tail is live
+   * or multiline's rule does not hold): it is dropped -- its handler is not
+   * called -- and charged by its SIZE through batch_meter_dead(): to the
+   * connection's meter clock of its kind (capped at one window, with no
    * consequence but the wait of its own next batch) and to its separate
    * clock for thrown-away input.  When any of it is over one window's worth
-   * of thrown-away input (what batch_meter_dead() returns) -- or with the
-   * meter off -- it is charged on the ordinary clock exactly as a line of
-   * its command is, below.  It counts in the multiline tail, which a dead
-   * BATCH - or MULTILINE_MAX_LINES dead lines end. */
-  if (multiline_dead_line(cptr, mptr->cmd, s)) {
-    cli_line_dead(cptr) = 1;
-    if (cli_batch_tail(cptr)
-        && (0 == strcmp(mptr->cmd, MSG_BATCH_CMD)
-            || ++cli_batch_tail_lines(cptr)
-               >= feature_int(FEAT_MULTILINE_MAX_LINES)))
-      cli_batch_tail(cptr) = 0;
-  }
-  /* A line of a failed metadata batch's free window (decided whether it
-   * would be charged or not: the window counts what arrives). */
-  md_failed = md_failed_batch_line(cptr, mptr->cmd, s);
+   * of thrown-away input (what batch_meter_dead() returns) -- or with that
+   * kind's meter off -- it is charged on the ordinary clock exactly as a
+   * line of its command is, below.  It counts in its kind's tail, which a
+   * dead BATCH - or the kind's maximum line count of dead lines end. */
+  if (multiline_dead_line(cptr, mptr->cmd, s))
+    cli_line_dead(cptr) = 1 + BATCH_METER_MULTILINE;
+  else if (metadata_dead_line(cptr, mptr->cmd, s))
+    cli_line_dead(cptr) = 1 + BATCH_METER_METADATA;
+  if (cli_line_dead(cptr) && cli_batch_tail(cptr) == cli_line_dead(cptr)
+      && (0 == strcmp(mptr->cmd, MSG_BATCH_CMD)
+          || ++cli_batch_tail_lines(cptr)
+             >= feature_int(cli_line_dead(cptr) == 1 + BATCH_METER_METADATA
+                            ? FEAT_METADATA_BATCH_MAX_LINES
+                            : FEAT_MULTILINE_MAX_LINES)))
+    cli_batch_tail(cptr) = 0;
   if (((mptr->flags & MFLG_SLOW) || !IsAnOper(cptr)) && lagfactor > 0) {
     int lag = lagmin + i / lagfactor;
     /*
@@ -1998,31 +1978,24 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * way, and only its own lines (md_batch_own_line()): a METADATA line
      * tagged with its reference and its "BATCH -<ref>", while the
      * capability is in use; its "BATCH +" was charged as any command.
-     * The batch is charged at its close (metadata_batch_close(): a flat
-     * charge and its own cooldown).
-     *
-     * A metadata batch that FAILED, when its opening got past the
-     * BATCH_RATE_LIMIT block (md_failed_batch_line()): the METADATA lines
-     * tagged with its reference, up to its max-lines and max-bytes more
-     * after the failure, and its BATCH - once, are not charged either --
-     * a client may pipeline a whole batch behind a BATCH + that is
-     * refused, and charging it line by line could flood the client off.
-     * The failure is priced as the metadata batch cooldown instead
-     * (metadata_batch_fail(), metadata_batch_failed_line()).  A METADATA
-     * line's charge waits for its parameters (md_failed_lag, below).  Past
-     * the window, the lines of a batch that ended, and every other
-     * command tagged with a dead reference are charged here as usual.
+     * Each member's price is added to the batch's, which is judged and
+     * charged once, at its close, on the metadata batch meter
+     * (metadata_batch_close()).  The lines tagged with any other
+     * reference are dead lines (metadata_dead_line(), above).
      */
     /* A dead line any part of whose price did not fit under the window
      * (batch_meter_dead() returns that part) is charged whole on the
      * ordinary clock: a line is not split, and what did not fit is never
      * forgiven. */
     if (cli_line_dead(cptr)) {
-      if (batch_meter_dead(&cli_batch_meter(cptr), BATCH_METER_MULTILINE,
+      enum BatchMeterKind kind =
+          (enum BatchMeterKind)(cli_line_dead(cptr) - 1);
+
+      if (batch_meter_dead(&cli_batch_meter(cptr), kind,
                            batch_meter_dead_price(lagfactor,
                                                   cli_line_bytes(cptr)),
-                           batch_meter_window(BATCH_METER_MULTILINE),
-                           batch_meter_clamp_for(cptr, BATCH_METER_MULTILINE),
+                           batch_meter_window(kind),
+                           batch_meter_clamp_for(cptr, kind),
                            CurrentTime) > 0)
         cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
     }
@@ -2037,13 +2010,25 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
               || (0 == strcmp(mptr->cmd, MSG_BATCH_CMD) && s
                   && batch_end_names(s, cli_ml_batch_id(cptr)))))
         && !md_batch_own_line(cptr, mptr->cmd, s)
-        && md_failed == MD_FAILED_NONE
         && !(0 == strcmp(mptr->cmd, MSG_PONG) && cli_connect(cptr)
              && input_hold_pong_free(&con_input_hold(cli_connect(cptr)),
                                      CurrentTime, s, cli_name(&me))))
       cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, lag);
-    else if (md_failed == MD_FAILED_LINE)
-      md_failed_lag = lag;
+  }
+  /* Before registration no line is fake-lagged (no class is in force, the
+   * lag factor read is 0): a dead line of the metadata batch taken there
+   * (a batch refused or failed before CAP END) is charged by size to the
+   * connection's metadata meter at the default lag factor, as the batch's
+   * members are priced; the ordinary price of a line is 0 then, so nothing
+   * goes on the ordinary clock. */
+  else if (cli_line_dead(cptr) && !IsUser(cptr)) {
+    enum BatchMeterKind kind =
+        (enum BatchMeterKind)(cli_line_dead(cptr) - 1);
+
+    (void)batch_meter_dead(&cli_batch_meter(cptr), kind,
+                           batch_meter_dead_price(120, cli_line_bytes(cptr)),
+                           batch_meter_window(kind),
+                           batch_meter_clamp_for(cptr, kind), CurrentTime);
   }
   /* A dead line goes no further: no handler, no idle time.  A label on it
    * is answered by ACK -- it has no other answer. */
@@ -2114,13 +2099,6 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   }
   para[++i] = NULL;
   ++mptr->count;
-
-  /* A METADATA line of a failed batch's window: free if the window takes
-   * it (counted as the batch counts a held line), else charged as it
-   * would have been above.  m_metadata() ignores it either way. */
-  if (md_failed == MD_FAILED_LINE && !metadata_batch_failed_line(cptr, i, para)
-      && md_failed_lag > 0)
-    cli_since(cptr) += fakelag_charge_client(cptr, mptr->cmd, md_failed_lag);
 
   handler = mptr->handlers[cli_handler(cptr)];
   assert(0 != handler);

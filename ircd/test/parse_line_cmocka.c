@@ -278,7 +278,8 @@ int feature_bool(enum Feature feat)
 
 int feature_int(enum Feature feat)
 {
-  return feat == FEAT_MULTILINE_MAX_LINES ? 100 : 0;
+  return feat == FEAT_MULTILINE_MAX_LINES ? 100
+       : feat == FEAT_METADATA_BATCH_MAX_LINES ? 50 : 0;
 }
 
 /* S2S compact tags: the HLC receive. */
@@ -395,60 +396,13 @@ const char *metadata_batch_ref(struct Client *cptr)
 
 void metadata_batch_fail(struct Client *sptr, const char *ref,
                          const char *code, const char *context,
-                         const char *description, int window)
+                         const char *description)
 {
   (void)sptr; (void)context; (void)description;
-  assert_int_equal(window, 1);   /* parse.c fails only an open batch */
-  if (ref)
-    return;               /* an opening refused: not parse.c's */
+  assert_null(ref);       /* parse.c fails only an open batch */
   seen.md_fails++;
   snprintf(seen.md_code, sizeof(seen.md_code), "%s", code);
   test_md_ref[0] = '\0';  /* the batch is gone */
-}
-
-/* m_metadata.c's failed batch window (struct MdFailWindow): open or not,
- * and how many more METADATA lines it takes free; what it was offered. */
-static int test_failed_open;
-static int test_failed_free;
-static struct {
-  int lines;               /* metadata_batch_failed_line() calls */
-  int parc;                /* the last one's */
-  char last[64];           /* its last parameter */
-  int ends;                /* metadata_batch_failed_end() calls that were free */
-} failed_seen;
-
-int metadata_batch_failed_ref(struct Client *cptr)
-{
-  (void)cptr;
-  return test_failed_open;
-}
-
-int metadata_batch_failed_line(struct Client *cptr, int parc, char *parv[])
-{
-  if (!test_failed_open
-      || strcmp(cli_msg_batch_tag(cptr), cli_dead_batch_id(cptr)))
-    return 0;
-  failed_seen.lines++;
-  failed_seen.parc = parc;
-  snprintf(failed_seen.last, sizeof(failed_seen.last), "%s",
-           parc > 1 && parv[parc - 1] ? parv[parc - 1] : "");
-  assert_null(parv[parc]);
-  if (test_failed_free <= 0) {
-    test_failed_open = 0;       /* past a limit: closed */
-    return 0;
-  }
-  test_failed_free--;
-  return 1;
-}
-
-int metadata_batch_failed_end(struct Client *cptr)
-{
-  (void)cptr;
-  if (!test_failed_open)
-    return 0;
-  test_failed_open = 0;
-  failed_seen.ends++;
-  return 1;
 }
 
 void batch_end_line(struct Client *cptr)
@@ -477,6 +431,9 @@ void send_labeled_ack(struct Client *cptr)
 static int test_dead;              /* what multiline_dead_line() answers */
 static int test_tail;              /* what multiline_tail_live() answers */
 static int test_window;            /* MULTILINE_METER_WINDOW */
+static int test_md_dead;           /* what metadata_dead_line() answers */
+static int test_md_tail;           /* what metadata_tail_live() answers */
+static int test_md_window;         /* METADATA_BATCH_METER_WINDOW */
 
 int multiline_dead_line(struct Client *cptr, const char *cmd,
                         const char *params)
@@ -496,9 +453,38 @@ int multiline_tail_live(struct Client *cptr)
   return test_tail;
 }
 
+/* m_metadata.c's dead-line rule (its own cases: md_batch_fail_cmocka):
+ * here the parser's handling of its answer, asked only when multiline's
+ * rule said no. */
+static struct {
+  int asks;
+  char cmd[16];
+  char params[64];
+  char tag[64];
+} md_dead_seen;
+
+int metadata_dead_line(struct Client *cptr, const char *cmd,
+                       const char *params)
+{
+  md_dead_seen.asks++;
+  snprintf(md_dead_seen.cmd, sizeof(md_dead_seen.cmd), "%s", cmd);
+  snprintf(md_dead_seen.params, sizeof(md_dead_seen.params), "%s",
+           params ? params : "");
+  snprintf(md_dead_seen.tag, sizeof(md_dead_seen.tag), "%.*s",
+           (int)sizeof(md_dead_seen.tag) - 1, cli_msg_batch_tag(cptr));
+  return test_md_dead;
+}
+
+int metadata_tail_live(struct Client *cptr)
+{
+  (void)cptr;
+  return test_md_tail;
+}
+
 int batch_meter_window(enum BatchMeterKind kind)
 {
-  return kind == BATCH_METER_MULTILINE ? test_window : 0;
+  return kind == BATCH_METER_MULTILINE ? test_window
+       : kind == BATCH_METER_METADATA ? test_md_window : 0;
 }
 
 int batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind)
@@ -1934,12 +1920,16 @@ static void client_tail_reads_the_batch_tag(void **state)
 /* An open metadata batch (evilnet.github.io/metadata-batch), the same:
  * only its own lines -- a METADATA line tagged with its reference and its
  * "BATCH -<ref>", while the capability is in use -- skip the per-line
- * fake lag (the batch is charged at its close).  Its "BATCH +", untagged
- * lines, lines with another reference and anything once the capability
- * is out of use are charged.  A line tagged with its reference that is not
- * METADATA -- a PRIVMSG, a command no one knows -- fails the batch
- * (METADATA_BATCH_INVALID), is charged and is not run; so does a line too
- * long to read. */
+ * fake lag (the batch is judged and charged at its close).  Its
+ * "BATCH +", untagged lines and anything once the capability is out of
+ * use are charged.  The dead-line rule (metadata_dead_line()) is answered
+ * "no" here throughout (test_md_dead 0): a line with another reference is
+ * a dead line in the server, dropped and charged by size
+ * (client_md_dead_line_is_not_dispatched); here it stands for a line the
+ * rule does not take, charged as any.  A line tagged with its reference
+ * that is not METADATA -- a PRIVMSG, a command no one knows -- fails the
+ * batch (METADATA_BATCH_INVALID), is charged and is not run; so does a
+ * line too long to read. */
 static void client_md_batch_fakelag_only_its_own_lines(void **state)
 {
   static const struct { const char *line; int charged; } cases[] = {
@@ -2039,124 +2029,134 @@ static void client_md_batch_fakelag_only_its_own_lines(void **state)
   user_cap(CAP_BATCH, 0);
 }
 
-/* A FAILED metadata batch with its window open (metadata_batch_failed_ref()):
- * a METADATA line tagged with its reference is offered to the window once
- * its parameters are split -- free if the window takes it, else charged
- * what it would have been; the batch's BATCH - is free once.  Every other
- * line is charged as before: another command or another reference, an
- * untagged line, and everything once the window is closed. */
-static void client_failed_md_batch_window(void **state)
+/* A dead line of the metadata batch (metadata_dead_line(), asked when
+ * multiline's rule says no): dropped before the handler, charged by SIZE
+ * -- max(1, bytes/lagfactor) -- to the connection's METADATA meter clock,
+ * never the ordinary clock, until a window's worth of thrown-away input is
+ * behind it; then charged on the ordinary clock as a METADATA line is; the
+ * meter off (window 0), on the ordinary clock at once.  Its label gets the
+ * ACK.  It counts in the metadata tail (METADATA_BATCH_MAX_LINES, 50
+ * here), a dead BATCH - ends it.  Before registration (no fake lag) it is
+ * dropped and charged to the meter at the default lag factor, 120. */
+static void client_md_dead_line_is_not_dispatched(void **state)
 {
-  static const struct { const char *line; int charged; int offered; } cases[] = {
-    { "@batch=F1 METADATA * SET k :a value", 0, 1 },
-    { "@batch=F1 METADATA #c SUB k", 0, 1 },
-    { "METADATA * SET k :untagged", 1, 0 },
-    { "@batch=F2 METADATA * SET k :another reference", 1, 0 },
-    { "@batch=F1 PRIVMSG #c :not METADATA", 1, 0 },
-    { "@batch=F1 PING :not METADATA", 1, 0 },
-    { "BATCH -F2", 1, 0 },
-    { "BATCH +F3 evilnet.github.io/metadata-batch *", 1, 0 },
-  };
-  char buf[128];
-  size_t i;
-  time_t ordinary;
+  char line[400];
+  size_t len;
 
   (void)state;
+  dead_setup();
+  test_md_window = 40;
   user_cap(CAP_EVILNET_METADATA_BATCH, 1);
   user_cap(CAP_DRAFT_METADATA2, 1);
   user_cap(CAP_BATCH, 1);
-  test_lagfactor = 120;
-  test_md_ref[0] = '\0';                          /* no batch open */
-  strcpy(cli_dead_batch_id(&user), "F1");
-
-  /* what an ordinary line of this size is charged */
-  test_failed_open = 0;
-  cli_since(&user) = 1000;
-  cli_lagcredit(&user) = 0;
-  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  ordinary = cli_since(&user) - 1000;
-  assert_true(ordinary > 0);
-  assert_int_equal(failed_seen.lines, 0);          /* closed: not offered */
-
-  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-    test_failed_open = 1;
-    test_failed_free = 10;
-    memset(&failed_seen, 0, sizeof(failed_seen));
-    cli_since(&user) = 1000;
-    cli_lagcredit(&user) = 0;
-    memset(&seen, 0, sizeof(seen));
-    strcpy(buf, cases[i].line);
-    assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-    assert_int_equal(seen.handler_calls, 1);      /* the handler still sees it (and ignores it) */
-    assert_int_equal(failed_seen.lines, cases[i].offered);
-    if (cases[i].charged)
-      assert_true(cli_since(&user) > 1000);
-    else
-      assert_int_equal(cli_since(&user), 1000);
-  }
-  /* offered with its parameters split, as m_metadata() gets them */
-  test_failed_open = 1;
-  test_failed_free = 1;
-  memset(&failed_seen, 0, sizeof(failed_seen));
-  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_int_equal(failed_seen.parc, 5);
-  assert_string_equal(failed_seen.last, "a value");
-
-  /* the window will not take it: charged exactly as an ordinary line */
-  cli_since(&user) = 1000;
-  cli_lagcredit(&user) = 0;
-  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_int_equal(failed_seen.lines, 2);
-  assert_int_equal(cli_since(&user) - 1000, ordinary);
-  assert_int_equal(test_failed_open, 0);
-  /* closed: later lines charged, not offered */
-  cli_since(&user) = 1000;
-  strcpy(buf, "@batch=F1 METADATA * SET k :a value");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_int_equal(failed_seen.lines, 2);
-  assert_true(cli_since(&user) > 1000);
-
-  /* the batch's BATCH -: free once, it closes the window */
-  test_failed_open = 1;
-  test_failed_free = 10;
-  memset(&failed_seen, 0, sizeof(failed_seen));
-  cli_since(&user) = 1000;
-  strcpy(buf, "BATCH -F1");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
+  user_cap(CAP_LABELEDRESP, 1);
+  /* 302 + 18 = 320 bytes: a dead price of 320 / 120 = 2 seconds */
+  memcpy(line, "@label=L1;batch=", 16);
+  memset(line + 16, 'g', 286);
+  strcpy(line + 302, " METADATA * SET k v");
+  len = strlen(line);
+  test_md_dead = 1;
+  memset(&md_dead_seen, 0, sizeof(md_dead_seen));
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.dead_asks, 1);                  /* multiline's first */
+  assert_int_equal(md_dead_seen.asks, 1);
+  assert_string_equal(md_dead_seen.cmd, "METADATA");
+  assert_string_equal(md_dead_seen.params, "* SET k v");
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(cli_line_dead(&user), 1 + BATCH_METER_METADATA);
+  assert_int_equal(seen.charges, 0);                    /* not the ordinary clock */
   assert_int_equal(cli_since(&user), 1000);
-  assert_int_equal(failed_seen.ends, 1);
-  strcpy(buf, "BATCH -F1");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_true(cli_since(&user) > 1000);           /* again: charged */
-  cli_since(&user) = 1000;
-  strcpy(buf, "@batch=F1 METADATA * SET k :after its end");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_true(cli_since(&user) > 1000);
-  assert_int_equal(failed_seen.lines, 0);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_METADATA],
+                   1000 + (time_t)(len / 120));
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE], 0);
+  assert_int_equal(seen.acks, 1);                       /* its label */
+  assert_string_equal(seen.ack_label, "L1");
+  assert_int_equal(seen.numerics, 0);
 
-  /* the capability out of use: the batch= tag is not read, nothing free */
-  test_failed_open = 1;
+  /* multiline's rule takes a line first: the metadata rule is not asked */
+  test_dead = 1;
+  memset(&md_dead_seen, 0, sizeof(md_dead_seen));
+  assert_int_equal(parse_client_copy(&user, "@batch=x PRIVMSG #c :hi"), 0);
+  assert_int_equal(md_dead_seen.asks, 0);
+  assert_int_equal(cli_line_dead(&user), 1 + BATCH_METER_MULTILINE);
+  test_dead = 0;
+
+  /* a full window of thrown-away input: the ordinary clock, as METADATA */
+  cli_batch_meter(&user).waste[BATCH_METER_METADATA] = 1000 + 40;
+  assert_int_equal(parse_client_copy(&user, "@batch=x METADATA * SET k v"), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 1);
+  assert_int_equal(seen.charged_lag, 2 + strlen("* SET k v") / 120);
+
+  /* the meter off (window 0): ordinary lag at once */
+  test_md_window = 0;
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+  cli_since(&user) = 1000;
+  assert_int_equal(parse_client_copy(&user, "@batch=x METADATA * SET k v"), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 1);
+  test_md_window = 40;
+
+  /* the metadata tail: a dead line counts in it, a dead BATCH - ends it */
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+  cli_batch_tail(&user) = 1 + BATCH_METER_METADATA;
+  cli_batch_tail_lines(&user) = 48;
+  assert_int_equal(parse_client_copy(&user, "@batch=x METADATA * SET k v"), 0);
+  assert_int_equal(cli_batch_tail_lines(&user), 49);
+  assert_int_equal(cli_batch_tail(&user), 1 + BATCH_METER_METADATA);
+  assert_int_equal(parse_client_copy(&user, "@label=E2 BATCH -x"), 0);
+  assert_string_equal(md_dead_seen.cmd, "BATCH");
+  assert_string_equal(md_dead_seen.params, "-x");
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.acks, 1);
+  assert_int_equal(cli_batch_tail(&user), 0);           /* ended */
+  /* a multiline tail is not counted by a metadata dead line */
+  cli_batch_tail(&user) = 1 + BATCH_METER_MULTILINE;
+  cli_batch_tail_lines(&user) = 0;
+  assert_int_equal(parse_client_copy(&user, "@batch=x METADATA * SET k v"), 0);
+  assert_int_equal(cli_batch_tail_lines(&user), 0);
+  cli_batch_tail(&user) = 0;
+
+  /* the tail keeps the batch= tag read without the capability */
   user_cap(CAP_EVILNET_METADATA_BATCH, 0);
-  cli_since(&user) = 1000;
-  strcpy(buf, "@batch=F1 METADATA * SET k :inert");
-  assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-  assert_true(cli_since(&user) > 1000);
+  test_md_tail = 1;
+  assert_int_equal(parse_client_copy(&user, "@batch=y METADATA * SET k v"), 0);
+  assert_string_equal(md_dead_seen.tag, "y");
+  test_md_tail = 0;
 
-  test_failed_open = 0;
-  cli_dead_batch_id(&user)[0] = '\0';
+  /* not dead: dispatched */
+  test_md_dead = 0;
+  assert_int_equal(parse_client_copy(&user, "METADATA * SET k v"), 0);
+  assert_int_equal(cli_line_dead(&user), 0);
+  assert_int_equal(seen.handler_calls, 1);
+
+  /* before registration: dropped, the meter charged at 120, no ordinary
+   * charge (no fake lag yet) */
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  memset(&cli_batch_meter(&user), 0, sizeof(cli_batch_meter(&user)));
+  cli_status(&user) = STAT_UNKNOWN_USER;
   test_lagfactor = 0;
-  cli_since(&user) = 0;
+  test_md_dead = 1;
+  assert_int_equal(parse_client_copy(&user, line), 0);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.charges, 0);
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_METADATA],
+                   1000 + (time_t)(len / 120));
+  cli_status(&user) = STAT_USER;
+
+  test_md_dead = 0;
+  test_md_window = 0;
+  user_cap(CAP_LABELEDRESP, 0);
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
   user_cap(CAP_DRAFT_METADATA2, 0);
   user_cap(CAP_BATCH, 0);
+  dead_teardown();
 }
 
 int main(void)
 {
   const struct CMUnitTest tests[] = {
-    cmocka_unit_test(client_failed_md_batch_window),
+    cmocka_unit_test(client_md_dead_line_is_not_dispatched),
     cmocka_unit_test(server_tags_then_nothing_is_an_empty_line),
     cmocka_unit_test(server_prefix_then_nothing),
     cmocka_unit_test(server_p9_prefix_edges),

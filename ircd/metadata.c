@@ -3230,18 +3230,6 @@ int metadata_registration_check(struct Client *cptr, int path)
 {
   if (!cptr || !MyConnect(cptr))
     return 0;
-  /* Completing registration clears the metadata batch cooldown: one a batch
-   * taken before registration (after its 903) set must not make the first
-   * batch after 001 wait.  Before the MetadataAware branch, so both exits
-   * clear it (a client that is not metadata-aware has no batch cooldown, and
-   * clearing is harmless).  The cooldown ONLY: an open fail window
-   * (con_md_fail) is left as it is, so a line of a batch that failed before
-   * registration and arrives after it is still not charged, and still
-   * re-prices the failure as a cooldown counted from the failure time
-   * (metadata_batch_failed_line()) -- that cooldown may start a short one
-   * after registration.  Local only (the guard above): the accessor reads
-   * the client's Connection. */
-  cli_md_cooldown_until(cptr) = 0;
   if (MetadataAware(cptr)) {
     /* Logged in: its before-connect writes go to the account.  Not: they
      * are its own keys, already in its list (announced after its N,

@@ -35,8 +35,10 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "class.h"
 #include "client.h"
 #include "crdt_hlc.h"
+#include "fakelag.h"
 #include "hash.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
@@ -1808,16 +1810,6 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (IsServerPort(cptr) || !cli_user(sptr))
     return exit_client(cptr, cptr, &me, "Use a different port");
 
-  /* Before registration, a line tagged with the reference of a metadata
-   * batch refused at its opening (mr_batch(): outside the before-connect
-   * window), failed or ended is ignored whatever its subcommand, as the
-   * lines of a failed batch are once registered (below): the batch's lines
-   * are not run one by one as pre-registration commands.  A line of the
-   * batch mr_batch() took is not a dead one: it is held below
-   * (metadata_batch_take(), which has no registration test). */
-  if (!IsRegistered(sptr) && metadata_batch_dead_line(sptr))
-    return 0;
-
   /* A metadata-aware client (the cap and batch, MetadataAware()), or one
    * still registering with the metadata capability: negotiation is not
    * over, and batch is judged when it ends (MetadataAware()'s note).  Such
@@ -1838,14 +1830,11 @@ int m_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * metadata-batch): held, and applied when the batch closes
    * (metadata_batch_close()), or the batch fails with it.  Before the rate
    * limit: the batch is the unit, and its lines are applied below it.  A
-   * line tagged with the reference of a batch that failed or ended is
-   * ignored ("MUST ignore all past and future commands tagged with that
-   * batch's reference"), as m_privmsg() ignores a multiline batch's; it
-   * was charged as an ordinary line (parse_client()), unless a failed
-   * batch's window took it free (metadata_batch_failed_line()). */
-  if (cli_msg_batch_tag(sptr)[0]
-      && (metadata_batch_take(sptr, parc, parv)
-          || metadata_batch_dead_line(sptr)))
+   * line tagged with any other reference never gets here, before
+   * registration or after: the parser drops it as a dead line
+   * (metadata_dead_line(): "MUST ignore all past and future commands
+   * tagged with that batch's reference"), charged by size. */
+  if (cli_msg_batch_tag(sptr)[0] && metadata_batch_take(sptr, parc, parv))
     return 0;
 
   /* Check rate limiting */
@@ -1930,6 +1919,8 @@ struct MdBatch {
   struct MdBatchLine **tail;  /**< Where the next line goes */
   int line_count;             /**< Lines held */
   size_t bytes;               /**< Their size, md_batch_line_bytes() summed */
+  int cost;                   /**< Its price for the client-batch meter: each member's price alone (con_line_cost) summed, as metadata_batch_take() is given it -- the member that fails the batch included; judged and charged at the close */
+  int dead_cost;              /**< Its members' dead price (batch_meter_dead_price() of each con_line_bytes) summed: what a batch that is not run is charged */
   time_t start;               /**< When it opened */
   int max_lines;              /**< METADATA_BATCH_MAX_LINES when it opened: the batch keeps the limits it was opened under */
   int max_bytes;              /**< METADATA_BATCH_MAX_BYTES when it opened */
@@ -1980,122 +1971,177 @@ static int md_batch_target_valid(struct Client *sptr, const char *t)
   return IsChannelName(t) && strIsIrcCh(t) && strlen(t) <= CHANNELLEN;
 }
 
-void metadata_batch_fail(struct Client *sptr, const char *ref,
-                         const char *code, const char *context,
-                         const char *description, int window)
+/*
+ * A metadata batch that ends without being run -- failed part-way, timed
+ * out, still open at CAP END, replaced by an opening of either kind,
+ * dropped with its capability, refused by the meter at its close,
+ * discarded at a hold or a revive -- ends in md_batch_stop(), the one
+ * place it is charged: everything read for it, by SIZE, through
+ * batch_meter_dead() -- the connection's metadata meter clock, and its
+ * clock for thrown-away input, which absorbs one window's worth -- and the
+ * share of its ordinary price that clock did not absorb on the ordinary
+ * fake-lag clock (ml_batch_charge_dead(), m_batch.c, the model).  The
+ * lines the client still sends behind it are dead lines
+ * (metadata_dead_line()), which the parser drops and charges the same way.
+ */
+
+/** The lag factor a metadata batch's member is priced with: the class's,
+ * as the fake-lag charge resolves it (120 when unset), and before
+ * registration the default 120 (no class is in force yet). */
+static int md_batch_lag_factor(struct Client *cptr)
+{
+  int lagfactor;
+
+  if (!MyConnect(cptr) || !IsUser(cptr))
+    return 120;
+  lagfactor = get_lag_factor(cptr);
+  return lagfactor < 0 ? 120 : lagfactor;
+}
+
+/** Charge what was read for @a b, which ends without being run, exactly
+ * once: its dead price through batch_meter_dead(), and the share of its
+ * ordinary price the waste clock did not absorb -- cost x unabsorbed /
+ * dead, rounded up -- on the ordinary fake-lag clock, through the ordinary
+ * charge of a METADATA line.  The meter off: all of it on the ordinary
+ * clock.  Both figures are then zeroed: a second call charges nothing. */
+static void md_batch_charge_dead(struct Client *cptr, struct MdBatch *b)
+{
+  int dead = b->dead_cost;
+  int cost = b->cost;
+  int unabsorbed;
+
+  b->dead_cost = 0;
+  b->cost = 0;
+  unabsorbed = batch_meter_dead(&cli_batch_meter(cptr), BATCH_METER_METADATA,
+                                dead, batch_meter_window(BATCH_METER_METADATA),
+                                batch_meter_clamp_for(cptr,
+                                                      BATCH_METER_METADATA),
+                                CurrentTime);
+  if (unabsorbed > 0 && dead > 0 && cost > 0)
+    cli_since(cptr) += fakelag_charge_client(cptr, MSG_METADATA,
+        (int)(((long long)cost * unabsorbed + dead - 1) / dead));
+}
+
+/** Stop @a cptr's open metadata batch, if any: detached first (nothing
+ * below can reach it), its FAIL BATCH @a code [@a context] :@a text sent
+ * when @a code and there is a socket -- under the label of the batch's
+ * BATCH + line, or none, never under the label of the line being handled
+ * (a member, a BATCH + replacing it, a CAP line, none at all: the
+ * timeout), which is put back after, still to be answered by its own reply
+ * or ACK; what was read for it charged (md_batch_charge_dead()); its tail
+ * begun when @a tail and there is a socket; its reference left as the dead
+ * one (con_dead_batch_id) for a PRIVMSG or NOTICE tagged with it; freed,
+ * nothing of it applied. */
+static void md_batch_stop(struct Client *cptr, const char *context,
+                          const char *code, const char *text, int tail)
 {
   struct Connection *con;
-  struct MdBatch *b = NULL;
+  struct MdBatch *b;
 
-  if (!sptr || !MyConnect(sptr) || EmptyString(code))
+  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
     return;
-  con = cli_connect(sptr);
+  con = cli_connect(cptr);
+  con_md_batch(con) = NULL;
 
-  if (!ref) {
+  if (code && cli_fd(cptr) >= 0) {
     char saved[sizeof(((struct Connection *)0)->con_label)];
-    unsigned char responded;
+    unsigned char responded = cli_label_responded(cptr);
 
-    /* The open batch fails: detached first, so nothing below can reach
-     * it, and freed last. */
-    if (!(b = con_md_batch(con)))
-      return;
-    con_md_batch(con) = NULL;
-    ref = b->ref;
-    /* The FAIL is the batch's answer (the specification, "Labeled
-     * response"): it carries the label of the batch's BATCH + line, or
-     * none -- never the label of the line being handled (a line of the
-     * batch, or none at all: the timeout), which is put back after. */
-    memcpy(saved, cli_label(sptr), sizeof(saved));
-    responded = cli_label_responded(sptr);
-    ircd_strncpy(cli_label(sptr), b->label, sizeof(saved));
-    cli_label_responded(sptr) = 0;
-    send_fail(sptr, "BATCH", code, context, description);
-    memcpy(cli_label(sptr), saved, sizeof(saved));
-    cli_label_responded(sptr) = responded;
-  }
-  else {
-    /* An opening refused: nothing is held, and the FAIL answers the
-     * BATCH + line being handled, under its own label. */
-    send_fail(sptr, "BATCH", code, context, description);
+    memcpy(saved, cli_label(cptr), sizeof(saved));
+    ircd_strncpy(cli_label(cptr), b->label, sizeof(saved));
+    cli_label_responded(cptr) = 0;
+    send_fail(cptr, "BATCH", code, context,
+              text ? text : "Metadata batch ended");
+    memcpy(cli_label(cptr), saved, sizeof(saved));
+    cli_label_responded(cptr) = responded;
   }
 
-  /* "MUST ignore all past and future commands tagged with that batch's
-   * reference": the one dead-reference slot a connection has (one client
-   * batch per connection), the one multiline's failures write.
-   * m_metadata() ignores a METADATA line tagged with it, m_privmsg() and
-   * m_notice() a PRIVMSG or NOTICE.  Writing the slot closes any earlier
-   * failure's window. */
-  con_dead_batch_set(con, ref, 1);
-  /* A client may pipeline a whole batch behind its BATCH +, so the lines
-   * behind a failure may be many; charged one by one they could fake-lag
-   * it for minutes or flood it off for one refused batch.  Within the
-   * window (struct MdFailWindow: up to the batch's max-lines and max-bytes
-   * more, and its BATCH - once) they are taken free (parse_client(),
-   * metadata_batch_failed_line()) and still ignored, and the failure is
-   * priced with the metadata batch cooldown instead -- moved to the later
-   * of where it is and now + the price of what the batch held, at
-   * METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT, and again as each free line is
-   * counted.  No flat charge.  Only an opening that got past the
-   * BATCH_RATE_LIMIT block (@a window: an accepted batch that failed, an
-   * opening refused for the cooldown or its target) has a window, so
-   * there are no more of them a minute than BATCH_RATE_LIMIT allows; the
-   * lines behind a refusal before that block (no target, over the rate
-   * limit, an opening before registration refused by mr_batch()) are
-   * charged as any command. */
-  if (window) {
-    md_fail_window_open(&con_md_fail(con), CurrentTime,
-                        b ? b->max_lines
-                          : feature_int(FEAT_METADATA_BATCH_MAX_LINES),
-                        b ? b->max_bytes
-                          : feature_int(FEAT_METADATA_BATCH_MAX_BYTES),
-                        b ? b->bytes : 0);
-    con_md_cooldown_until(con) = md_fail_cooldown_until(
-        &con_md_fail(con), con_md_cooldown_until(con),
-        feature_int(FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT));
-  }
-  /* Nothing applied, nothing else answers it. */
+  md_batch_charge_dead(cptr, b);
+  if (tail && cli_fd(cptr) >= 0)
+    batch_tail_start(con, BATCH_METER_METADATA);
+  con_dead_batch_set(con, b->ref);
   md_batch_free(b);
 }
 
-int metadata_batch_failed_ref(struct Client *cptr)
+void md_batch_stopped(struct Client *cptr, const char *context,
+                      const char *code, const char *text)
 {
-  struct Connection *con;
-
-  if (!cptr || !MyConnect(cptr) || !MetadataBatchInUse(cptr))
-    return 0;
-  con = cli_connect(cptr);
-  /* The window is open only while the slot holds the failed batch's
-   * reference (con_dead_batch_set() / _clear() close it), and no batch is
-   * open then (an opening clears the slot); tested anyway, as
-   * metadata_batch_dead_line() does. */
-  return con_md_fail(con).open && con_md_dead(con)
-      && con_dead_batch_id(con)[0] && !con_ml_batch_id(con)[0]
-      && !con_md_batch(con);
+  md_batch_stop(cptr, context, code, text, 1);
 }
 
-int metadata_batch_failed_line(struct Client *cptr, int parc, char *parv[])
+void metadata_batch_fail(struct Client *sptr, const char *ref,
+                         const char *code, const char *context,
+                         const char *description)
 {
-  struct Connection *con;
+  if (!sptr || !MyConnect(sptr) || EmptyString(code))
+    return;
 
-  if (!metadata_batch_failed_ref(cptr)
-      || 0 != strcmp(cli_msg_batch_tag(cptr), cli_dead_batch_id(cptr)))
-    return 0;
-  con = cli_connect(cptr);
-  /* Counted as the batch counts a line it holds (md_batch_line_bytes()). */
-  if (!md_fail_window_take(&con_md_fail(con),
-                           md_batch_line_bytes(parc, parv)))
-    return 0;
-  con_md_cooldown_until(con) = md_fail_cooldown_until(
-      &con_md_fail(con), con_md_cooldown_until(con),
-      feature_int(FEAT_METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT));
-  return 1;
+  if (!ref) {
+    /* The open batch fails (the specification, "Errors"). */
+    md_batch_stopped(sptr, context, code, description);
+    return;
+  }
+  /* An opening refused: nothing is held, and the FAIL answers the BATCH +
+   * line being handled, under its own label.  "MUST ignore all past and
+   * future commands tagged with that batch's reference": its METADATA
+   * lines and its BATCH - are dead lines (metadata_dead_line()), its tail
+   * keeps them so should the capability be dropped meanwhile, and a
+   * PRIVMSG or NOTICE tagged with it is dropped (con_dead_batch_id). */
+  send_fail(sptr, "BATCH", code, context, description);
+  if (cli_fd(sptr) >= 0)
+    batch_tail_start(cli_connect(sptr), BATCH_METER_METADATA);
+  con_dead_batch_set(cli_connect(sptr), ref);
 }
 
-int metadata_batch_failed_end(struct Client *cptr)
+int metadata_dead_line(struct Client *cptr, const char *cmd,
+                       const char *params)
 {
-  if (!metadata_batch_failed_ref(cptr))
+  const char *open;
+
+  if (!cptr || !cmd || !MyConnect(cptr))
     return 0;
-  return md_fail_window_end(&con_md_fail(cli_connect(cptr)));
+  if (!MetadataBatchInUse(cptr) && !metadata_tail_live(cptr))
+    return 0;
+  open = metadata_batch_ref(cptr);
+
+  /* (a) A METADATA line tagged with a reference that is not the open
+   * metadata batch's. */
+  if (0 == strcmp(cmd, MSG_METADATA)) {
+    const char *tag = cli_msg_batch_tag(cptr);
+
+    return tag[0] && (!open[0] || 0 != strcmp(tag, open));
+  }
+
+  /* (b) A BATCH - that names neither open batch -- the metadata batch's
+   * while its tail is live, or while multiline's rule does not hold for
+   * the client (no draft/multiline in use, no multiline tail): a dead
+   * BATCH - is the tail's kind's, multiline's when there is no tail. */
+  if (0 == strcmp(cmd, MSG_BATCH_CMD) && params) {
+    const char *ref, *ml;
+    size_t len;
+    int trailing = 0;
+
+    if (!metadata_tail_live(cptr)
+        && (MultilineInUse(cptr) || multiline_tail_live(cptr)))
+      return 0;
+    while (*params == ' ')
+      params++;
+    if (*params == ':') {          /* "BATCH :-ref": the trailing form */
+      params++;
+      trailing = 1;
+    }
+    if (*params != '-')
+      return 0;
+    ref = params + 1;
+    len = trailing ? strlen(ref) : strcspn(ref, " ");
+    if (open[0] && strlen(open) == len && 0 == strncmp(ref, open, len))
+      return 0;                    /* the open batch's own end */
+    ml = cli_ml_batch_id(cptr);
+    if (ml[0] && strlen(ml) == len && 0 == strncmp(ref, ml, len))
+      return 0;                    /* the open multiline batch's */
+    return 1;
+  }
+  return 0;
 }
 
 int metadata_batch_open(struct Client *sptr, const char *ref,
@@ -2107,26 +2153,15 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
   if (!sptr || !MyConnect(sptr) || EmptyString(ref) || EmptyString(target))
     return 0;
   con = cli_connect(sptr);
-  /* A client that opens another while one is open: the open one goes,
-   * nothing of it applied. */
-  metadata_batch_discard(sptr);
+  /* A client that opens another while one is open: the open one is
+   * replaced -- it fails, nothing of it applied (md_batch_stopped()). */
+  metadata_batch_replaced(sptr);
 
-  /* The metadata batch's own cooldown, set by the last batch that was
-   * applied (metadata_batch_close()).  Not multiline's: neither gate
-   * reads the other's. */
-  if (con_md_cooldown_until(con) > CurrentTime) {
-    char secs[16];
-
-    ircd_snprintf(0, secs, sizeof(secs), "%ld",
-                  (long)(con_md_cooldown_until(con) - CurrentTime));
-    metadata_batch_fail(sptr, ref, "METADATA_BATCH_COOLDOWN", secs,
-                        "Metadata batch cooldown active; retry after the "
-                        "listed seconds", 1);
-    return 0;
-  }
+  /* No refusal for rate here: the meter judges the batch once, at its
+   * close (metadata_batch_close()). */
   if (!md_batch_target_valid(sptr, target)) {
     metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
-                        "Invalid metadata batch", 1);
+                        "Invalid metadata batch");
     return 0;
   }
 
@@ -2154,8 +2189,10 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
   }
   cli_md_batch(sptr) = b;
   /* A fresh open clears the dead reference of an earlier failure, as a
-   * multiline open does. */
+   * multiline open does, and ends a tail (the replacement above may have
+   * begun one): this opening is the client's next step. */
   con_dead_batch_clear(con);
+  con_batch_tail(con) = 0;
   return 1;
 }
 
@@ -2173,6 +2210,32 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   if (strcmp(cli_msg_batch_tag(sptr), b->ref) != 0)
     return 0;
 
+  /* The meter's figures, for every member given, before any check below
+   * (the member that fails the batch is counted too): its price alone as
+   * the parser computed it (con_line_cost: at the default fake lag before
+   * registration), and its dead price.  The batch is judged and charged on
+   * b->cost at its close. */
+  b->cost += cli_line_cost(sptr);
+  b->dead_cost += batch_meter_dead_price(md_batch_lag_factor(sptr),
+                                         cli_line_bytes(sptr));
+
+  /* The specification: "Clients MUST NOT send tags other than batch" on
+   * the lines of a batch.  Such a member -- a label, a client-only +tag,
+   * any other tag, draft/multiline-concat too (which the parser's flag
+   * leaves out for multiline's sake) -- fails the batch at that member
+   * (enforced, owner 2026-12-03).  Its own label, if it carried one, is
+   * not answered here: the FAIL is the batch's answer, and the member's
+   * label gets the parser's ACK. */
+  if (cli_line_other_tags(sptr) || cli_line_concat_tag(sptr)) {
+    char desc[160];
+
+    ircd_snprintf(0, desc, sizeof(desc),
+                  "A line of batch %s carried a tag other than batch",
+                  b->ref);
+    md_batch_stopped(sptr, NULL, "METADATA_BATCH_INVALID", desc);
+    return 1;
+  }
+
   /* From here the line is the batch's: held, or the batch fails with it
    * (the specification, "Errors"), and it is never run as an ordinary
    * command.  A batch taken before registration holds SUB and UNSUB
@@ -2187,12 +2250,12 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%s %s", b->target, parv[1]);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID_TARGET", ctx,
-                        "Invalid metadata batch target", 1);
+                        "Invalid metadata batch target");
     return 1;
   }
   if (kind != MD_BL_SET && kind != MD_BL_SUB && kind != MD_BL_UNSUB) {
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID", NULL,
-                        "Invalid metadata batch", 1);
+                        "Invalid metadata batch");
     return 1;
   }
 
@@ -2205,7 +2268,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_LINES", ctx,
-                        "Metadata batch max-lines exceeded", 1);
+                        "Metadata batch max-lines exceeded");
     return 1;
   }
   bytes = md_batch_line_bytes(parc, parv);
@@ -2215,7 +2278,7 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
     ircd_snprintf(0, ctx, sizeof(ctx), "%d", limit);
     metadata_batch_fail(sptr, NULL, "METADATA_BATCH_MAX_BYTES", ctx,
-                        "Metadata batch max-bytes exceeded", 1);
+                        "Metadata batch max-bytes exceeded");
     return 1;
   }
 
@@ -2256,9 +2319,9 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   b->tail = &l->next;
   b->line_count++;
   b->bytes += bytes;
-  /* Held: it answers nothing now, not even by ACK (its replies go in the
-   * batch of its kind at the close). */
-  cli_label_responded(sptr) = 1;
+  /* Held: it answers nothing now (its replies go in the batch of its kind
+   * at the close).  It carries no label (one would have failed the batch
+   * above), so there is none to answer. */
   return 1;
 }
 
@@ -2269,16 +2332,6 @@ const char *metadata_batch_ref(struct Client *cptr)
   if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)))
     return "";
   return b->ref;
-}
-
-int metadata_batch_dead_line(struct Client *sptr)
-{
-  if (!sptr || !MyConnect(sptr) || !cli_msg_batch_tag(sptr)[0])
-    return 0;
-  return cli_dead_batch_id(sptr)[0]
-      && 0 == strcmp(cli_msg_batch_tag(sptr), cli_dead_batch_id(sptr))
-      && 0 != strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr))
-      && 0 != strcmp(cli_msg_batch_tag(sptr), metadata_batch_ref(sptr));
 }
 
 int metadata_batch_check_timeout(struct Client *cptr)
@@ -2292,7 +2345,7 @@ int metadata_batch_check_timeout(struct Client *cptr)
    * timeout" -- a setting below 1 acts as 1. */
   if (CurrentTime - b->start < client_batch_timeout())
     return 0;
-  metadata_batch_fail(cptr, NULL, "TIMEOUT", b->ref, "Batch timed out", 1);
+  md_batch_stopped(cptr, b->ref, "TIMEOUT", "Batch timed out");
   return 1;
 }
 
@@ -2410,60 +2463,99 @@ static int md_batch_replay_pass(struct Client *sptr, struct MdBatch *b,
   return 0;
 }
 
+/** The metadata batch meter (batch_meter.h) on @a sptr's open batch @a b,
+ * at its close, before it is detached and before any member runs: its
+ * whole price (b->cost: each member what it costs alone), judged against
+ * the larger of the account's metadata debt (cli_account, or before
+ * registration the SASL account: batch_meter_account()) and the
+ * connection's.  A batch that does not fit within
+ * METADATA_BATCH_METER_WINDOW is refused whole: none of its members runs.
+ * It is charged by SIZE like any batch that is not run (owner,
+ * 2026-12-03), and that charge is made FIRST: the wait is then computed
+ * again, so the seconds the FAIL names include it and the same batch sent
+ * that many seconds later fits.  The FAIL BATCH METADATA_BATCH_COOLDOWN
+ * <seconds> goes under the BATCH + label (md_batch_stopped()); the closing
+ * line's own label is the parser's to answer (ACK).  An admitted batch is
+ * charged its price, to the connection's clock and the account's.
+ * @return 0 admitted (still open), else the seconds named in the refusal
+ *   (the batch stopped and freed). */
+static int md_batch_admit(struct Client *sptr, struct MdBatch *b)
+{
+  int cost = b->cost;
+  int window = batch_meter_window(BATCH_METER_METADATA);
+  int clamp = batch_meter_clamp_for(sptr, BATCH_METER_METADATA);
+  int wait = batch_meter_wait(&cli_batch_meter(sptr),
+                              batch_meter_account(sptr),
+                              BATCH_METER_METADATA, cost, window, clamp,
+                              CurrentTime);
+
+  if (wait > 0) {
+    char secs[16];
+
+    md_batch_charge_dead(sptr, b);
+    wait = batch_meter_wait(&cli_batch_meter(sptr),
+                            batch_meter_account(sptr),
+                            BATCH_METER_METADATA, cost, window, clamp,
+                            CurrentTime);
+    if (wait < 1)
+      wait = 1;
+    ircd_snprintf(0, secs, sizeof(secs), "%d", wait);
+    md_batch_stopped(sptr, secs, "METADATA_BATCH_COOLDOWN",
+                     "Metadata batch refused by the rate meter; retry "
+                     "after the listed seconds");
+    return wait;
+  }
+  batch_meter_charge(&cli_batch_meter(sptr), batch_meter_account(sptr),
+                     BATCH_METER_METADATA, cost, window, clamp, CurrentTime);
+  return 0;
+}
+
 int metadata_batch_close(struct Client *sptr)
 {
   struct Connection *con;
   struct MdBatch *b;
   unsigned char outer;
+  char own_label[sizeof(((struct Connection *)0)->con_label)];
+  unsigned char own_responded;
   int rc = 0;
 
   if (!sptr || !MyConnect(sptr) || !(b = cli_md_batch(sptr)))
     return 0;
   con = cli_connect(sptr);
+
+  /* The meter first, before the batch is detached and before any member
+   * runs (md_batch_admit()): a batch it refuses is stopped there. */
+  if (md_batch_admit(sptr, b))
+    return 0;
+
   /* Detached before anything is applied: nothing a line does can reach
    * the batch, free it or add to it. */
   con_md_batch(con) = NULL;
-  /* Ended: later lines tagged with its reference are ignored, as a
-   * multiline batch's are after it is delivered (clear_multiline_batch()). */
-  con_dead_batch_set(con, b->ref, 1);
+  /* Ended: a PRIVMSG or NOTICE tagged with its reference is dropped
+   * (con_dead_batch_id); its METADATA lines are dead lines
+   * (metadata_dead_line()). */
+  con_dead_batch_set(con, b->ref);
 
-  /* What an applied batch costs (the specification, "Server
-   * implementation considerations"; multiline_apply_cooldown() the
-   * model): its lines and its BATCH - were not charged one by one
-   * (parse_client()), so the batch is charged about one command's worth
-   * of fake lag, the metadata batch's own cooldown -- sized by its bytes
-   * -- holds back the next metadata batch only, and the batch counts as
-   * one command against METADATA_RATE_LIMIT (its lines are replayed below
-   * that limit, never refused by it).  A batch that failed or was
-   * abandoned never gets here; an empty one does (it is processed, and
-   * answered with nothing unless labeled). */
-  /* Priced as multiline's cooldown was (batch_cooldown.h): at
-   * METADATA_BATCH_COOLDOWN_DISCOUNT 0 no cooldown and no flat charge; a
-   * discounted cooldown that rounds to 0 starts none, the flat charge
-   * stays. */
-  {
-    int discount = batch_cooldown_discount(
-        feature_int(FEAT_METADATA_BATCH_COOLDOWN_DISCOUNT));
-    int applied = md_batch_cooldown(b->bytes, discount);
-
-    if (discount > 0) {
-      if (applied > 0)
-        con_md_cooldown_until(con) = CurrentTime + applied;
-      con_since(con) += MD_BATCH_FLAT_CHARGE;
-    }
-  }
+  /* The batch counts as one command against METADATA_RATE_LIMIT (its
+   * lines are replayed below that limit, never refused by it).  No flat
+   * charge: the meter above is the batch's price.  An empty batch costs
+   * nothing and is admitted (it is processed, and answered with nothing
+   * unless labeled). */
   (void)check_metadata_rate_limit(sptr);
 
   /* The answer is the batch's: the labeled response to its BATCH + line
-   * when that line was labeled (the specification, "Labeled response"),
-   * never to this BATCH - line's label, which answers nothing.  The
-   * server's labeled-response machinery makes it, as for any labeled
-   * command whose answer cannot be counted before it is sent
-   * (labeled_batch_defer(), as m_metadata() opens for a labeled METADATA
-   * line): the -set and -sub batches nested in a labeled-response batch
-   * when there are two messages or more, the label on the lone batch's
-   * BATCH + when it is the only one, an ACK when nothing is sent.  No
-   * label: the batches go out at the top level. */
+   * when that line was labeled (the specification, "Labeled response").
+   * This BATCH - line's own label is kept aside and put back after: it is
+   * answered by the parser's ACK (no path swallows a label; owner,
+   * 2026-12-03).  The server's labeled-response machinery makes the
+   * batch's answer, as for any labeled command whose answer cannot be
+   * counted before it is sent (labeled_batch_defer(), as m_metadata()
+   * opens for a labeled METADATA line): the -set and -sub batches nested
+   * in a labeled-response batch when there are two messages or more, the
+   * label on the lone batch's BATCH + when it is the only one, an ACK when
+   * nothing is sent.  No label: the batches go out at the top level. */
+  memcpy(own_label, cli_label(sptr), sizeof(own_label));
+  own_responded = cli_label_responded(sptr);
   ircd_strncpy(cli_label(sptr), b->label, sizeof(con->con_label));
   cli_label_responded(sptr) = 0;
   if (cli_label(sptr)[0])
@@ -2496,11 +2588,11 @@ int metadata_batch_close(struct Client *sptr)
     if (outer)
       labeled_batch_end(sptr);
     /* A label the machinery could not take (no frame opened) is answered
-     * as parse_client() answers a line that sent nothing; then nothing
-     * more answers this line. */
+     * as parse_client() answers a line that sent nothing. */
     send_labeled_ack(sptr);
-    cli_label(sptr)[0] = '\0';
-    cli_label_responded(sptr) = 0;
+    /* This BATCH - line's own label, back: the parser answers it. */
+    memcpy(cli_label(sptr), own_label, sizeof(own_label));
+    cli_label_responded(sptr) = own_responded;
   }
   md_batch_free(b);
   return rc == CPTR_KILLED ? CPTR_KILLED : 0;
@@ -2508,21 +2600,43 @@ int metadata_batch_close(struct Client *sptr)
 
 void metadata_batch_discard(struct Client *cptr)
 {
-  struct MdBatch *b;
-
   if (!cptr || !MyConnect(cptr))
     return;
-  if ((b = cli_md_batch(cptr))) {
-    cli_md_batch(cptr) = NULL;
-    md_batch_free(b);
-  }
-  /* Nothing is left to resume or to fail later, and no dead reference is
-   * kept either (multiline_discard_batch(), the model) -- cleared even when
-   * no metadata batch is open: its callers rely on that (the multiline
-   * open after it, cap_dependents_drop(), the hold (bounce_hold_session()),
-   * the ghost revive, and
-   * metadata_batch_open() before its refusals). */
+  /* Where there is no socket to tell (a hold, a ghost's revive): nothing
+   * sent, nothing applied, charged by size (the Connection lives on) and
+   * no tail begun -- the socket that comes next on that Connection sends
+   * none of the old batch's lines (multiline_discard_batch(), the
+   * model). */
+  md_batch_stop(cptr, NULL, NULL, NULL, 0);
+  /* No dead reference is kept for the next socket either -- cleared even
+   * when no metadata batch is open: the hold and the revive rely on it. */
   con_dead_batch_clear(cli_connect(cptr));
+}
+
+void metadata_batch_replaced(struct Client *cptr)
+{
+  char desc[160];
+
+  if (!cptr || !MyConnect(cptr) || !cli_md_batch(cptr))
+    return;
+  ircd_snprintf(0, desc, sizeof(desc),
+                "Batch %s was replaced by a new BATCH +",
+                cli_md_batch(cptr)->ref);
+  md_batch_stopped(cptr, NULL, "METADATA_BATCH_INVALID", desc);
+}
+
+void metadata_cap_dropped(struct Client *cptr, int labels_stay)
+{
+  char desc[200];
+
+  if (!cptr || !MyConnect(cptr) || !cli_md_batch(cptr))
+    return;
+  if (!labels_stay)
+    cli_md_batch(cptr)->label[0] = '\0';
+  ircd_snprintf(0, desc, sizeof(desc),
+                "Batch %s ended: evilnet.github.io/metadata-batch is no "
+                "longer in use", cli_md_batch(cptr)->ref);
+  md_batch_stopped(cptr, NULL, "METADATA_BATCH_INVALID", desc);
 }
 
 void metadata_batch_state_move(struct Client *to, struct Client *from)
@@ -2538,38 +2652,15 @@ void metadata_batch_state_move(struct Client *to, struct Client *from)
   fcon = cli_connect(from);
   if (!tcon || !fcon || tcon == fcon)
     return;
-  /* The dead reference first, through the slot's one writer
-   * (con_dead_batch_set(): client.h) -- it closes the fail window, so the
-   * window is copied after it, as it is (open or not, with what it has
-   * taken). */
-  con_dead_batch_set(tcon, con_dead_batch_id(fcon), con_md_dead(fcon));
-  con_md_fail(tcon) = con_md_fail(fcon);
+  /* The dead reference (con_dead_batch_id), through the slot's one writer. */
+  con_dead_batch_set(tcon, con_dead_batch_id(fcon));
   /* The opens count is ONE count for multiline and metadata openings
    * (batch_open_rate_limited(), m_batch.c): per device, so multiline's
-   * BATCH_RATE_LIMIT window is the reviving connection's too. */
+   * BATCH_RATE_LIMIT window is the reviving connection's too.  The meter's
+   * clocks do not move: the account's debt is the account's, wherever it
+   * connects (batch_meter.h). */
   con_batch_minute(tcon) = con_batch_minute(fcon);
   con_batch_count(tcon) = con_batch_count(fcon);
-  /* The metadata batch cooldown: completing registration clears it
-   * (metadata_registration_check()), and it is copied all the same, so
-   * the result does not depend on that running after this. */
-  con_md_cooldown_until(tcon) = con_md_cooldown_until(fcon);
-}
-
-void metadata_batch_discard_answer(struct Client *cptr)
-{
-  struct MdBatch *b;
-  char saved[sizeof(((struct Connection *)0)->con_label)];
-  unsigned char responded;
-
-  if (!cptr || !MyConnect(cptr) || !(b = cli_md_batch(cptr)) || !b->label[0])
-    return;
-  memcpy(saved, cli_label(cptr), sizeof(saved));
-  responded = cli_label_responded(cptr);
-  ircd_strncpy(cli_label(cptr), b->label, sizeof(saved));
-  cli_label_responded(cptr) = 0;
-  send_labeled_ack(cptr);
-  memcpy(cli_label(cptr), saved, sizeof(saved));
-  cli_label_responded(cptr) = responded;
 }
 
 void metadata_batch_free_connection(struct Connection *con)

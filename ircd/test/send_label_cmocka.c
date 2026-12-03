@@ -260,18 +260,18 @@ void replay_batch_drop(struct Client *sptr) { note_call(sptr, "<replay_batch_dro
 void multiline_cap_dropped(struct Client *cptr, int labels_stay)
 {
   note_call(cptr, labels_stay ? "<multiline_cap_dropped 1>" : "<multiline_cap_dropped 0>");
-  /* As m_batch.c's: a batch open stops, and its clear records its
-   * reference as the connection's dead one (a multiline batch's). */
-  if (cli_ml_batch_id(cptr)[0]) {
-    con_dead_batch_set(cli_connect(cptr), cli_ml_batch_id(cptr), 0);
+  /* As m_batch.c's: a batch open stops (it writes no dead reference: the
+   * slot is the metadata batch's). */
+  if (cli_ml_batch_id(cptr)[0])
     cli_ml_batch_id(cptr)[0] = '\0';
-  }
 }
 /* m_metadata.c's open metadata batch: its reference is the test's. */
 static char test_md_ref[65];
 const char *metadata_batch_ref(struct Client *cptr) { (void)cptr; return test_md_ref; }
-void metadata_batch_discard_answer(struct Client *cptr) { note_call(cptr, "<metadata_batch_discard_answer>"); }
-void metadata_batch_discard(struct Client *cptr) { note_call(cptr, "<metadata_batch_discard>"); }
+void metadata_cap_dropped(struct Client *cptr, int labels_stay)
+{
+  note_call(cptr, labels_stay ? "<metadata_cap_dropped 1>" : "<metadata_cap_dropped 0>");
+}
 
 /* ------------------------------------------------------------------ */
 /* The clients                                                         */
@@ -1747,7 +1747,7 @@ static void test_cap_dependents_drop_order(void **state)
   cli_listing(&asker) = NULL;
 
   /* evilnet.github.io/metadata-batch out of use with a metadata batch
-   * open: the batch answered (labels stay in use), then discarded */
+   * open: the batch fails, labeled (labels stay in use) */
   FlagSet(cli_active_own(&asker), CAP_EVILNET_METADATA_BATCH);
   FlagSet(cli_active_own(&asker), CAP_DRAFT_METADATA2);
   before = *cli_active_own(&asker);
@@ -1756,25 +1756,22 @@ static void test_cap_dependents_drop_order(void **state)
   after = before;
   FlagClr(&after, CAP_EVILNET_METADATA_BATCH);
   cap_dependents_drop(&asker, &before, &after);
-  assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[0].text, "<metadata_batch_discard_answer>");
-  assert_string_equal(sent[1].text, "<metadata_batch_discard>");
+  assert_int_equal(n_sent, 1);
+  assert_string_equal(sent[0].text, "<metadata_cap_dropped 1>");
 
   /* the metadata capability dropped: the same */
   reset_sent();
   after = before;
   FlagClr(&after, CAP_DRAFT_METADATA2);
   cap_dependents_drop(&asker, &before, &after);
-  assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].text, "<metadata_batch_discard>");
+  assert_int_equal(n_sent, 1);
+  assert_string_equal(sent[0].text, "<metadata_cap_dropped 1>");
 
-  /* labeled-response too (CAP CLEAR): discarded, nothing answered */
+  /* labeled-response too (CAP CLEAR): the batch fails unlabeled */
   reset_sent();
   memset(&after, 0, sizeof(after));
   cap_dependents_drop(&asker, &before, &after);
-  assert_string_equal(sent[n_sent - 1].text, "<metadata_batch_discard>");
-  assert_true(n_sent < 2 || 0 != strcmp(sent[n_sent - 2].text,
-                                        "<metadata_batch_discard_answer>"));
+  assert_string_equal(sent[n_sent - 1].text, "<metadata_cap_dropped 0>");
 
   /* none open: nothing */
   test_md_ref[0] = '\0';
@@ -2018,13 +2015,11 @@ static void test_common_channels_but_devices(void **state)
 }
 
 /* draft/multiline going out of use clears the connection's dead client
- * batch reference (con_dead_batch_id) and whose it was, with a batch open
- * (whose stop records its reference there first) or none -- as
- * multiline_discard_batch() did here before the batch meter: no dead
- * reference outlives the capability, so a client still reading batch tags
- * for the metadata batch has no PRIVMSG swallowed for it later, and a
- * metadata batch's dead reference and window do not survive the drop.
- * Dropping something else leaves it. */
+ * batch reference (con_dead_batch_id, the metadata batch's), with a batch
+ * open or none -- as multiline_discard_batch() did here before the batch
+ * meter: no dead reference outlives the capability, so a client still
+ * reading batch tags for the metadata batch has no PRIVMSG swallowed for
+ * it later.  Dropping something else leaves it. */
 static void test_cap_dependents_drop_multiline_clears_dead_ref(void **state)
 {
   struct CapSet before, after;
@@ -2037,31 +2032,28 @@ static void test_cap_dependents_drop_multiline_clears_dead_ref(void **state)
   after = before;
   FlagClr(&after, CAP_DRAFT_MULTILINE);
 
-  /* a batch open: its stop records it, the drop clears it */
+  /* a batch open: the drop clears the slot */
   reset_sent();
-  con_dead_batch_set(con, "MD1", 1);
+  con_dead_batch_set(con, "MD1");
   strcpy(cli_ml_batch_id(&asker), "ML1");
   cap_dependents_drop(&asker, &before, &after);
   assert_int_equal(0, strncmp(sent[0].text, "<multiline_cap_dropped", 22));
   assert_string_equal(cli_ml_batch_id(&asker), "");   /* stopped */
   assert_string_equal(con_dead_batch_id(con), "");
-  assert_int_equal(con_md_dead(con), 0);
 
   /* none open: a metadata batch's dead reference is cleared too */
   reset_sent();
-  con_dead_batch_set(con, "MD2", 1);
+  con_dead_batch_set(con, "MD2");
   cap_dependents_drop(&asker, &before, &after);
   assert_string_equal(con_dead_batch_id(con), "");
-  assert_int_equal(con_md_dead(con), 0);
 
   /* labeled-response dropped alone: the slot is left as it is */
   reset_sent();
-  con_dead_batch_set(con, "MD3", 1);
+  con_dead_batch_set(con, "MD3");
   after = before;
   FlagClr(&after, CAP_LABELEDRESP);
   cap_dependents_drop(&asker, &before, &after);
   assert_string_equal(con_dead_batch_id(con), "MD3");
-  assert_int_equal(con_md_dead(con), 1);
 
   con_dead_batch_clear(con);
   FlagClr(cli_active_own(&asker), CAP_DRAFT_MULTILINE);

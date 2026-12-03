@@ -1295,14 +1295,16 @@ ml_discard_cmocka: $(ML_DISCARD_CMOCKA_OBJS)
 
 # md_batch_fail tests - a client metadata batch that is not applied: the
 # whole-batch failures, the line and byte limits (tested before a line is
-# copied), the refused openings, the timeout and a discard.  Includes
-# ../m_metadata.c, compiled with -ffunction-sections and linked with
-# --gc-sections (as ml_discard_cmocka does with m_batch.c), with the pure
-# metadata_batch.c.
+# copied), the refused openings, the timeout, a discard, the meter's
+# admission at the close and what a stopped batch is charged, the
+# dead-line rule.  Includes ../m_metadata.c, compiled with
+# -ffunction-sections and linked with --gc-sections (as ml_discard_cmocka
+# does with m_batch.c), with the pure metadata_batch.c and the real meter
+# (batch_meter_parse.o: its account table too, ircrandom() stubbed).
 md_batch_fail_cmocka.o: ${srcdir}/md_batch_fail_cmocka.c ../m_metadata.c
 	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_batch_fail_cmocka.c
 
-MD_BATCH_FAIL_CMOCKA_OBJS = md_batch_fail_cmocka.o metadata_batch_test.o ../ircd_string.o ../ircd_snprintf.o
+MD_BATCH_FAIL_CMOCKA_OBJS = md_batch_fail_cmocka.o metadata_batch_test.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 md_batch_fail_cmocka: $(MD_BATCH_FAIL_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_BATCH_FAIL_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

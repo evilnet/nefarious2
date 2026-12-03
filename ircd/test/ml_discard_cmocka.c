@@ -18,9 +18,9 @@
  *    freed with it, nothing charged;
  *  - a line of the batch was too long (parse_client() ->
  *    multiline_fail_batch()): FAIL BATCH MULTILINE_INVALID (no context)
- *    under the batch's label, not the cut line's, and the reference is
- *    the connection's dead one as a multiline batch's (con_md_dead
- *    cleared), whatever reference the slot held;
+ *    under the batch's label, not the cut line's; the metadata batch's dead
+ *    reference (con_dead_batch_id) is not multiline's and is left as it
+ *    is;
  *  - the timeout, a member carrying a tag a member may not carry, a member
  *    longer than the largest legal member (FAIL BATCH MULTILINE_INVALID);
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
@@ -326,11 +326,9 @@ static void test_discard_batch_charges_without_a_word(void **state)
   /* and no dead reference is kept for the next socket (a revive relies on
    * it): neither the stopped batch's, nor one held before */
   assert_string_equal(con_dead_batch_id(&con), "");
-  assert_int_equal(con.con_md_dead, 0);
-  con_dead_batch_set(&con, "md9", 1);
+  con_dead_batch_set(&con, "md9");
   multiline_discard_batch(&cli);                   /* none open */
   assert_string_equal(con_dead_batch_id(&con), "");
-  assert_int_equal(con.con_md_dead, 0);
 }
 
 /* The Connection freed with a batch open: its lines go with it; nothing
@@ -354,12 +352,13 @@ static void test_free_connection_frees_the_lines(void **state)
 /* A labeled batch, one of its lines too long: the FAIL (no context, as
  * the multiline spec defines it) answers the batch's label -- not the cut
  * line's own, which its 417 answered and which is left as it was.  The
- * batch stops: charged by size, its tail. */
+ * batch stops: charged by size, its tail.  The dead reference slot is the
+ * metadata batch's: a multiline batch that stops writes nothing there. */
 static void test_fail_batch_answers_the_batch_label(void **state)
 {
   (void)state;
   open_batch("r4", "m4", 2);
-  con.con_md_dead = 1;          /* an earlier metadata batch's dead reference */
+  con_dead_batch_set(&con, "md0");   /* an earlier metadata batch's */
   ircd_strncpy(cli_label(&cli), "c4", sizeof(con.con_label));
   cli_label_responded(&cli) = 1;               /* the 417 answered it */
   multiline_fail_batch(&cli);
@@ -374,8 +373,7 @@ static void test_fail_batch_answers_the_batch_label(void **state)
   assert_string_equal(con_ml_label(&con), "");
   assert_int_equal(ml_clock(), 1000 + 2);
   assert_tail_live();
-  assert_string_equal(con_dead_batch_id(&con), "r4");  /* stays dead */
-  assert_int_equal(con.con_md_dead, 0);   /* a multiline batch's now */
+  assert_string_equal(con_dead_batch_id(&con), "md0");  /* not multiline's */
 }
 
 /* An unlabeled batch: the FAIL is unlabeled, whatever the cut line's own
@@ -683,10 +681,11 @@ static void test_dead_line_rule(void **state)
 
 /* The metadata batch's references are its own (batch_end_of_other_kind()):
  * a PRIVMSG/NOTICE tagged with the open metadata batch's reference and that
- * batch's BATCH - are never multiline's dead lines; nor is the BATCH - of a
- * metadata batch that failed or ended (con_md_dead), which the metadata
- * batch answers itself -- but a PRIVMSG tagged with that dead reference is
- * a dead line, and a dead reference a multiline batch left is multiline's. */
+ * batch's BATCH - are never multiline's dead lines.  The end of a metadata
+ * batch that is no longer open is a dead BATCH - like any: multiline's
+ * when there is no tail, the metadata batch's while its tail is live
+ * (metadata_dead_line()); a PRIVMSG tagged with a dead metadata reference
+ * is multiline's dead line. */
 static void test_dead_line_rule_leaves_the_metadata_batch_its_lines(void **state)
 {
   (void)state;
@@ -699,38 +698,21 @@ static void test_dead_line_rule_leaves_the_metadata_batch_its_lines(void **state
   assert_int_equal(dead("", "BATCH", "-M12"), 1);
   test_md_ref[0] = '\0';
   assert_int_equal(dead("M1", "PRIVMSG", "#c :a"), 1);
-  assert_int_equal(dead("", "BATCH", "-M1"), 1);
+  assert_int_equal(dead("", "BATCH", "-M1"), 1);     /* no tail: multiline's */
 
-  con_dead_batch_set(&con, "D1", 1);                 /* a metadata batch's */
+  /* the metadata batch's tail is live: a dead BATCH - is its */
+  con_dead_batch_set(&con, "D1");
+  batch_tail_start(&con, BATCH_METER_METADATA);
   assert_int_equal(dead("", "BATCH", "-D1"), 0);
+  assert_int_equal(dead("", "BATCH", "-D12"), 0);
   assert_int_equal(dead("D1", "PRIVMSG", "#c :a"), 1);
-  assert_int_equal(dead("", "BATCH", "-D12"), 1);
-  con_dead_batch_set(&con, "D1", 0);                 /* a multiline batch's */
+  strcpy(con_ml_batch_id(&con), "B1");
+  assert_int_equal(dead("", "BATCH", "-B1"), 0);     /* the open one's end */
+  con_ml_batch_id(&con)[0] = '\0';
+  /* the tail ends with the timeout: multiline's again */
+  CurrentTime += 30;
   assert_int_equal(dead("", "BATCH", "-D1"), 1);
-
-  /* The end is compared as the slot keeps the reference: cut to 64 bytes
-   * (ircd_strncpy()).  A 64-byte metadata reference in the slot: a
-   * 70-byte BATCH - whose first 64 bytes are it is the metadata batch's
-   * end (not dead: 0); one that differs in its 64th byte (index 63,
-   * inside the cut) is not (dead: 1); one that differs only past the
-   * 64th byte still is (0). */
-  {
-    char ref64[65], end70[2 + 70];
-
-    memset(ref64, 'r', 64);
-    ref64[64] = '\0';
-    con_dead_batch_set(&con, ref64, 1);
-    assert_string_equal(con_dead_batch_id(&con), ref64);    /* whole */
-    end70[0] = '-';
-    memset(end70 + 1, 'r', 70);
-    end70[71] = '\0';
-    assert_int_equal(dead("", "BATCH", end70), 0);
-    end70[1 + 63] = 's';
-    assert_int_equal(dead("", "BATCH", end70), 1);
-    end70[1 + 63] = 'r';
-    end70[1 + 64] = 's';
-    assert_int_equal(dead("", "BATCH", end70), 0);
-  }
+  assert_int_equal(con_batch_tail(&con), 0);
   con_dead_batch_clear(&con);
 }
 

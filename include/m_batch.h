@@ -15,6 +15,7 @@
 #endif
 
 struct Client;
+struct Connection;
 struct Channel;
 struct SLink;
 
@@ -25,7 +26,8 @@ struct SLink;
 extern const char *batch_meter_account(struct Client *cptr);
 
 /** The meter's window for @a kind, in seconds (its setting:
- * MULTILINE_METER_WINDOW); 0 = that kind's meter is off. */
+ * MULTILINE_METER_WINDOW, METADATA_BATCH_METER_WINDOW); 0 = that kind's
+ * meter is off. */
 extern int batch_meter_window(enum BatchMeterKind kind);
 
 /** batch_meter_clamp() for @a kind: its window, its batch limits and
@@ -112,6 +114,18 @@ extern int multiline_dead_line(struct Client *cptr, const char *cmd,
 /** Is @a cptr's multiline tail live (con_batch_tail; it is ended here once
  * client_batch_timeout() seconds have passed)? */
 extern int multiline_tail_live(struct Client *cptr);
+
+/** Is @a cptr's metadata batch tail live (as multiline_tail_live())? */
+extern int metadata_tail_live(struct Client *cptr);
+
+/** Is @a cptr's tail of @a kind live (con_batch_tail == 1 + @a kind; an
+ * expired one is ended here)? */
+extern int batch_tail_live(struct Client *cptr, enum BatchMeterKind kind);
+
+/** Begin @a con's tail of @a kind (con_batch_tail): the lines a client
+ * sends behind a batch that stopped stay dead lines of that kind, with or
+ * without its capability, until the tail ends. */
+extern void batch_tail_start(struct Connection *con, enum BatchMeterKind kind);
 
 /** The least CLIENT_BATCH_TIMEOUT acts as: a setting below it (0 and
  * negatives included) acts as it, so no setting means "never". */
