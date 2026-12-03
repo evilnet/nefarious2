@@ -2099,6 +2099,39 @@ too, in either order: until then the client can neither send multiline
 batches (its BATCH and batch tags are handled as for a client without
 draft/multiline) nor is sent them.
 
+MULTILINE_METER_WINDOW
+ * Type: integer
+ * Default: 360
+
+The multiline meter's window, in seconds; 0 turns the meter off.  A
+draft/multiline batch is admitted or refused once, at its BATCH -, before
+anything of it is delivered.  Its price is what its lines would cost
+alone as ordinary commands: per line, the class's fake-lag minimum plus
+the line's size as received (tags included) divided by its fake-lag
+factor (2 + bytes/120 at the defaults), in whole seconds; a class without
+fake lag pays nothing.  The meter keeps a debt clock per account and per
+connection, draining one second per second; a batch is judged against
+the larger of the two.  It is admitted when there is no debt, or when the
+debt plus its price is within this window (so a batch dearer than the
+window still goes when there is no debt), and its price is then added to
+both clocks.  Otherwise the whole batch is refused with
+"FAIL BATCH MULTILINE_COOLDOWN <seconds> :..." under the batch's label,
+<seconds> being the wait after which that same batch would be admitted;
+a refused batch charges nothing.  A batch the target refuses (no such
+channel, +m, a ban, ...) is not charged.  The debt belongs to the account
+(cli_account once registered, the SASL account before): a reconnect or a
+second connection of the same account does not clear it.  Per server;
+nothing is sent between servers.  There is no refusal for rate at
+BATCH +; BATCH_RATE_LIMIT still counts openings.
+
+MULTILINE_COOLDOWN_DISCOUNT
+ * Type: integer
+ * Default: 50
+
+Obsolete.  It set the share of the multiline cooldown that applied; the
+cooldown is gone (see MULTILINE_METER_WINDOW), and the setting is
+accepted and ignored so existing configurations still load.
+
 CAP_draft_event_playback
  * Type: boolean
  * Default: FALSE

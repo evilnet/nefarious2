@@ -1859,11 +1859,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * Inside a multiline batch, do NOT accumulate per-line lag against
      * cli_since.  The batch is one logical sender action from the
      * client's perspective; per-line fakelag would freeze the whole
-     * connection while inside the batch.  Cost is applied at BATCH
-     * -close as a multiline-only cooldown (con_ml_cooldown_until), with
-     * a small flat cli_since charge to keep batches from being a
-     * full bypass of general flood accounting.  See
-     * .claude/para/projects/multiline-cooldown.md.
+     * connection while inside the batch.  Each member's price
+     * (con_line_cost, above) is added to the batch's (con_ml_cost), and
+     * the batch is judged and charged once, at its BATCH -, on the
+     * multiline meter (batch_meter.h; m_batch.c ml_batch_refused()).
      *
      * Exempt are only the batch's OWN lines: a PRIVMSG or NOTICE tagged
      * with the open batch's reference, while draft/multiline is in use.
@@ -1872,7 +1871,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * (`@batch=<ref> WHOIS x`) -- is charged as usual: testing only that
      * a batch was open let a client flood anything for the batch timeout,
      * renewably.  The batch's own "BATCH -<ref>" stays exempt as on the
-     * tip: closing the batch is charged by the cooldown with the rest.  A
+     * tip: the meter judges the batch at it, uncharged itself.  A
      * batch left open by a client that then dropped batch (or
      * draft/multiline) takes no more lines, so nothing is exempt.
      */

@@ -1523,11 +1523,11 @@ static struct FeatureDesc {
   F_I(EPHEMERAL_HISTORY_BYTES, 0, 65536, 0), /* Per-Client byte cap on the ephemeral↔ephemeral PM ring (64KB default) */
   F_I(MULTILINE_MAX_BYTES, 0, 16384, feature_notify_multiline),
   F_I(MULTILINE_MAX_LINES, 0, 100, feature_notify_multiline),
-  /* Multiline cooldown: percent of (base + total_bytes/bytes_per_sec) seconds
-   * applied as a multiline-only cooldown at BATCH -close.  50 = "half the raw
-   * cooldown is enforced" (default, livable).  100 = full cost.  0 = no
-   * cooldown (free pass, dangerous). */
-  F_I(MULTILINE_COOLDOWN_DISCOUNT, 0, 50, 0),
+  F_I(MULTILINE_COOLDOWN_DISCOUNT, 0, 50, 0), /* obsolete: the cooldown is gone (MULTILINE_METER_WINDOW); nothing reads it */
+  /* Seconds of debt the multiline meter allows: a batch is admitted at its
+   * BATCH - while debt + its price (each member what it costs alone) is
+   * within this, or when there is no debt; 0 turns the meter off. */
+  F_I(MULTILINE_METER_WINDOW, 0, 360, 0),
   F_I(MULTILINE_LEGACY_THRESHOLD, 0, 3, 0),
   F_I(MULTILINE_LEGACY_MAX_LINES, 0, 5, 0),
   F_B(MULTILINE_FALLBACK_NOTIFY, 0, 1, 0),

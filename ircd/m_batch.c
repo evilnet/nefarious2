@@ -712,70 +712,70 @@ int ms_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
  * Helper functions for multiline batch handling
  */
 
-/** Apply multiline cooldown for a *successfully-delivered* batch.
- *
- * Two-meter design (replaces the old per-line lag accumulation + close-time
- * discount which was applied to cli_since and froze the whole connection):
- *
- *   1. con_ml_cooldown_until is set to (now + raw_cooldown * DISCOUNT/100).
- *      Multiline-only — checked at the next BATCH +draft/multiline open.
- *      A user inside the cooldown can still /whois, /part, /privmsg, etc.;
- *      they just can't start another multiline batch yet.
- *
- *   2. A small flat MULTILINE_COOLDOWN_BASE charge (~one regular message
- *      worth) IS applied to cli_since, so multiline isn't a complete
- *      bypass of general fakelag.
- *
- * Raw cooldown formula:
- *   raw     = MULTILINE_COOLDOWN_BASE + total_bytes / MULTILINE_COOLDOWN_BYTES_PER_SEC
- *   applied = raw * MULTILINE_COOLDOWN_DISCOUNT / 100
- *
- * Constants chosen so a worst-case 16KB batch with 50% discount yields
- * ~65 seconds cooldown — livable, doesn't freeze the connection.  A
- * 4KB batch yields ~17 seconds.  Defaults retunable when FILEHOST
- * ratifies and recommended MULTILINE_MAX_BYTES drops.
- *
- * Called ONLY from process_multiline_batch's success path.  Reject paths
- * (oversize, blank, no-such-channel, batch-timeout, replaced-by-new)
- * clear state via clear_multiline_batch without invoking this — failed
- * batches are not a delivery that should incur a cooldown.
- *
- * Spec note: IRCv3 multiline's "batched lines are one logical message,
- * charge as one" framing is sender-UX, not network-cost — legacy fanout
- * expansion, S2S per-line wire, and per-line history storage all bill
- * by line.  The cooldown design splits the difference: the user feels
- * a per-batch cooldown (matches their mental model of "one big thing"),
- * but the math is byte-based (matches network cost). */
-#define MULTILINE_COOLDOWN_BASE          2       /* seconds, flat per-batch component */
-#define MULTILINE_COOLDOWN_BYTES_PER_SEC 128     /* roughly 1 sec per 128 bytes of batch */
+/*
+ * The client-batch meter (batch_meter.h): what m_batch.c feeds it.
+ */
 
+/** @a cptr's lag minimum and factor as the parser's fake-lag charge
+ * resolves them (parse_client()): the class's values, 2 and 120 when unset;
+ * before registration the defaults (no class is in force yet). */
 static void
-multiline_apply_cooldown(struct Connection *con)
+batch_meter_lag(struct Client *cptr, int *lagmin, int *lagfactor)
 {
-  int discount = feature_int(FEAT_MULTILINE_COOLDOWN_DISCOUNT);
-  int total_bytes = con_ml_total_bytes(con);
-  int raw_cooldown;
-  int applied;
+  *lagmin = 2;
+  *lagfactor = 120;
+  if (!MyConnect(cptr) || !IsUser(cptr))
+    return;
+  *lagmin = get_lag_min(cptr);
+  *lagfactor = get_lag_factor(cptr);
+  if (*lagmin < 0)
+    *lagmin = 2;
+  if (*lagfactor < 0)
+    *lagfactor = 120;
+}
 
-  if (discount < 0)
-    discount = 0;
-  else if (discount > 100)
-    discount = 100;
+const char *
+batch_meter_account(struct Client *cptr)
+{
+  if (!cptr)
+    return NULL;
+  if (IsAccount(cptr) && cli_user(cptr) && cli_account(cptr)[0])
+    return cli_account(cptr);
+  if (IsSASLComplete(cptr) && cli_saslaccount(cptr)[0])
+    return cli_saslaccount(cptr);
+  return NULL;
+}
 
-  if (discount == 0)
-    return;  /* Operator override: no cooldown, no flat charge. */
+int
+batch_meter_window(enum BatchMeterKind kind)
+{
+  switch (kind) {
+    case BATCH_METER_MULTILINE:
+      return feature_int(FEAT_MULTILINE_METER_WINDOW);
+    default:
+      return 0;   /* no setting: that kind's meter is off */
+  }
+}
 
-  raw_cooldown = MULTILINE_COOLDOWN_BASE
-               + (total_bytes / MULTILINE_COOLDOWN_BYTES_PER_SEC);
-  applied = (raw_cooldown * discount) / 100;
+int
+batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind)
+{
+  int window = batch_meter_window(kind);
+  int lagmin, lagfactor;
 
-  if (applied > 0)
-    con_ml_cooldown_until(con) = CurrentTime + applied;
+  batch_meter_lag(cptr, &lagmin, &lagfactor);
+  switch (kind) {
+    case BATCH_METER_MULTILINE: {
+      int max_lines = feature_int(FEAT_MULTILINE_MAX_LINES);
+      int max_bytes = feature_int(FEAT_MULTILINE_MAX_BYTES);
 
-  /* Small flat cli_since charge — keeps multiline batches from being
-   * a complete bypass of general fakelag accounting.  Independent of
-   * batch size; ~one regular-message worth. */
-  con_since(con) += MULTILINE_COOLDOWN_BASE;
+      return batch_meter_clamp(window, max_lines,
+                               batch_meter_room_multiline(max_lines, max_bytes),
+                               lagmin, lagfactor);
+    }
+    default:
+      return window;
+  }
 }
 
 /** Clear the multiline batch state for a connection */
@@ -798,13 +798,10 @@ clear_multiline_batch(struct Connection *con)
     free_link(lp);
   }
 
-  /* NOTE: cooldown application is NOT done here.  clear_multiline_batch
-   * is called from many paths — successful delivery, blank-line reject,
-   * no-such-channel, can't-send-to-channel, oversize, batch-timeout,
-   * replaced-by-new-batch — and only successful delivery should incur
-   * cooldown.  process_multiline_batch calls multiline_apply_cooldown
-   * just before clearing on the success path; all other callers reach
-   * this function with no cooldown side-effect. */
+  /* Nothing is charged here: clear_multiline_batch() is called on every
+   * path that ends a batch (delivered, refused, failed, timed out,
+   * replaced, discarded).  Only process_multiline_batch() charges the
+   * meter, for a batch certain to be delivered. */
 
   con_ml_batch_id(con)[0] = '\0';
   con_ml_target(con)[0] = '\0';
@@ -813,6 +810,9 @@ clear_multiline_batch(struct Connection *con)
   con_ml_messages(con) = NULL;
   con_ml_msg_count(con) = 0;
   con_ml_total_bytes(con) = 0;
+  con_ml_cost(con) = 0;
+  con_ml_dead_cost(con) = 0;
+  con_ml_wire_bytes(con) = 0;
   con_ml_batch_start(con) = 0;
   con_ml_is_notice(con) = -1;
 }
@@ -969,6 +969,20 @@ multiline_add_message(struct Client *sptr, const char *target,
 
   if (!con_ml_batch_id(con)[0])
     return 0;  /* No active batch */
+
+  /* The meter's figures, for every member given, before any check below
+   * (the member that fails the batch is counted too): its price alone as
+   * the parser computed it, its dead price and its size as received.  The
+   * batch is judged and charged on con_ml_cost at its close. */
+  {
+    int lagmin, lagfactor;
+
+    batch_meter_lag(sptr, &lagmin, &lagfactor);
+    con_ml_cost(con) += cli_line_cost(sptr);
+    con_ml_dead_cost(con) += batch_meter_dead_price(lagfactor,
+                                                    cli_line_bytes(sptr));
+    con_ml_wire_bytes(con) += cli_line_bytes(sptr);
+  }
 
   /* A FAIL below ends the batch: it answers the batch's label (the line it
    * is sent on has none of its own) -- disarmed again when the line is
@@ -1415,8 +1429,14 @@ ml_check_channel_text(const char *text, void *v)
  * The refusal is the numeric (or FAIL) the single-line path sends, once
  * for the batch, carrying the batch's label (the caller arms it,
  * ml_label_arm()); a NOTICE
- * batch is silent where NOTICE is.  No cooldown is charged (a refused
- * batch delivered nothing; its BATCH + line paid the parser's fakelag,
+ * batch is silent where NOTICE is.
+ * Between 2 and 3, the meter (batch_meter_wait()): a batch whose price
+ * (con_ml_cost) the account's and the connection's multiline debt cannot
+ * take within MULTILINE_METER_WINDOW is refused whole with FAIL BATCH
+ * MULTILINE_COOLDOWN <seconds to wait>, before any check with a side
+ * effect.  Nothing is charged here, admitted or refused: the caller
+ * charges a batch once it is certain to be delivered (a batch the target
+ * refuses was not delivered; its BATCH + line paid the parser's fakelag,
  * as a refused single line does).
  *
  * @param[in] sptr The local sender (an alias is checked as itself, as the
@@ -1473,6 +1493,26 @@ ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
     }
   }
 
+  /* The meter: judged once, here, on the whole batch's price.  A refusal
+   * charges nothing and delivers nothing; the FAIL is the batch's answer
+   * (its label, armed by the caller) and names the wait. */
+  {
+    int wait = batch_meter_wait(&cli_batch_meter(sptr),
+                                batch_meter_account(sptr),
+                                BATCH_METER_MULTILINE, con_ml_cost(con),
+                                batch_meter_window(BATCH_METER_MULTILINE),
+                                batch_meter_clamp_for(sptr,
+                                                      BATCH_METER_MULTILINE),
+                                CurrentTime);
+
+    if (wait > 0) {
+      send_fail_ctx(sptr, "BATCH", "MULTILINE_COOLDOWN",
+                    "Multiline batch refused by the rate meter; retry after "
+                    "the listed seconds", "%d", wait);
+      return -1;
+    }
+  }
+
   /* 3. The target. */
   if (is_channel) {
     if (!(*chptr_p = FindChannel(target))) {
@@ -1498,7 +1538,7 @@ ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
   } else if (relay_private_refused(sptr, *acptr_p, is_notice))
     return -1;
 
-  /* +S may have shrunk lines: the count the echo and the cooldown use. */
+  /* +S may have shrunk lines: the count the echo uses. */
   con_ml_total_bytes(con) = ml_lines_bytes(con_ml_messages(con));
   return 0;
 }
@@ -1653,8 +1693,8 @@ process_multiline_batch(struct Client *sptr)
    * never multiline, so each part would reach it as a PRIVMSG of its own
    * and the tail would run as a command; its lines go as before.
    *
-   * The split adds no byte to the joined message, so the byte limit and
-   * the cooldown's total are unchanged.  The line count is the split
+   * The split adds no byte to the joined message, so the byte limit is
+   * unchanged (and the meter's price is the lines as received).  The line count is the split
    * result's: MULTILINE_MAX_LINES is what we advertise to other servers
    * and the most they accept from us (add_s2s_multiline_message drops
    * lines past the network maximum), so a batch that passes it only once
@@ -1683,6 +1723,16 @@ process_multiline_batch(struct Client *sptr)
       return 0;
     }
   }
+
+  /* Certain to be delivered: charge the meter its price (admitted by
+   * ml_batch_refused() above, in this same call), to the connection's
+   * clock and the account's.  Before anything below reveals, adds a
+   * target or delivers: a batch refused above was not charged. */
+  batch_meter_charge(&cli_batch_meter(sptr), batch_meter_account(sptr),
+                     BATCH_METER_MULTILINE, con_ml_cost(con),
+                     batch_meter_window(BATCH_METER_MULTILINE),
+                     batch_meter_clamp_for(sptr, BATCH_METER_MULTILINE),
+                     CurrentTime);
 
   /* Accepted.  The echo carries the label from here (not the armed one).
    * What the single-line relay does for an accepted message before it is
@@ -2437,11 +2487,6 @@ process_multiline_batch(struct Client *sptr)
   /* Clear the time override set at the start of this function */
   sendcmdto_set_client_time(NULL);
 
-  /* Apply multiline cooldown — this is the only path where the batch
-   * was actually delivered.  Reject paths above (blank, no-channel,
-   * oversize, etc.) skip this and just clear state. */
-  multiline_apply_cooldown(con);
-
   clear_multiline_batch(con);
   return 0;
 }
@@ -2558,20 +2603,9 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return 0;
     }
 
-    /* Multiline cooldown gate.  Set by the previous batch's close to
-     * `(now + raw_cooldown * DISCOUNT/100)` based on that batch's
-     * total_bytes.  Scoped to multiline batches only — does not affect
-     * other commands, which makes large batches usable without freezing
-     * the connection.  See clear_multiline_batch for the formula. */
-    if (con_ml_cooldown_until(con) > CurrentTime) {
-      char remaining[16];
-      ircd_snprintf(0, remaining, sizeof(remaining), "%ld",
-                    (long)(con_ml_cooldown_until(con) - CurrentTime));
-      send_fail_ctx(sptr, "BATCH", "MULTILINE_COOLDOWN",
-                    "Multiline batch cooldown active; retry after the listed "
-                    "seconds", "%s", remaining);
-      return 0;
-    }
+    /* No refusal for rate here: the meter judges the batch once, at its
+     * BATCH - (ml_batch_refused()).  The limit on openings stays: it
+     * bounds the batches refused at their close, which charge nothing. */
 
     /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
     {
@@ -2612,6 +2646,9 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     con_ml_messages(con) = NULL;
     con_ml_msg_count(con) = 0;
     con_ml_total_bytes(con) = 0;
+    con_ml_cost(con) = 0;
+    con_ml_dead_cost(con) = 0;
+    con_ml_wire_bytes(con) = 0;
     con_ml_batch_start(con) = CurrentTime;
     /* The batch's command is not known until its first line.  Only
      * clear_multiline_batch() set this to "not set" (-1); a new

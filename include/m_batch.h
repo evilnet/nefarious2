@@ -10,10 +10,28 @@
 
 #include <stddef.h>   /* size_t */
 #include <stdint.h>   /* uint64_t */
+#ifndef INCLUDED_batch_meter_h
+#include "batch_meter.h"   /* enum BatchMeterKind */
+#endif
 
 struct Client;
 struct Channel;
 struct SLink;
+
+/** The account a client batch of @a cptr is judged and charged under:
+ * cli_account once registered with one (IsAccount), else cli_saslaccount
+ * after a completed SASL login before registration (IsSASLComplete, not
+ * empty), else NULL (the connection's clock alone). */
+extern const char *batch_meter_account(struct Client *cptr);
+
+/** The meter's window for @a kind, in seconds (its setting:
+ * MULTILINE_METER_WINDOW); 0 = that kind's meter is off. */
+extern int batch_meter_window(enum BatchMeterKind kind);
+
+/** batch_meter_clamp() for @a kind: its window, its batch limits and
+ * @a cptr's class lag values as the fake-lag charge resolves them (2 and
+ * 120 when unset, and before registration). */
+extern int batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind);
 
 /** Send a truncated-preview + paste-URL fallback for a multiline batch
  * to a single recipient.  See send_multiline_fallback's docblock in

@@ -644,7 +644,9 @@ struct Connection
   int                 con_ml_msg_count; /**< Number of messages in batch */
   int                 con_ml_total_bytes; /**< Total bytes in batch */
   time_t              con_ml_batch_start; /**< When batch was started (for timeout) */
-  time_t              con_ml_cooldown_until; /**< Multiline-only cooldown gate.  Set at BATCH -close to (now + (cooldown_base + total_bytes/cooldown_bytes_per_sec) * MULTILINE_COOLDOWN_DISCOUNT/100).  Checked at BATCH +open; rejects with FAIL BATCH MULTILINE_COOLDOWN until expired.  Multiline-scoped — does NOT block regular commands. */
+  int                 con_ml_cost; /**< The open batch's price for the client-batch meter: the sum of its members' con_line_cost, each added as multiline_add_message() is given it (the member that fails the batch included); judged and charged at the batch's close */
+  int                 con_ml_dead_cost; /**< The sum of its members' dead price, batch_meter_dead_price() of each member's con_line_bytes with the class's lag factor */
+  unsigned int        con_ml_wire_bytes; /**< The sum of its members' con_line_bytes: the lines as received */
   char                con_ml_label[64];   /**< Label from BATCH +id for labeled-response on WARN */
   char                con_ml_client_tags[512]; /**< Client-only tags from BATCH open command */
   /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
@@ -919,8 +921,12 @@ struct Client {
 #define cli_ml_total_bytes(cli)	con_ml_total_bytes(cli_connect(cli))
 /** Get multiline batch start time. */
 #define cli_ml_batch_start(cli)	con_ml_batch_start(cli_connect(cli))
-/** Get accumulated lag during batch. */
-#define cli_ml_cooldown_until(cli) con_ml_cooldown_until(cli_connect(cli))
+/** Get the open multiline batch's meter price. */
+#define cli_ml_cost(cli)	con_ml_cost(cli_connect(cli))
+/** Get the open multiline batch's dead price. */
+#define cli_ml_dead_cost(cli)	con_ml_dead_cost(cli_connect(cli))
+/** Get the open multiline batch's bytes as received. */
+#define cli_ml_wire_bytes(cli)	con_ml_wire_bytes(cli_connect(cli))
 /** Get label from BATCH +id for labeled-response. */
 #define cli_ml_label(cli)	con_ml_label(cli_connect(cli))
 /** Get client-only tags from BATCH open command. */
@@ -1342,8 +1348,12 @@ struct Client {
 #define con_ml_total_bytes(con)	((con)->con_ml_total_bytes)
 /** Get the multiline batch start time. */
 #define con_ml_batch_start(con)	((con)->con_ml_batch_start)
-/** Get the accumulated lag during batch (to apply at batch end). */
-#define con_ml_cooldown_until(con) ((con)->con_ml_cooldown_until)
+/** Get the open multiline batch's meter price (the sum of its members' prices). */
+#define con_ml_cost(con)	((con)->con_ml_cost)
+/** Get the open multiline batch's dead price (the sum of its members' dead prices). */
+#define con_ml_dead_cost(con)	((con)->con_ml_dead_cost)
+/** Get the open multiline batch's bytes as received (the sum of its members' line sizes). */
+#define con_ml_wire_bytes(con)	((con)->con_ml_wire_bytes)
 /** Get the label from BATCH +id for labeled-response on WARN. */
 #define con_ml_label(con)	((con)->con_ml_label)
 /** Get client-only tags from BATCH open command. */
