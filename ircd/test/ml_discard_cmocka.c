@@ -323,6 +323,14 @@ static void test_discard_batch_charges_without_a_word(void **state)
   assert_string_equal(con_ml_batch_id(&con), "");
   assert_int_equal(ml_clock(), 1000 + 5);
   assert_int_equal(con_batch_tail(&con), 0);
+  /* and no dead reference is kept for the next socket (a revive relies on
+   * it): neither the stopped batch's, nor one held before */
+  assert_string_equal(con_dead_batch_id(&con), "");
+  assert_int_equal(con.con_md_dead, 0);
+  con_dead_batch_set(&con, "md9", 1);
+  multiline_discard_batch(&cli);                   /* none open */
+  assert_string_equal(con_dead_batch_id(&con), "");
+  assert_int_equal(con.con_md_dead, 0);
 }
 
 /* The Connection freed with a batch open: its lines go with it; nothing
@@ -699,6 +707,30 @@ static void test_dead_line_rule_leaves_the_metadata_batch_its_lines(void **state
   assert_int_equal(dead("", "BATCH", "-D12"), 1);
   con_dead_batch_set(&con, "D1", 0);                 /* a multiline batch's */
   assert_int_equal(dead("", "BATCH", "-D1"), 1);
+
+  /* The end is compared as the slot keeps the reference: cut to 64 bytes
+   * (ircd_strncpy()).  A 64-byte metadata reference in the slot: a
+   * 70-byte BATCH - whose first 64 bytes are it is the metadata batch's
+   * end (not dead: 0); one that differs in its 64th byte (index 63,
+   * inside the cut) is not (dead: 1); one that differs only past the
+   * 64th byte still is (0). */
+  {
+    char ref64[65], end70[2 + 70];
+
+    memset(ref64, 'r', 64);
+    ref64[64] = '\0';
+    con_dead_batch_set(&con, ref64, 1);
+    assert_string_equal(con_dead_batch_id(&con), ref64);    /* whole */
+    end70[0] = '-';
+    memset(end70 + 1, 'r', 70);
+    end70[71] = '\0';
+    assert_int_equal(dead("", "BATCH", end70), 0);
+    end70[1 + 63] = 's';
+    assert_int_equal(dead("", "BATCH", end70), 1);
+    end70[1 + 63] = 'r';
+    end70[1 + 64] = 's';
+    assert_int_equal(dead("", "BATCH", end70), 0);
+  }
   con_dead_batch_clear(&con);
 }
 

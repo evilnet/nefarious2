@@ -5683,7 +5683,9 @@ void batch_restore(struct Client *to, const struct BatchSave *save)
  *    (multiline_cap_dropped()): charged by size, its tail begun, so the
  *    lines the client sends behind it are dropped, not delivered plain.
  *    The FAIL carries the batch's label while labeled-response stays in
- *    use -- else that label is inert with it;
+ *    use -- else that label is inert with it.  The connection's dead
+ *    client batch reference (con_dead_batch_id) is cleared, with or
+ *    without a batch open;
  *  - evilnet.github.io/metadata-batch going out of use: the open metadata
  *    batch is discarded (metadata_batch_discard()), nothing applied; a
  *    labeled one is answered by a labeled ACK first when labeled-response
@@ -5716,6 +5718,14 @@ void cap_dependents_drop(struct Client *cptr, const struct CapSet *before,
       && !(CapHas(after, CAP_DRAFT_MULTILINE) && CapHas(after, CAP_BATCH))) {
     /* Its FAIL before the CAP ACK, labeled while labels stay in use. */
     multiline_cap_dropped(cptr, CapSetLabeledResponseInUse(after));
+    /* No dead client batch reference outlives the capability: the
+     * stopped batch's (recorded as it was cleared) or any other, a
+     * metadata batch's and its window included -- as the discard here
+     * did.  Multiline reads none (its tail bounds the dead lines); a
+     * client still reading batch tags for the metadata batch would
+     * otherwise have its PRIVMSG/NOTICE with that reference dropped for
+     * good (m_privmsg(), m_notice()). */
+    con_dead_batch_clear(cli_connect(cptr));
   }
 
   /* evilnet.github.io/metadata-batch going out of use (it, the metadata

@@ -260,6 +260,12 @@ void replay_batch_drop(struct Client *sptr) { note_call(sptr, "<replay_batch_dro
 void multiline_cap_dropped(struct Client *cptr, int labels_stay)
 {
   note_call(cptr, labels_stay ? "<multiline_cap_dropped 1>" : "<multiline_cap_dropped 0>");
+  /* As m_batch.c's: a batch open stops, and its clear records its
+   * reference as the connection's dead one (a multiline batch's). */
+  if (cli_ml_batch_id(cptr)[0]) {
+    con_dead_batch_set(cli_connect(cptr), cli_ml_batch_id(cptr), 0);
+    cli_ml_batch_id(cptr)[0] = '\0';
+  }
 }
 /* m_metadata.c's open metadata batch: its reference is the test's. */
 static char test_md_ref[65];
@@ -2011,6 +2017,56 @@ static void test_common_channels_but_devices(void **state)
   assert_non_null(line_to(&sibling));
 }
 
+/* draft/multiline going out of use clears the connection's dead client
+ * batch reference (con_dead_batch_id) and whose it was, with a batch open
+ * (whose stop records its reference there first) or none -- as
+ * multiline_discard_batch() did here before the batch meter: no dead
+ * reference outlives the capability, so a client still reading batch tags
+ * for the metadata batch has no PRIVMSG swallowed for it later, and a
+ * metadata batch's dead reference and window do not survive the drop.
+ * Dropping something else leaves it. */
+static void test_cap_dependents_drop_multiline_clears_dead_ref(void **state)
+{
+  struct CapSet before, after;
+  struct Connection *con = cli_connect(&asker);
+
+  (void)state;
+  FlagSet(cli_active_own(&asker), CAP_DRAFT_MULTILINE);
+  FlagSet(cli_active_own(&asker), CAP_BATCH);
+  before = *cli_active_own(&asker);
+  after = before;
+  FlagClr(&after, CAP_DRAFT_MULTILINE);
+
+  /* a batch open: its stop records it, the drop clears it */
+  reset_sent();
+  con_dead_batch_set(con, "MD1", 1);
+  strcpy(cli_ml_batch_id(&asker), "ML1");
+  cap_dependents_drop(&asker, &before, &after);
+  assert_int_equal(0, strncmp(sent[0].text, "<multiline_cap_dropped", 22));
+  assert_string_equal(cli_ml_batch_id(&asker), "");   /* stopped */
+  assert_string_equal(con_dead_batch_id(con), "");
+  assert_int_equal(con_md_dead(con), 0);
+
+  /* none open: a metadata batch's dead reference is cleared too */
+  reset_sent();
+  con_dead_batch_set(con, "MD2", 1);
+  cap_dependents_drop(&asker, &before, &after);
+  assert_string_equal(con_dead_batch_id(con), "");
+  assert_int_equal(con_md_dead(con), 0);
+
+  /* labeled-response dropped alone: the slot is left as it is */
+  reset_sent();
+  con_dead_batch_set(con, "MD3", 1);
+  after = before;
+  FlagClr(&after, CAP_LABELEDRESP);
+  cap_dependents_drop(&asker, &before, &after);
+  assert_string_equal(con_dead_batch_id(con), "MD3");
+  assert_int_equal(con_md_dead(con), 1);
+
+  con_dead_batch_clear(con);
+  FlagClr(cli_active_own(&asker), CAP_DRAFT_MULTILINE);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2047,6 +2103,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_batch_client_gains_and_loses_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_standard_reply_goes_to_the_labeled_frame, setup, teardown),
     cmocka_unit_test_setup_teardown(test_already_listing_sequence, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_cap_dependents_drop_multiline_clears_dead_ref, setup, teardown),
     cmocka_unit_test_setup_teardown(test_cap_dependents_drop_order, setup, teardown),
     cmocka_unit_test_setup_teardown(test_deferred_none_is_ack, setup, teardown),
     cmocka_unit_test_setup_teardown(test_deferred_one_line_takes_label, setup, teardown),
