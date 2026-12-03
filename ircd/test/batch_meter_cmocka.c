@@ -94,7 +94,8 @@ static void test_empty_meter_admits_oversize(void **state)
   assert_int_equal(batch_meter_wait(&c, "bob", ML, 500, W, CL, NOW + 500), 0);
 }
 
-/* A refused wait moves neither clock. */
+/* A refused wait moves neither clock (both within the clamp: the only
+ * thing a wait may change is a clock standing beyond it). */
 static void test_refusal_charges_nothing(void **state)
 {
   struct BatchMeterClocks c, before;
@@ -267,6 +268,11 @@ static void test_dead(void **state)
   /* never the account's clock: bob's stays 100 ahead */
   assert_int_equal(fresh_wait("bob", ML, 300, NOW), 40);
   assert_int_equal(fresh_wait("bob", ML, 260, NOW), 0);
+  /* a clamp below the window is taken as the window: a clamp of 0 neither
+   * erases the debt of 358 nor lets the clock past it */
+  c.since[ML] = NOW + 358;
+  assert_int_equal(batch_meter_dead(&c, ML, 5, W, 0, NOW), 1);
+  assert_int_equal(c.since[ML], NOW + 360);
 }
 
 /* A wall clock stepped back: dead re-bases the connection's clock to the
@@ -328,6 +334,80 @@ static void test_account_slot_freed_after_step_back(void **state)
   assert_true(reused >= 0);
 }
 
+/* A wall clock stepped back: wait re-bases the connection's clock too, so
+ * a refusal (which charges nothing) cannot keep the clamp's debt forever. */
+static void test_wait_rebases_connection_clock(void **state)
+{
+  struct BatchMeterClocks c;
+  (void)state;
+
+  memset(&c, 0, sizeof(c));
+  batch_meter_charge(&c, NULL, ML, 100, W, CL, 100000);
+  assert_int_equal(batch_meter_wait(&c, NULL, ML, 10, W, CL, NOW), 250);
+  assert_int_equal(c.since[ML], NOW + CL);
+  assert_int_equal(batch_meter_wait(&c, NULL, ML, 10, W, CL, NOW + CL + 1), 0);
+}
+
+/* The first probe slot of @a name: a copy of batch_meter.c's hash with the
+ * seed the ircrandom() stub gives (names here are lower case, so the fold
+ * is the identity). */
+static unsigned int first_slot(const char *name)
+{
+  unsigned int h = 2166136261u ^ (0x9e3779b9u | 1);
+  const char *p;
+
+  for (p = name; *p; p++)
+    h = (h ^ (unsigned char)*p) * 16777619u;
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  return h & 3;                               /* BATCH_METER_SLOTS 4 */
+}
+
+/* An account whose entry died takes its own slot again, not an earlier
+ * free slot of its probe: no second, dead entry of it is left behind for a
+ * clock stepped back to bring to life. */
+static void test_own_dead_slot_reused(void **state)
+{
+  struct BatchMeterClocks ca, cx, c;
+  char a[16], x[16], names[FILL_MAX][16];
+  int i, j, others = 0;
+  time_t back = NOW + 50;
+  (void)state;
+
+  /* a and x share a first slot: x's entry lands in the one after it */
+  for (i = 0; ; i++) {
+    snprintf(a, sizeof(a), "a%d", i);
+    for (j = 0; j < FILL_MAX; j++) {
+      snprintf(x, sizeof(x), "x%d", j);
+      if (first_slot(x) == first_slot(a))
+        break;
+    }
+    if (j < FILL_MAX)
+      break;
+  }
+  memset(&ca, 0, sizeof(ca));
+  memset(&cx, 0, sizeof(cx));
+  batch_meter_charge(&ca, a, ML, 10, W, CL, NOW);    /* a: live to 1010 */
+  batch_meter_charge(&cx, x, ML, 100, W, CL, NOW);   /* x: live to 1100 */
+
+  /* both dead; x is charged again and must take back its own slot */
+  memset(&cx, 0, sizeof(cx));
+  batch_meter_charge(&cx, x, ML, 100, W, CL, 2000);
+
+  /* Step back to 1050: a's entry stays dead, x's old one would be live.
+   * x holds one slot, so the other three accounts fit; a duplicate of x
+   * would leave room for only two. */
+  for (i = 0; i < FILL_MAX && others < 3; i++) {
+    snprintf(names[i], 16, "o%d", i);
+    memset(&c, 0, sizeof(c));
+    batch_meter_charge(&c, names[i], ML, 100, W, CL, back);
+    if (fresh_wait(names[i], ML, 300, back) == 40)
+      others++;
+  }
+  assert_int_equal(others, 3);
+}
+
 /* Each kind has its own clock. */
 static void test_kinds_apart(void **state)
 {
@@ -341,47 +421,63 @@ static void test_kinds_apart(void **state)
   assert_int_equal(fresh_wait("bob", MD, 360, NOW), 0);
 }
 
-/* Over any stretch of T seconds, the admitted cost is at most window + T. */
+/* Over any stretch of T seconds, the admitted cost is at most window + T:
+ * for the account, over every connection it offers from together, and for
+ * a connection with no account on its own. */
 #define TRIALS 300
 #define OFFERS 200
+static void check_bound(const time_t *at, const int *cost, int n, int trial,
+                        const char *who)
+{
+  int i, j;
+
+  for (i = 0; i < n; i++) {
+    long sum = 0;
+
+    for (j = i; j < n; j++) {
+      sum += cost[j];
+      if (sum > W + (long)(at[j] - at[i]))
+        fail_msg("trial %d, %s: %ld admitted over %ld s (offers %d..%d)",
+                 trial, who, sum, (long)(at[j] - at[i]), i, j);
+    }
+  }
+}
+
 static void test_bound_random(void **state)
 {
   static const int gaps[] = { 0, 0, 1, 3, 30, 400 };
-  time_t at[OFFERS];
-  int cost[OFFERS];
-  int trial, o, i, j, n;
+  time_t at_bob[OFFERS], at_anon[OFFERS];
+  int cost_bob[OFFERS], cost_anon[OFFERS];
+  int trial, o, n_bob, n_anon;
   (void)state;
 
   srand(1);
   for (trial = 0; trial < TRIALS; trial++) {
-    struct BatchMeterClocks c;
+    struct BatchMeterClocks conn[3];          /* 0, 1: "bob"; 2: no account */
     time_t now = NOW;
 
     batch_meter_test_reset();
-    memset(&c, 0, sizeof(c));
-    n = 0;
+    memset(conn, 0, sizeof(conn));
+    n_bob = n_anon = 0;
     for (o = 0; o < OFFERS; o++) {
-      int k;
+      int k, w = rand() % 3;
+      const char *acct = w < 2 ? "bob" : NULL;
 
       now += gaps[rand() % (int)(sizeof(gaps) / sizeof(gaps[0]))];
       k = rand() % (W + 1);
-      if (batch_meter_wait(&c, "bob", ML, k, W, CL, now) == 0) {
-        batch_meter_charge(&c, "bob", ML, k, W, CL, now);
-        at[n] = now;
-        cost[n] = k;
-        n++;
+      if (batch_meter_wait(&conn[w], acct, ML, k, W, CL, now) == 0) {
+        batch_meter_charge(&conn[w], acct, ML, k, W, CL, now);
+        if (acct) {
+          at_bob[n_bob] = now;
+          cost_bob[n_bob++] = k;
+        } else {
+          at_anon[n_anon] = now;
+          cost_anon[n_anon++] = k;
+        }
       }
     }
-    for (i = 0; i < n; i++) {
-      long sum = 0;
-
-      for (j = i; j < n; j++) {
-        sum += cost[j];
-        if (sum > W + (long)(at[j] - at[i]))
-          fail_msg("trial %d: %ld admitted over %ld s (offers %d..%d)",
-                   trial, sum, (long)(at[j] - at[i]), i, j);
-      }
-    }
+    check_bound(at_bob, cost_bob, n_bob, trial, "bob");
+    check_bound(at_anon, cost_anon, n_anon, trial, "no account");
   }
 }
 
@@ -424,6 +520,8 @@ int main(void)
     cmocka_unit_test_setup(test_window_zero, setup),
     cmocka_unit_test_setup(test_dead, setup),
     cmocka_unit_test_setup(test_dead_clock_stepped_back, setup),
+    cmocka_unit_test_setup(test_wait_rebases_connection_clock, setup),
+    cmocka_unit_test_setup(test_own_dead_slot_reused, setup),
     cmocka_unit_test_setup(test_account_slot_freed_after_step_back, setup),
     cmocka_unit_test_setup(test_kinds_apart, setup),
     cmocka_unit_test_setup(test_bound_random, setup),

@@ -52,14 +52,20 @@ struct meter {
 static struct meter  meters[BATCH_METER_SLOTS];
 static unsigned int  meter_seed;        /**< Keeps the slots unguessable. */
 
+/** The clamp in force: never below the window.  A smaller clamp would let
+ * dead() move a clock past it, and a negative one would erase debts. */
+static int clamp_of(int clamp, int window)
+{
+  return clamp < window ? window : clamp;
+}
+
 /** The debt a clock holds at @a now: since - now, never below 0 and never
- * above @a clamp (a wall clock stepped back must not lock anyone out). */
+ * above @a clamp (a wall clock stepped back must not lock anyone out).
+ * @a clamp has been through clamp_of() with a window above 0. */
 static int debt_of(time_t since, time_t now, int clamp)
 {
   time_t d;
 
-  if (clamp < 0)
-    clamp = 0;
   if (since <= now)
     return 0;
   d = since - now;
@@ -72,8 +78,6 @@ static int debt_of(time_t since, time_t now, int clamp)
  * seconds wherever the clock is read, not only at the next charge. */
 static void rebase(time_t *since, int clamp, time_t now)
 {
-  if (clamp < 0)
-    clamp = 0;
   if (*since > now && *since - now > (time_t)clamp)
     *since = now + clamp;
 }
@@ -104,13 +108,15 @@ static int meter_live(const struct meter *m, time_t now)
  * bytes, which is all a slot keeps.
  * @param[in] account The account name (non-empty).
  * @param[in] now The clock.
- * @param[in] create Non-zero: when it has none, claim the first slot of
- *   its probe that is not live, cleared and named for it.
+ * @param[in] create Non-zero: when it has none, claim a slot of its probe
+ *   that is not live, cleared and named for it: its own dead entry when
+ *   it has one (so no second, dead entry of it is left for a clock stepped
+ *   back to bring to life), else the first.
  * @return Its entry; NULL when it has none (and, with @a create, when
  *   every slot it may use is live for another account). */
 static struct meter *meter_find(const char *account, time_t now, int create)
 {
-  struct meter *spare = NULL;
+  struct meter *spare = NULL, *own = NULL;
   unsigned int h, i;
   const char *p;
 
@@ -126,11 +132,16 @@ static struct meter *meter_find(const char *account, time_t now, int create)
     struct meter *m = &meters[(h + i) & (BATCH_METER_SLOTS - 1)];
     int live = meter_live(m, now);
 
-    if (live && !ircd_strncmp(m->account, account, ACCOUNTLEN))
+    if (!m->account[0] || ircd_strncmp(m->account, account, ACCOUNTLEN)) {
+      if (!live && !spare)
+        spare = m;
+    } else if (live)
       return m;
-    if (!live && !spare)
-      spare = m;
+    else if (!own)
+      own = m;
   }
+  if (own)
+    spare = own;
   if (!create || !spare)
     return NULL;
   memset(spare, 0, sizeof(*spare));
@@ -182,31 +193,35 @@ int batch_meter_clamp(int window, int max_lines, unsigned int room,
   return one > window ? (int)one : window;
 }
 
-int batch_meter_wait(const struct BatchMeterClocks *conn, const char *account,
+int batch_meter_wait(struct BatchMeterClocks *conn, const char *account,
                      enum BatchMeterKind kind, int cost, int window, int clamp,
                      time_t now)
 {
   struct meter *m;
-  long debt = 0;
+  int debt = 0;
 
-  if (window <= 0 || cost <= 0 || !kind_ok(kind))
+  if (window <= 0 || !kind_ok(kind))
     return 0;
-  if (conn)
+  clamp = clamp_of(clamp, window);
+  /* The only change a check makes: a clock standing beyond the clamp (a
+   * wall clock stepped back) is re-based, the connection's and the
+   * account's, so a refusal cannot keep such a debt alive. */
+  if (conn) {
+    rebase(&conn->since[kind], clamp, now);
     debt = debt_of(conn->since[kind], now, clamp);
+  }
   if (account && *account && (m = meter_find(account, now, 0))) {
     int a;
 
-    /* The connection's clocks are the caller's and stay untouched; the
-     * account's entry is re-based so a stepped-back one frees its slot. */
     rebase(&m->since[kind], clamp, now);
     a = debt_of(m->since[kind], now, clamp);
-
     if (a > debt)
       debt = a;
   }
-  if (debt == 0 || debt + cost <= window)
+  /* 0 <= debt <= clamp; written so nothing can overflow */
+  if (cost <= 0 || debt == 0 || cost <= window - debt)
     return 0;
-  return (int)(cost > window ? debt : debt + cost - window);
+  return cost > window ? debt : debt - (window - cost);
 }
 
 void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
@@ -217,6 +232,7 @@ void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
 
   if (window <= 0 || cost <= 0 || !kind_ok(kind))
     return;
+  clamp = clamp_of(clamp, window);
   if (conn)
     advance(&conn->since[kind], cost, clamp, now);
   if (account && *account && (m = meter_find(account, now, 1)))
@@ -226,18 +242,19 @@ void batch_meter_charge(struct BatchMeterClocks *conn, const char *account,
 int batch_meter_dead(struct BatchMeterClocks *conn, enum BatchMeterKind kind,
                      int cost, int window, int clamp, time_t now)
 {
-  time_t debt, next;
+  int debt;
 
   if (window <= 0 || !conn || !kind_ok(kind))
     return 0;
+  clamp = clamp_of(clamp, window);
   rebase(&conn->since[kind], clamp, now);
-  debt = conn->since[kind] > now ? conn->since[kind] - now : 0;
+  debt = debt_of(conn->since[kind], now, clamp);
   if (debt >= window)
     return 0;
-  next = debt + (cost > 0 ? cost : 0);
-  if (next > window)
-    next = window;
-  conn->since[kind] = now + next;
+  if (cost < 0)
+    cost = 0;
+  /* min(debt + cost, window) ahead, without forming debt + cost */
+  conn->since[kind] = now + (cost >= window - debt ? window : debt + cost);
   return 1;
 }
 

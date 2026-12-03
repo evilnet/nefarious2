@@ -13,10 +13,16 @@
  * Pure: the caller supplies the clock (`now`), the window, the clamp and
  * the price; the module owns only the per-account table.  No struct
  * Client, no feature reads, no timers, no logging.  The account table is
- * modelled on fakelag.c's budgets[]: a fixed array, names folded as the
- * server compares them (ircd_strcmp()), an entry live only while one of
- * its clocks is ahead of now, a dead slot reused, never a live one
- * evicted.  An account with no slot is judged on its connection's clock
+ * modelled on fakelag.c's budgets[]: a fixed array, names folded with
+ * ToLower and compared with ircd_strncmp() over their first ACCOUNTLEN
+ * bytes (all a slot keeps), an entry live only while one of its clocks is
+ * ahead of now, a dead slot reused (the account's own dead entry first),
+ * never a live one evicted.
+ *
+ * Every function taking a clamp uses max(clamp, window).  A clock read
+ * more than the clamp ahead of now (a wall clock stepped back) is re-based
+ * to now + clamp where it is read, so that effect ends within the clamp's
+ * seconds.  An account with no slot is judged on its connection's clock
  * alone.  Per server; nothing is sent between servers.
  */
 #ifndef INCLUDED_batch_meter_h
@@ -63,16 +69,18 @@ extern int batch_meter_clamp(int window, int max_lines, unsigned int room,
 /** Would a batch of @a kind costing @a cost be admitted now?
  * The debt judged is the larger of @a account's and @a conn's, each read
  * as min(since - now, clamp), never below 0.  Admitted when window <= 0,
- * cost <= 0, the debt is 0, or debt + cost <= window.  Charges nothing and
- * never writes @a conn; the account's clock of @a kind, when found more
- * than @a clamp ahead (a wall clock stepped back), is re-based to
- * now + clamp in the table, so its entry dies within @a clamp seconds.
- * @param[in] conn The connection's clocks.
+ * cost <= 0, the debt is 0, or debt + cost <= window.  Charges nothing,
+ * admitted or refused.  The one change it makes: the connection's clock
+ * of @a kind and the account's, when found more than @a clamp ahead (a
+ * wall clock stepped back), are re-based to now + clamp, so a refusal
+ * cannot keep such a debt and a stepped-back entry dies within @a clamp
+ * seconds.
+ * @param[in,out] conn The connection's clocks (NULL: none).
  * @param[in] account The account name, or NULL / "" for none.
  * @return 0 when admitted, else the seconds until this same batch would
  *   be admitted as things stand: the debt when cost > window, else
  *   debt + cost - window. */
-extern int batch_meter_wait(const struct BatchMeterClocks *conn,
+extern int batch_meter_wait(struct BatchMeterClocks *conn,
                             const char *account, enum BatchMeterKind kind,
                             int cost, int window, int clamp, time_t now);
 
