@@ -1392,6 +1392,11 @@ SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL, clients
 see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords and
 certificates by X3.
 
+Name the services server in SASL_SERVER when using this. Under the default
+"*", any server leaving clears the list services announced, so their
+mechanisms drop out of the value until services announce them again, and
+SASL_DEFAULT_MECHANISMS counts as available with no services linked at all.
+
 LISTDELAY
  * Type: integer
  * Default: 0

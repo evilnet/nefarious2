@@ -1732,17 +1732,21 @@ static void merge_default_only_with_services_linked(void **state)
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
 }
 
-/** IAuth handling SASL with its own list: merged the same way. */
+/** IAuth handling SASL: its own list is merged -- it takes every
+ * mechanism the tier does not -- not a list services stored. */
 static void merge_iauth_list(void **state)
 {
   (void)state;
   merge_on = 1;
   local_mechs = "OAUTHBEARER";
   iauth_sasl = 1;
-  iauth_mechs = "PLAIN";
-  set_sasl_mechanisms("PLAIN");
+  iauth_mechs = "EXTERNAL";
+  sasl_server = "x3.test";
+  server("x3.test");
+  sasl_mechanisms_announced("PLAIN");
   user302("n");
-  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN");
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,EXTERNAL");
 }
 
 /** The tier going down leaves services' list alone; recovery puts the
@@ -1784,11 +1788,12 @@ static void merge_off_tier_list_alone(void **state)
   assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
 }
 
-/** The longest list services can have stored follows the tier's whole. */
-static void merge_longest_services_list_whole(void **state)
+/** A merged list longer than CAP LS can carry keeps whole names only,
+ * and CAP LS, 908's list and CAP NEW all give the same value. */
+static void merge_too_long_keeps_whole_names(void **state)
 {
   char svc[SASL_MECHS_LEN];
-  char want[SASL_MECHS_LEN + 16];
+  const char *v;
   int i;
   (void)state;
 
@@ -1804,9 +1809,34 @@ static void merge_longest_services_list_whole(void **state)
     strcat(svc, one);
   }
   sasl_mechanisms_announced(svc);
-  assert_string_equal(get_sasl_mechanisms(), svc);
-  snprintf(want, sizeof(want), "OAUTHBEARER,%s", svc);
-  assert_string_equal(cap_sasl_mechanisms(), want);
+  v = cap_sasl_mechanisms();
+  assert_true(1 + strlen(v) < 128);      /* "=<value>" in CAP LS's valbuf */
+  assert_true(strncmp(v, "OAUTHBEARER,MECH-00-XXXXXXXXXX,", 31) == 0);
+  /* Ends on a whole name: ",MECH-nn-XXXXXXXXXX". */
+  assert_int_equal(v[strlen(v) - 19], ',');
+  assert_true(strncmp(v + strlen(v) - 18, "MECH-", 5) == 0);
+  assert_string_equal(v + strlen(v) - 10, "XXXXXXXXXX");
+  assert_null(strstr(v, ",,"));
+  {
+    char want[LINE];
+    snprintf(want, sizeof(want), "sasl=%s", v);
+    assert_string_equal(ls_sasl(), want);
+    snprintf(want, sizeof(want), ":irc.test CAP n NEW :sasl=%s", v);
+    assert_string_equal(sent_text(nsent - 1), want);
+  }
+}
+
+/** Empty names and repeats in either list are dropped. */
+static void merge_drops_empty_and_repeated(void **state)
+{
+  (void)state;
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER,";
+  sasl_server = "x3.test";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("PLAIN,,PLAIN,EXTERNAL");
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER,PLAIN,EXTERNAL");
 }
 
 int main(void)
@@ -1876,7 +1906,8 @@ int main(void)
     T(merge_iauth_list),
     T(merge_tier_health),
     T(merge_off_tier_list_alone),
-    T(merge_longest_services_list_whole),
+    T(merge_too_long_keeps_whole_names),
+    T(merge_drops_empty_and_repeated),
 #undef T
   };
 
