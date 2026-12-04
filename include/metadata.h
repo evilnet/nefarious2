@@ -1138,7 +1138,8 @@ extern const char *metadata_batch_ref(struct Client *cptr);
  * it ends without being run where there is a socket goes through here --
  * a failure part-way, the timeout, still open at CAP END, replaced by an
  * opening of either kind, the capability dropped, refused by the meter at
- * its close.  FAIL BATCH @a code [@a context] :@a text (when @a code)
+ * its close (that one with no tail: md_batch_admit()).  FAIL BATCH @a
+ * code [@a context] :@a text (when @a code)
  * under the label of the batch's BATCH + line, the line being handled
  * keeping its own; what was read for it charged once, by size, to the
  * connection's metadata meter (batch_meter_dead()) -- and the share of its
@@ -1178,8 +1179,8 @@ extern int metadata_batch_check_timeout(struct Client *cptr);
  * connection's leaves no room for it within METADATA_BATCH_METER_WINDOW,
  * the batch is refused whole -- charged by size, then FAIL BATCH
  * METADATA_BATCH_COOLDOWN <seconds> (the wait as of then, that charge
- * included) under its BATCH + label, none of its lines run
- * (md_batch_stopped()).  Admitted, it is charged its price and applied:
+ * included) under its BATCH + label, none of its lines run, no tail
+ * begun (its BATCH - has been read).  Admitted, it is charged its price and applied:
  * its lines, all of one kind, in the order sent, their replies in one
  * batch of the kind (METADATA_BATCH_SET_TYPE or METADATA_BATCH_SUB_TYPE;
  * none for a batch with no line) -- top-level, or,
@@ -1197,8 +1198,8 @@ extern int metadata_batch_close(struct Client *sptr);
 /** Discard @a cptr's open metadata batch where there is no socket to tell
  * (a client going into hold, bounce_hold_session(); a held ghost's, at its
  * revive): nothing sent, nothing applied, charged by size, no tail; and no
- * dead reference kept, whether or not one was open
- * (multiline_discard_batch(), the model). */
+ * dead reference nor live tail (either kind's) kept, whether or not one
+ * was open (multiline_discard_batch(), the model). */
 extern void metadata_batch_discard(struct Client *cptr);
 
 /** @a cptr's open metadata batch is replaced by an opening of either kind
@@ -1220,8 +1221,9 @@ extern void metadata_cap_dropped(struct Client *cptr, int labels_stay);
  * the socket, gets the client batch state of @a from, the connection that
  * brought it (freed next) -- connection-scoped state is the device's,
  * never the session's.  Copied: the dead batch reference
- * (con_dead_batch_id, through con_dead_batch_set()) and the
- * BATCH_RATE_LIMIT opens count and its minute (shared with multiline).
+ * (con_dead_batch_id, through con_dead_batch_set()), the
+ * BATCH_RATE_LIMIT opens count and its minute (shared with multiline),
+ * and the tail (con_batch_tail and its two companions, either kind's).
  * Never an open batch (con_md_batch, a pointer the Connection owns;
  * multiline's con_ml_*), nor the meter's clocks.  Both must be ours
  * (MyConnect): otherwise, and for NULL or @a to == @a from, nothing is

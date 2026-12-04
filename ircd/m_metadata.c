@@ -2486,8 +2486,8 @@ static int md_batch_replay(struct Client *sptr, struct MdBatch *b,
  * 2026-12-03), and that charge is made FIRST: the wait is then computed
  * again, so the seconds the FAIL names include it and the same batch sent
  * that many seconds later fits.  The FAIL BATCH METADATA_BATCH_COOLDOWN
- * <seconds> goes under the BATCH + label (md_batch_stopped()); the closing
- * line's own label is the parser's to answer (ACK).  An admitted batch is
+ * <seconds> goes under the BATCH + label (md_batch_stop(), no tail); the
+ * closing line's own label is the parser's to answer (ACK).  An admitted batch is
  * charged its price, to the connection's clock and the account's.
  * @return 0 admitted (still open), else the seconds named in the refusal
  *   (the batch stopped and freed). */
@@ -2512,9 +2512,11 @@ static int md_batch_admit(struct Client *sptr, struct MdBatch *b)
     if (wait < 1)
       wait = 1;
     ircd_snprintf(0, secs, sizeof(secs), "%d", wait);
-    md_batch_stopped(sptr, secs, "METADATA_BATCH_COOLDOWN",
-                     "Metadata batch refused by the rate meter; retry "
-                     "after the listed seconds");
+    /* No tail: the batch's BATCH - has been read, no line of it can still
+     * arrive. */
+    md_batch_stop(sptr, secs, "METADATA_BATCH_COOLDOWN",
+                  "Metadata batch refused by the rate meter; retry after "
+                  "the listed seconds", 0);
     return wait;
   }
   batch_meter_charge(&cli_batch_meter(sptr), batch_meter_account(sptr),
@@ -2616,9 +2618,13 @@ void metadata_batch_discard(struct Client *cptr)
    * none of the old batch's lines (multiline_discard_batch(), the
    * model). */
   md_batch_stop(cptr, NULL, NULL, NULL, 0);
-  /* No dead reference is kept for the next socket either -- cleared even
-   * when no metadata batch is open: the hold and the revive rely on it. */
+  /* No dead reference is kept for the next socket either, nor a tail the
+   * old socket left live (either kind's) -- cleared even when no metadata
+   * batch is open: the hold and the revive rely on it. */
   con_dead_batch_clear(cli_connect(cptr));
+  con_batch_tail(cli_connect(cptr)) = 0;
+  con_batch_tail_lines(cli_connect(cptr)) = 0;
+  con_batch_tail_at(cli_connect(cptr)) = 0;
 }
 
 void metadata_batch_replaced(struct Client *cptr)
@@ -2660,7 +2666,8 @@ void metadata_batch_state_move(struct Client *to, struct Client *from)
   fcon = cli_connect(from);
   if (!tcon || !fcon || tcon == fcon)
     return;
-  /* The dead reference (con_dead_batch_id), through the slot's one writer. */
+  /* The dead reference (con_dead_batch_id), through the slot's one
+   * writer. */
   con_dead_batch_set(tcon, con_dead_batch_id(fcon));
   /* The opens count is ONE count for multiline and metadata openings
    * (batch_open_rate_limited(), m_batch.c): per device, so multiline's
@@ -2669,6 +2676,11 @@ void metadata_batch_state_move(struct Client *to, struct Client *from)
    * connects (batch_meter.h). */
   con_batch_minute(tcon) = con_batch_minute(fcon);
   con_batch_count(tcon) = con_batch_count(fcon);
+  /* The tail likewise: the device's (a refused opening or a stopped batch
+   * of the reviving connection's, its lines still on their way). */
+  con_batch_tail(tcon) = con_batch_tail(fcon);
+  con_batch_tail_lines(tcon) = con_batch_tail_lines(fcon);
+  con_batch_tail_at(tcon) = con_batch_tail_at(fcon);
 }
 
 void metadata_batch_free_connection(struct Connection *con)

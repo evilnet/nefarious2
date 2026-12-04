@@ -1041,12 +1041,19 @@ ml_batch_stopped(struct Client *cptr, const char *ref, const char *code,
  * sends none of the old batch's lines. */
 void multiline_discard_batch(struct Client *cptr)
 {
+  struct Connection *con;
+
   if (!cptr || !MyConnect(cptr))
     return;
   if (cli_ml_batch_id(cptr)[0])
     ml_batch_stop(cptr, NULL, NULL, NULL, 0);
-  /* Nor is a dead reference kept for the next socket. */
-  con_dead_batch_clear(cli_connect(cptr));
+  con = cli_connect(cptr);
+  /* Nor is a dead reference kept for the next socket, nor a tail the old
+   * socket left live (either kind's): its lines went with that socket. */
+  con_dead_batch_clear(con);
+  con_batch_tail(con) = 0;
+  con_batch_tail_lines(con) = 0;
+  con_batch_tail_at(con) = 0;
 }
 
 /** Fail @a cptr's open client multiline batch: one of its lines could not
@@ -1879,6 +1886,55 @@ static void ml_echo_channel(struct Client *sptr, struct Channel *chptr,
   }
 }
 
+/** A multiline batch that ends at its BATCH - without being delivered --
+ * empty, of blank lines only, refused by a send check or by the meter, over
+ * max-lines once split: stopped (ml_batch_stop()), charged by size, and NO
+ * tail begun: its BATCH - has been read, so no line of it can still
+ * arrive.  (A tail is for a batch that stops before its end: its lines
+ * may still be on their way.) */
+static void
+ml_batch_closed_unsent(struct Client *sptr)
+{
+  ml_batch_stop(sptr, NULL, NULL, NULL, 0);
+}
+
+/** The first checks at a multiline batch's close, on its lines alone.
+ * An empty batch has no answer of its own: its label (from its BATCH +
+ * line) is answered ACK, as is the BATCH - line's own (ml_label_arm()).
+ * A batch of blank lines only is refused, FAIL BATCH MULTILINE_INVALID
+ * :<description> (no context, as the multiline specification defines it),
+ * under the batch's label.  Either ends the batch
+ * (ml_batch_closed_unsent()).
+ * @param[out] label_armed Otherwise: the batch's label armed for its
+ *   answer (ml_label_arm()), as process_multiline_batch() goes on.
+ * @return 1 when the batch ended here, 0 when it goes on. */
+static int
+ml_batch_close_empty(struct Client *sptr, int *label_armed)
+{
+  struct Connection *con = cli_connect(sptr);
+  struct SLink *lp;
+
+  if (!con_ml_messages(con)) {
+    *label_armed = ml_label_arm(sptr);
+    send_labeled_ack(sptr);
+    ml_label_disarm(sptr, *label_armed);
+    ml_batch_closed_unsent(sptr);
+    return 1;
+  }
+
+  /* A refused batch is answered under its label (ml_label_arm). */
+  *label_armed = ml_label_arm(sptr);
+
+  /* IRCv3 multiline spec: reject batches consisting entirely of blank lines */
+  for (lp = con_ml_messages(con); lp; lp = lp->next)
+    if (lp->value.cp[1] != '\0')   /* past the concat flag byte */
+      return 0;
+  send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
+            "Batch consists entirely of blank lines");
+  ml_batch_closed_unsent(sptr);
+  return 1;
+}
+
 static int
 process_multiline_batch(struct Client *sptr)
 {
@@ -1902,34 +1958,9 @@ process_multiline_batch(struct Client *sptr)
   if (!con_ml_batch_id(con)[0])
     return 0;  /* No active batch */
 
-  /* An empty batch has no answer of its own: its label (from its BATCH +
-   * line) is answered ACK, as is the BATCH - line's own (ml_label_arm()). */
-  if (!con_ml_messages(con)) {
-    label_armed = ml_label_arm(sptr);
-    send_labeled_ack(sptr);
-    ml_label_disarm(sptr, label_armed);
-    ml_batch_stopped(sptr, NULL, NULL, NULL);
-    return 0;  /* Empty batch */
-  }
-
-  /* A refused batch is answered under its label (ml_label_arm). */
-  label_armed = ml_label_arm(sptr);
-
-  /* IRCv3 multiline spec: reject batches consisting entirely of blank lines */
-  {
-    int has_content = 0;
-    for (lp = con_ml_messages(con); lp; lp = lp->next) {
-      char *text = lp->value.cp + 1;  /* skip concat flag byte */
-      if (text[0] != '\0') { has_content = 1; break; }
-    }
-    if (!has_content) {
-      /* No context: "FAIL BATCH MULTILINE_INVALID :<description>" (spec). */
-      send_fail(sptr, "BATCH", "MULTILINE_INVALID", NULL,
-                "Batch consists entirely of blank lines");
-      ml_batch_stopped(sptr, NULL, NULL, NULL);
-      return 0;
-    }
-  }
+  /* An empty batch, or one of blank lines only: ended here. */
+  if (ml_batch_close_empty(sptr, &label_armed))
+    return 0;
 
   is_channel = IsChannelName(con_ml_target(con));
 
@@ -1937,7 +1968,7 @@ process_multiline_batch(struct Client *sptr)
    * (ml_batch_refused): before anything below delivers, echoes, stores,
    * pushes or relays any of it. */
   if (ml_batch_refused(sptr, is_channel, &chptr, &acptr, &utf8_warn) < 0) {
-    ml_batch_stopped(sptr, NULL, NULL, NULL);
+    ml_batch_closed_unsent(sptr);
     return 0;
   }
   face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
@@ -1989,7 +2020,7 @@ process_multiline_batch(struct Client *sptr)
       send_fail_ctx(sptr, "BATCH", "MULTILINE_MAX_LINES",
                     "Too many lines in multiline batch once lines too long "
                     "to relay are split", "%d", max_lines);
-      ml_batch_stopped(sptr, NULL, NULL, NULL);
+      ml_batch_closed_unsent(sptr);
       return 0;
     }
   }
@@ -2946,10 +2977,10 @@ static int batch_open_rate_limited(struct Client *sptr, const char *batch_ref,
   return 0;
 }
 
-/** Count the opening of a metadata batch @a batch_ref that is refused
- * anyway (opened with no target): counted as batch_open_rate_limited()
- * counts one when its reference is valid and the limit not reached; never
- * answered here (the refusal is the caller's). */
+/** Count the opening of a client batch @a batch_ref that is refused
+ * anyway (opened with no target, batch_open_no_target()): counted as
+ * batch_open_rate_limited() counts one when its reference is valid and the
+ * limit not reached; never answered here (the refusal is the caller's). */
 static void batch_open_counted(struct Client *sptr, const char *batch_ref)
 {
   struct Connection *con = cli_connect(sptr);
@@ -2965,14 +2996,44 @@ static void batch_open_counted(struct Client *sptr, const char *batch_ref)
     con_batch_count(con)++;
 }
 
+/** An opening with no target, "BATCH +<ref> <type>" (m_batch()), counted
+ * against BATCH_RATE_LIMIT when its type is a client batch's and its
+ * reference is valid (batch_open_counted()), as every opening is.  A
+ * metadata batch (@a md_open: one the client may open now) fails as a
+ * batch (the specification, "Errors": any other error is
+ * METADATA_BATCH_INVALID), so the lines tagged with it are dead lines
+ * (metadata_dead_line()), not run one by one.  A draft/multiline opening
+ * is answered 461, as before, and its tail begins as at every refused
+ * opening (ml_opening_refused()): its members may still arrive.
+ * @return What m_batch() returns. */
+static int batch_open_no_target(struct Client *sptr, const char *batch_ref,
+                                const char *batch_type, int md_open)
+{
+  if (md_open && !EmptyString(batch_ref)) {
+    batch_open_counted(sptr, batch_ref);
+    metadata_batch_fail(sptr, batch_ref, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch");
+    return 0;
+  }
+  if (batch_type && 0 == ircd_strcmp(batch_type, "draft/multiline")
+      && !EmptyString(batch_ref))
+    batch_open_counted(sptr, batch_ref);
+  ml_opening_refused(cli_connect(sptr), batch_type);
+  return send_reply(sptr, ERR_NEEDMOREPARAMS, "BATCH");
+}
+
 /** @a batch_ref (without its '+' or '-') is not a valid reference tag
  * (is_valid_batch_reftag()): refused FAIL BATCH INVALID_REFTAG, the
  * reference echoed when it can be (batch_echo_param()).  The opening of a
  * metadata batch (@a md_start, whether or not the client may open one now)
  * records it as the connection's dead reference (con_dead_batch_id), so a
  * PRIVMSG or NOTICE tagged with it is dropped (m_privmsg()); its METADATA
- * lines and its BATCH - are dead lines (metadata_dead_line()).  Not
- * counted against BATCH_RATE_LIMIT (the reference is not valid).
+ * lines and its BATCH - are dead lines (metadata_dead_line()).  For a
+ * client that may open one now (md_batch_open_allowed()) the metadata
+ * tail begins too, as at every other refused metadata opening
+ * (metadata_batch_fail()): the lines behind it keep the dead rule and the
+ * room.  Not counted against BATCH_RATE_LIMIT (the reference is not
+ * valid).
  * m_batch() for every BATCH, mr_batch() for an opening it would otherwise
  * take.
  * @return 1 refused (answered), 0 valid. */
@@ -2984,8 +3045,11 @@ static int batch_reftag_refused(struct Client *sptr, const char *batch_ref,
   send_fail(sptr, "BATCH", "INVALID_REFTAG",
             batch_echo_param(batch_ref, BATCH_REFTAG_MAX),
             "Invalid batch reference tag");
-  if (md_start)
+  if (md_start) {
     con_dead_batch_set(cli_connect(sptr), batch_ref);
+    if (md_batch_open_allowed(sptr))
+      batch_tail_start(cli_connect(sptr), BATCH_METER_METADATA);
+  }
   return 1;
 }
 
@@ -3183,23 +3247,8 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return send_reply(sptr, ERR_NEEDMOREPARAMS, "BATCH");
     batch_type = parv[2];
 
-    if (parc < 4 || EmptyString(parv[3])) {
-      /* A metadata batch opened with no target fails as a batch (the
-       * specification, "Errors": any other error is
-       * METADATA_BATCH_INVALID), so the lines tagged with it are dead
-       * lines (metadata_dead_line()), not run one by one.  Counted against
-       * BATCH_RATE_LIMIT when its reference is valid (batch_open_counted():
-       * its type is known).  Multiline's answer is the 461 below, as
-       * before. */
-      if (md_open && !EmptyString(batch_ref)) {
-        batch_open_counted(sptr, batch_ref);
-        metadata_batch_fail(sptr, batch_ref, "METADATA_BATCH_INVALID", NULL,
-                            "Invalid metadata batch");
-        return 0;
-      }
-      ml_opening_refused(con, batch_type);
-      return send_reply(sptr, ERR_NEEDMOREPARAMS, "BATCH");
-    }
+    if (parc < 4 || EmptyString(parv[3]))
+      return batch_open_no_target(sptr, batch_ref, batch_type, md_open);
     target = parv[3];
   }
   else if (batch_ref[0] == '-') {

@@ -85,7 +85,8 @@ extern void s2s_multiline_cleanup_link(struct Client *link);
 extern void multiline_fail_batch(struct Client *cptr);
 
 /** Stop @a cptr's open client multiline batch where there is no socket to
- * tell (a ghost at its revive): nothing sent, charged, its tail begun. */
+ * tell (a ghost at its revive): nothing sent, charged by size, no tail
+ * begun; no dead reference nor live tail (either kind's) kept. */
 extern void multiline_discard_batch(struct Client *cptr);
 
 /** The one way a client multiline batch ends without being delivered.

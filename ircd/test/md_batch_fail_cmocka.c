@@ -45,9 +45,11 @@
  *    nothing held; its answer is named by the nick once NICK set one,
  *    registered or not, "*" before;
  *  - a bouncer revive's move of the batch state
- *    (metadata_batch_state_move()): the dead reference and the opening
- *    count and minute only; nothing for one client given twice or a client
- *    that is not local.
+ *    (metadata_batch_state_move()): the dead reference, the opening
+ *    count and minute and the tail only; nothing for one client given
+ *    twice or a client that is not local;
+ *  - before registration nothing of a stopped batch goes on the ordinary
+ *    fake-lag clock, as for a dead line (parse_client()).
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections, so the program keeps the batch functions
@@ -539,6 +541,17 @@ static void test_discard(void **state)
   metadata_batch_discard(&cli);                     /* none open: the slot */
   assert_string_equal(cli_dead_batch_id(&cli), "");
   assert_int_equal(md_clock(), 1000 + 2);           /* nothing more */
+  /* a tail live when the socket went: ended, with its companions, for the
+   * next socket on that Connection (either kind's) */
+  batch_tail_start(&con, BATCH_METER_METADATA);
+  con_batch_tail_lines(&con) = 3;
+  metadata_batch_discard(&cli);
+  assert_int_equal(con_batch_tail(&con), 0);
+  assert_int_equal(con_batch_tail_lines(&con), 0);
+  assert_int_equal((int)con_batch_tail_at(&con), 0);
+  batch_tail_start(&con, BATCH_METER_MULTILINE);
+  metadata_batch_discard(&cli);
+  assert_int_equal(con_batch_tail(&con), 0);
 
   /* the Connection freed with a batch open: nothing charged */
   assert_int_equal(open_batch("d2", "*", ""), 1);
@@ -861,7 +874,8 @@ static void test_admission_before_detach(void **state)
 
 /* Refused at the close: FAIL BATCH METADATA_BATCH_COOLDOWN <wait> under
  * the BATCH + label (the closing line's own put back), none of its members
- * run, the batch freed and its reference dead, its tail begun.  The
+ * run, the batch freed and its reference dead, no tail begun (its BATCH -
+ * has been read).  The
  * account's clock is not charged; the connection's is charged by size
  * first, and the wait names the debt as it stands after that charge.  No
  * ordinary fake lag. */
@@ -900,7 +914,8 @@ static void test_refused_at_close(void **state)
   assert_null(cli_md_batch(&cli));
   assert_int_equal(allocs, frees);
   assert_string_equal(cli_dead_batch_id(&cli), "x1");
-  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+  /* no tail: its BATCH - has been read, no line of it can still arrive */
+  assert_int_equal(con_batch_tail(&con), 0);
   assert_int_equal(md_clock(), 1000 + 4);           /* by size, once */
   assert_int_equal(lag_charges, 0);
   assert_int_equal(cli_since(&cli), 0);
@@ -1051,8 +1066,8 @@ static void test_dead_line_rule(void **state)
 
 /* metadata_batch_state_move() (a bouncer revive gives the held client the
  * reviving connection's batch state): the destination gets the source's
- * dead reference and the opening count with its minute -- and nothing of
- * the meter (its clocks are the account's and each connection's own).
+ * dead reference, the opening count with its minute and its tail (the
+ * kind, the dead lines seen, when it began) -- and nothing of the meter (its clocks are the account's and each connection's own).
  * Its guards make it a no-op for one client given twice and for a client
  * that is not local (another server's client, or a second Client on a
  * Connection that is not its own). */
@@ -1070,11 +1085,15 @@ static void test_state_move(void **state)
   memset(&lcon, 0, sizeof(lcon));
 
   /* The source (the reviving connection): a dead reference, an opening
-   * count, a meter debt. */
+   * count, a meter debt, a live tail. */
   con_dead_batch_set(&con, "mv1");
   con_batch_minute(&con) = 960;
   con_batch_count(&con) = 4;
   con_batch_meter(&con).since[BATCH_METER_METADATA] = 1030;
+  CurrentTime = 990;
+  batch_tail_start(&con, BATCH_METER_METADATA);
+  con_batch_tail_lines(&con) = 2;
+  CurrentTime = 1000;
 
   /* The destination (the held client): state of its own. */
   to.cli_connect = &tcon;
@@ -1104,11 +1123,18 @@ static void test_state_move(void **state)
   assert_string_equal(lcon.con_dead_batch_id, "");
   assert_int_equal(con_batch_count(&lcon), 0);
 
+  assert_int_equal(con_batch_tail(&tcon), 0);
+
   /* The move. */
+  con_batch_tail(&tcon) = 1 + BATCH_METER_MULTILINE;   /* the ghost's own */
   metadata_batch_state_move(&to, &cli);
   assert_string_equal(tcon.con_dead_batch_id, "mv1");
   assert_int_equal((int)con_batch_minute(&tcon), 960);
   assert_int_equal(con_batch_count(&tcon), 4);
+  /* the tail is the device's: the reviving connection's, its three fields */
+  assert_int_equal(con_batch_tail(&tcon), 1 + BATCH_METER_METADATA);
+  assert_int_equal(con_batch_tail_lines(&tcon), 2);
+  assert_int_equal((int)con_batch_tail_at(&tcon), 990);
   /* the meter's clocks stay where they are */
   assert_int_equal((int)con_batch_meter(&tcon).since[BATCH_METER_METADATA], 1007);
   assert_int_equal((int)con_batch_meter(&con).since[BATCH_METER_METADATA], 1030);
@@ -1201,6 +1227,35 @@ static void test_prereg_reply_target(void **state)
   assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "early");
 }
 
+
+/* Before registration a stopped batch puts nothing on the ordinary clock,
+ * even past a window's worth of thrown-away input: no line is fake-lagged
+ * before registration, and a dead line there puts nothing on it either
+ * (parse_client()).  Its dead price still goes to the meter clocks. */
+static void test_prereg_stop_spares_the_ordinary_clock(void **state)
+{
+  int i;
+
+  (void)state;
+  test_max_lines = 100;
+  con_batch_meter(&con).waste[BATCH_METER_METADATA] = CurrentTime + 40;
+  assert_int_equal(open_prereg("p1"), 1);
+  for (i = 0; i < 3; i++)
+    assert_int_equal(take("p1", 4, "*", "SUB", "k"), 1);   /* cost 6, dead 3 */
+  md_batch_stopped(&cli, NULL, "METADATA_BATCH_INVALID", "x");
+  assert_int_equal(lag_charges, 0);
+  assert_int_equal(cli_since(&cli), 0);
+  assert_int_equal(md_clock(), 1000 + 3);
+  /* registered, the same: the whole ordinary price (test_stopped_...) */
+  cli_status(&cli) = STAT_USER;
+  assert_int_equal(open_batch("p2", "*", ""), 1);
+  for (i = 0; i < 3; i++)
+    assert_int_equal(take("p2", 5, "*", "SET", "k", "v"), 1);
+  md_batch_stopped(&cli, NULL, "METADATA_BATCH_INVALID", "x");
+  assert_int_equal(lag_charges, 1);
+  assert_int_equal(cli_since(&cli), 6);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1226,6 +1281,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_stopped_charges_dead_cost_once, setup, teardown),
     cmocka_unit_test_setup_teardown(test_dead_line_rule, setup, teardown),
     cmocka_unit_test_setup_teardown(test_state_move, setup, teardown),
+    /*M5*/
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

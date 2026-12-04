@@ -25,6 +25,12 @@
  *    longer than the largest legal member (FAIL BATCH MULTILINE_INVALID);
  *  - the dead-line rule (multiline_dead_line()) and the tail that keeps it
  *    after the capability is dropped;
+ *  - a batch that ends at its BATCH - without being delivered starts no
+ *    tail (ml_batch_close_empty(), ml_batch_closed_unsent()); an opening
+ *    with no target is counted against BATCH_RATE_LIMIT
+ *    (batch_open_no_target()); a metadata opening refused for its
+ *    reference starts the metadata tail (batch_reftag_refused(),
+ *    mr_batch());
  *  - what a client batch reference may be (is_valid_batch_reftag(): not
  *    starting with ':', at most 64 characters), and what a FAIL BATCH reply
  *    echoes for a reference or type the client sent (batch_echo_param():
@@ -143,6 +149,7 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 /* The settings: the meter's window 40, a batch times out after
  * test_timeout seconds (30), at most 100 lines and 4096 bytes. */
 static int test_timeout = 30;
+static int test_rate_limit = 5;
 int feature_int(enum Feature feat)
 {
   switch (feat) {
@@ -150,8 +157,77 @@ int feature_int(enum Feature feat)
     case FEAT_CLIENT_BATCH_TIMEOUT:   return test_timeout;
     case FEAT_MULTILINE_MAX_LINES:    return 100;
     case FEAT_MULTILINE_MAX_BYTES:    return 4096;
+    case FEAT_BATCH_RATE_LIMIT:       return test_rate_limit;
+    case FEAT_METADATA_BATCH_MAX_LINES: return 100;
     default:                          return 0;
   }
+}
+
+/* The metadata batch offered and taken before registration: its switch,
+ * the before-connect token, a metadata capability offered. */
+int feature_bool(enum Feature feat)
+{
+  switch (feat) {
+    case FEAT_CAP_evilnet_metadata_batch:  return 1;
+    case FEAT_METADATA_BATCH_BEFORE_CONNECT: return 1;
+    case FEAT_CAP_draft_metadata_2:        return 1;
+    default:                               return 0;
+  }
+}
+
+/* s_auth.c: CAP END not sent yet (the before-connect window is open). */
+int auth_cap_end_received(const struct Client *cptr)
+{
+  (void)cptr;
+  return 0;
+}
+
+/* ircd_reply.c: the numeric noted. */
+static int replied, replied_num;
+int send_reply(struct Client *to, int reply, ...)
+{
+  (void)to;
+  replied++;
+  replied_num = reply;
+  return 0;
+}
+
+/* m_metadata.c's batch entry points (mr_batch(), batch_open_no_target()):
+ * the calls noted, in order ("replaced", "fail <code> <ref>", "open"). */
+static char md_calls[256];
+static void md_call(const char *what)
+{
+  size_t n = strlen(md_calls);
+
+  snprintf(md_calls + n, sizeof(md_calls) - n, "%s%s", n ? "," : "", what);
+}
+void metadata_batch_fail(struct Client *sptr, const char *ref,
+                         const char *code, const char *context,
+                         const char *description)
+{
+  char what[128];
+
+  (void)sptr; (void)context; (void)description;
+  snprintf(what, sizeof(what), "fail %s %s", code, ref ? ref : "(open)");
+  md_call(what);
+}
+void metadata_batch_replaced(struct Client *cptr)
+{
+  (void)cptr;
+  md_call("replaced");
+}
+int metadata_batch_open(struct Client *sptr, const char *ref,
+                        const char *target, int prereg)
+{
+  (void)sptr; (void)ref; (void)target; (void)prereg;
+  md_call("open");
+  return 1;
+}
+int metadata_batch_close(struct Client *sptr)
+{
+  (void)sptr;
+  md_call("close");
+  return 0;
 }
 
 /* class.c: the default fake lag, 2 and 120. */
@@ -214,6 +290,10 @@ static int setup(void **state)
   CurrentTime = 1000;
   cli_since(&cli) = 1000;
   test_timeout = 30;
+  test_rate_limit = 5;
+  replied = replied_num = 0;
+  md_calls[0] = '\0';
+  test_md_ref[0] = '\0';
   lag_charges = 0;
   lag_cmd[0] = '\0';
   n_acked = 0;
@@ -307,8 +387,9 @@ static void test_cap_dropped_labels_inert(void **state)
 }
 
 /* A ghost's batch at its revive: no socket, nothing sent; the Connection
- * lives on, so it is charged by size; no tail (the next socket on that
- * Connection sends none of the old batch's lines). */
+ * lives on, so it is charged by size; no tail, and a tail live before is
+ * ended (the next socket on that Connection sends none of the old batch's
+ * lines). */
 static void test_discard_batch_charges_without_a_word(void **state)
 {
   (void)state;
@@ -329,6 +410,18 @@ static void test_discard_batch_charges_without_a_word(void **state)
   con_dead_batch_set(&con, "md9");
   multiline_discard_batch(&cli);                   /* none open */
   assert_string_equal(con_dead_batch_id(&con), "");
+  /* nor a tail live when the socket went (either kind's), with its
+   * companions: the next socket sends none of its lines */
+  ml_tail_start(&con);
+  con_batch_tail_lines(&con) = 4;
+  multiline_discard_batch(&cli);
+  assert_int_equal(con_batch_tail(&con), 0);
+  assert_int_equal(con_batch_tail_lines(&con), 0);
+  assert_int_equal((int)con_batch_tail_at(&con), 0);
+  batch_tail_start(&con, BATCH_METER_METADATA);
+  open_batch("r4", "", 1);
+  multiline_discard_batch(&cli);
+  assert_int_equal(con_batch_tail(&con), 0);
 }
 
 /* The Connection freed with a batch open: its lines go with it; nothing
@@ -895,6 +988,186 @@ static void test_reftag_class_is_printable_ascii(void **state)
   assert_false(is_valid_batch_reftag("r\xc3\xa9"));
 }
 
+
+/* A batch that ends at its BATCH - without being delivered starts no tail:
+ * its BATCH - has been read, so no line of it can still arrive.  An empty
+ * batch (its label ACKed) and one of blank lines only (FAIL BATCH
+ * MULTILINE_INVALID under its label, charged by size) end in
+ * ml_batch_close_empty(); a refusal by a send check or by the meter, and a
+ * batch over max-lines once split, end the same way
+ * (ml_batch_closed_unsent()). */
+static void test_close_time_end_starts_no_tail(void **state)
+{
+  int armed = -1;
+
+  (void)state;
+  /* empty */
+  open_batch_priced("rE", "mE", 0, 0, 0);
+  assert_int_equal(ml_batch_close_empty(&cli, &armed), 1);
+  assert_int_equal(n_acked, 1);
+  assert_string_equal(acked[0], "mE");
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(con_batch_tail(&con), 0);
+
+  /* blank lines only */
+  ml_batch_begin(&cli, "rB", "#c");
+  ircd_strncpy(con_ml_label(&con), "mB", sizeof(con.con_ml_label));
+  {
+    int i;
+
+    for (i = 0; i < 2; i++) {
+      struct SLink *lp = calloc(1, sizeof(*lp));
+
+      assert_non_null(lp);
+      lp->value.cp = calloc(1, 2);           /* no concat flag, no text */
+      assert_non_null(lp->value.cp);
+      lp->next = con_ml_messages(&con);
+      con_ml_messages(&con) = lp;
+      con_ml_msg_count(&con)++;
+    }
+  }
+  con_ml_dead_cost(&con) = 2;
+  con_ml_cost(&con) = 4;
+  assert_int_equal(ml_batch_close_empty(&cli, &armed), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_INVALID");
+  assert_string_equal(failed.context, "");
+  assert_string_equal(failed.label, "mB");
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(links_freed, 2);
+  assert_int_equal(ml_clock(), 1000 + 2);          /* by size */
+  assert_int_equal(con_batch_tail(&con), 0);
+  cli_label(&cli)[0] = '\0';
+  cli_label_responded(&cli) = 0;
+
+  /* a batch with text goes on, its label armed for its answer */
+  open_batch("rC", "mC", 1);
+  assert_int_equal(ml_batch_close_empty(&cli, &armed), 0);
+  assert_int_equal(armed, 1);
+  assert_string_equal(cli_label(&cli), "mC");
+  assert_string_equal(con_ml_batch_id(&con), "rC");
+  ml_label_disarm(&cli, armed);
+
+  /* the other ends at the close */
+  ml_batch_closed_unsent(&cli);
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(con_batch_tail(&con), 0);
+}
+
+/* A multiline opening with no target ("BATCH +<ref> draft/multiline") is
+ * answered 461 and counted against BATCH_RATE_LIMIT when its reference is
+ * valid (its type is known), as every opening is; its tail begins, as at
+ * every refused opening: its members may still arrive.  A metadata opening
+ * with no target: counted, FAIL BATCH METADATA_BATCH_INVALID. */
+static void test_opening_without_target_is_counted(void **state)
+{
+  (void)state;
+  batch_open_no_target(&cli, "r1", "draft/multiline", 0);
+  assert_int_equal(replied, 1);
+  assert_int_equal(replied_num, ERR_NEEDMOREPARAMS);
+  assert_int_equal(con_batch_count(&con), 1);
+  assert_tail_live();
+  /* no reference, or an invalid one: not counted, still a tail */
+  con_batch_tail(&con) = 0;
+  batch_open_no_target(&cli, "", "draft/multiline", 0);
+  batch_open_no_target(&cli, "bad!", "draft/multiline", 0);
+  assert_int_equal(con_batch_count(&con), 1);
+  assert_int_equal(replied, 3);
+  assert_tail_live();
+  /* the limit reached: still answered 461, the count stays at the limit */
+  test_rate_limit = 1;
+  batch_open_no_target(&cli, "r2", "draft/multiline", 0);
+  assert_int_equal(con_batch_count(&con), 1);
+  assert_int_equal(replied, 4);
+  /* another type: 461, not counted, no tail */
+  test_rate_limit = 5;
+  con_batch_tail(&con) = 0;
+  batch_open_no_target(&cli, "r3", "chathistory", 0);
+  assert_int_equal(con_batch_count(&con), 1);
+  assert_int_equal(con_batch_tail(&con), 0);
+  /* a metadata batch: counted, refused as a batch */
+  batch_open_no_target(&cli, "m1", METADATA_BATCH_TYPE, 1);
+  assert_int_equal(con_batch_count(&con), 2);
+  assert_string_equal(md_calls, "fail METADATA_BATCH_INVALID m1");
+  assert_int_equal(replied, 5);
+}
+
+/** A connection that may open a metadata batch: the capability, a
+ * metadata capability and batch in use.  @a prereg: inside the
+ * before-connect window (a SASL login, before CAP END). */
+static void md_in_use(int prereg)
+{
+  CapSet(cli_active_own(&cli), CAP_EVILNET_METADATA_BATCH);
+  CapSet(cli_active_own(&cli), CAP_DRAFT_METADATA2);
+  CapSet(cli_active_own(&cli), CAP_BATCH);
+  *cli_active(&cli) = *cli_active_own(&cli);
+  if (prereg) {
+    cli_status(&cli) = STAT_UNKNOWN_USER;
+    SetFlag(&cli, FLAG_SASLCOMPLETE);
+    ircd_strncpy(cli_saslaccount(&cli), "acct", sizeof(cli_saslaccount(&cli)));
+  }
+}
+
+/* The opening of a metadata batch refused for an invalid reference starts
+ * the metadata tail, as every other refused opening of one does: the
+ * lines behind it are dead lines and keep the room.  Its reference is the
+ * dead one.  A client that may not open one now (the capability out of
+ * use) gets the dead reference only. */
+static void test_md_opening_bad_reference_starts_the_tail(void **state)
+{
+  static char *parv[] = { "", "+bad!", "evilnet.github.io/metadata-batch",
+                          "*", NULL };
+
+  (void)state;
+  assert_int_equal(batch_reftag_refused(&cli, "bad!", 1), 1);
+  assert_string_equal(failed.code, "INVALID_REFTAG");
+  assert_string_equal(con_dead_batch_id(&con), "bad!");
+  assert_int_equal(con_batch_tail(&con), 0);         /* may not open one */
+
+  md_in_use(0);
+  con_dead_batch_clear(&con);
+  assert_int_equal(batch_reftag_refused(&cli, "bad?", 1), 1);
+  assert_string_equal(con_dead_batch_id(&con), "bad?");
+  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+  /* not a metadata opening: neither */
+  con_batch_tail(&con) = 0;
+  con_dead_batch_clear(&con);
+  assert_int_equal(batch_reftag_refused(&cli, "bad.", 0), 1);
+  assert_string_equal(con_dead_batch_id(&con), "");
+  assert_int_equal(con_batch_tail(&con), 0);
+
+  /* before registration, inside the window (mr_batch()) */
+  md_in_use(1);
+  memset(&failed, 0, sizeof(failed));
+  assert_int_equal(mr_batch(&cli, &cli, 4, parv), 0);
+  assert_string_equal(failed.code, "INVALID_REFTAG");
+  assert_string_equal(con_dead_batch_id(&con), "bad!");
+  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+  assert_string_equal(md_calls, "");
+}
+
+/* Before registration, an opening refused for its target (anything but
+ * "*") fails the open metadata batch first, as it does after registration
+ * (metadata_batch_open()): one client batch per connection, and the new
+ * opening is the client's next step.  A target of "*" opens the batch
+ * (metadata_batch_open() replaces an open one itself). */
+static void test_prereg_target_refusal_fails_the_open_batch(void **state)
+{
+  static char *bad[] = { "", "+r2", "evilnet.github.io/metadata-batch",
+                         "nick", NULL };
+  static char *good[] = { "", "+r3", "evilnet.github.io/metadata-batch",
+                          "*", NULL };
+
+  (void)state;
+  md_in_use(1);
+  assert_int_equal(mr_batch(&cli, &cli, 4, bad), 0);
+  assert_string_equal(md_calls, "replaced,fail METADATA_BATCH_INVALID r2");
+  assert_int_equal(con_batch_count(&con), 1);      /* counted */
+  md_calls[0] = '\0';
+  assert_int_equal(mr_batch(&cli, &cli, 4, good), 0);
+  assert_string_equal(md_calls, "open");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -918,6 +1191,10 @@ int main(void)
     cmocka_unit_test_setup(test_dead_line_rule, setup),
     cmocka_unit_test_setup(test_dead_line_rule_leaves_the_metadata_batch_its_lines, setup),
     cmocka_unit_test_setup(test_dead_rule_outlives_the_capability_while_the_tail_lives, setup),
+    cmocka_unit_test_setup(test_close_time_end_starts_no_tail, setup),
+    cmocka_unit_test_setup(test_opening_without_target_is_counted, setup),
+    cmocka_unit_test_setup(test_md_opening_bad_reference_starts_the_tail, setup),
+    /*M6*/
     cmocka_unit_test(test_reftag_valid),
     cmocka_unit_test(test_echo_param),
     cmocka_unit_test(test_echo_param_printable_ascii),
