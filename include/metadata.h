@@ -1105,7 +1105,8 @@ extern int metadata_batch_open(struct Client *sptr, const char *ref,
  * (con_line_cost) and dead price are added to the batch's first, whatever
  * becomes of it.  Held (a copy of parv[1..], its target as "*") when it
  * carries no tag but batch, is one the batch can hold -- a SET, SUB or
- * UNSUB naming the client itself ("*" or its nick now), of the kind the
+ * UNSUB naming the client itself ("*", its nick now, or the spelling the
+ * batch was opened on, also after a rename), of the kind the
  * batch's first member fixed (SETs, or SUBs and UNSUBs) -- and is within
  * max-lines and max-bytes (tested before anything is copied); otherwise
  * the batch fails with it, nothing of it applied (md_batch_stopped():

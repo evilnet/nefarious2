@@ -8,8 +8,9 @@
  *    of the line is copied: FAIL BATCH METADATA_BATCH_MAX_LINES <limit> /
  *    METADATA_BATCH_MAX_BYTES <limit>, under the label of the batch's
  *    BATCH + line, the held lines freed, the reference dead;
- *  - a member naming anything but the client itself ("*" or its nick
- *    now: a channel, another client, a nick it no longer holds), a member
+ *  - a member naming anything but the client itself ("*", its nick now,
+ *    or the nick the batch was opened on: not a channel, another client,
+ *    or a former nick the batch was not opened on), a member
  *    of the other kind than the batch's first (SETs, or SUBs and UNSUBs)
  *    and a line that is not SET/SUB/UNSUB fail it the same way
  *    (INVALID_TARGET, INVALID); so does a member carrying a tag other than
@@ -618,8 +619,10 @@ static void test_limits_kept_from_open(void **state)
 }
 
 /* A batch on the client's own nickname names the connection: every line
- * it holds names "*", whatever nickname the line was written with, so no
- * replay can reach whoever holds an old nickname at the close. */
+ * it holds names "*", whatever spelling of the client it was written with
+ * -- "*", its nick now, or the nick the batch was opened on, even after a
+ * rename -- so no replay can reach whoever holds an old nickname at the
+ * close.  Anyone else still fails the batch. */
 static void test_self_target_held_as_star(void **state)
 {
   struct MdBatchLine *l;
@@ -631,24 +634,25 @@ static void test_self_target_held_as_star(void **state)
   assert_int_equal(take("n1", 5, "nick", "SET", "k1", "v"), 1);
   assert_int_equal(take("n1", 5, "*", "SET", "k2", "v"), 1);
   ircd_strncpy(cli_name(&cli), "newnick", sizeof(cli_name(&cli)));
-  assert_int_equal(take("n1", 5, "NEWNICK", "SET", "k3", "v"), 1);  /* the client now */
-  assert_int_equal(take("n1", 5, "*", "SET", "k4", "v"), 1);
+  assert_int_equal(take("n1", 5, "nick", "SET", "k3", "v"), 1);     /* the batch's target */
+  assert_int_equal(take("n1", 5, "NEWNICK", "SET", "k4", "v"), 1);  /* the client now */
+  assert_int_equal(take("n1", 5, "*", "SET", "k5", "v"), 1);
   assert_int_equal(failed.n, 0);
   for (l = cli_md_batch(&cli)->lines; l; l = l->next, n++)
     assert_string_equal(l->parv[1], "*");
-  assert_int_equal(n, 4);
+  assert_int_equal(n, 5);
 
-  /* the nick the batch was opened on, once the client no longer holds
-   * it, is not the client: the batch fails (another client may hold it) */
-  assert_int_equal(take("n1", 5, "nick", "SET", "k5", "v"), 1);
+  /* another client's nick is not the client: the batch fails */
+  assert_int_equal(take("n1", 5, "other", "SET", "k6", "v"), 1);
   assert_int_equal(failed.n, 1);
   assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
-  assert_string_equal(failed.context, "nick nick");
+  assert_string_equal(failed.context, "nick other");
   assert_null(cli_md_batch(&cli));
   assert_int_equal(allocs, frees);
   memset(&failed, 0, sizeof(failed));
 
-  /* a batch opened on "*": a former nick is not its target either */
+  /* a batch opened on "*": a former nick is not its target -- the batch
+   * fails (it names neither "*", the batch's target, nor the client now) */
   assert_int_equal(open_batch("n3", "*", ""), 1);
   assert_int_equal(failed.n, 0);
   assert_int_equal(take("n3", 5, "newnick", "SET", "k1", "v"), 1);

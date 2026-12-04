@@ -1932,13 +1932,24 @@ struct MdBatch {
 };
 
 /** @a t names @a sptr itself: "*", or its nick now (ircd_strcmp, as
- * m_metadata.c's lookups compare; both resolve to the client).  A nick the
- * client no longer holds is not it.  A metadata batch's opening and every
- * member must name the client itself. */
+ * m_metadata.c's lookups compare; both resolve to the client).  A metadata
+ * batch's opening must name the client itself. */
 static int md_target_is_self(struct Client *sptr, const char *t)
 {
   return (t[0] == '*' && !t[1])
          || (cli_name(sptr)[0] && 0 == ircd_strcmp(t, cli_name(sptr)));
+}
+
+/** A member's target @a t names the client of batch @a b: "*", its nick
+ * now (md_target_is_self()), or the spelling the batch was opened on --
+ * also once the client has changed nick since, so a rename landing in the
+ * middle of a pipelined batch does not fail it.  The member is held as
+ * "*" either way (metadata_batch_take()).  Anything else -- another
+ * client, a channel, a former nick the batch was not opened on -- is not. */
+static int md_batch_member_is_self(struct Client *sptr,
+                                   const struct MdBatch *b, const char *t)
+{
+  return md_target_is_self(sptr, t) || 0 == ircd_strcmp(b->target, t);
 }
 
 static void md_batch_free(struct MdBatch *b)
@@ -2225,14 +2236,15 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
   /* From here the line is the batch's: held, or the batch fails with it
    * (the specification, "Errors"), and it is never run as an ordinary
    * command -- no member runs before the close, so a batch that fails
-   * here has applied nothing.  A member must name the client itself ("*"
-   * or its nick now) and be of the kind the batch's first member fixed
-   * (SETs, or SUB and UNSUB); a batch taken before registration holds SUB
-   * and UNSUB only: a SET in it fails it METADATA_BATCH_INVALID, as any
-   * line the batch may not hold. */
+   * here has applied nothing.  A member must name the client itself ("*",
+   * its nick now, or the spelling the batch was opened on:
+   * md_batch_member_is_self()) and be of the kind the batch's first
+   * member fixed (SETs, or SUB and UNSUB); a batch taken before
+   * registration holds SUB and UNSUB only: a SET in it fails it
+   * METADATA_BATCH_INVALID, as any line the batch may not hold. */
   kind = md_batch_classify(parc, parv,
                            parc >= 2 && parv[1]
-                           && md_target_is_self(sptr, parv[1]),
+                           && md_batch_member_is_self(sptr, b, parv[1]),
                            b->kind, b->prereg);
   if (kind == MD_BL_BAD_TARGET) {
     char ctx[BUFSIZE];
@@ -2283,10 +2295,10 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
 
   /* The parameters point into the read buffer: copy them, the parv array
    * and the strings in one block after the line.  Every line is held with
-   * "*" as its target, whether it was written "*" or with the client's
-   * nick (md_target_is_self()): it names the connection, so a nick change
-   * before the close cannot turn the replay onto whoever holds the old
-   * nickname then -- metadata_cmd_set() resolves "*" to the sender.  SUB
+   * "*" as its target, whether it was written "*", with the client's nick
+   * or with the nick the batch was opened on (md_batch_member_is_self()):
+   * it names the connection, so a nick change before the close cannot
+   * turn the replay onto whoever holds the old nickname then -- metadata_cmd_set() resolves "*" to the sender.  SUB
    * and UNSUB never read the target. */
   need = sizeof(*l) + (size_t)(parc + 1) * sizeof(char *) + 1;
   for (i = 1; i < parc; i++) {
