@@ -1057,21 +1057,20 @@ extern struct db_cf *metadata_get_bouncer_cf(void);
 /* ========== Client metadata batches (m_metadata.c) ========== */
 
 /** The client batch type of docs/specs/metadata-batch.md: a client sends
- * METADATA SET, SUB and UNSUB lines in it, the server holds them and
- * applies them when it closes -- every SET in the order sent, then every
- * SUB and UNSUB in the order sent -- and answers with one batch per kind
- * (below).  Clients only: the server never sends a batch of this type. */
+ * METADATA lines on itself in it, of one kind -- SETs, or SUBs and UNSUBs
+ * -- the server holds them and applies them in the order sent when it
+ * closes, and answers with one batch of the kind (below).  Clients only:
+ * the server never sends a batch of this type. */
 #define METADATA_BATCH_TYPE "evilnet.github.io/metadata-batch"
-/** The batch holding the replies of a metadata batch's SET lines, sent
+/** The batch holding the replies of a metadata batch of SET lines, sent
  * after the batch is processed: exactly one 761, 766 or FAIL METADATA
- * per SET, in order, and nothing else; its one parameter is the channel
- * as the client's BATCH + line named it, or the client's nickname for a
- * self target.  Sent only when the batch held a SET; never
- * used for anything else. */
+ * per SET, in order, and nothing else; its one parameter is the client's
+ * nickname ("*" before it has one).  Sent only when the batch held a SET;
+ * never used for anything else. */
 #define METADATA_BATCH_SET_TYPE "evilnet.github.io/metadata-batch-set"
-/** The batch holding the replies of a metadata batch's SUB and UNSUB
- * lines, after the -set batch, with the same parameter.  Sent only when
- * the batch held a SUB or an UNSUB; never used for anything else. */
+/** The batch holding the replies of a metadata batch of SUB and UNSUB
+ * lines, with the same parameter.  Sent only when the batch held a SUB or
+ * an UNSUB; never used for anything else. */
 #define METADATA_BATCH_SUB_TYPE "evilnet.github.io/metadata-batch-sub"
 
 struct Connection;
@@ -1081,8 +1080,9 @@ struct MdBatch;
 
 /** Open a metadata batch on @a sptr's connection (m_batch(), BATCH +):
  * an open one is replaced first (metadata_batch_replaced()); then the
- * opening is refused (metadata_batch_fail()) for a target that is not
- * "*", the client's nick or a valid channel name (METADATA_BATCH_INVALID).
+ * opening is refused (metadata_batch_fail(): METADATA_BATCH_INVALID, its
+ * lines dead) for a target that is not the client itself, "*" or its own
+ * nick -- a channel, another client, anything else.
  * No refusal for rate: the meter judges the batch at its close.  The label
  * of the BATCH + line is kept for the batch's answer (the labeled response
  * at its close) and answers nothing now.  The caller has checked the
@@ -1092,7 +1092,7 @@ struct MdBatch;
  * END, target "*").
  * @param[in] sptr Local client opening it.
  * @param[in] ref The batch reference (without its '+').
- * @param[in] target The batch's target: "*", the client's nick or a channel.
+ * @param[in] target The batch's target: "*" or the client's own nick.
  * @param[in] prereg Non-zero: taken before registration (mr_batch()); the
  *   batch holds SUB and UNSUB only, a SET fails it METADATA_BATCH_INVALID
  *   (md_batch_classify()'s subs_only).  m_batch() passes 0.
@@ -1103,11 +1103,15 @@ extern int metadata_batch_open(struct Client *sptr, const char *ref,
 
 /** A METADATA line tagged with the open batch's reference.  Its price
  * (con_line_cost) and dead price are added to the batch's first, whatever
- * becomes of it.  Held (a copy of parv[1..]) when it carries no tag but
- * batch, is one the batch can hold and is within max-lines and max-bytes
- * (tested before anything is copied); otherwise the batch fails with it
- * (md_batch_stopped(): METADATA_BATCH_INVALID -- another tag, a label,
- * draft/multiline-concat included --, METADATA_BATCH_INVALID_TARGET,
+ * becomes of it.  Held (a copy of parv[1..], its target as "*") when it
+ * carries no tag but batch, is one the batch can hold -- a SET, SUB or
+ * UNSUB naming the client itself ("*" or its nick now), of the kind the
+ * batch's first member fixed (SETs, or SUBs and UNSUBs) -- and is within
+ * max-lines and max-bytes (tested before anything is copied); otherwise
+ * the batch fails with it, nothing of it applied (md_batch_stopped():
+ * METADATA_BATCH_INVALID -- another tag, a label,
+ * draft/multiline-concat included, a member of the other kind --,
+ * METADATA_BATCH_INVALID_TARGET <batch-target> <line-target>,
  * METADATA_BATCH_MAX_LINES, ..._MAX_BYTES).
  * @return 1 the line was the batch's (held, or failed it), 0 not ours
  * (the ordinary handler goes on with it).
@@ -1175,9 +1179,9 @@ extern int metadata_batch_check_timeout(struct Client *cptr);
  * METADATA_BATCH_COOLDOWN <seconds> (the wait as of then, that charge
  * included) under its BATCH + label, none of its lines run
  * (md_batch_stopped()).  Admitted, it is charged its price and applied:
- * its SET lines in the order sent, then its SUB and UNSUB lines in the
- * order sent, the replies of each kind in a batch of its own
- * (METADATA_BATCH_SET_TYPE, METADATA_BATCH_SUB_TYPE) -- top-level, or,
+ * its lines, all of one kind, in the order sent, their replies in one
+ * batch of the kind (METADATA_BATCH_SET_TYPE or METADATA_BATCH_SUB_TYPE;
+ * none for a batch with no line) -- top-level, or,
  * for a batch whose BATCH + was labeled, the labeled response to that
  * line, as the labeled-response machinery makes any
  * (labeled_batch_defer()).  A command line a SET causes (a mode-synced

@@ -23,19 +23,38 @@ static int sub_is(const char *s, const char *want)
   return *s == '\0';
 }
 
+/** @a kind's kind: MD_BL_SUB and MD_BL_UNSUB are one (subscriptions). */
+static enum md_batch_line kind_of(enum md_batch_line kind)
+{
+  return kind == MD_BL_UNSUB ? MD_BL_SUB : kind;
+}
+
 enum md_batch_line md_batch_classify(int parc, char *const parv[],
-                                     int batch_is_self, int same_target,
+                                     int is_self,
+                                     enum md_batch_line batch_kind,
                                      int subs_only)
 {
+  enum md_batch_line kind;
+
   if (parc < 3 || !parv[2])
     return MD_BL_INVALID;
   if (sub_is(parv[2], "SET"))
-    return subs_only ? MD_BL_INVALID : same_target ? MD_BL_SET : MD_BL_BAD_TARGET;
-  if (sub_is(parv[2], "SUB"))
-    return (batch_is_self && same_target) ? MD_BL_SUB : MD_BL_BAD_TARGET;
-  if (sub_is(parv[2], "UNSUB"))
-    return (batch_is_self && same_target) ? MD_BL_UNSUB : MD_BL_BAD_TARGET;
-  return MD_BL_INVALID;
+    kind = MD_BL_SET;
+  else if (sub_is(parv[2], "SUB"))
+    kind = MD_BL_SUB;
+  else if (sub_is(parv[2], "UNSUB"))
+    kind = MD_BL_UNSUB;
+  else
+    return MD_BL_INVALID;
+  if (kind == MD_BL_SET && subs_only)
+    return MD_BL_INVALID;
+  if (!is_self)
+    return MD_BL_BAD_TARGET;
+  if ((batch_kind == MD_BL_SET || batch_kind == MD_BL_SUB
+       || batch_kind == MD_BL_UNSUB)
+      && kind_of(kind) != kind_of(batch_kind))
+    return MD_BL_OTHER_KIND;
+  return kind;
 }
 
 int md_batch_cap_value(char *buf, size_t buflen, int max_lines,

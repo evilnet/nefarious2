@@ -8,13 +8,15 @@
  *    of the line is copied: FAIL BATCH METADATA_BATCH_MAX_LINES <limit> /
  *    METADATA_BATCH_MAX_BYTES <limit>, under the label of the batch's
  *    BATCH + line, the held lines freed, the reference dead;
- *  - a line for another target, a SUB in a channel batch and a line that
- *    is not SET/SUB/UNSUB fail it the same way (INVALID_TARGET, INVALID);
- *    so does a member carrying a tag other than batch (a label, a +tag,
- *    any other, draft/multiline-concat too), its own label left for the
- *    parser's ACK;
- *  - an opening on a target that is not "*", the own nick or a valid
- *    channel name is refused, its reference dead, the metadata tail begun;
+ *  - a member naming anything but the client itself ("*" or its nick
+ *    now: a channel, another client, a nick it no longer holds), a member
+ *    of the other kind than the batch's first (SETs, or SUBs and UNSUBs)
+ *    and a line that is not SET/SUB/UNSUB fail it the same way
+ *    (INVALID_TARGET, INVALID); so does a member carrying a tag other than
+ *    batch (a label, a +tag, any other, draft/multiline-concat too), its
+ *    own label left for the parser's ACK;
+ *  - an opening on a target that is not "*" or the own nick -- a channel
+ *    included -- is refused, its reference dead, the metadata tail begun;
  *    there is no refusal for rate at the opening;
  *  - every member given to the batch adds its price alone (con_line_cost)
  *    and its dead price to the batch's before it is judged;
@@ -386,13 +388,14 @@ static void test_lines_that_do_not_belong(void **state)
   assert_string_equal(failed.context, "* #c");
   assert_int_equal(allocs, frees);
 
+  /* another client's nick: not the client itself either */
   memset(&failed, 0, sizeof(failed));
-  assert_int_equal(open_batch("r4", "#c", ""), 1);
+  assert_int_equal(open_batch("r4", "*", ""), 1);
   assert_string_equal(cli_dead_batch_id(&cli), "");   /* a fresh open clears it */
   assert_int_equal(con_batch_tail(&con), 0);          /* and the tail */
-  assert_int_equal(take("r4", 4, "#c", "SUB", "k"), 1);
+  assert_int_equal(take("r4", 4, "other", "SUB", "k"), 1);
   assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
-  assert_string_equal(failed.context, "#c #c");
+  assert_string_equal(failed.context, "* other");
 
   memset(&failed, 0, sizeof(failed));
   assert_int_equal(open_batch("r5", "nick", ""), 1);
@@ -428,38 +431,49 @@ static void test_open_refused(void **state)
   assert_int_equal(open_batch("o0", "*", ""), 1);
   assert_int_equal(failed.n, 0);
   assert_int_equal(con_batch_tail(&con), 0);        /* an opening ends the tail */
+  metadata_batch_discard(&cli);                     /* o0 goes, quietly */
   memset(&con_batch_meter(&con), 0, sizeof(con_batch_meter(&con)));
 
   {
-    static const char *bad[] = { "other", "bad,target", "#a b", NULL };
-    char longchan[CHANNELLEN + 3];
+    static const char *bad[] = { "other", "bad,target", "#a b", "*bob",
+                                 "#chan", "&local", NULL };
+    char chan[CHANNELLEN + 1];
     int i;
 
     for (i = 0; bad[i]; i++) {
       memset(&failed, 0, sizeof(failed));
       assert_int_equal(open_batch("o2", bad[i], ""), 0);
+      assert_int_equal(failed.n, 1);
       assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+      assert_null(cli_md_batch(&cli));
     }
-    longchan[0] = '#';
-    memset(longchan + 1, 'a', CHANNELLEN + 1);
-    longchan[CHANNELLEN + 2] = '\0';
+    /* a channel name of any length, the longest valid one included: a
+     * metadata batch holds the client's own metadata only */
+    chan[0] = '#';
+    memset(chan + 1, 'a', CHANNELLEN - 1);
+    chan[CHANNELLEN] = '\0';
     memset(&failed, 0, sizeof(failed));
-    assert_int_equal(open_batch("o3", longchan, ""), 0);
+    assert_int_equal(open_batch("o4", chan, "L4"), 0);
+    assert_int_equal(failed.n, 1);
     assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
-    longchan[CHANNELLEN] = '\0';                    /* CHANNELLEN: fine */
-    memset(&failed, 0, sizeof(failed));
-    assert_int_equal(open_batch("o4", longchan, ""), 1);
-    assert_int_equal(failed.n, 0);
+    assert_string_equal(failed.label, "L4");        /* the BATCH + line's own */
+    assert_string_equal(cli_dead_batch_id(&cli), "o4");
+    assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+    assert_null(cli_md_batch(&cli));
+    /* its members are dead lines: not the batch's, the parser drops them */
+    assert_int_equal(take("o4", 5, chan, "SET", "k1", "v"), 0);
+    assert_int_equal(metadata_dead_line(&cli, "METADATA", "#aaa SET k1 v"), 1);
   }
   /* each opening below replaces the one before it: FAIL BATCH
    * METADATA_BATCH_INVALID for the replaced batch */
   memset(&failed, 0, sizeof(failed));
   assert_int_equal(open_batch("o5", "*", ""), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(open_batch("o6", "NICK", ""), 1);   /* the own nick, any case */
   assert_int_equal(failed.n, 1);
   assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
-  assert_int_equal(open_batch("o6", "NICK", ""), 1);
-  assert_int_equal(open_batch("o7", "#chan", ""), 1);
-  assert_int_equal(failed.n, 3);
+  assert_int_equal(open_batch("o7", "nick", ""), 1);
+  assert_int_equal(failed.n, 2);
   assert_int_equal(allocs - frees, 2);               /* the open one: itself and its target */
 }
 
@@ -617,19 +631,26 @@ static void test_self_target_held_as_star(void **state)
   assert_int_equal(take("n1", 5, "nick", "SET", "k1", "v"), 1);
   assert_int_equal(take("n1", 5, "*", "SET", "k2", "v"), 1);
   ircd_strncpy(cli_name(&cli), "newnick", sizeof(cli_name(&cli)));
-  assert_int_equal(take("n1", 5, "nick", "SET", "k3", "v"), 1);     /* the batch's target */
-  assert_int_equal(take("n1", 5, "newnick", "SET", "k4", "v"), 1);  /* the client now */
-  assert_int_equal(take("n1", 4, "nick", "SUB", "k5"), 1);
+  assert_int_equal(take("n1", 5, "NEWNICK", "SET", "k3", "v"), 1);  /* the client now */
+  assert_int_equal(take("n1", 5, "*", "SET", "k4", "v"), 1);
   assert_int_equal(failed.n, 0);
   for (l = cli_md_batch(&cli)->lines; l; l = l->next, n++)
     assert_string_equal(l->parv[1], "*");
-  assert_int_equal(n, 5);
+  assert_int_equal(n, 4);
 
-  /* a batch opened on "*": a former nick is not its target -- the batch
-   * fails (it names neither "*", the batch's target, nor the client now) */
-  assert_int_equal(open_batch("n3", "*", ""), 1);    /* replaces n1 */
+  /* the nick the batch was opened on, once the client no longer holds
+   * it, is not the client: the batch fails (another client may hold it) */
+  assert_int_equal(take("n1", 5, "nick", "SET", "k5", "v"), 1);
   assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
+  assert_string_equal(failed.context, "nick nick");
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);
   memset(&failed, 0, sizeof(failed));
+
+  /* a batch opened on "*": a former nick is not its target either */
+  assert_int_equal(open_batch("n3", "*", ""), 1);
+  assert_int_equal(failed.n, 0);
   assert_int_equal(take("n3", 5, "newnick", "SET", "k1", "v"), 1);
   ircd_strncpy(cli_name(&cli), "third", sizeof(cli_name(&cli)));
   assert_int_equal(take("n3", 5, "newnick", "SET", "k2", "v"), 1);
@@ -637,12 +658,67 @@ static void test_self_target_held_as_star(void **state)
   assert_string_equal(failed.code, "METADATA_BATCH_INVALID_TARGET");
   assert_string_equal(failed.context, "* newnick");
   assert_null(cli_md_batch(&cli));
-  memset(&failed, 0, sizeof(failed));
+}
 
-  /* a channel batch's lines keep their target */
-  assert_int_equal(open_batch("n2", "#chan", ""), 1);
-  assert_int_equal(take("n2", 5, "#CHAN", "SET", "k1", "v"), 1);
-  assert_string_equal(cli_md_batch(&cli)->lines->parv[1], "#CHAN");
+/* The first member fixes the batch's kind: SETs, or subscriptions (SUB
+ * and UNSUB, one kind).  A member of the other kind fails the batch at
+ * that member, FAIL BATCH METADATA_BATCH_INVALID with no context, under
+ * the batch's label; nothing of it is held or applied (members run only
+ * at the close), everything read for it is charged by size, its
+ * reference is dead and its tail begun. */
+static void test_member_of_other_kind_fails_batch(void **state)
+{
+  int a;
+
+  (void)state;
+  test_max_lines = 100;
+  /* a SUB in a batch of SETs */
+  assert_int_equal(open_batch("k1", "*", "LK"), 1);
+  assert_int_equal(take("k1", 5, "*", "SET", "a", "1"), 1);
+  assert_int_equal(take("k1", 5, "*", "SET", "b", "2"), 1);
+  assert_int_equal(failed.n, 0);
+  a = allocs;
+  assert_int_equal(take("k1", 4, "*", "SUB", "c"), 1);
+  assert_int_equal(allocs, a);                      /* nothing copied */
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_string_equal(failed.context, "");
+  assert_string_equal(failed.label, "LK");          /* the batch's label */
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);                  /* the SETs went with it */
+  assert_string_equal(cli_dead_batch_id(&cli), "k1");
+  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+  assert_int_equal(md_clock(), 1000 + 3);           /* 3 members, by size */
+  assert_int_equal(lag_charges, 0);
+
+  /* an UNSUB in a batch of SETs */
+  memset(&failed, 0, sizeof(failed));
+  assert_int_equal(open_batch("k2", "nick", ""), 1);
+  assert_int_equal(take("k2", 5, "nick", "SET", "a", "1"), 1);
+  assert_int_equal(take("k2", 4, "*", "UNSUB", "a"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_null(cli_md_batch(&cli));
+
+  /* a SET in a batch of subscriptions: SUB and UNSUB are one kind */
+  memset(&failed, 0, sizeof(failed));
+  assert_int_equal(open_batch("k3", "*", ""), 1);
+  assert_int_equal(take("k3", 4, "*", "UNSUB", "a"), 1);
+  assert_int_equal(take("k3", 5, "*", "SUB", "a", "b"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(cli_md_batch(&cli)->line_count, 2);
+  assert_int_equal(take("k3", 5, "*", "SET", "a", "1"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);
+
+  /* the next batch fixes its own kind */
+  memset(&failed, 0, sizeof(failed));
+  assert_int_equal(open_batch("k4", "*", ""), 1);
+  assert_int_equal(take("k4", 4, "*", "SUB", "a"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(cli_md_batch(&cli)->lines->kind, MD_BL_SUB);
 }
 
 /* The capabilities that put evilnet.github.io/metadata-batch in use
@@ -1098,6 +1174,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_prereg_reply_target, setup, teardown),
     cmocka_unit_test_setup_teardown(test_limits_kept_from_open, setup, teardown),
     cmocka_unit_test_setup_teardown(test_self_target_held_as_star, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_member_of_other_kind_fails_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_max_lines_before_copy, setup, teardown),
     cmocka_unit_test_setup_teardown(test_max_bytes_before_copy, setup, teardown),
     cmocka_unit_test_setup_teardown(test_lines_that_do_not_belong, setup, teardown),
