@@ -100,28 +100,46 @@ This value is used for a client whose connection class sets no recvq.
 The receive buffer may hold that much plus one message of the largest
 size (8,703 bytes) before the client is dropped; the check is made when
 input is read, before it is parsed.  One more allowance is made: while a
-client using draft/multiline has a batch in flight -- the batch is open,
-its BATCH + line waits in the receive buffer, or a batch just ended
-undelivered and its remaining lines are still arriving -- the buffer may
-also hold one batch as large as MULTILINE_MAX_LINES allows it to be on
-the wire: that many of the largest member (the longest body a client
-line may have, 512 bytes, with "@batch=<64-byte reference>;"
-"draft/multiline-concat " in front and the line ending: 609 bytes) plus
-363 for an untagged opening line at its longest (a 64-byte reference, a
-200-byte target) and the closing line -- MULTILINE_MAX_LINES x 609 + 363
-bytes, 61,263 at the defaults.  Tags on the opening or closing line (the
-draft puts client-only tags and a label on the opening) count against
-the usual size above.  The allowance is for one batch: a client that sends
-several full batches at once can still be dropped.  With no batch in
-flight the usual size applies, whatever capabilities the client has.
+client batch is in flight, the buffer may also hold one batch of its kind
+as large as that kind's max-lines allows it to be on the wire.  A batch
+is in flight while it is open, while its BATCH + line waits in the
+receive buffer, and while a batch of that kind has just ended without
+being carried out and its remaining lines are still arriving (its tail).
+This is given to a client that may send that kind of batch:
+ * draft/multiline, a registered client using it: MULTILINE_MAX_LINES of
+   the largest member (the longest body a client line may have, 512
+   bytes, with "@batch=<64-byte reference>;draft/multiline-concat " in
+   front and the line ending: 609 bytes) plus 363 for an untagged opening
+   line at its longest (a 64-byte reference, a 200-byte target) and the
+   closing line: MULTILINE_MAX_LINES x 609 + 363 bytes, 61,263 at the
+   defaults.
+ * evilnet.github.io/metadata-batch, a registered client using it, and
+   before registration a client inside the window of the capability's
+   before-connect token (see CAP_evilnet_metadata_batch):
+   METADATA_BATCH_MAX_LINES of the largest member (a 512-byte body with
+   "@batch=<64-byte reference> " in front and the line ending: 586 bytes)
+   plus 210 for an untagged opening line at its longest (a 64-byte
+   reference and a 30-character nick: 137 bytes) and the closing line (73
+   bytes): METADATA_BATCH_MAX_LINES x 586 + 210 bytes, 58,810 at the
+   defaults.
+With the defaults and the default recvq the buffer may so hold 70,990
+bytes (9,727 + 61,263) with a multiline batch in flight and 68,537
+(9,727 + 58,810) with a metadata batch in flight.  Tags on the opening or
+closing line (the draft puts client-only tags and a label on the opening)
+count against the usual size above.  The allowance is for one batch: a
+client that sends several full batches at once can still be dropped, and
+when batches of both kinds are in flight the allowance is the larger of
+the two, never their sum.  With no batch in flight the usual size
+applies, whatever capabilities the client has.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
 seconds, plus the period of the check that notices the timeout: the
 timeout fails the batch and starts a tail of the same length.
-There is no limit on a batch's total size as sent beyond
-MULTILINE_MAX_LINES and the draft's max-bytes (MULTILINE_MAX_BYTES,
-which counts only the text of its lines).  A single member longer than a
-member can be (609 bytes with its line ending) fails the batch with FAIL
-BATCH MULTILINE_INVALID.
+There is no limit on a batch's total size as sent beyond its kind's
+max-lines and max-bytes (MULTILINE_MAX_BYTES counts only the text of the
+lines; METADATA_BATCH_MAX_BYTES counts each command and its parameters,
+see there).  A single member longer than a member can be (609 bytes for
+multiline, 586 for the metadata batch, line ending included) fails its
+batch with FAIL BATCH MULTILINE_INVALID or METADATA_BATCH_INVALID.
 
 SERVER_PORT
  * Type: integer
@@ -2126,6 +2144,33 @@ too, in either order: until then the client can neither send multiline
 batches (its BATCH and batch tags are handled as for a client without
 draft/multiline) nor is sent them.
 
+A multiline batch fails where its error is found, with one reply, under
+the label of its BATCH + line: at its opening (FAIL BATCH
+RATE_LIMIT_EXCEEDED or INVALID_REFTAG, or 461 for a missing parameter),
+at the member that breaks a rule (FAIL BATCH MULTILINE_INVALID_TARGET,
+MULTILINE_MAX_LINES, MULTILINE_MAX_BYTES, or MULTILINE_INVALID for a
+member with a tag other than batch and draft/multiline-concat, a member
+longer than a member can be, PRIVMSG mixed with NOTICE, or the concat tag
+on a blank line), or at the timeout (TIMEOUT).  Only what can be known
+at the close alone is answered at its BATCH -: the meter's refusal (see
+MULTILINE_METER_WINDOW), a batch of blank lines only
+(MULTILINE_INVALID), and the limits checked again on the whole text
+(MULTILINE_MAX_BYTES once invalid UTF-8 is replaced, MULTILINE_MAX_LINES
+once lines too long to relay are split).  A batch the target refuses is
+answered at its BATCH - with what a single message would get (a
+numeric, or FAIL PRIVMSG INVALID_UTF8; a NOTICE batch as silently as a
+NOTICE).  A batch still open when another is opened fails
+MULTILINE_INVALID.  Nothing of a failed batch is delivered.  The lines
+the client still sends behind it -- a PRIVMSG or NOTICE tagged with a
+reference that is not the open batch's, and a BATCH - naming no open
+batch -- are dead lines: dropped quietly, never delivered, a label on
+one answered with ACK, and charged by size (see MULTILINE_METER_WINDOW).
+FAIL BATCH NO_ACTIVE_BATCH and BATCH_ID_MISMATCH are not sent.  A label
+on a member fails the batch (it is a tag other than batch); the
+member's label is answered with ACK.  A label on the closing BATCH - is
+answered with its own ACK; the batch's answer goes under the label of
+its BATCH +.
+
 MULTILINE_METER_WINDOW
  * Type: integer
  * Default: 360
@@ -2142,14 +2187,42 @@ the larger of the two.  It is admitted when there is no debt, or when the
 debt plus its price is within this window (so a batch dearer than the
 window still goes when there is no debt), and its price is then added to
 both clocks.  Otherwise the whole batch is refused with
-"FAIL BATCH MULTILINE_COOLDOWN <seconds> :..." under the batch's label,
-<seconds> being the wait after which that same batch would be admitted;
-a refused batch charges nothing.  A batch the target refuses (no such
-channel, +m, a ban, ...) is not charged.  The debt belongs to the account
-(cli_account once registered, the SASL account before): a reconnect or a
-second connection of the same account does not clear it.  Per server;
-nothing is sent between servers.  There is no refusal for rate at
-BATCH +; BATCH_RATE_LIMIT still counts openings.
+"FAIL BATCH MULTILINE_COOLDOWN <seconds> :..." under the batch's label.
+The debt belongs to the account the client is logged in to: a
+reconnect or a second connection of the same account does not clear
+it.  Per server; nothing is sent between servers.  There
+is no refusal for rate at BATCH +; BATCH_RATE_LIMIT still counts
+openings.
+
+What is read and thrown away is charged by size: the members of a batch
+that fails, is refused by the meter or by its target, or times out, and
+every dead line.  Each such line costs its size divided by the fake-lag
+factor, at least 1 second (1 to 5 seconds for a line of up to 607
+bytes at the defaults), on the connection's meter clock only (never the
+account's), and that clock is moved no further than one window ahead.  A
+batch the meter refuses is charged this way before the wait is
+computed, so <seconds> includes that charge and the same batch sent that
+many seconds later is admitted.  A second clock counts thrown-away input
+alone; once it is one window ahead, what is thrown away beyond that goes
+on the ordinary fake-lag clock at its ordinary price (a dead line whole,
+a batch the share of its members' price that did not fit), and the
+client is lagged, and in the end dropped for Excess Flood, as any
+flooder.  A delivered batch never counts toward that point.  With the
+meter off, all of it goes on the ordinary clock.  A class without fake
+lag pays nothing for any of it.
+
+No debt is taken to be more than one maximum batch's price, 100 x 2 +
+61,263 / 120 + 100 = 810 seconds at the defaults (max-lines x the lag
+minimum + the Excess Flood room / the lag factor + max-lines), or the
+window if that is larger: the longest wait a refusal can name.
+
+Example, at the defaults: a paste of 40 lines of 400 bytes, sent as
+"@batch=p1 PRIVMSG #chan :<400 bytes>" (425 bytes each), costs
+40 x (2 + 425/120) = 40 x 5 = 200 seconds.  It is admitted on an empty
+meter.  The same batch sent at once after it is refused: 200 + 200 is
+over 360.  Its 40 members are charged 40 x 3 = 120 seconds by size,
+which takes the connection's clock from 200 to 320, and the FAIL names
+320 + 200 - 360 = 160 seconds.
 
 MULTILINE_COOLDOWN_DISCOUNT
  * Type: integer
@@ -2165,15 +2238,35 @@ CLIENT_BATCH_TIMEOUT
 
 Seconds a client batch may stay open (its BATCH + read, its BATCH - not
 yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
-nothing of it is delivered.  The same seconds bound how long the lines a
-client still sends behind a batch that ended undelivered are dropped
-quietly.  A value below 1 (0 and negatives included) acts as 1: there is
-no setting for "never".  The floor only keeps a batch from staying open
-forever; it is not a recommended value.  A value under 5 seconds is not
-sensible: a refused batch's remaining lines keep their Excess Flood room
-(see CLIENT_FLOOD) only this long.  The timeout is noticed at the periodic check of
-client connections, so a batch may stay open up to that check's period
-longer.
+nothing of it is delivered or applied.  The same seconds bound how long
+the lines a client still sends behind a batch that ended without being
+carried out are dropped quietly (its tail; the tail also ends at a dead
+BATCH -, at the next BATCH +, or after max-lines dead lines).  A value
+below 1 (0 and negatives included) acts as 1: there is no setting for
+"never".  It is a floor, not a recommendation; realistically it should
+not be less than 5 seconds: a refused batch's remaining lines keep their
+Excess Flood room (see CLIENT_FLOOD) only this long.  The timeout is
+noticed at the periodic check of client connections, so a batch may stay
+open up to that check's period longer.
+
+BATCH_RATE_LIMIT
+ * Type: integer
+ * Default: 10
+
+The client batches, multiline and metadata alike, one connection may
+open in a minute; 0 turns the limit off.  An opening past it is refused
+at its BATCH + with "FAIL BATCH RATE_LIMIT_EXCEEDED <ref> :...", which
+names no wait, and the lines tagged with its reference are dead lines.
+An opening is counted once its type is known and its reference is
+valid, whatever becomes of it afterwards (a refused target, the meter at
+its close), so the limit bounds how many batches a minute can be read
+and thrown away.  Not counted: an opening with an invalid reference
+(INVALID_REFTAG), one of an unknown or withdrawn type (UNKNOWN_TYPE),
+one answered 461 (an empty reference, a multiline opening with no
+target), one past the limit, and one before registration outside the
+window of the metadata batch's before-connect token or with no target.
+This is separate from the meter (MULTILINE_METER_WINDOW,
+METADATA_BATCH_METER_WINDOW), which never refuses an opening.
 
 CAP_evilnet_metadata_batch
  * Type: boolean
@@ -2201,37 +2294,35 @@ SUB and UNSUB lines is taken after a SASL login).
 A client that keeps many metadata keys (a web client's settings: about
 500) writes and subscribes to them in batches of this type:
 "BATCH +<ref> evilnet.github.io/metadata-batch <target>", where the target
-is "*", its own nick or a channel; then METADATA SET, SUB and UNSUB lines
-for that target tagged @batch=<ref> (SUB and UNSUB only in a batch on the
-client itself); then "BATCH -<ref>".  Nothing is done until the
-BATCH -; then the lines are applied in two passes: every SET in the
-order sent, then every SUB and UNSUB in the order sent.  Each is applied
-exactly as if it had been sent alone at that point (the same checks, the
-same notifications to subscribed clients, the client itself among them),
-none refused by METADATA_RATE_LIMIT.  The server sends no batch of the
-client's type.  It answers with an 'evilnet.github.io/metadata-batch-set'
-batch with the replies of the SETs (exactly one 761, 766 or FAIL
-METADATA per SET, in order, and nothing else), when the batch held a
-SET, then an 'evilnet.github.io/metadata-batch-sub' batch with the
-replies of the SUBs and UNSUBs (770, 771, FAIL METADATA ...; none to one
-per key), when it held a SUB or an UNSUB.  Both take one parameter: the
-channel as the client's BATCH + line named it, or the client's nick at
-that moment for "*" or its own nick (the replies inside echo the
-spelling of their own lines, which may differ in case from the
-channel's).  Unlabeled, they are top-level, and an empty batch is answered
-by nothing (it is still charged and starts the cooldown).  With a label on
-BATCH + (a label on BATCH - answers nothing), the answer is that line's
-labeled response, made by the labeled-response machinery: a
+is the client itself, "*" or its own nick; then METADATA lines on the
+client itself tagged @batch=<ref>; then "BATCH -<ref>".  A batch holds
+one kind of command, fixed by its first line: SET lines, or SUB and
+UNSUB lines.  An opening on a channel or on anyone else is refused (FAIL
+BATCH METADATA_BATCH_INVALID).  Nothing is done until the BATCH -.  The
+batch is then judged by the metadata batch meter (see
+METADATA_BATCH_METER_WINDOW) and, when it is admitted, its lines are
+applied in the order sent.  Each is applied exactly as if it had been
+sent alone at that point (the same checks, the same notifications to
+subscribed clients, the client itself among them), none refused by
+METADATA_RATE_LIMIT; the batch counts once against that limit.  The
+server sends no batch of the client's type.  It answers with one batch
+of the kind: an 'evilnet.github.io/metadata-batch-set' batch with the
+replies of the SETs (exactly one 761, 766 or FAIL METADATA per SET, in
+order, and nothing else), or an 'evilnet.github.io/metadata-batch-sub'
+batch with the 770, 771 and FAIL METADATA replies its SUB and UNSUB lines
+get alone.  Its one parameter is the client's nick at that moment, "*"
+before it has one.  Unlabeled, it is top-level, and a batch with no
+lines is answered by nothing.  With a label on BATCH +, the answer is
+that line's labeled response, made by the labeled-response machinery: a
 labeled-response batch with the label around the answer when it is more
 than one message, the label on the lone batch's own BATCH + when it is
-one, an ACK for an empty batch.  A MODE a SET causes (a key kept in step
-with a user mode) is never in the -set batch: unlabeled it is sent
-untagged, as for the SET alone without a label; labeled it is inside the
-labeled-response batch; either way before that SET's 761.  The
-notifications are sent outside the answer.  Because the SETs run first,
-a client that subscribes to a key and sets it in one batch gets the 761
-but no notification of its own SET.  A line that fails does not stop the
-others.
+one, an ACK for a batch with no lines.  A label on BATCH - is answered
+with its own ACK and appears nowhere in the answer.  A MODE a SET causes
+(a key kept in step with a user mode) is never in the -set batch:
+unlabeled it is sent untagged, as for the SET alone without a label;
+labeled it is inside the labeled-response batch; either way before that
+SET's 761.  The notifications are sent outside the answer.  A line that
+fails does not stop the others.
 
 A batch on "*" or on the client's own nick names the connection, not the
 nick.  A line naming "*", the nick the batch was opened on, or the
@@ -2240,11 +2331,10 @@ has when the batch closes: if the client changes nick while the batch is
 open and someone else takes the old nick, a line naming the nick the
 batch was opened on still reaches the client, never the other user (an
 oper's included).  A line naming any other nick (in a batch opened on
-"*", a former nick too) fails the batch with FAIL BATCH
-METADATA_BATCH_INVALID_TARGET.  The -set and -sub batches of a batch on
-"*" or the nick name the client by its nick at the close.  A batch keeps
-the METADATA_BATCH_MAX_LINES and METADATA_BATCH_MAX_BYTES in effect when
-it was opened; a change applies from the next batch.
+"*", a former nick too) or a channel fails the batch with FAIL BATCH
+METADATA_BATCH_INVALID_TARGET.  A batch keeps the
+METADATA_BATCH_MAX_LINES and METADATA_BATCH_MAX_BYTES in effect when it
+was opened; a change applies from the next batch.
 
 A metadata batch is taken before registration in one case: a batch of
 SUB and UNSUB lines on "*", sent by a client logged in by SASL on this
@@ -2284,157 +2374,103 @@ when the server closes the connection for not registering
 (CONNECTTIMEOUT, counted from the connect): the periodic client check
 tests the batch first, so FAIL BATCH TIMEOUT comes before the closing
 ERROR. A batch opened less than CLIENT_BATCH_TIMEOUT before that close
-(or any, while CLIENT_BATCH_TIMEOUT is 0) gets no FAIL: it goes with
-the connection, nothing of it applied, and the client sees only the
-ERROR. Inside the window an opening is answered as after registration:
-an empty reference 461, an invalid one FAIL BATCH INVALID_REFTAG
-(neither counted), over BATCH_RATE_LIMIT RATE_LIMIT_EXCEEDED, during
-the cooldown METADATA_BATCH_COOLDOWN; an opening on "*" that gets past
-the reference checks counts against BATCH_RATE_LIMIT as any opening
-does (the cooldown refusal included). One difference: a target other
-than "*" is refused METADATA_BATCH_INVALID and not counted, where after
-registration a refusal for the target is counted. The batch is priced
-at its close as after registration, and completing registration ends
-the cooldown it started: the first batch after the welcome is not
-refused for it. A failed batch's lines that arrive after registration
-can still start a new, short cooldown, as a failure does.
+gets no FAIL: it goes with the connection, nothing of it applied, and
+the client sees only the ERROR. Inside the window an opening is answered
+as after registration: an empty reference 461, an invalid one FAIL BATCH
+INVALID_REFTAG (neither counted), over BATCH_RATE_LIMIT
+RATE_LIMIT_EXCEEDED. An opening that gets past the reference checks is
+counted against BATCH_RATE_LIMIT, also one on a target other than "*",
+which is then refused METADATA_BATCH_INVALID. The batch is judged by
+the meter at its close as after registration: against the SASL
+account's debt and the connection's, its lines priced at the default
+fake lag (2 and 120), since no class is in force before registration.
+Completing registration does not clear that debt.
 
-The subscriptions, the batch cooldown and the batch-opening count belong
-to the client's connection, and nothing carries over a disconnect: a
-client must subscribe on every connection. A connection that revives a
-held session (the bouncer) brings its own subscriptions, those of its
-batch before registration, and its own batch state; the subscriptions of
-the session's previous socket are gone, dropped when that socket went
-into hold together with any metadata batch it had left open. A device
-that attaches to a live session keeps its own subscriptions.
+The subscriptions and the batch-opening count belong to the client's
+connection, and nothing of them carries over a disconnect: a client must
+subscribe on every connection. A connection that revives a held session
+(the bouncer) brings its own subscriptions, those of its batch before
+registration, its batch-opening count and its dead batch reference; the
+subscriptions of the session's previous socket are gone, dropped when
+that socket went into hold together with any metadata batch it had left
+open. A device that attaches to a live session keeps its own
+subscriptions. The meter's debt is the account's, wherever it connects.
 
 Outside the window every opening before registration is refused as
 before: a client that has the capability in use (from its CAP ACK of it,
 'draft/metadata-2' and 'batch') and opens a batch before the 903,
 without a login, after a login by REGISTER, after CAP END, or while
 METADATA_BATCH_BEFORE_CONNECT is FALSE -- or, in the window or out of
-it, with no target -- is answered FAIL BATCH METADATA_BATCH_INVALID (as
-is one inside the window on a target other than "*", above): the
-batch's tagged METADATA lines are ignored, not run as ordinary
-pre-registration commands, and its BATCH - is answered with nothing. A
+it, with no target -- is answered FAIL BATCH METADATA_BATCH_INVALID: the
+batch's tagged METADATA lines are dead lines (ignored, not run as
+ordinary pre-registration commands), and its BATCH - is answered with
+nothing. None of these refusals is counted against BATCH_RATE_LIMIT. A
 client that has not negotiated 'batch' does not have the capability in
 use: its opening before registration is ignored with no reply, its
 batch tags are not read, and each tagged SET, SUB or UNSUB runs as the
-ordinary pre-registration command it is (a SET is applied). None of
-these METADATA_BATCH_INVALID refusals is counted against
-BATCH_RATE_LIMIT. An untagged METADATA SET, SUB or UNSUB before
-registration is handled as before, and every other BATCH before
-registration (a multiline one included) is ignored as before. So
-no opening before registration is answered UNKNOWN_TYPE: it is refused
-METADATA_BATCH_INVALID while the client has the capability,
-'draft/metadata-2' and 'batch' acknowledged (even when the capability
-has been withdrawn since), and ignored otherwise; the UNKNOWN_TYPE
-refusals below are a registered client's.
+ordinary pre-registration command it is (a SET is applied). An untagged
+METADATA SET, SUB or UNSUB before registration is handled as before, and
+every other BATCH before registration (a multiline one included) is
+ignored as before. So no opening before registration is answered
+UNKNOWN_TYPE: it is refused METADATA_BATCH_INVALID while the client has
+the capability, 'draft/metadata-2' and 'batch' acknowledged (even when
+the capability has been withdrawn since), and ignored otherwise; the
+UNKNOWN_TYPE refusals below are a registered client's.
 
-What a batch costs.  The batch's own lines and its BATCH - are not charged
-fake lag one by one; its BATCH + is charged as any command.  A batch that
-is applied adds a flat 2 seconds of fake lag, counts once against
-METADATA_RATE_LIMIT, and starts the metadata batch's own cooldown: for
-(2 + bytes/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100 seconds (the
-price of a multiline batch; bytes as METADATA_BATCH_MAX_BYTES counts
-them, integer division) no other metadata batch may be opened on that
-connection, and an opening is answered FAIL BATCH METADATA_BATCH_COOLDOWN
-<seconds>, the time remaining.  A full batch of 32768 bytes starts a
-129-second cooldown at the default discount of 50 (258 at 100).  A
-first import of 500 keys of about 300 bytes is five batches, about ten
-minutes; the same writes sent one by one would be fake-lagged for over
-half an hour.  Discount 0 starts no cooldown and adds no flat charge.
-The cooldown holds back metadata batches only: other commands, and
-multiline batches, are not delayed by it (and multiline's cooldown does
-not hold back a metadata batch).  A batch that is abandoned (replaced by
-another opening, the capability dropped) adds neither the flat charge
-nor a cooldown.
+What a batch costs.  Its BATCH + is charged as any command.  Its lines
+and its BATCH - are not charged fake lag one by one: the batch is priced
+and judged once, at its BATCH -, by the metadata batch meter (see
+METADATA_BATCH_METER_WINDOW), which never refuses an opening.  What is
+read for a batch that is not carried out, and every dead line, is
+charged by size.  BATCH_RATE_LIMIT bounds the batches a connection can
+open in a minute.
 
-A batch that fails is not applied and adds no flat charge.  A client may
-send a whole batch at once, its lines behind its BATCH +, so the lines
-behind a failure may be many: they are ignored, and -- when the opening
-was counted against BATCH_RATE_LIMIT (an accepted batch that failed for
-any reason, TIMEOUT included, and an opening refused for the cooldown or
-for its target) -- they are not charged fake lag one by one.  What
-arrives after the failure tagged with its reference is free up to the
-METADATA_BATCH_MAX_LINES more lines and METADATA_BATCH_MAX_BYTES more
-bytes the batch was under (for a refused opening, those in effect then),
-counted as the batch counts a held line, and its BATCH - once.  A line
-past either limit is charged as any command and ends that allowance:
-every later line tagged with the reference is charged too, and so is a
-BATCH - after the first.  The failure is priced as a cooldown instead:
-the metadata batch cooldown becomes the later of what is left of it and
-the failure time + (2 + bytes/128) x
-METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT / 100 seconds, bytes being what
-the batch held plus what was taken free after it, recomputed as each
-free line arrives.  At the default of 10 a refused opening with nothing
-behind it costs nothing beyond its BATCH +, a full batch of 32768 bytes
-sent behind a refusal costs about 25 seconds, and a client that corrects
-a batch of 1 KB that failed waits 1 second.  One failed batch can so
-make the server read at most two batches' worth of lines free (what it
-held and what came after), and there are no more such failures a minute
-than BATCH_RATE_LIMIT allows.
-
-What bounds failing batches is BATCH_RATE_LIMIT: the client batches,
-multiline and metadata alike, a connection may open per minute.  An
-opening refused for the cooldown or for its target
-(METADATA_BATCH_COOLDOWN, METADATA_BATCH_INVALID for a target that is
-not "*", the own nick or a valid channel name) is counted, as is every
-opening that opens a batch.  An opening refused before the count is not:
-one with no target (METADATA_BATCH_INVALID), an invalid reference
-(INVALID_REFTAG), an unknown or withdrawn type (UNKNOWN_TYPE, once
-registered), one over the limit itself (RATE_LIMIT_EXCEEDED), and one
-sent before registration outside the window of the before-connect token
-or, inside it, on a target other than "*" (inside it an opening on "*"
-that gets past the reference checks is counted as any other).  Such an
-opening holds nothing, and the lines tagged with its reference are
-charged as ordinary commands (and the METADATA ones ignored).  A
-connection can therefore make the server read and throw away no more
-than BATCH_RATE_LIMIT batches a minute, each of at most
-METADATA_BATCH_MAX_BYTES counted bytes held, as much again sent
-free behind its failure, and the one line that fails it.  The message
-tags on those lines are not counted in METADATA_BATCH_MAX_BYTES and come
-on top (a client line may carry up to 4095 bytes of them).  A
-BATCH_RATE_LIMIT of 0 turns this bound off; what is left is the fake lag
-charged on each BATCH +.  Lines tagged with the reference of a batch
-that ended, of one refused before the count, and those past the free
-allowance of a failed one are charged as any command; a METADATA line
-among them is ignored, as are PRIVMSG and NOTICE, and any other command
-runs as an ordinary command.  So a client that sends more than that
-behind a refused BATCH + pays every line past the allowance as an
-ordinary command: on a class with fake lag, about 2 seconds a line; and
-a remainder larger than what the class lets a client queue unread (its
-recvq, CLIENT_FLOOD by default, plus one line of the largest size) ends
-the connection with "Excess Flood".  Sending BATCH + alone and waiting
-for the answer is still the cheapest.
-
-A batch fails as a whole -- nothing applied, no -set or -sub batch, nothing
-sent in reply to its BATCH - -- with FAIL BATCH and one of:
- * METADATA_BATCH_MAX_LINES <limit>: more lines than
-   METADATA_BATCH_MAX_LINES;
- * METADATA_BATCH_MAX_BYTES <limit>: more bytes than
-   METADATA_BATCH_MAX_BYTES;
- * METADATA_BATCH_INVALID_TARGET <batch-target> <target>: a SET for
-   another target, or a SUB or UNSUB in a batch on a channel;
- * METADATA_BATCH_COOLDOWN <seconds>: opened during the cooldown;
- * METADATA_BATCH_INVALID: opened with no target, or on a target that is
-   not "*", the client's own nick or a valid channel name; opened before
-   registration outside the window of the before-connect token, or
-   inside it on a target other than "*"; a SET in a batch opened before
-   registration; a batch opened before registration that is still open
-   at CAP END; a tagged line that is not METADATA SET, SUB or UNSUB
-   (such a line is not run); or a line too long to read (417) while the
-   batch is open;
- * RATE_LIMIT_EXCEEDED <ref>: over BATCH_RATE_LIMIT;
- * TIMEOUT <ref>: open longer than CLIENT_BATCH_TIMEOUT.  It is noticed at
-   the server's next periodic client check (up to PINGFREQUENCY later);
-   before registration only if the registration timeout has not closed
-   the connection first (see above);
- * UNKNOWN_TYPE <ref> evilnet.github.io/metadata-batch: opened, once
-   registered, while the capability is withdrawn (a client without
-   cap-notify is not told), or by a client that has not negotiated
-   'batch' (such a client cannot use METADATA at all once registered: its
-   tagged METADATA lines are answered 421, and nothing is set).
+A batch fails where its error is found, with exactly one FAIL BATCH,
+under the label of its BATCH + line; it can arrive at any point after
+BATCH +.  Nothing of a failed batch is applied, no -set or -sub batch is
+sent, and nothing is sent in reply to its BATCH -.
+ * At the opening: METADATA_BATCH_INVALID (no target; a target that is
+   not the client itself; before registration outside the window of the
+   before-connect token, or inside it on a target other than "*");
+   RATE_LIMIT_EXCEEDED <ref> (over BATCH_RATE_LIMIT); INVALID_REFTAG
+   <ref>; UNKNOWN_TYPE <ref> evilnet.github.io/metadata-batch (once
+   registered, while the capability is withdrawn -- a client without
+   cap-notify is not told --, or by a client that has not negotiated
+   'batch'; such a client cannot use METADATA at all once registered:
+   its tagged METADATA lines are answered 421, and nothing is set).  An
+   empty reference is answered 461.
+ * At the line that breaks a rule: METADATA_BATCH_INVALID_TARGET
+   <batch-target> <target> (a line naming anyone but the client);
+   METADATA_BATCH_MAX_LINES <limit> (the line past
+   METADATA_BATCH_MAX_LINES); METADATA_BATCH_MAX_BYTES <limit> (the line
+   that would take the batch past METADATA_BATCH_MAX_BYTES);
+   METADATA_BATCH_INVALID (a line of the other kind; a line with a tag
+   other than batch, a label or draft/multiline-concat included; a line
+   longer than a member can be, 586 bytes with its line ending, see
+   CLIENT_FLOOD; a METADATA subcommand other than SET, SUB or UNSUB; a
+   SET in a batch opened before registration; any other command tagged
+   with the batch's reference, which is not run; a line too long to read,
+   answered 417).
+ * At the BATCH -: METADATA_BATCH_COOLDOWN <seconds>, the meter's
+   refusal (see METADATA_BATCH_METER_WINDOW).
+ * Later: TIMEOUT <ref> (open longer than CLIENT_BATCH_TIMEOUT; noticed
+   at the server's next periodic client check, up to PINGFREQUENCY
+   later; before registration only if the registration timeout has not
+   closed the connection first, see above); METADATA_BATCH_INVALID when
+   another client batch is opened over it, when the client drops this
+   capability, the metadata capability or 'batch' (unlabeled when
+   labeled-response goes with it), or, before registration, when CAP END
+   arrives with it open.
+The lines the client still sends behind a batch that failed or ended
+are dead lines: a METADATA line tagged with any reference but the open
+metadata batch's, and a BATCH - naming no open batch, are dropped
+quietly (a label on one is answered with ACK) and charged by size.  A
+PRIVMSG or NOTICE tagged with the reference of the last metadata batch
+that failed, ended or was refused at its opening is dropped too, until a
+batch is opened; any other
+command tagged with it runs as an ordinary command.  A label on a line
+of the batch fails the batch (it is a tag other than batch); that
+line's label is answered with ACK.
 A batch reference may not start with ':' (such an opening is refused
 INVALID_REFTAG, so no batch is open under it).  Only printable ASCII
 (0x21-0x7e) is echoed: a reference that is empty, starts with ':', is
@@ -2443,11 +2479,11 @@ byte, a byte from 0x80, UTF-8 included) is not echoed in these replies
 (nor in INVALID_REFTAG): "*" stands in its place, and the same for a type
 UNKNOWN_TYPE cannot echo whole (empty, starting with ':', over 64
 characters, a byte outside 0x21-0x7e).
-A connection has one client batch open at a time: opening another
-metadata batch or a multiline batch discards the open one, and so does
-dropping this capability, 'batch' or the metadata capability while it is
-open; nothing of it is applied.  An opening that is refused before it
-opens anything (no target, an invalid reference, an unknown type, or over
+A connection has one client batch open at a time: an opening of either
+kind that opens a batch, or is refused for its target, fails the open
+metadata batch (METADATA_BATCH_INVALID), and a metadata opening fails an
+open multiline batch (MULTILINE_INVALID).  An opening that is refused
+before that (no target, an invalid reference, an unknown type, or over
 BATCH_RATE_LIMIT) leaves the open batch open.
 
 Send queue.  The server writes each of these answers in one pass, and
@@ -2830,47 +2866,49 @@ counts 18.  The line that would take the batch past it fails the batch
 with FAIL BATCH METADATA_BATCH_MAX_BYTES <limit>; it is checked before the
 line is kept, so a batch never holds more.  A batch is held to the value
 in effect when it was opened.  0 fails every batch that holds a line (an
-empty batch is still answered).  The cooldown after an applied
-batch is (2 + its bytes/128) x METADATA_BATCH_COOLDOWN_DISCOUNT / 100
-seconds, so this also sets the longest cooldown (129 seconds at the
-defaults).  A change is sent to cap-notify clients as CAP NEW with the
-new value.  Size the class sendq with it: see CAP_evilnet_metadata_batch.
+empty batch is still answered).  It does not price a batch: the meter
+does (METADATA_BATCH_METER_WINDOW).  A change is sent to cap-notify
+clients as CAP NEW with the new value.  Size the class sendq with it:
+see CAP_evilnet_metadata_batch.
 
-METADATA_BATCH_COOLDOWN_DISCOUNT
+METADATA_BATCH_METER_WINDOW
  * Type: integer
- * Default: 50
+ * Default: 600
 
-The percentage of the multiline price that the cooldown after an
-applied evilnet.github.io/metadata-batch batch costs, as
-MULTILINE_COOLDOWN_DISCOUNT is for a multiline batch (the two share
-their constants): the cooldown is (2 + bytes/128) x this / 100 seconds,
-integer division, bytes counted as METADATA_BATCH_MAX_BYTES counts them.
-At the default of 50 a batch of 0 bytes waits 1 second, one of 1024
-bytes 5, one of 10000 bytes 40 and a full one of 32768 bytes 129; at 100
-a full one waits 258.  Values are held to 0-100.  0 starts no cooldown
-and adds no flat fake lag either; a small batch under a small discount
-whose cooldown rounds down to 0 starts none, and still adds the flat 2
-seconds.  Takes effect for the next applied batch; a cooldown already
-running is not changed.  It holds back metadata batches only.
+The metadata batch meter's window, in seconds; 0 turns the meter off.
+An evilnet.github.io/metadata-batch batch is admitted or refused once,
+at its BATCH -, before any of its lines is applied, as a multiline batch
+is by its own meter (see MULTILINE_METER_WINDOW: the same rules, its own
+clocks).  Its price is what its lines would cost alone as ordinary
+commands: per line, the class's fake-lag minimum plus the line's size as
+received (tags included) divided by the fake-lag factor (2 + bytes/120 at
+the defaults; before registration, when no class is in force, always 2
+and 120), in whole seconds.  It is judged against the larger of the
+account's metadata debt (the SASL account before registration) and the
+connection's: admitted when there is no debt or when debt plus price is
+within this window, and then charged to both; otherwise refused whole
+with "FAIL BATCH METADATA_BATCH_COOLDOWN <seconds> :..." under the label
+of its BATCH +, nothing of it applied.  A batch with no lines costs
+nothing.  What is read for a batch that is not applied, and every dead
+line, is charged by size to the connection's metadata meter clock, as for
+multiline: a refused batch's charge is made before the wait is computed,
+so <seconds> includes it; past one window's worth of thrown-away input,
+the rest goes on the ordinary fake-lag clock.  No debt is taken to be
+more than one maximum batch's price, 100 x 2 + 58,810 / 120 + 100 = 790
+seconds at the defaults (max-lines x the lag minimum + the Excess Flood
+room / the lag factor + max-lines), or the window if that is larger: the
+longest wait a refusal can name.
 
-METADATA_BATCH_FAIL_COOLDOWN_DISCOUNT
- * Type: integer
- * Default: 10
-
-The percentage of the multiline price that a FAILED
-evilnet.github.io/metadata-batch batch costs as a cooldown, when its
-opening was counted against BATCH_RATE_LIMIT (see
-CAP_evilnet_metadata_batch).  The lines a client sent behind the failure
-are not charged fake lag one by one, within the batch's max-lines and
-max-bytes more; instead the metadata batch cooldown becomes the later of
-what is left of it and the failure time + (2 + bytes/128) x this / 100
-seconds, bytes being what the batch held plus what was taken free after
-it, recomputed as each such line arrives.  At the default of 10 a
-refused opening with nothing behind it costs nothing, a full batch of
-32768 bytes behind a refusal about 25 seconds, a failed batch of 1 KB 1
-second.  Values are held to 0-100.  0 starts no cooldown for a failure;
-the lines behind it are still not charged within that bound.  It never
-shortens a cooldown already running.
+Example, at the defaults, for an account whose key limit allows the
+keys: a batch of 100 lines "@batch=s1 METADATA * SET example.org/k00
+:<280 bytes>" (322 bytes each as received; 311 each toward max-bytes,
+31,100 in all) costs 100 x (2 + 322/120) = 100 x 4 = 400 seconds and is
+admitted on an empty meter.  The same batch sent at once after it is
+refused: 400 + 400 is over 600.  Its 100 lines are charged 100 x 2 = 200
+seconds by size, which takes the connection's clock from 400 to the
+window, 600, and the FAIL names 600 + 400 - 600 = 400 seconds.  Sent 200
+seconds after the first instead, it would have been admitted: 200 + 400
+is 600.
 
 METADATA_BATCH_BEFORE_CONNECT
  * Type: boolean
@@ -2886,10 +2924,10 @@ sent to cap-notify clients by CAP NEW.  FALSE leaves the token out; a
 batch is then taken only after registration, as before, and every
 opening before it is refused FAIL BATCH METADATA_BATCH_INVALID.  The
 per-connection rules do not depend on this setting: with it FALSE a
-bouncer hold still frees the held client's subscriptions, a revive
+bouncer hold still frees the held client's subscriptions, and a revive
 still gives the held client the reviving connection's subscriptions,
-opening count and cooldown, and completing registration still clears
-the cooldown.  The subscriptions such a batch makes belong to the
+batch-opening count and dead batch reference.  The subscriptions such a
+batch makes belong to the
 connection: a client subscribes on every connection (see
 CAP_evilnet_metadata_batch).  The capability itself is governed by
 CAP_evilnet_metadata_batch (see there).
