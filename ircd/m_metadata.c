@@ -2233,6 +2233,27 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
     return 1;
   }
 
+  /* No member is longer than one can be: the one tag a member may carry,
+   * "@batch=<reference> ", in front of the longest body the parser accepts
+   * (BATCH_METER_MD_MEMBER_LINE, without the line ending, as
+   * con_line_bytes counts).  The tag rule above checks keys only, so
+   * without this a member repeating "batch" could carry kilobytes of tags
+   * past the room the receive queue keeps for one batch (s_bsd.c,
+   * batch_room(): max-lines such members).  It fails the batch at that
+   * member, METADATA_BATCH_INVALID (max-bytes does not count tags, so
+   * METADATA_BATCH_MAX_BYTES is not the code), no context parameter,
+   * under the batch's label.  There is no other limit on a batch's size
+   * as sent. */
+  if (cli_line_bytes(sptr) > BATCH_METER_MD_MEMBER_LINE) {
+    char desc[160];
+
+    ircd_snprintf(0, desc, sizeof(desc),
+                  "A line of batch %s is longer than a batch line can be",
+                  b->ref);
+    metadata_batch_fail(sptr, NULL, "METADATA_BATCH_INVALID", NULL, desc);
+    return 1;
+  }
+
   /* From here the line is the batch's: held, or the batch fails with it
    * (the specification, "Errors"), and it is never run as an ordinary
    * command -- no member runs before the close, so a batch that fails

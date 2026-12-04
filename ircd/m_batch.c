@@ -778,14 +778,13 @@ batch_meter_clamp_for(struct Client *cptr, enum BatchMeterKind kind)
                                lagmin, lagfactor);
     }
     case BATCH_METER_METADATA: {
-      /* One maximum metadata batch: METADATA_BATCH_MAX_LINES members
-       * within METADATA_BATCH_MAX_BYTES, its wire size as
-       * batch_meter_room_metadata() takes it. */
+      /* One maximum metadata batch: METADATA_BATCH_MAX_LINES members at
+       * their largest, its wire size as batch_meter_room_metadata() takes
+       * it (max-bytes cannot tighten it). */
       int max_lines = feature_int(FEAT_METADATA_BATCH_MAX_LINES);
-      int max_bytes = feature_int(FEAT_METADATA_BATCH_MAX_BYTES);
 
       return batch_meter_clamp(window, max_lines,
-                               batch_meter_room_metadata(max_lines, max_bytes),
+                               batch_meter_room_metadata(max_lines),
                                lagmin, lagfactor);
     }
     default:
@@ -2999,8 +2998,10 @@ static int batch_reftag_refused(struct Client *sptr, const char *batch_ref,
  * SASL exchange on this connection -- the 903: IsSASLComplete() with a
  * SASL account, and not a login made by REGISTER, which sets the same
  * flag and account (sasl_auth.c) and marks itself FLAG_REGLOGIN; and it
- * has not sent CAP END (auth_cap_end_received()). */
-static int md_batch_prereg_window(struct Client *sptr)
+ * has not sent CAP END (auth_cap_end_received()).  mr_batch() takes a
+ * batch here only; the receive queue's room for one batch in flight
+ * before registration is given here only too (s_bsd.c, batch_room()). */
+int md_batch_prereg_window(struct Client *sptr)
 {
   return feature_bool(FEAT_METADATA_BATCH_BEFORE_CONNECT)
       && md_batch_open_allowed(sptr)

@@ -118,6 +118,13 @@ extern int multiline_tail_live(struct Client *cptr);
 /** Is @a cptr's metadata batch tail live (as multiline_tail_live())? */
 extern int metadata_tail_live(struct Client *cptr);
 
+/** Is @a sptr, a connection not yet registered, inside the window of the
+ * metadata batch's before-connect token, where mr_batch() takes a batch:
+ * METADATA_BATCH_BEFORE_CONNECT on, the capability usable, a login
+ * completed by SASL on this connection (not by REGISTER), and no CAP END
+ * yet? */
+extern int md_batch_prereg_window(struct Client *sptr);
+
 /** Is @a cptr's tail of @a kind live (con_batch_tail == 1 + @a kind; an
  * expired one is ended here)? */
 extern int batch_tail_live(struct Client *cptr, enum BatchMeterKind kind);

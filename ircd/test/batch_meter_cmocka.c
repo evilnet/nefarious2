@@ -71,7 +71,21 @@ static void test_room(void **state)
   assert_int_equal(BATCH_METER_ML_ENDS, 363);
   assert_int_equal(batch_meter_room_multiline(100), 61263);
   assert_int_equal(batch_meter_room_multiline(24), 24 * 609 + 363);
-  assert_int_equal(batch_meter_room_metadata(100, 32768), 40513);
+  /* The metadata batch the same way.  Its largest member as the parser
+   * hands it over: the one tag a member may carry, "@batch=" (7) + a
+   * 64-byte reference + the space before the command (1) = 72, and a body
+   * of BUFSIZE (512): 584; with CR LF, 586.  An untagged opening line at
+   * its longest, "BATCH +" (7) + 64 + " evilnet.github.io/metadata-batch "
+   * (34) + a target of NICKLEN (30: the client's own nick, or "*") + CR LF
+   * = 137, and the closing line (73): 210.  The room: 100 x 586 + 210 =
+   * 58,810.  max-bytes does not count tags, a source, additional spaces,
+   * the colon or the line ending, so it cannot tighten the room: the room
+   * takes max-lines only. */
+  assert_int_equal(BATCH_METER_MD_MEMBER_LINE, 584);
+  assert_int_equal(BATCH_METER_MD_MEMBER_MAX, 586);
+  assert_int_equal(BATCH_METER_MD_ENDS, 210);
+  assert_int_equal(batch_meter_room_metadata(100), 58810);
+  assert_int_equal(batch_meter_room_metadata(24), 24 * 586 + 210);
   /* the clamp at the defaults: 100 x 2 + 61,263 / 120 (510) + 100 = 810 */
   assert_int_equal(batch_meter_clamp(360, 100, 61263, 2, 120), 810);
   assert_int_equal(batch_meter_clamp(900, 100, 61263, 2, 120), 900);
@@ -91,10 +105,12 @@ static void test_room_total(void **state)
   assert_int_equal(batch_meter_room_multiline(3000000), 3000000u * 609u + 363u);
   assert_int_equal(batch_meter_room_multiline(7100000), UINT_MAX / 2);
   assert_int_equal(batch_meter_room_multiline(INT_MAX), UINT_MAX / 2);
-  assert_int_equal(batch_meter_room_metadata(-1, -1), 245);
-  assert_int_equal(batch_meter_room_metadata(-5, 100), 345);
-  assert_int_equal(batch_meter_room_metadata(INT_MAX, INT_MAX), UINT_MAX / 2);
-  assert_int_equal(batch_meter_room_metadata(0, INT_MAX), UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_metadata(-1), 210);
+  assert_int_equal(batch_meter_room_metadata(-2000000000), 210);
+  assert_int_equal(batch_meter_room_metadata(0), 210);
+  assert_int_equal(batch_meter_room_metadata(3000000), 3000000u * 586u + 210u);
+  assert_int_equal(batch_meter_room_metadata(7400000), UINT_MAX / 2);
+  assert_int_equal(batch_meter_room_metadata(INT_MAX), UINT_MAX / 2);
 }
 
 /* Admitted while debt + cost stays within the window. */

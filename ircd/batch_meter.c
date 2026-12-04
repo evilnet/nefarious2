@@ -186,14 +186,12 @@ unsigned int batch_meter_room_multiline(int max_lines)
                        * BATCH_METER_ML_MEMBER_MAX + BATCH_METER_ML_ENDS);
 }
 
-unsigned int batch_meter_room_metadata(int max_lines, int max_bytes)
+unsigned int batch_meter_room_metadata(int max_lines)
 {
   if (max_lines < 0)
     max_lines = 0;
-  if (max_bytes < 0)
-    max_bytes = 0;
-  return room_saturate((unsigned long long)max_lines * 75u
-                       + (unsigned long long)max_bytes + 245u);
+  return room_saturate((unsigned long long)max_lines
+                       * BATCH_METER_MD_MEMBER_MAX + BATCH_METER_MD_ENDS);
 }
 
 int batch_meter_clamp(int window, int max_lines, unsigned int room,

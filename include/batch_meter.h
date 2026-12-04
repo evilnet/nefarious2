@@ -94,22 +94,54 @@ extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
    + (sizeof(" draft/multiline ") - 1) + CHANNELLEN + 2 \
    + (sizeof("BATCH -") - 1) + BATCH_METER_REF_MAX + 2)
 
+/** The largest member of a metadata batch
+ * (evilnet.github.io/metadata-batch) as the parser hands it to the
+ * handler, without its line ending (con_line_bytes): the one tag a member
+ * may carry, "@batch=<reference> " (a reference of BATCH_METER_REF_MAX
+ * bytes and the space before the command: 72), and a body of BUFSIZE
+ * bytes, as for multiline (BATCH_METER_ML_MEMBER_LINE): 72 + 512 = 584.
+ * A member longer than this fails its batch (m_metadata.c,
+ * metadata_batch_take()). */
+#define BATCH_METER_MD_MEMBER_LINE \
+  ((sizeof("@batch=") - 1) + BATCH_METER_REF_MAX + (sizeof(" ") - 1) \
+   + BUFSIZE)
+
+/** The same member as sent, its line ending (CR LF) included: 586. */
+#define BATCH_METER_MD_MEMBER_MAX (BATCH_METER_MD_MEMBER_LINE + 2)
+
+/** An untagged opening line at its longest and the closing line, line
+ * endings included: "BATCH +<reference> evilnet.github.io/metadata-batch
+ * <target>" with a reference of BATCH_METER_REF_MAX and a target of
+ * NICKLEN bytes -- an opening names the client itself, "*" or its own
+ * nick, and is refused on anything else (m_metadata.c,
+ * metadata_batch_open(); before registration "*" only, mr_batch()) --
+ * (137), and "BATCH -<reference>" (73): 210.  Tags on either line are not
+ * counted: they fall into the receive queue's normal size. */
+#define BATCH_METER_MD_ENDS \
+  ((sizeof("BATCH +") - 1) + BATCH_METER_REF_MAX \
+   + (sizeof(" evilnet.github.io/metadata-batch ") - 1) + NICKLEN + 2 \
+   + (sizeof("BATCH -") - 1) + BATCH_METER_REF_MAX + 2)
+
 /** The most a room is ever taken to be (UINT_MAX / 2): the functions
  * below saturate there rather than wrap, whatever the settings. */
 #define BATCH_METER_ROOM_MAX (~0u / 2)
 
 /** The most wire bytes one maximum batch of each kind may carry: the
  * receive queue's room for one batch in flight (s_bsd.c, batch_room())
- * and batch_meter_clamp()'s price of one.  Multiline: max_lines of the
- * largest member (BATCH_METER_ML_MEMBER_MAX) + BATCH_METER_ML_ENDS for an
- * untagged opening line and the closing line -- 61,263 at 100 lines.  It
- * covers the members at their largest, whatever their text (max-bytes
- * counts only the text, so it cannot tighten this); tags on the opening
- * or closing line count against the queue's normal size.  Metadata batch:
- * max_lines*75 + max_bytes + 245.  A negative setting counts as 0, and
- * either result saturates at BATCH_METER_ROOM_MAX instead of wrapping. */
+ * and batch_meter_clamp()'s price of one: max_lines of the kind's largest
+ * member + its untagged opening line and its closing line.  Multiline:
+ * BATCH_METER_ML_MEMBER_MAX and BATCH_METER_ML_ENDS -- 61,263 at 100
+ * lines.  Metadata batch: BATCH_METER_MD_MEMBER_MAX and
+ * BATCH_METER_MD_ENDS -- 58,810 at 100 lines.  It covers the members at
+ * their largest, whatever they say: each kind's max-bytes leaves bytes
+ * of a line uncounted (multiline counts only the text; the metadata batch
+ * not the tags, a source, additional spaces, the colon or the line
+ * ending), so it cannot tighten this, and neither function takes it.
+ * Tags on the opening or closing line count against the queue's normal
+ * size.  A negative setting counts as 0, and either result saturates at
+ * BATCH_METER_ROOM_MAX instead of wrapping. */
 extern unsigned int batch_meter_room_multiline(int max_lines);
-extern unsigned int batch_meter_room_metadata(int max_lines, int max_bytes);
+extern unsigned int batch_meter_room_metadata(int max_lines);
 
 /** The largest a debt is ever taken to be: max(window, the price of one
  * maximum batch = max_lines*lagmin + room/lagfactor + max_lines), or

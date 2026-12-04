@@ -15,7 +15,8 @@
  *    and a line that is not SET/SUB/UNSUB fail it the same way
  *    (INVALID_TARGET, INVALID); so does a member carrying a tag other than
  *    batch (a label, a +tag, any other, draft/multiline-concat too), its
- *    own label left for the parser's ACK;
+ *    own label left for the parser's ACK, and a member longer than one
+ *    can be (BATCH_METER_MD_MEMBER_LINE);
  *  - an opening on a target that is not "*" or the own nick -- a channel
  *    included -- is refused, its reference dead, the metadata tail begun;
  *    there is no refusal for rate at the opening;
@@ -800,6 +801,36 @@ static void test_member_with_other_tag_fails_batch(void **state)
   assert_int_equal(cli_md_batch(&cli)->line_count, 1);
 }
 
+/* No member is longer than one can be (BATCH_METER_MD_MEMBER_LINE, 584
+ * bytes as the parser counts them: "@batch=<64-byte reference> " and a
+ * 512-byte body): one byte more fails the batch at that member,
+ * METADATA_BATCH_INVALID with no context parameter, under the batch's
+ * label, after the member is priced (both members charged by size); a
+ * member of exactly that size is held.  The tag rule checks keys only, so
+ * a member repeating "batch" passes it at any size: this is what bounds
+ * it. */
+static void test_member_longer_than_a_member_fails_batch(void **state)
+{
+  (void)state;
+  test_max_lines = 100;
+  test_max_bytes = 32768;
+  assert_int_equal(open_batch("w1", "*", "LB"), 1);
+  test_line_bytes = 584;                            /* dead price 4 */
+  assert_int_equal(take("w1", 4, "*", "SUB", "k1"), 1);
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(cli_md_batch(&cli)->line_count, 1);
+  test_line_bytes = 585;                            /* dead price 4 */
+  assert_int_equal(take("w1", 4, "*", "SUB", "k2"), 1);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_string_equal(failed.context, "");
+  assert_string_equal(failed.label, "LB");          /* the batch's */
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);
+  assert_int_equal(md_clock(), 1000 + 8);           /* both members, by size */
+  assert_int_equal(lag_charges, 0);
+}
+
 /* The meter at the close, before the batch is detached: admitted, the
  * batch stays open (the replay comes next) and its price is charged to the
  * connection's clock and the account's. */
@@ -1188,6 +1219,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_cap_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(test_members_priced_before_validation, setup, teardown),
     cmocka_unit_test_setup_teardown(test_member_with_other_tag_fails_batch, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_member_longer_than_a_member_fails_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_admission_before_detach, setup, teardown),
     cmocka_unit_test_setup_teardown(test_refused_at_close, setup, teardown),
     cmocka_unit_test_setup_teardown(test_window_zero, setup, teardown),
