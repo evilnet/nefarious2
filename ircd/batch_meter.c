@@ -194,6 +194,26 @@ unsigned int batch_meter_room_metadata(int max_lines)
                        * BATCH_METER_MD_MEMBER_MAX + BATCH_METER_MD_ENDS);
 }
 
+unsigned int batch_meter_room_in_flight(int ml_may, int ml_flight,
+                                        unsigned int ml_room,
+                                        int md_may, int md_flight,
+                                        unsigned int md_room)
+{
+  unsigned int ml = 0, md = 0;
+
+  if (!ml_flight && !md_flight)
+    return 0;
+  /* One batch's room, the larger kind's: which kind's batch comes next is
+   * not known (an opening of the other kind may wait behind the one open,
+   * or behind a tail), and a client that keeps within one batch of the
+   * largest size it may send must not be dropped for it. */
+  if (ml_may || ml_flight)
+    ml = ml_room;
+  if (md_may || md_flight)
+    md = md_room;
+  return ml > md ? ml : md;
+}
+
 int batch_meter_clamp(int window, int max_lines, unsigned int room,
                       int lagmin, int lagfactor)
 {

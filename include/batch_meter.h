@@ -143,6 +143,23 @@ extern int batch_meter_dead_price(int lagfactor, unsigned int bytes);
 extern unsigned int batch_meter_room_multiline(int max_lines);
 extern unsigned int batch_meter_room_metadata(int max_lines);
 
+/** The room one client batch in flight adds to a connection's receive
+ * queue (s_bsd.c, batch_room()), from what the caller knows of each kind:
+ * whether the client may send a batch of it (@a ml_may, @a md_may:
+ * s_bsd.c, batch_kind_in_use()), whether a batch of it is in flight
+ * (@a ml_flight, @a md_flight: one open, its opening waiting in the
+ * queue, or its tail live), and its room (@a ml_room, @a md_room:
+ * batch_meter_room_multiline() / _metadata()).
+ * @return 0 when no batch of either kind is in flight; else the LARGER
+ *   room over every kind the client may send or has in flight -- room for
+ *   one batch, never the sum, whichever kind is in flight, so a client
+ *   that keeps what it has sent within one batch of the largest size it
+ *   may send stays within it. */
+extern unsigned int batch_meter_room_in_flight(int ml_may, int ml_flight,
+                                               unsigned int ml_room,
+                                               int md_may, int md_flight,
+                                               unsigned int md_room);
+
 /** The largest a debt is ever taken to be: max(window, the price of one
  * maximum batch = max_lines*lagmin + room/lagfactor + max_lines), or
  * window when lagfactor <= 0.  A wall clock stepped back cannot lock an

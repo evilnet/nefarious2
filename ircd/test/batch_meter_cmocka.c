@@ -113,6 +113,76 @@ static void test_room_total(void **state)
   assert_int_equal(batch_meter_room_metadata(INT_MAX), UINT_MAX / 2);
 }
 
+/* The room for a batch in flight (s_bsd.c, batch_room()), as a truth
+ * table: none with nothing in flight, whatever the client may send; once
+ * a batch of either kind is in flight (open, its opening waiting, its
+ * tail live), the larger room over every kind the client may send or has
+ * in flight -- never the sum.  Each row is run with each kind's room the
+ * larger one. */
+static void test_room_in_flight(void **state)
+{
+  static const struct {
+    int ml_may, ml_flight, md_may, md_flight;
+    unsigned int ml_larger, md_larger;   /* the room when ml's is 900 / md's */
+  } rows[] = {
+    /* ml may/flight  md may/flight   ml 900   md 900 */
+    { 0, 0,           0, 0,           0,       0   },
+    { 1, 0,           0, 0,           0,       0   },
+    { 0, 0,           1, 0,           0,       0   },
+    { 1, 0,           1, 0,           0,       0   },  /* both used, none in flight */
+    { 1, 1,           0, 0,           900,     600 },
+    { 0, 0,           1, 1,           600,     900 },
+    { 1, 1,           1, 0,           900,     900 },  /* ml in flight, md used */
+    { 1, 0,           1, 1,           900,     900 },  /* md open, ml used */
+    { 1, 1,           1, 1,           900,     900 },
+    { 0, 1,           0, 0,           900,     600 },  /* ml tail, ml dropped */
+    { 0, 1,           1, 0,           900,     900 },
+    { 0, 0,           0, 1,           600,     900 },  /* md tail, md dropped */
+    { 1, 0,           0, 1,           900,     900 },
+    { 0, 1,           0, 1,           900,     900 },  /* both tails */
+    { 0, 1,           1, 1,           900,     900 },
+    { 1, 1,           0, 1,           900,     900 },
+  };
+  size_t i;
+  int wrong = 0;
+  (void)state;
+
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    unsigned int got;
+
+    got = batch_meter_room_in_flight(rows[i].ml_may, rows[i].ml_flight, 900,
+                                     rows[i].md_may, rows[i].md_flight, 600);
+    if (got != rows[i].ml_larger) {
+      print_error("row %zu (ml %d/%d, md %d/%d), multiline's room the "
+                  "larger: %u, want %u\n", i, rows[i].ml_may,
+                  rows[i].ml_flight, rows[i].md_may, rows[i].md_flight, got,
+                  rows[i].ml_larger);
+      wrong++;
+    }
+    got = batch_meter_room_in_flight(rows[i].ml_may, rows[i].ml_flight, 600,
+                                     rows[i].md_may, rows[i].md_flight, 900);
+    if (got != rows[i].md_larger) {
+      print_error("row %zu (ml %d/%d, md %d/%d), the metadata room the "
+                  "larger: %u, want %u\n", i, rows[i].ml_may,
+                  rows[i].ml_flight, rows[i].md_may, rows[i].md_flight, got,
+                  rows[i].md_larger);
+      wrong++;
+    }
+  }
+  assert_int_equal(wrong, 0);
+  /* At the defaults: a metadata batch open, draft/multiline in use -- the
+   * multiline room (61,263), not the metadata one (58,810). */
+  assert_int_equal(batch_meter_room_in_flight(1, 0,
+                                              batch_meter_room_multiline(100),
+                                              1, 1,
+                                              batch_meter_room_metadata(100)),
+                   61263);
+  /* Never the sum, even at the rooms' ceiling. */
+  assert_int_equal(batch_meter_room_in_flight(1, 1, BATCH_METER_ROOM_MAX,
+                                              1, 1, BATCH_METER_ROOM_MAX),
+                   BATCH_METER_ROOM_MAX);
+}
+
 /* Admitted while debt + cost stays within the window. */
 static void test_admit_and_refuse(void **state)
 {
@@ -626,6 +696,7 @@ int main(void)
     cmocka_unit_test_setup(test_price, setup),
     cmocka_unit_test_setup(test_room, setup),
     cmocka_unit_test_setup(test_room_total, setup),
+    cmocka_unit_test_setup(test_room_in_flight, setup),
     cmocka_unit_test_setup(test_admit_and_refuse, setup),
     cmocka_unit_test_setup(test_empty_meter_admits_oversize, setup),
     cmocka_unit_test_setup(test_refusal_charges_nothing, setup),

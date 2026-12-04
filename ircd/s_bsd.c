@@ -1390,49 +1390,54 @@ static int batch_kind_in_use(struct Client *cptr, int kind)
 }
 
 /** The room a client batch in flight adds to @a cptr's receive queue: one
- * batch of its kind as large as it can be on the wire (its max-lines
- * members at their largest and an untagged opening and closing line; tags
- * on those two lines count against the normal size).
+ * batch as large as it can be on the wire (its max-lines members at their
+ * largest and an untagged opening and closing line; tags on those two
+ * lines count against the normal size) -- of the LARGER kind
+ * (batch_meter_room_in_flight()).
  *
- *  - draft/multiline (batch_meter_room_multiline(MULTILINE_MAX_LINES)),
- *    registered clients only: while, for a client using draft/multiline,
- *    a multiline batch is open or its opening waits in the queue
- *    (con_batch_wait), or while the multiline tail is live (a batch
- *    stopped and its lines are still arriving, multiline_tail_live());
- *  - the metadata batch
- *    (batch_meter_room_metadata(METADATA_BATCH_MAX_LINES)): the same,
- *    with a metadata batch open, its opening waiting for a client that may
- *    send one, or the metadata tail live (metadata_tail_live()); before
- *    registration all of it only inside the before-connect window
- *    (batch_kind_in_use()), where mr_batch() takes the batch.
+ * In flight, for each kind:
+ *  - draft/multiline, registered clients only: for a client using it
+ *    (batch_kind_in_use()) a multiline batch is open or its opening waits
+ *    in the queue (con_batch_wait); or the multiline tail is live (a batch
+ *    stopped and its lines may still be arriving, multiline_tail_live());
+ *  - the metadata batch: the same, with a metadata batch open or its
+ *    opening waiting for a client that may send one, or the metadata tail
+ *    live (metadata_tail_live()); before registration all of it only
+ *    inside the before-connect window (batch_kind_in_use()), where
+ *    mr_batch() takes the batch.
  *
- * Room for one batch only: batches sent together are not given room
- * each, and where both kinds' conditions hold (a tail of one kind, the
- * other kind's batch open or waiting) the room is the larger of the two,
- * never their sum.
+ * Once a batch of either kind is in flight, the room is the larger room
+ * over every kind the client may send (and the kind of a live tail):
+ * what comes behind the batch in flight may be an opening of the other
+ * kind, which batch_opener_waits() does not look for while a room is
+ * counted.  Room for one batch only, never the sum: batches sent together
+ * are not given room each.  Nothing in flight: no room, whatever
+ * capabilities are negotiated.
  * @param[in] cptr A local client.
  * @return The room in bytes, 0 with no batch in flight. */
 static unsigned int batch_room(struct Client *cptr)
 {
-  unsigned int ml = 0, md = 0;
+  int ml_may = batch_kind_in_use(cptr, 1 + BATCH_METER_MULTILINE);
+  int md_may = batch_kind_in_use(cptr, 1 + BATCH_METER_METADATA);
+  int ml_flight, md_flight;
 
-  if (IsUser(cptr)
-      && (multiline_tail_live(cptr)
-          || (MultilineInUse(cptr)
-              && (cli_ml_batch_id(cptr)[0]
-                  || cli_batch_wait(cptr) == 1 + BATCH_METER_MULTILINE))))
-    ml = batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES));
-  if (IsUser(cptr)
-      ? (metadata_tail_live(cptr)
-         || (MetadataBatchInUse(cptr)
-             && (cli_md_batch(cptr)
-                 || cli_batch_wait(cptr) == 1 + BATCH_METER_METADATA)))
-      : (md_batch_prereg_window(cptr)
-         && (metadata_tail_live(cptr) || cli_md_batch(cptr)
-             || cli_batch_wait(cptr) == 1 + BATCH_METER_METADATA)))
-    md = batch_meter_room_metadata(
-           feature_int(FEAT_METADATA_BATCH_MAX_LINES));
-  return ml > md ? ml : md;
+  /* A tail counts for a registered client (its capability may have been
+   * dropped since: the tail keeps its room), and before registration only
+   * inside the window (md_may); multiline has none before registration. */
+  ml_flight = (IsUser(cptr) && multiline_tail_live(cptr))
+              || (ml_may && (cli_ml_batch_id(cptr)[0]
+                             || cli_batch_wait(cptr)
+                                == 1 + BATCH_METER_MULTILINE));
+  md_flight = ((IsUser(cptr) || md_may) && metadata_tail_live(cptr))
+              || (md_may && (cli_md_batch(cptr)
+                             || cli_batch_wait(cptr)
+                                == 1 + BATCH_METER_METADATA));
+  return batch_meter_room_in_flight(
+           ml_may, ml_flight,
+           batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES)),
+           md_may, md_flight,
+           batch_meter_room_metadata(
+             feature_int(FEAT_METADATA_BATCH_MAX_LINES)));
 }
 
 /** How much a user connection's receive queue may hold before it is an
@@ -1478,10 +1483,12 @@ static int line_is_batch_opener(const char *line, void *ctx)
  * within the normal size of the queue's head (what is queued ahead of it
  * is held to the normal size).  Found, it and its kind are remembered
  * (con_batch_wait = 1 + its kind) until the parser takes it or the queue
- * is wiped, and the queue has room for one batch of that kind
- * (batch_room()).  Not found, the client is an excess flood as before.
- * Nothing is scanned while a batch is in flight: its room is already
- * counted.
+ * is wiped, and the queue has room for one batch of the larger kind the
+ * client may send (batch_room()), whichever kind was found first.  Not
+ * found, the client is an excess flood as before.  Nothing is scanned
+ * while a batch is in flight: the room counted then is already the larger
+ * kind's, so an opening of either kind waiting behind it changes
+ * nothing.
  * @param[in] cptr A local client.
  * @return Non-zero when an opening was found and remembered. */
 static int batch_opener_waits(struct Client *cptr)
