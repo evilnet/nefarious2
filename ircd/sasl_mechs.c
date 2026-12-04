@@ -73,7 +73,9 @@ static void sasl_told_now(struct sasl_told *told)
  * IAuth's), IAuth's own mechanism list, the local Keycloak tier's health,
  * a server leaving, any server's end of burst, the CAP_sasl setting, the
  * end of start-up and of a rehash.  Never the stored list itself: the
- * server's own Keycloak mechanisms come before it (cap_sasl_mechanisms()).
+ * server's own Keycloak mechanisms come before it, alone or, with
+ * SASL_LOCAL_MERGE, followed by the stored list's others
+ * (cap_sasl_mechanisms()).
  * What it sends is logged, with @a event.
  * @param[in] event What happened, for the log.
  * @return 1 for a CAP NEW, -1 for a CAP DEL, 0 when nothing was sent.
