@@ -186,3 +186,36 @@ int webpush_endpoint_url_ok(const char *url)
   }
   return 1;
 }
+
+/** 1 when \a host (\a n bytes, any case, a trailing root dot allowed) is
+ * Apple's web push service: web.push.apple.com or a name under push.apple.com. */
+static int is_apple_push(const char *host, size_t n)
+{
+  static const char suffix[] = ".push.apple.com";
+  const size_t sn = sizeof(suffix) - 1;
+  size_t i;
+
+  if (n > 0 && host[n - 1] == '.')
+    n--;
+  if (n < sn)
+    return 0;
+  for (i = 0; i < sn; i++)
+    if ((host[n - sn + i] | 0x20) != suffix[i])
+      return 0;
+  return 1;
+}
+
+const char *webpush_urgency_header(const char *url, int urgent)
+{
+  const char *host;
+  size_t n;
+
+  if (!urgent || !url)
+    return NULL;
+  host = strstr(url, "://");
+  host = host ? host + 3 : url;
+  n = (*host == '[') ? strcspn(host, "]") : strcspn(host, ":/?#");
+  if (is_apple_push(host, n))
+    return NULL;
+  return "Urgency: high";
+}
