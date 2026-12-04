@@ -171,11 +171,12 @@ extern int batch_meter_clamp(int window, int max_lines, unsigned int room,
  * The debt judged is the larger of @a account's and @a conn's, each read
  * as min(since - now, clamp), never below 0.  Admitted when window <= 0,
  * cost <= 0, the debt is 0, or debt + cost <= window.  Charges nothing,
- * admitted or refused.  The one change it makes: the connection's clock
- * of @a kind and the account's, when found more than @a clamp ahead (a
- * wall clock stepped back), are re-based to now + clamp, so a refusal
- * cannot keep such a debt and a stepped-back entry dies within @a clamp
- * seconds.
+ * admitted or refused.  The one change it makes, and only with window > 0
+ * and cost > 0: the connection's clock of @a kind and the account's, when
+ * found more than @a clamp ahead (a wall clock stepped back), are re-based
+ * to now + clamp, so a refusal cannot keep such a debt and a stepped-back
+ * entry dies within @a clamp seconds.  A check with cost <= 0 touches no
+ * clock.
  * @param[in,out] conn The connection's clocks (NULL: none).
  * @param[in] account The account name, or NULL / "" for none.
  * @return 0 when admitted, else the seconds until this same batch would

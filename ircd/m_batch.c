@@ -3104,7 +3104,8 @@ int md_batch_prereg_window(struct Client *sptr)
  *    m_batch() answers them;
  *  - the rest is counted against BATCH_RATE_LIMIT as m_batch() counts an
  *    opening (batch_open_rate_limited(): RATE_LIMIT_EXCEEDED <ref> over
- *    it); a target other than "*" is then refused METADATA_BATCH_INVALID
+ *    it); a target other than "*" then fails an open batch
+ *    (metadata_batch_replaced()) and is refused METADATA_BATCH_INVALID
  *    ("Clients that have not completed connection registration MUST use *
  *    to target themselves"), and any other is opened marked subscriptions
  *    only (metadata_batch_open(), its prereg argument).  A SET in it fails
@@ -3158,8 +3159,11 @@ int mr_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * it. */
   if (batch_open_rate_limited(sptr, ref, 1))
     return 0;
-  /* Before registration a client names itself "*" only. */
+  /* Before registration a client names itself "*" only.  Refused for its
+   * target, the opening fails an open batch first, as after registration
+   * (metadata_batch_open()): one client batch per connection. */
   if (0 != strcmp(parv[3], "*")) {
+    metadata_batch_replaced(sptr);
     metadata_batch_fail(sptr, ref, "METADATA_BATCH_INVALID", NULL,
                         "Invalid metadata batch");
     return 0;

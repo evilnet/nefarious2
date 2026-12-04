@@ -147,16 +147,10 @@ int m_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (parc < 2 || EmptyString(parv[1]))
     return send_reply(sptr, ERR_NORECIPIENT, MSG_PRIVATE);
 
-  /* A line tagged with the connection's dead client batch reference
-   * (con_dead_batch_id: a metadata batch that failed or ended, a refused
-   * opening) is ignored, as the client-batch specification asks -- for a
-   * client the parser's dead-line rule does not hold for (no
-   * draft/multiline in use, no multiline tail); one it holds for never
-   * gets here with such a tag (multiline_dead_line()). */
-  if (cli_msg_batch_tag(sptr)[0] != '\0'
-      && cli_dead_batch_id(sptr)[0] != '\0'
-      && strcmp(cli_msg_batch_tag(sptr), cli_dead_batch_id(sptr)) == 0
-      && strcmp(cli_msg_batch_tag(sptr), cli_ml_batch_id(sptr)) != 0)
+  /* A line tagged with the connection's dead client batch reference (a
+   * metadata batch that failed or ended, a refused opening) is ignored
+   * (MsgInDeadBatch()). */
+  if (MsgInDeadBatch(sptr))
     return 0;
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
@@ -278,6 +272,11 @@ int mo_privmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   if (parc < 2 || EmptyString(parv[1]))
     return send_reply(sptr, ERR_NORECIPIENT, MSG_PRIVATE);
+
+  /* A line tagged with the dead client batch reference is ignored, as for
+   * any client (m_privmsg()). */
+  if (MsgInDeadBatch(sptr))
+    return 0;
 
   if (parc < 3 || EmptyString(parv[parc - 1]))
     return send_reply(sptr, ERR_NOTEXTTOSEND);

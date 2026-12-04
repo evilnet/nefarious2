@@ -1281,7 +1281,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_stopped_charges_dead_cost_once, setup, teardown),
     cmocka_unit_test_setup_teardown(test_dead_line_rule, setup, teardown),
     cmocka_unit_test_setup_teardown(test_state_move, setup, teardown),
-    /*M5*/
+    cmocka_unit_test_setup_teardown(test_prereg_stop_spares_the_ordinary_clock, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

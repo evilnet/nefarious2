@@ -30,7 +30,10 @@
  *    with no target is counted against BATCH_RATE_LIMIT
  *    (batch_open_no_target()); a metadata opening refused for its
  *    reference starts the metadata tail (batch_reftag_refused(),
- *    mr_batch());
+ *    mr_batch()); before registration an opening refused for its target
+ *    fails the open metadata batch first (mr_batch());
+ *  - a PRIVMSG or NOTICE tagged with the dead batch reference is dropped
+ *    (MsgInDeadBatch());
  *  - what a client batch reference may be (is_valid_batch_reftag(): not
  *    starting with ':', at most 64 characters), and what a FAIL BATCH reply
  *    echoes for a reference or type the client sent (batch_echo_param():
@@ -1168,6 +1171,28 @@ static void test_prereg_target_refusal_fails_the_open_batch(void **state)
   assert_string_equal(md_calls, "open");
 }
 
+
+/* A PRIVMSG or NOTICE tagged with the connection's dead client batch
+ * reference is dropped (MsgInDeadBatch(): m_privmsg(), mo_privmsg(),
+ * m_notice(), mo_notice()) -- unless it names the open multiline batch,
+ * whose member it is. */
+static void test_msg_in_dead_batch(void **state)
+{
+  (void)state;
+  ircd_strncpy(cli_msg_batch_tag(&cli), "d1", sizeof(con.con_msg_batch_tag));
+  assert_false(MsgInDeadBatch(&cli));              /* no dead reference */
+  con_dead_batch_set(&con, "d1");
+  assert_true(MsgInDeadBatch(&cli));
+  strcpy(con_ml_batch_id(&con), "d1");             /* the open batch's */
+  assert_false(MsgInDeadBatch(&cli));
+  con_ml_batch_id(&con)[0] = '\0';
+  ircd_strncpy(cli_msg_batch_tag(&cli), "d2", sizeof(con.con_msg_batch_tag));
+  assert_false(MsgInDeadBatch(&cli));              /* another reference */
+  cli_msg_batch_tag(&cli)[0] = '\0';
+  assert_false(MsgInDeadBatch(&cli));              /* untagged */
+  con_dead_batch_clear(&con);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1194,7 +1219,8 @@ int main(void)
     cmocka_unit_test_setup(test_close_time_end_starts_no_tail, setup),
     cmocka_unit_test_setup(test_opening_without_target_is_counted, setup),
     cmocka_unit_test_setup(test_md_opening_bad_reference_starts_the_tail, setup),
-    /*M6*/
+    cmocka_unit_test_setup(test_prereg_target_refusal_fails_the_open_batch, setup),
+    cmocka_unit_test_setup(test_msg_in_dead_batch, setup),
     cmocka_unit_test(test_reftag_valid),
     cmocka_unit_test(test_echo_param),
     cmocka_unit_test(test_echo_param_printable_ascii),

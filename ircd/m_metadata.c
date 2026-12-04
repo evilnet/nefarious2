@@ -1997,8 +1997,10 @@ static int md_batch_lag_factor(struct Client *cptr)
  * once: its dead price through batch_meter_dead(), and the share of its
  * ordinary price the waste clock did not absorb -- cost x unabsorbed /
  * dead, rounded up -- on the ordinary fake-lag clock, through the ordinary
- * charge of a METADATA line.  The meter off: all of it on the ordinary
- * clock.  Both figures are then zeroed: a second call charges nothing. */
+ * charge of a METADATA line, for a registered client (before registration
+ * the dead price alone, as for a dead line there).  The meter off: all of
+ * it on the ordinary clock.  Both figures are then zeroed: a second call
+ * charges nothing. */
 static void md_batch_charge_dead(struct Client *cptr, struct MdBatch *b)
 {
   int dead = b->dead_cost;
@@ -2012,7 +2014,10 @@ static void md_batch_charge_dead(struct Client *cptr, struct MdBatch *b)
                                 batch_meter_clamp_for(cptr,
                                                       BATCH_METER_METADATA),
                                 CurrentTime);
-  if (unabsorbed > 0 && dead > 0 && cost > 0)
+  /* Before registration nothing goes on the ordinary clock: no line is
+   * fake-lagged there, and a dead line puts nothing on it either
+   * (parse_client()). */
+  if (unabsorbed > 0 && dead > 0 && cost > 0 && IsUser(cptr))
     cli_since(cptr) += fakelag_charge_client(cptr, MSG_METADATA,
         (int)(((long long)cost * unabsorbed + dead - 1) / dead));
 }

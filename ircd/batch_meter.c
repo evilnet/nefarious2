@@ -233,7 +233,10 @@ int batch_meter_wait(struct BatchMeterClocks *conn, const char *account,
   struct meter *m;
   int debt = 0;
 
-  if (window <= 0 || !kind_ok(kind))
+  /* Nothing to judge: admitted, and no clock touched -- the clamp given
+   * is the checking connection's class's, and re-basing an account's
+   * entry to it could cut a debt the account owes from another class. */
+  if (window <= 0 || cost <= 0 || !kind_ok(kind))
     return 0;
   clamp = clamp_of(clamp, window);
   /* The only change a check makes: a clock standing beyond the clamp (a
@@ -252,7 +255,7 @@ int batch_meter_wait(struct BatchMeterClocks *conn, const char *account,
       debt = a;
   }
   /* 0 <= debt <= clamp; written so nothing can overflow */
-  if (cost <= 0 || debt == 0 || cost <= window - debt)
+  if (debt == 0 || cost <= window - debt)
     return 0;
   return cost > window ? debt : debt - (window - cost);
 }

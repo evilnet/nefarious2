@@ -577,6 +577,20 @@ static void test_own_dead_slot_reused(void **state)
   batch_meter_charge(&ca, a, ML, 10, W, CL, NOW);    /* a: live to 1010 */
   batch_meter_charge(&cx, x, ML, 100, W, CL, NOW);   /* x: live to 1100 */
 
+  /* The copied hash agrees with the module's: a third name of the same
+   * first slot finds both slots of its probe (2 deep) live, and gets
+   * none -- a fresh connection sees no debt for it. */
+  for (j = 0; j < FILL_MAX; j++) {
+    snprintf(names[0], 16, "y%d", j);
+    if (first_slot(names[0]) == first_slot(a))
+      break;
+  }
+  assert_true(j < FILL_MAX);
+  memset(&c, 0, sizeof(c));
+  batch_meter_charge(&c, names[0], ML, 100, W, CL, NOW);
+  assert_int_equal(fresh_wait(names[0], ML, 300, NOW), 0);
+  assert_int_equal(fresh_wait(x, ML, 300, NOW), 40);      /* x has its slot */
+
   /* both dead; x is charged again and must take back its own slot */
   memset(&cx, 0, sizeof(cx));
   batch_meter_charge(&cx, x, ML, 100, W, CL, 2000);
@@ -592,6 +606,53 @@ static void test_own_dead_slot_reused(void **state)
       others++;
   }
   assert_int_equal(others, 3);
+}
+
+/* A check with nothing to judge (cost <= 0) changes nothing: it returns
+ * before any clock is re-based.  An account's debt above the window (an
+ * oversize batch admitted on an empty meter, clamp 600) survives a
+ * zero-cost check made with a smaller clamp (a connection of the account
+ * in a class without fake lag, whose clamp is the window). */
+static void test_zero_cost_check_rebases_nothing(void **state)
+{
+  struct BatchMeterClocks a, b, before;
+  (void)state;
+
+  memset(&a, 0, sizeof(a));
+  memset(&b, 0, sizeof(b));
+  batch_meter_charge(&a, "bob", ML, 500, W, CL, NOW);      /* 500 ahead */
+  b.since[ML] = NOW + 500;                                 /* and b's own */
+  before = b;
+  assert_int_equal(batch_meter_wait(&b, "bob", ML, 0, W, W, NOW), 0);
+  assert_int_equal(batch_meter_wait(&b, "bob", ML, -3, W, W, NOW), 0);
+  assert_memory_equal(&b, &before, sizeof(b));            /* untouched */
+  /* the account's debt is still 500: read with the clamp of 600 */
+  assert_int_equal(fresh_wait("bob", ML, 10, NOW), 500 - (W - 10));
+}
+
+/* Every function treats a clamp below the window as the window (wait and
+ * charge as dead does): a debt is read up to the window, and a charge
+ * adds to it from there. */
+static void test_clamp_below_window(void **state)
+{
+  struct BatchMeterClocks c;
+  (void)state;
+
+  memset(&c, 0, sizeof(c));
+  c.since[ML] = NOW + 500;
+  /* clamp 100 acts as 360: the debt read is 360 (not 100), re-based there */
+  assert_int_equal(batch_meter_wait(&c, NULL, ML, 10, W, 100, NOW), 10);
+  assert_int_equal(c.since[ML], NOW + W);
+  /* a negative clamp the same */
+  c.since[ML] = NOW + 500;
+  assert_int_equal(batch_meter_wait(&c, NULL, ML, 10, W, -5, NOW), 10);
+  assert_int_equal(c.since[ML], NOW + W);
+  /* charge: re-based to 360 (not 100), then the cost added */
+  c.since[ML] = NOW + 500;
+  batch_meter_charge(&c, "bob", ML, 10, W, 100, NOW);
+  assert_int_equal(c.since[ML], NOW + W + 10);
+  /* the account's entry likewise: charged 10 from now */
+  assert_int_equal(fresh_wait("bob", ML, 355, NOW), 5);
 }
 
 /* Each kind has its own clock. */
@@ -713,6 +774,8 @@ int main(void)
     cmocka_unit_test_setup(test_wait_rebases_connection_clock, setup),
     cmocka_unit_test_setup(test_own_dead_slot_reused, setup),
     cmocka_unit_test_setup(test_account_slot_freed_after_step_back, setup),
+    cmocka_unit_test_setup(test_zero_cost_check_rebases_nothing, setup),
+    cmocka_unit_test_setup(test_clamp_below_window, setup),
     cmocka_unit_test_setup(test_kinds_apart, setup),
     cmocka_unit_test_setup(test_bound_random, setup),
     cmocka_unit_test_setup(test_opener_kind, setup),

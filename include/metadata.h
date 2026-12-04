@@ -1142,9 +1142,10 @@ extern const char *metadata_batch_ref(struct Client *cptr);
  * code [@a context] :@a text (when @a code)
  * under the label of the batch's BATCH + line, the line being handled
  * keeping its own; what was read for it charged once, by size, to the
- * connection's metadata meter (batch_meter_dead()) -- and the share of its
- * ordinary price that clock did not absorb, once a window's worth of
- * thrown-away input is behind it, on the ordinary fake-lag clock; its tail
+ * connection's metadata meter (batch_meter_dead()) -- and, for a
+ * registered client, the share of its ordinary price that clock did not
+ * absorb, once a window's worth of thrown-away input is behind it, on the
+ * ordinary fake-lag clock (before registration nothing is); its tail
  * begun (con_batch_tail); its reference the dead one (con_dead_batch_id);
  * nothing of it applied, freed. */
 extern void md_batch_stopped(struct Client *cptr, const char *context,

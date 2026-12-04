@@ -640,8 +640,8 @@ struct Connection
   char                con_dead_batch_id[BATCH_METER_REF_MAX + 1]; /**< The reference of the last metadata batch
                                               *   that stopped (md_batch_stopped()), ended (metadata_batch_close())
                                               *   or whose opening was refused (metadata_batch_fail()), whole (64
-                                              *   bytes, is_valid_batch_reftag()).  Read only by m_privmsg() and
-                                              *   m_notice(): a PRIVMSG or NOTICE tagged with it is dropped, for a
+                                              *   bytes, is_valid_batch_reftag()).  Read only through MsgInDeadBatch()
+                                              *   (m_privmsg(), mo_privmsg(), m_notice(), mo_notice()): a PRIVMSG or NOTICE tagged with it is dropped, for a
                                               *   client no dead-line rule holds for (no draft/multiline in use, no
                                               *   multiline tail).  METADATA lines need no reference: the dead-line
                                               *   rule (metadata_dead_line()) drops every one tagged with anything
@@ -1408,6 +1408,17 @@ struct Client {
                sizeof((con)->con_dead_batch_id))
 /** Forget the connection's dead batch reference. */
 #define con_dead_batch_clear(con) ((con)->con_dead_batch_id[0] = '\0')
+/** The line being handled (a PRIVMSG or NOTICE) is tagged with @a cli's
+ * dead client batch reference (con_dead_batch_id), and not with the open
+ * multiline batch's: it is ignored, as the client-batch specification
+ * asks (m_privmsg(), mo_privmsg(), m_notice(), mo_notice()) -- for a
+ * client the parser's dead-line rule does not hold for (no draft/multiline
+ * in use, no multiline tail); one it holds for never gets there with such
+ * a tag (multiline_dead_line()).  Needs <string.h>. */
+#define MsgInDeadBatch(cli) \
+  (cli_msg_batch_tag(cli)[0] != '\0' && cli_dead_batch_id(cli)[0] != '\0' \
+   && 0 == strcmp(cli_msg_batch_tag(cli), cli_dead_batch_id(cli)) \
+   && 0 != strcmp(cli_msg_batch_tag(cli), cli_ml_batch_id(cli)))
 /** Get the multiline batch target. */
 #define con_ml_target(con)	((con)->con_ml_target)
 /** Get the multiline message list. */
