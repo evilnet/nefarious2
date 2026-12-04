@@ -3162,6 +3162,8 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   struct Membership *member;
   struct Membership *next_member;
   int local_ghost;
+  int active;
+  time_t prior;
 
   assert(0 != session);
   assert(0 != cptr);
@@ -3194,6 +3196,17 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
     }
   }
 #endif
+
+  /* A registering client (no announce) that declared itself away before
+   * registration is no activity (bounce_connect_is_activity()): the
+   * session keeps its clock, and the client's own -- register_user() set
+   * it to now -- takes the session's last activity, read here while the
+   * record still names the old face. */
+  active = announce || !cli_connect(cptr)
+           || bounce_connect_is_activity(con_pre_away(cli_connect(cptr)));
+  prior = bounce_session_last_active(session);
+  if (prior > CurrentTime)      /* another server's clock may run ahead */
+    prior = CurrentTime;
 
   /* The record names the client first (register row 346).  A refused
    * install (another account or Keycloak user) changes nothing. */
@@ -3234,7 +3247,12 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   client_set_session_id(cptr, session->hs_sessid);
   session->hs_attach_count++;
   session->hs_connect_count++;
-  session->hs_last_active = CurrentTime;
+  if (active)
+    session->hs_last_active = CurrentTime;
+  else if (prior > 0 && cli_user(cptr))
+    cli_user(cptr)->last = prior;  /* never 0: it is the face's idle clock */
+  if (cli_connect(cptr))           /* stamped at its first AWAY to present */
+    con_connect_unstamped(cli_connect(cptr)) = !active;
   session->hs_attach_time = CurrentTime;
   /* The session's Keycloak id: adopted from this login when it had none
    * (the transition), else given to this connection when it carries none.
@@ -7874,6 +7892,7 @@ bsc_forward:
     enum bounce_bsa_action bsa;
     struct Client *slot;
     int slot_ours;
+    int bsa_la_carried = 0;   /* the line's la became our primary's time */
 
     session = bounce_find_by_token_sessid(account, sessid);
     if (!session)
@@ -8043,6 +8062,7 @@ bsc_forward:
          * the peer's copy while our client holds the slot) is not our
          * primary's activity. */
         session->hs_last_active = la;
+        bsa_la_carried = 1;
       }
     }
 
@@ -8058,7 +8078,13 @@ bsc_forward:
         timer_del(&session->hs_hold_timer);
 
       session->hs_state = BOUNCE_ACTIVE;
-      session->hs_last_active = CurrentTime;
+      /* The holder's own time when the line carries one, never ahead of
+       * our clock: a connect that declared itself away kept the old time
+       * there (bounce_bsa_last_active()); an older peer's line, now. */
+      session->hs_last_active =
+        (time_t)bounce_bsa_last_active(bsa_la_carried,
+                                       (long)session->hs_last_active,
+                                       (long)CurrentTime);
       session->hs_disconnect_time = 0;
     }
 
@@ -9532,6 +9558,7 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   int fd;
   int was_holding;
   int fresh;            /* the ghost's socket is registered afresh */
+  int active;           /* the revive is activity (bounce_connect_is_activity) */
 #ifdef USE_SSL
   SSL *temp_ssl;
 #endif
@@ -9573,6 +9600,12 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
 
   if (!ghost_con || !temp_con)
     return -1;
+
+  /* What the NEW socket declared before registration, read before Step 6b
+   * copies it onto the ghost: one that declared nothing leaves the ghost's
+   * own state (a star from before the hold) in place, and is still a
+   * person opening a client. */
+  active = bounce_connect_is_activity(con_pre_away(temp_con));
 
   /* What the ghost's Connection still holds of its OLD socket's protocol
    * state -- the hold closed the socket (close_connection()) but none of
@@ -9984,10 +10017,25 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * the ghost keeps its pre-hold idle clock, so the account still looks
    * unattended to webpush during its own connect (every welcome NOTICE
    * pushed) and WHOIS idle spans the hold.  The auto-replay "since" was
-   * taken from the old clock before we got here (register_user Try 1). */
-  if (cli_user(ghost)) {
+   * taken from the old clock before we got here (register_user Try 1).
+   * Not when the new socket declared itself away (bounce_connect_is_
+   * activity()): nobody is looking, webpush never counts an away
+   * connection's activity, and stamping it showed every reconnect -- a
+   * device on Away, a push worker's login -- as fresh activity in WHOIS,
+   * WHO and last_present.  The ghost keeps its own clock (Step 13 the
+   * session's).  Its first AWAY to present stamps it then (away_apply(),
+   * con_connect_unstamped): a person looking, whose return is shown. */
+  con_connect_unstamped(ghost_con) = !active;
+  if (cli_user(ghost) && active) {
     cli_user(ghost)->last = CurrentTime;
     bounce_record_activity(ghost);
+  } else if (cli_user(ghost) && cli_user(ghost)->last <= 0) {
+    /* Never 0: a ghost restored with no recorded message time would show
+     * WHO and /IRCOPS an idle time since the epoch.  The session's last
+     * activity, else now as before. */
+    time_t prior = bounce_session_last_active(session);
+
+    cli_user(ghost)->last = (prior > 0 && prior <= CurrentTime) ? prior : CurrentTime;
   }
 
 #ifdef USE_SSL
@@ -10061,7 +10109,8 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   handoff_set(session, NULL);   /* every install drops the hand-off */
   session->hs_attach_count++;
   session->hs_connect_count++;
-  session->hs_last_active = CurrentTime;
+  if (active)                   /* Step 9: an away revive is no activity */
+    session->hs_last_active = CurrentTime;
   session->hs_attach_time = CurrentTime;
   session->hs_disconnect_time = 0;
   bounce_emit_connect_count(session);
@@ -13992,9 +14041,22 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   char chanlist_buf[512];
   size_t chanlist_len = 0;
   char *parv[2] = { NULL, NULL };
+  int active;
+  time_t prior;
 
   assert(sptr != NULL);
   assert(session != NULL);
+
+  /* A device that declared itself away before registration is no activity
+   * (bounce_connect_is_activity()): its clock -- register_user() set it to
+   * now -- takes the session's last activity, read before it joins the
+   * roster, so WHOIS idle (the most recent over every connection) and
+   * last_present do not move.  Never 0: a promoted device is the face. */
+  active = !cli_connect(sptr)
+           || bounce_connect_is_activity(con_pre_away(cli_connect(sptr)));
+  prior = bounce_session_last_active(session);
+  if (prior > CurrentTime)      /* another server's clock may run ahead */
+    prior = CurrentTime;
 
   /* The primary must exist on the network (remote Client from N token) */
   primary = session->hs_client;
@@ -14159,6 +14221,18 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
       ba = &session->hs_aliases[session->hs_alias_count++];
       ircd_strncpy(ba->ba_numeric, alias_full, sizeof(ba->ba_numeric));
       ircd_strncpy(ba->ba_server, cli_yxx(&me), sizeof(ba->ba_server));
+      if (!active && prior > 0 && cli_user(sptr))
+        cli_user(sptr)->last = prior;
+      if (cli_connect(sptr))       /* stamped at its first AWAY to present */
+        con_connect_unstamped(cli_connect(sptr)) = !active;
+      /* The slot's own clock is this device's, never what a device that
+       * used the slot before left there (the roster shifts down on a
+       * leave without clearing the slot past its end). */
+      ba->ba_last_active = cli_user(sptr) ? cli_user(sptr)->last : CurrentTime;
+      /* ... and its own emit stamp: a recent one left by the previous
+       * device would hold back this device's first la= (its comeback
+       * stamp, away_apply()) for up to a quiet period. */
+      ba->ba_last_active_emitted = 0;
       /* Phase 4 M4b: snapshot the connecting alias's active-profile
        * name from cli_active_profile (set by PERSISTENCE ATTACH
        * pre-CAP-END).  Empty string means "default" at the reconciler. */

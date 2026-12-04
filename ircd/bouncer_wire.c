@@ -986,6 +986,18 @@ int bounce_away_aggregate(const struct bounce_away_member *members, int n,
   return BOUNCE_AWAY_AWAY;
 }
 
+int bounce_connect_is_activity(int own_away)
+{
+  return own_away != BOUNCE_AWAY_AWAY && own_away != BOUNCE_AWAY_STAR;
+}
+
+long bounce_bsa_last_active(int carried, long la, long now)
+{
+  if (!carried || la <= 0)
+    return now;
+  return la > now ? now : la;
+}
+
 int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms)
 {
   return winner_ms != 0 && winner_ms > shown_ms;
