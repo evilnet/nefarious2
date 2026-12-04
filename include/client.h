@@ -655,7 +655,7 @@ struct Connection
   time_t              con_ml_batch_start; /**< When batch was started (for timeout) */
   int                 con_ml_cost; /**< The open batch's price for the client-batch meter: the sum of its members' con_line_cost, each added as multiline_add_message() is given it (the member that fails the batch included); judged and charged at the batch's close */
   int                 con_ml_dead_cost; /**< The sum of its members' dead price, batch_meter_dead_price() of each member's con_line_bytes with the class's lag factor */
-  char                con_ml_label[64];   /**< Label from BATCH +id for labeled-response on WARN */
+  char                con_ml_label[64];   /**< The label of the batch's BATCH + line: the batch's whole answer goes under it (the echo, a WARN, a refusal, a FAIL), never the label of the line being handled */
   char                con_ml_client_tags[512]; /**< Client-only tags from BATCH open command */
   /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
   time_t              con_batch_minute;   /**< Start of current rate limit window */
@@ -669,7 +669,7 @@ struct Connection
   /* The current line's figures for the client-batch meter (parse_client(),
    * zeroed at the start of every line; both 0 for a cut, overlong line). */
   unsigned int        con_line_bytes; /**< The line as received: tags, any prefix, command and parameters, without the line ending */
-  int                 con_line_cost;  /**< Its price alone, batch_meter_price() of con_line_bytes with the class's lag minimum and factor as the fake-lag charge resolves them (2 and 120 before registration); before any oper or MFLG_SLOW exemption and any credit */
+  int                 con_line_cost;  /**< Its price alone, batch_meter_price() of con_line_bytes with the class's lag minimum and factor as the fake-lag charge resolves them (2 and 120 before registration); before any oper or MFLG_SLOW exemption and any credit.  Set at the parser's ordinary charge site: 0 on a line refused before it (an empty line, an unknown command, a shunned client's command), which has its con_line_bytes */
   unsigned char       con_line_other_tags; /**< 1 when its tag region held a tag other than batch and draft/multiline-concat (read or not, whatever capabilities are negotiated) */
   unsigned char       con_line_concat_tag; /**< 1 when its tag region held draft/multiline-concat (read or not): a tag a member of a metadata batch may not carry (metadata_batch_take()) */
   unsigned char       con_line_dead;  /**< 1 + the BatchMeterKind when it is a dead line of a client batch (multiline_dead_line(), metadata_dead_line()), 0 when not: dropped before its handler, charged by size to that kind's meter clock of the connection */
@@ -693,7 +693,7 @@ struct Connection
    * the hold's QUIT scan drops the lines ahead of a QUIT. */
   unsigned char       con_batch_wait;       /**< 1 + the BatchMeterKind of the waiting opening, 0 none */
   struct BatchMeterClocks con_batch_meter; /**< The connection's client-batch debt clocks, one per kind (batch_meter.h) */
-  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c) sets it to the depth of the batch holding the replies of one kind (evilnet.github.io/metadata-batch-set, then -sub) while that kind's lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside it as its numerics do; send_batch_end() clears it with the frame, and it is put back on what it was (the labeled response's frame, or 0) before the next kind */
+  unsigned char       con_labeled_batch; /**< Depth (1-based) of the frame labeled_batch_start() opened, 0 = none.  Second use: metadata_batch_close() (m_metadata.c, md_batch_replay()) sets it to the depth of the batch holding the replies (evilnet.github.io/metadata-batch-set or -sub: a batch holds one kind) while its lines are replayed, so the standard replies of those lines (FAIL METADATA ...; send_standard_reply_ex() puts a reply in this frame) go inside it as its numerics do; send_batch_end() clears it with the frame, and it is put back on what it was (the labeled response's frame, or 0) after the replay */
   unsigned char       con_md_cmd_steer; /**< 1 while metadata_batch_close() (m_metadata.c) replays a metadata batch's SETs inside its -set batch: a command line this connection is sent meanwhile (format_message_tags_for_ex(): the MODE a mode-synced key causes) is not one of the -set batch's replies, and takes the batch tag of the frame enclosing the -set batch (con_md_cmd_frame: the labeled response's), or none -- sendcmdto_one() then sends it untagged, as for the SET sent alone without a label.  Numerics and standard replies are not affected.  Cleared at the end of the replay (md_batch_replay()), with the enclosing frame (batch_pop(), batch_detach()) and at the end of the line (batch_end_line()); set aside by batch_save() */
   unsigned char       con_md_cmd_frame; /**< With con_md_cmd_steer: the depth (1-based) of the frame enclosing the -set batch, 0 = none */
   unsigned char       con_fwd_adopted; /**< Depth (1-based) of the labeled batch a forwarded label took over (it outlives the line), 0 = none */

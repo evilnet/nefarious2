@@ -2545,10 +2545,9 @@ process_multiline_batch(struct Client *sptr)
                      batch_time_ms, batch_base_msgid);
       } else {
         /* Send fallback PRIVMSGs to legacy servers (once per server,
-         * not per user).  Wire is BOUNDED by max_preview + 1 NOTICE,
-         * so this does not suppress the discount halving — anti-flood
-         * semantics stay intact even though the legacy peer's local
-         * users see truncated content. */
+         * not per user).  Wire is BOUNDED by max_preview + 1 NOTICE: the
+         * legacy peer's local users see truncated content.  The batch was
+         * priced whole by the meter at its close, whatever reaches them. */
         const struct SLink *fl;
         int sent = 0, units = 0;
 
@@ -2815,8 +2814,9 @@ process_multiline_batch(struct Client *sptr)
 
 /** Validate batch reference tag per IRCv3 client-batch spec.
  * Must match [a-zA-Z0-9_:-]{1,64}, and may not start with ':': every reply
- * that names the batch (TIMEOUT, NO_ACTIVE_BATCH, ...) sends its reference
- * as a middle parameter, which a client would read as the trailing one.
+ * that names the batch (TIMEOUT, RATE_LIMIT_EXCEEDED, ...) sends its
+ * reference as a middle parameter, which a client would read as the
+ * trailing one.
  */
 static int is_valid_batch_reftag(const char *tag)
 {
@@ -3308,9 +3308,10 @@ int m_batch(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return 0;
     }
 
-    /* No refusal for rate here: the meter judges the batch once, at its
-     * BATCH - (ml_batch_refused()).  The limit on openings stays: it
-     * bounds how many batches a minute can be thrown away. */
+    /* The meter never refuses an opening: it judges the batch once, at
+     * its BATCH - (ml_batch_refused()).  The limit on openings
+     * (BATCH_RATE_LIMIT) refuses here: it bounds how many batches a minute
+     * can be thrown away. */
 
     /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
     if (batch_open_rate_limited(sptr, batch_ref, md_open)) {

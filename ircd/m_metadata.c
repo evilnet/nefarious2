@@ -2157,7 +2157,7 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
    * replaced -- it fails, nothing of it applied (md_batch_stopped()). */
   metadata_batch_replaced(sptr);
 
-  /* No refusal for rate here: the meter judges the batch once, at its
+  /* The meter never refuses an opening: it judges the batch once, at its
    * close (metadata_batch_close()).  The target must be the client itself
    * ("*" or its own nick): a batch holds the client's own metadata only,
    * so a channel or anyone else is refused, the opening's lines dead. */
@@ -2324,8 +2324,9 @@ int metadata_batch_take(struct Client *sptr, int parc, char *parv[])
    * "*" as its target, whether it was written "*", with the client's nick
    * or with the nick the batch was opened on (md_batch_member_is_self()):
    * it names the connection, so a nick change before the close cannot
-   * turn the replay onto whoever holds the old nickname then -- metadata_cmd_set() resolves "*" to the sender.  SUB
-   * and UNSUB never read the target. */
+   * turn the replay onto whoever holds the old nickname then --
+   * metadata_cmd_set() resolves "*" to the sender.  SUB and UNSUB never
+   * read the target. */
   need = sizeof(*l) + (size_t)(parc + 1) * sizeof(char *) + 1;
   for (i = 1; i < parc; i++) {
     const char *v = i == 1 ? "*" : parv[i];
@@ -2392,10 +2393,8 @@ int metadata_batch_check_timeout(struct Client *cptr)
  * (%C): its nick once NICK has set it, registered or not, "*" before (and
  * while a NICK is deferred against a held session, which sets no name).
  * Every line of the batch is held as "*" (metadata_batch_take()). */
-static const char *md_batch_reply_target(struct Client *sptr,
-                                         const struct MdBatch *b)
+static const char *md_batch_reply_target(struct Client *sptr)
 {
-  (void)b;
   return cli_name(sptr)[0] ? cli_name(sptr) : "*";
 }
 
@@ -2424,7 +2423,7 @@ static int md_batch_replay(struct Client *sptr, struct MdBatch *b,
 
   ircd_snprintf(0, type, sizeof(type), "%s %s",
                 sets ? METADATA_BATCH_SET_TYPE : METADATA_BATCH_SUB_TYPE,
-                md_batch_reply_target(sptr, b));
+                md_batch_reply_target(sptr));
   /* On the enclosing frame first.  So if this batch opens nothing (the
    * nesting limit) its lines' numerics and standard replies still land
    * together -- in the labeled response, the innermost frame then, or
@@ -2585,7 +2584,8 @@ int metadata_batch_close(struct Client *sptr)
   /* One replay, below the rate limit (m_metadata(): the batch is the
    * unit): its lines -- one kind, SETs or subscriptions -- in the order
    * sent, their replies in the one batch of the kind (exactly one per
-   * SET; none to one per key of a SUB/UNSUB). */
+   * SET; for SUB and UNSUB what each line alone is answered,
+   * metadata_cmd_sub() / metadata_cmd_unsub()). */
   rc = md_batch_replay(sptr, b, outer);
 
   if (rc != CPTR_KILLED) {

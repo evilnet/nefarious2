@@ -8,7 +8,9 @@
  * charged to both, so a debt cannot be shed by logging out, by a second
  * login, by a renamed account or by a full table.  A batch always fits
  * an empty meter; otherwise it is admitted while debt plus cost stays
- * within the window.  A refusal charges nothing.
+ * within the window.  The check charges nothing: a refused batch, like
+ * any batch that is not carried out, is charged by size by its caller
+ * (batch_meter_dead()) before the wait is named.
  *
  * Pure: the caller supplies the clock (`now`), the window, the clamp and
  * the price; the module owns only the per-account table.  No struct

@@ -1083,7 +1083,8 @@ struct MdBatch;
  * opening is refused (metadata_batch_fail(): METADATA_BATCH_INVALID, its
  * lines dead) for a target that is not the client itself, "*" or its own
  * nick -- a channel, another client, anything else.
- * No refusal for rate: the meter judges the batch at its close.  The label
+ * The meter never refuses an opening: it judges the batch at its close
+ * (BATCH_RATE_LIMIT, the caller's, may refuse an opening).  The label
  * of the BATCH + line is kept for the batch's answer (the labeled response
  * at its close) and answers nothing now.  The caller has checked the
  * capability, the reference and the other batch type, and counted the

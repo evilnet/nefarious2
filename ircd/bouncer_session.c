@@ -9311,8 +9311,9 @@ static int bounce_hold_session(struct Client *cptr,
    * batch: the dead socket can never end it, and a held client's batch is
    * never timed out (check_pings() walks sockets): discarded, charged by
    * size, no tail.  The discard also clears the dead batch reference
-   * (con_dead_batch_clear()): nothing can send a line tagged with it any
-   * more, and a revive writes the reviving connection's.  Multiline's open batch is left to the revive's
+   * (con_dead_batch_clear()) and ends a live tail: nothing can send a line
+   * tagged with it any more, and a revive writes the reviving
+   * connection's.  Multiline's open batch is left to the revive's
    * discard. */
   metadata_sub_free(cptr);
   metadata_batch_discard(cptr);
@@ -9610,12 +9611,11 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   /* An open metadata batch likewise (the hold discarded the one of a
    * socket of ours, bounce_hold_session(); this covers a ghost that did
    * not go through it).  Both discards clear the dead batch reference and
-   * the failed batch's window.  Nothing of the temp's is taken here,
-   * before the commit: after it (Step 8b) the ghost takes the reviving
-   * connection's subscriptions, dead reference, fail window, opens count
-   * and metadata batch cooldown.  What the revived ghost keeps of the old
-   * socket is the client-batch meter's connection clocks (con_batch_meter;
-   * multiline has no cooldown of its own) only. */
+   * end a live tail.  Nothing of the temp's is taken here, before the
+   * commit: after it (Step 8b) the ghost takes the reviving connection's
+   * subscriptions, dead reference, opens count and tail.  What the
+   * revived ghost keeps of the old socket is the client-batch meter's
+   * connection clocks (con_batch_meter) only. */
   metadata_batch_discard(ghost);
   batch_end_all(ghost, 0);
   cli_label(ghost)[0] = '\0';
@@ -10009,8 +10009,8 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * before registration, and the temp keeps none -- it is freed next
    * (bounce_free_temp_client()), and the burst after the welcome block
    * (metadata_burst_self_to_client()) sees the new list.  Its dead batch
-   * reference and opens count likewise (metadata_batch_state_move(): its
-   * open batch, if any, and the client-batch meter's clocks stay where
+   * reference, opens count and tail likewise (metadata_batch_state_move():
+   * its open batch, if any, and the client-batch meter's clocks stay where
    * they are).  Here, after the
    * commit: a revive refused above (-1) leaves the temp everything it had
    * for the registration it goes on to, and a held ghost nothing of the

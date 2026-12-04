@@ -19,7 +19,8 @@
  *    can be (BATCH_METER_MD_MEMBER_LINE);
  *  - an opening on a target that is not "*" or the own nick -- a channel
  *    included -- is refused, its reference dead, the metadata tail begun;
- *    there is no refusal for rate at the opening;
+ *    the meter never refuses an opening (it judges the batch at its
+ *    close);
  *  - every member given to the batch adds its price alone (con_line_cost)
  *    and its dead price to the batch's before it is judged;
  *  - the meter at the close (md_batch_admit()), before the batch is
@@ -1220,11 +1221,11 @@ static void test_prereg_reply_target(void **state)
   (void)state;
   assert_int_equal(open_prereg("q4"), 1);
   cli_name(&cli)[0] = '\0';
-  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "*");
+  assert_string_equal(md_batch_reply_target(&cli), "*");
   ircd_strncpy(cli_name(&cli), "early", sizeof(cli_name(&cli)));
-  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "early");
+  assert_string_equal(md_batch_reply_target(&cli), "early");
   cli_status(&cli) = STAT_USER;
-  assert_string_equal(md_batch_reply_target(&cli, cli_md_batch(&cli)), "early");
+  assert_string_equal(md_batch_reply_target(&cli), "early");
 }
 
 

@@ -1596,6 +1596,14 @@ static void client_line_other_tags_flag(void **state)
     { "@+a=b;batch=r PING :x", 1 },
     { "@zzz;batch=r PING :x", 1 },
     { "@label=x PING :x", 1 },
+    /* keys close to an allowed one: the key is compared whole, case and
+     * all; an empty tag between semicolons is no tag */
+    { "@+batch=r;batch=r PING :x", 1 },
+    { "@x/batch=r;batch=r PING :x", 1 },
+    { "@BATCH=r PING :x", 1 },
+    { "@=x;batch=r PING :x", 1 },
+    { "@;batch=r PING :x", 0 },
+    { "@batchX=r PING :x", 1 },
     { "PING :none again", 0 },
   };
   size_t i;
