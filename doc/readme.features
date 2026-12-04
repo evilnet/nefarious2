@@ -100,12 +100,16 @@ This value is used for a client whose connection class sets no recvq.
 The receive buffer may hold that much plus one message of the largest
 size (8,703 bytes) before the client is dropped; the check is made when
 input is read, before it is parsed.  One more allowance is made: while a
-client batch is in flight, the buffer may also hold one batch of its kind
-as large as that kind's max-lines allows it to be on the wire.  A batch
-is in flight while it is open, while its BATCH + line waits in the
-receive buffer, and while a batch of that kind has just ended without
-being carried out and its remaining lines are still arriving (its tail).
-This is given to a client that may send that kind of batch:
+client batch is in flight, the buffer may also hold one batch as large as
+its kind's max-lines allows it to be on the wire -- of the larger kind
+the client may send, whichever kind is in flight, since what follows the
+batch may be a batch of the other kind.  A batch is in flight while it is
+open, while its BATCH + line waits in the receive buffer, and while a
+batch of that kind has stopped before its BATCH - (failed, timed out,
+replaced, refused at its opening) and its remaining lines may still be
+arriving (its tail).  A batch refused or ended at its BATCH - starts no
+tail: none of its lines can still arrive.  A kind counts for a client
+that may send it:
  * draft/multiline, a registered client using it: MULTILINE_MAX_LINES of
    the largest member (the longest body a client line may have, 512
    bytes, with "@batch=<64-byte reference>;draft/multiline-concat " in
@@ -122,15 +126,19 @@ This is given to a client that may send that kind of batch:
    reference and a 30-character nick: 137 bytes) and the closing line (73
    bytes): METADATA_BATCH_MAX_LINES x 586 + 210 bytes, 58,810 at the
    defaults.
-With the defaults and the default recvq the buffer may so hold 70,990
-bytes (9,727 + 61,263) with a multiline batch in flight and 68,537
-(9,727 + 58,810) with a metadata batch in flight.  Tags on the opening or
-closing line (the draft puts client-only tags and a label on the opening)
-count against the usual size above.  The allowance is for one batch: a
-client that sends several full batches at once can still be dropped, and
-when batches of both kinds are in flight the allowance is the larger of
-the two, never their sum.  With no batch in flight the usual size
-applies, whatever capabilities the client has.
+A tail counts as well for a registered client that has dropped its
+kind since.  With the defaults and the default recvq the buffer may so
+hold 70,990 bytes (9,727 + 61,263) with a batch of either kind in flight
+for a client that may send both kinds or a multiline batch only, and
+68,537 (9,727 + 58,810) for one that may send the metadata batch only.
+Tags on the opening or closing line (the draft puts client-only tags and
+a label on the opening) count against the usual size above.  The
+allowance is for one batch: a client that sends several full batches at
+once can still be dropped, and whatever is in flight the allowance is
+the larger of the two kinds' rooms, never their sum.  A client that keeps
+what it has sent within one batch of the largest size it may send stays
+within it.  With no batch in flight the usual size applies, whatever
+capabilities the client has.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
 seconds, plus the period of the check that notices the timeout: the
 timeout fails the batch and starts a tail of the same length.
@@ -2190,9 +2198,9 @@ both clocks.  Otherwise the whole batch is refused with
 "FAIL BATCH MULTILINE_COOLDOWN <seconds> :..." under the batch's label.
 The debt belongs to the account the client is logged in to: a
 reconnect or a second connection of the same account does not clear
-it.  Per server; nothing is sent between servers.  There
-is no refusal for rate at BATCH +; BATCH_RATE_LIMIT still counts
-openings.
+it.  Per server; nothing is sent between servers.  The meter
+never refuses an opening: BATCH_RATE_LIMIT does, with FAIL BATCH
+RATE_LIMIT_EXCEEDED.
 
 What is read and thrown away is charged by size: the members of a batch
 that fails, is refused by the meter or by its target, or times out, and
@@ -2211,10 +2219,14 @@ flooder.  A delivered batch never counts toward that point.  With the
 meter off, all of it goes on the ordinary clock.  A class without fake
 lag pays nothing for any of it.
 
-No debt is taken to be more than one maximum batch's price, 100 x 2 +
-61,263 / 120 + 100 = 810 seconds at the defaults (max-lines x the lag
-minimum + the Excess Flood room / the lag factor + max-lines), or the
-window if that is larger: the longest wait a refusal can name.
+The longest wait a refusal can name is the price of the dearest batch
+that can be admitted: max-lines members of the largest size a member may
+have (a longer one fails its batch), 100 x (2 + 607/120) = 100 x 7 = 700
+seconds at the defaults; no refusal names more unless the server's clock
+stepped back.  The upper bound the code holds a clock to is one maximum
+batch's price on the wire, max-lines x the lag minimum + the Excess
+Flood room / the lag factor + max-lines = 810 seconds at the defaults, or
+the window if that is larger.
 
 Example, at the defaults: a paste of 40 lines of 400 bytes, sent as
 "@batch=p1 PRIVMSG #chan :<400 bytes>" (425 bytes each), costs
@@ -2239,13 +2251,15 @@ CLIENT_BATCH_TIMEOUT
 Seconds a client batch may stay open (its BATCH + read, its BATCH - not
 yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
 nothing of it is delivered or applied.  The same seconds bound how long
-the lines a client still sends behind a batch that ended without being
-carried out are dropped quietly (its tail; the tail also ends at a dead
-BATCH -, at the next BATCH +, or after max-lines dead lines).  A value
-below 1 (0 and negatives included) acts as 1: there is no setting for
-"never".  It is a floor, not a recommendation; realistically it should
-not be less than 5 seconds: a refused batch's remaining lines keep their
-Excess Flood room (see CLIENT_FLOOD) only this long.  The timeout is
+the lines a client still sends behind a batch that stopped before its
+BATCH - (failed, timed out, replaced, or refused at its opening) are
+dropped quietly (its tail; the tail also ends at a dead BATCH -, at the
+next BATCH +, or after max-lines dead lines; a batch refused or ended at
+its BATCH - starts none).  A value below 1 (0 and negatives included)
+acts as 1: there is no setting for "never".  One second is a floor, not
+a recommended value; realistically the setting should not be less than
+5 seconds: the remaining lines of a batch refused at its opening keep
+their Excess Flood room (see CLIENT_FLOOD) only this long.  The timeout is
 noticed at the periodic check of client connections, so a batch may stay
 open up to that check's period longer.
 
@@ -2258,13 +2272,14 @@ open in a minute; 0 turns the limit off.  An opening past it is refused
 at its BATCH + with "FAIL BATCH RATE_LIMIT_EXCEEDED <ref> :...", which
 names no wait, and the lines tagged with its reference are dead lines.
 An opening is counted once its type is known and its reference is
-valid, whatever becomes of it afterwards (a refused target, the meter at
-its close), so the limit bounds how many batches a minute can be read
-and thrown away.  Not counted: an opening with an invalid reference
-(INVALID_REFTAG), one of an unknown or withdrawn type (UNKNOWN_TYPE),
-one answered 461 (an empty reference, a multiline opening with no
-target), one past the limit, and one before registration outside the
-window of the metadata batch's before-connect token or with no target.
+valid, whatever becomes of it afterwards (no target, a refused target,
+the meter at its close), so the limit bounds how many batches a minute
+can be read and thrown away.  Not counted: an opening with an invalid
+reference (INVALID_REFTAG), one of an unknown or withdrawn type
+(UNKNOWN_TYPE), one with an empty reference (461), one past the limit,
+and one before registration outside the window of the metadata batch's
+before-connect token or with no target.  A multiline opening with no
+target is counted, then answered 461.
 This is separate from the meter (MULTILINE_METER_WINDOW,
 METADATA_BATCH_METER_WINDOW), which never refuses an opening.
 
@@ -2390,7 +2405,8 @@ The subscriptions and the batch-opening count belong to the client's
 connection, and nothing of them carries over a disconnect: a client must
 subscribe on every connection. A connection that revives a held session
 (the bouncer) brings its own subscriptions, those of its batch before
-registration, its batch-opening count and its dead batch reference; the
+registration, its batch-opening count, its dead batch reference and a
+batch tail it has live; the
 subscriptions of the session's previous socket are gone, dropped when
 that socket went into hold together with any metadata batch it had left
 open. A device that attaches to a live session keeps its own
@@ -2893,11 +2909,17 @@ nothing.  What is read for a batch that is not applied, and every dead
 line, is charged by size to the connection's metadata meter clock, as for
 multiline: a refused batch's charge is made before the wait is computed,
 so <seconds> includes it; past one window's worth of thrown-away input,
-the rest goes on the ordinary fake-lag clock.  No debt is taken to be
-more than one maximum batch's price, 100 x 2 + 58,810 / 120 + 100 = 790
-seconds at the defaults (max-lines x the lag minimum + the Excess Flood
-room / the lag factor + max-lines), or the window if that is larger: the
-longest wait a refusal can name.
+the rest goes on the ordinary fake-lag clock (for a registered client:
+before registration nothing goes on it, as no line is fake-lagged
+there).  The meter never refuses an opening.  The longest wait a refusal
+can name is the price of the dearest batch that can be admitted:
+max-lines members of the largest size a member may have (584 bytes; a
+longer one fails its batch), 100 x (2 + 584/120) = 100 x 6 = 600 seconds
+at the defaults; no refusal names more unless the server's clock stepped
+back.  The upper bound the code holds a clock to is one maximum batch's
+price on the wire, max-lines x the lag minimum + the Excess Flood room /
+the lag factor + max-lines = 790 seconds at the defaults, or the window
+if that is larger.
 
 Example, at the defaults, for an account whose key limit allows the
 keys: a batch of 100 lines "@batch=s1 METADATA * SET example.org/k00
@@ -2926,7 +2948,7 @@ opening before it is refused FAIL BATCH METADATA_BATCH_INVALID.  The
 per-connection rules do not depend on this setting: with it FALSE a
 bouncer hold still frees the held client's subscriptions, and a revive
 still gives the held client the reviving connection's subscriptions,
-batch-opening count and dead batch reference.  The subscriptions such a
+batch-opening count, dead batch reference and batch tail.  The subscriptions such a
 batch makes belong to the
 connection: a client subscribes on every connection (see
 CAP_evilnet_metadata_batch).  The capability itself is governed by
