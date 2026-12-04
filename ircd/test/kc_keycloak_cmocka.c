@@ -37,6 +37,7 @@ struct fake_req {
     char method[8];
     char body[2048];
     char bearer[64];              /* the admin token sent; "" for none */
+    char client_addr[64];         /* X-IRC-Client-Address sent; "" for none */
     long timeout_ms;
 };
 
@@ -74,6 +75,18 @@ int kc_http_request(const struct kc_http_request *req,
         memcpy(r->body, req->body, req->body_len);
     r->body[req->body_len] = '\0';
     strcpy(r->bearer, req->bearer_token ? req->bearer_token : "");
+    r->client_addr[0] = '\0';
+    {
+        static const char hdr[] = "X-IRC-Client-Address: ";
+        const struct curl_slist *h;
+
+        for (h = req->headers; h; h = h->next) {
+            if (strncmp(h->data, hdr, sizeof(hdr) - 1) == 0) {
+                assert_true(strlen(h->data + sizeof(hdr) - 1) < sizeof(r->client_addr));
+                strcpy(r->client_addr, h->data + sizeof(hdr) - 1);
+            }
+        }
+    }
     r->timeout_ms = req->timeout_ms;
 
     idx = fake_req_count;
@@ -711,6 +724,34 @@ static void test_client_credentials_are_form_encoded(void **state)
     assert_string_equal(fake_reqs[2].body, want);
 }
 
+static void test_client_addr_header_sent(void **state)
+{
+    struct kc_config cfg = { "http://kc", "r", "cid", "sec", 0 };
+    (void)state;
+    assert_int_equal(kc_keycloak_init(&cfg), 0);
+    assert_int_equal(kc_user_verify_password_from("u", "p", "2001:db8::7", grant_cb, NULL), 0);
+    assert_string_equal(fake_reqs[0].client_addr, "2001:db8::7");
+    assert_int_equal(kc_user_verify_password_from("u", "p", NULL, grant_cb, NULL), 0);
+    assert_string_equal(fake_reqs[1].client_addr, "");
+    assert_int_equal(kc_user_verify_password("u", "p", grant_cb, NULL), 0);
+    assert_string_equal(fake_reqs[2].client_addr, "");
+}
+
+static void test_client_addr_rejects_non_address(void **state)
+{
+    static const char *bad[] = { "", "1.2.3.4\r\nX-Evil: 1", "1.2.3.4, 5.6.7.8", "host.example",
+                                 "[::1]", "fe80::1%eth0",
+                                 "1111:2222:3333:4444:5555:6666:7777:8888:9999:aaaa" };
+    struct kc_config cfg = { "http://kc", "r", "cid", "sec", 0 };
+    size_t i;
+    (void)state;
+    assert_int_equal(kc_keycloak_init(&cfg), 0);
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert_int_equal(kc_user_verify_password_from("u", "p", bad[i], grant_cb, NULL), 0);
+        assert_string_equal(fake_reqs[i].client_addr, "");
+    }
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -744,6 +785,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_stale_refresh_after_shutdown_without_init, setup, teardown),
         cmocka_unit_test_setup_teardown(test_nested_refresh_hands_out_the_current_token, setup, teardown),
         cmocka_unit_test_setup_teardown(test_client_credentials_are_form_encoded, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_client_addr_header_sent, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_client_addr_rejects_non_address, setup, teardown),
     };
 
     return cmocka_run_group_tests_name("kc_keycloak", tests, NULL, NULL);

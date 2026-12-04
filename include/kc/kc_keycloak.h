@@ -304,6 +304,17 @@ int kc_user_set_password(const char *id, const char *password,
 int kc_user_verify_password(const char *username, const char *password,
                             kc_grant_cb cb, void *data);
 
+/* As kc_user_verify_password(), and also tells Keycloak which end user the
+ * login came from, in the HTTP header X-IRC-Client-Address, so that its
+ * brute-force protection counts that address and not the ircd's own.
+ * Keycloak believes the header only from a client marked irc.relay.
+ * client_addr must be an IPv4 or IPv6 literal (as inet_pton() reads it);
+ * NULL, "" or anything else sends no header, and is not an error: the
+ * grant goes out as kc_user_verify_password() sends it. */
+int kc_user_verify_password_from(const char *username, const char *password,
+                                 const char *client_addr,
+                                 kc_grant_cb cb, void *data);
+
 /* Trigger Keycloak's built-in "verify email" flow for user id (PUT
  * .../send-verify-email; no body). */
 int kc_user_send_verify_email(const char *id, kc_result_cb cb, void *data);

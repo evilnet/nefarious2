@@ -20,6 +20,7 @@
 #include <kc/kc_jwt.h>
 #include <kc/kc_url.h>
 
+#include <arpa/inet.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1541,8 +1542,23 @@ int kc_user_send_verify_email(const char *id, kc_result_cb cb, void *data)
     return start_op(ctx);
 }
 
+/* True when s is an IPv4 or IPv6 literal, as inet_pton() reads it. */
+static int is_ip_literal(const char *s)
+{
+    unsigned char buf[sizeof(struct in6_addr)];
+
+    return inet_pton(AF_INET, s, buf) == 1 || inet_pton(AF_INET6, s, buf) == 1;
+}
+
 int kc_user_verify_password(const char *username, const char *password,
                             kc_grant_cb cb, void *data)
+{
+    return kc_user_verify_password_from(username, password, NULL, cb, data);
+}
+
+int kc_user_verify_password_from(const char *username, const char *password,
+                                 const char *client_addr,
+                                 kc_grant_cb cb, void *data)
 {
     if (!username || !password || !cb)
         return -1;
@@ -1590,6 +1606,13 @@ int kc_user_verify_password(const char *username, const char *password,
     req.body = body;
     req.body_len = strlen(body);
     req.headers = curl_slist_append(NULL, "Content-Type: application/x-www-form-urlencoded");
+    if (client_addr && is_ip_literal(client_addr)) {
+        char *hdr = str_printf("X-IRC-Client-Address: %s", client_addr);
+        if (hdr) {
+            req.headers = curl_slist_append(req.headers, hdr);
+            free(hdr);
+        }
+    }
     req.timeout_ms = request_timeout_ms();
 
     int rc = kc_http_request(&req, op_response_handler, ctx);
