@@ -962,6 +962,8 @@ static int kc_requests;               /**< request calls made */
 static char next_user[32];            /**< the user the request being made
                                            names (a grant's, a lookup's,
                                            a create's) */
+static char next_addr[64];            /**< the client address the last
+                                           password grant carried ("" = none) */
 static int grant_has_id;              /**< a grant's ID token carries a sub */
 static int create_names_id;           /**< a create's answer names the new
                                            user (its Location header) */
@@ -1121,9 +1123,10 @@ static int kc_request(enum pend_kind kind, void *cb, void *data)
   return 0;
 }
 
-int kc_user_verify_password(const char *username, const char *password,
-                            kc_grant_cb cb, void *data)
+int kc_user_verify_password_from(const char *username, const char *password,
+                                 const char *client_addr, kc_grant_cb cb, void *data)
 {
+  ircd_strncpy(next_addr, client_addr ? client_addr : "", sizeof(next_addr));
   ircd_strncpy(next_user, username, sizeof(next_user));
   return kc_request(P_TOKEN, (void *)cb, data);
 }
@@ -1377,6 +1380,7 @@ static int setup(void **state)
   create_names_id = 1;
   lookup_user = lookup_id = NULL;
   next_user[0] = '\0';
+  next_addr[0] = '\0';
   mail_id[0] = '\0';
   user_pem[0] = scram_salt[0] = '\0';
   jwt_user = "carol";
@@ -1673,6 +1677,85 @@ static void negcache_hit_registration_exits(void **state)
   assert_int_equal(f->touched_after_free, 0);
 }
 
+/** Puts \a c at address \a ip (a connecting client has none in the fixture). */
+static void client_at(struct Client *c, const char *ip)
+{
+  assert_true(ircd_aton(&cli_ip(c), ip));
+}
+
+/** The grant carries the client's address. */
+static void plain_passes_client_address(void **state)
+{
+  struct Client *c;
+  struct fake *f;
+  char data[300];
+
+  sasl_init_once();
+  c = new_client(26, "pam", 0, REG_KEEPS);
+  f = fake_of(c);
+  client_at(c, "203.0.113.7");
+  plain_b64("pam", "pampw", data);
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  assert_int_equal(authenticate(c, data), 0);
+  assert_string_equal(next_addr, "203.0.113.7");
+  pend_deliver(1);
+  run_event_loop();
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+}
+
+/** A password refused for one address is asked again for another: a lock
+ * answers exactly like a wrong password, so a refusal a stranger earned at
+ * one address must not refuse the owner's same credentials at another. */
+static void refused_login_cached_per_address(void **state)
+{
+  struct Client *a, *a2, *b;
+  struct fake *fa, *fa2, *fb;
+  char data[300];
+  int requests;
+
+  sasl_init_once();
+  plain_b64("ron", "ronpw", data);
+
+  /* A: Keycloak refuses (invalid_grant) -> 904 */
+  a = new_client(27, "ron", 0, REG_KEEPS);
+  fa = fake_of(a);
+  client_at(a, "203.0.113.7");
+  requests = kc_requests;
+  assert_int_equal(authenticate(a, "PLAIN"), 0);
+  assert_int_equal(authenticate(a, data), 0);
+  assert_int_equal(kc_requests, requests + 1);
+  pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  run_event_loop();
+  assert_true(has_numeric(fa, ERR_SASLFAIL));
+
+  /* A again (a new connection from the same address): the cached refusal,
+   * 904 and nothing asked of Keycloak */
+  a2 = new_client(28, "ron2", 0, REG_KEEPS);
+  fa2 = fake_of(a2);
+  client_at(a2, "203.0.113.7");
+  requests = kc_requests;
+  assert_int_equal(authenticate(a2, "PLAIN"), 0);
+  assert_int_equal(authenticate(a2, data), 0);
+  assert_int_equal(kc_requests, requests);
+  assert_true(has_numeric(fa2, ERR_SASLFAIL));
+
+  /* B, same credentials: Keycloak is asked, and its yes logs B in */
+  b = new_client(29, "ron3", 0, REG_KEEPS);
+  fb = fake_of(b);
+  client_at(b, "198.51.100.4");
+  requests = kc_requests;
+  assert_int_equal(authenticate(b, "PLAIN"), 0);
+  assert_int_equal(authenticate(b, data), 0);
+  assert_int_equal(kc_requests, requests + 1);
+  assert_string_equal(next_addr, "198.51.100.4");
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+  run_event_loop();
+  assert_false(has_numeric(fb, ERR_SASLFAIL));
+  assert_true(has_numeric(fb, RPL_SASLSUCCESS));
+  assert_true(IsSASLComplete(b));
+  assert_string_equal(cli_saslaccount(b), "ron");
+}
+
 /** OAUTHBEARER's local token check completes the login inside AUTHENTICATE. */
 static void oauthbearer_local_check_registration_exits(void **state)
 {
@@ -1888,7 +1971,7 @@ static void later_answer_registers_from_the_event_loop(void **state)
   assert_int_equal(f->touched_after_free, 0);
 }
 
-/** libkc fails the grant before kc_user_verify_password() returns: the
+/** libkc fails the grant before kc_user_verify_password_from() returns: the
  * handler returns with the client alive, and registration runs from the
  * event loop. */
 static void inline_failure_registers_from_the_event_loop(void **state)
@@ -6523,6 +6606,8 @@ int main(void)
     cmocka_unit_test_setup(inline_success_answers_in_one_labeled_batch, setup),
     cmocka_unit_test_setup(later_answer_inside_another_line_takes_none_of_its_label, setup),
     cmocka_unit_test_setup(negcache_hit_registration_exits, setup),
+    cmocka_unit_test_setup(plain_passes_client_address, setup),
+    cmocka_unit_test_setup(refused_login_cached_per_address, setup),
     cmocka_unit_test_setup(oauthbearer_local_check_registration_exits, setup),
     cmocka_unit_test_setup(ecdsa_response_registration_exits, setup),
     cmocka_unit_test_setup(scram_ack_registration_exits, setup),

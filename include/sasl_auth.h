@@ -64,9 +64,13 @@ struct SASLSession {
   char               authcid[ACCOUNTLEN + 1];  /**< Authentication identity */
   char               authzid[ACCOUNTLEN + 1];  /**< Authorization identity (may differ) */
 
-  /* Auth cache credential hash (PLAIN only) */
-  uint64_t           cred_hash;          /**< SipHash of username+password */
-  int                cred_hash_valid;    /**< Whether cred_hash is populated */
+  /* Auth cache credential hashes (PLAIN only) */
+  uint64_t           cred_hash;          /**< SipHash of username+password:
+                                              the positive cache's key */
+  uint64_t           neg_hash;           /**< SipHash of username+password+
+                                              client address: the negative
+                                              cache's key */
+  int                cred_hash_valid;    /**< Whether both hashes are populated */
 
   /* SCRAM-SHA-256 state (Phase 3) */
   char              *scram_client_first_bare;  /**< "n=user,r=client_nonce" */

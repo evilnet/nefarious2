@@ -162,6 +162,9 @@ static void sasl_mark_healthy(void);
 /* ==================================================================
  * Auth cache — negative (failed) and positive (successful) PLAIN
  * results, keyed by SipHash-2-4 of lowercase(username)+NUL+password.
+ * The negative cache's key adds NUL+the client's address: Keycloak's
+ * brute-force lock answers exactly like a wrong password, so a refusal
+ * earned at one address must not refuse the same credentials at another.
  * ================================================================== */
 
 #define AUTHCACHE_BUCKETS 1024
@@ -223,18 +226,24 @@ static uint64_t siphash24(const void *src, size_t len, const uint8_t key[16])
 static uint8_t authcache_siphash_key[16];
 static int     authcache_initialized = 0;
 
-/** Compute SipHash of lowercase(username) + NUL + password. */
-static uint64_t authcache_hash(const char *username, const char *password)
+/** Compute SipHash of lowercase(username) + NUL + password, and with
+ * \a addr (the negative cache's key) + NUL + addr. */
+static uint64_t authcache_hash(const char *username, const char *password,
+                               const char *addr)
 {
-  char buf[ACCOUNTLEN + 1 + 512 + 1]; /* username + NUL + password */
+  /* username + NUL + password [+ NUL + address] */
+  char buf[ACCOUNTLEN + 1 + 512 + 1 + SOCKIPLEN + 1];
   size_t ulen = strlen(username);
   size_t plen = strlen(password);
+  size_t alen = addr ? strlen(addr) : 0;
   size_t total, i;
 
   if (ulen > ACCOUNTLEN)
     ulen = ACCOUNTLEN;
   if (plen > 512)
     plen = 512;
+  if (alen > SOCKIPLEN)
+    alen = SOCKIPLEN;
   total = ulen + 1 + plen;
 
   /* Lowercase username into buffer */
@@ -242,6 +251,11 @@ static uint64_t authcache_hash(const char *username, const char *password)
     buf[i] = ToLower(username[i]);
   buf[ulen] = '\0';
   memcpy(buf + ulen + 1, password, plen);
+  if (addr) {
+    buf[total] = '\0';
+    memcpy(buf + total + 1, addr, alen);
+    total += 1 + alen;
+  }
 
   return siphash24(buf, total, authcache_siphash_key);
 }
@@ -1634,7 +1648,7 @@ static void sasl_client_refused(const char *reason)
   }
 }
 
-/** Callback from kc_user_verify_password(). */
+/** Callback from kc_user_verify_password_from(). */
 static void sasl_plain_answer(int result, const struct kc_access_token *token,
                               const char *reason, void *data)
 {
@@ -1687,7 +1701,7 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
     if (session->cred_hash_valid) {
       poscache_insert(session->authcid, session->authcid, session->cred_hash,
                       kcid);
-      negcache_remove(session->cred_hash);
+      negcache_remove(session->neg_hash);
     }
 
     log_write(LS_SYSTEM, L_INFO, 0,
@@ -1730,7 +1744,7 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
       /* Update auth caches — only for actual auth failures, not connectivity errors */
       if ((result == KC_FORBIDDEN || result == KC_DISABLED || result == KC_NOT_FOUND)
           && session->cred_hash_valid) {
-        negcache_insert(session->authcid, session->cred_hash);
+        negcache_insert(session->authcid, session->neg_hash);
         poscache_remove(session->cred_hash);
       }
 
@@ -1776,6 +1790,7 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
   const char *p;
   const char *end = (const char *)decoded + len;
   struct sasl_cb_ctx *ctx;
+  char client_addr[SOCKIPLEN + 1];
 
   /* Parse PLAIN: authzid\0authcid\0password
    * authzid may be empty (starts with \0).
@@ -1827,12 +1842,17 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
               authcid_str, authzid_str, sptr);
   }
 
+  /* The client's address: Keycloak's brute-force detector counts failures
+   * by it, and the negative cache is kept per address. */
+  ircd_strncpy(client_addr, ircd_ntoa(&cli_ip(sptr)), sizeof(client_addr));
+
   /* Auth cache check — avoids Keycloak round-trip for repeated attempts */
   if (authcache_initialized) {
-    uint64_t cred_hash = authcache_hash(authcid_str, password_str);
+    uint64_t cred_hash = authcache_hash(authcid_str, password_str, NULL);
+    uint64_t neg_hash = authcache_hash(authcid_str, password_str, client_addr);
 
-    /* 1. Negative cache — reject known-bad credentials immediately */
-    if (negcache_check(cred_hash)) {
+    /* 1. Negative cache — reject credentials refused at this address */
+    if (negcache_check(neg_hash)) {
       log_write(LS_SYSTEM, L_DEBUG, 0,
                 "SASL PLAIN: Negative cache hit for %s (client %C)",
                 authcid_str, sptr);
@@ -1865,8 +1885,9 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
       }
     }
 
-    /* Save hash in session for callback to update caches */
+    /* Save hashes in session for callback to update caches */
     session->cred_hash = cred_hash;
+    session->neg_hash = neg_hash;
     session->cred_hash_valid = 1;
   }
 
@@ -1883,7 +1904,8 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
   log_write(LS_SYSTEM, L_DEBUG, 0,
             "SASL PLAIN: Verifying credentials for %s via Keycloak (client %C)",
             authcid_str, sptr);
-  if (kc_user_verify_password(authcid_str, password_str, sasl_plain_cb, ctx) != 0)
+  if (kc_user_verify_password_from(authcid_str, password_str, client_addr,
+                                   sasl_plain_cb, ctx) != 0)
     return sasl_kc_not_started(sptr, ctx, "PLAIN");
 
   return 0;
