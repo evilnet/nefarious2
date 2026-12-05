@@ -963,7 +963,8 @@ extern void history_report_store_info(struct Client *to);
  * through replay_leg_done(@a sptr, @a seq, ...): REPLAY_LEG_PENDING.  A leg
  * that cannot be federated while a storage peer that may hold the rest is
  * linked (no request slot, federation off here), or while one is away, is
- * the local rows, REPLAY_PARTIAL.
+ * the local rows, REPLAY_PARTIAL; so is a leg that would be federated
+ * when @a may_federate is 0 and a storage peer is linked.
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
  * @return Row count (0 = nothing to replay), -1 on error, or
@@ -971,6 +972,7 @@ extern void history_report_store_info(struct Client *to);
 extern int chathistory_replay_leg(struct Client *sptr, const char *target,
                                   int limit, const char *since_timestamp,
                                   const char *since_msgid, unsigned long seq,
+                                  int may_federate,
                                   struct HistoryMessage **out, int *flags);
 
 /** Free partial federation chunk reassembly buffers (CH B read responses and
