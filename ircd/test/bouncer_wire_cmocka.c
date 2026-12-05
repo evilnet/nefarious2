@@ -3295,6 +3295,40 @@ static void activity_emit_due_rule(void **s)
   assert_int_equal(bounce_activity_emit_due(0, 0, 5000, 0, 300), 0);
 }
 
+/* bounce_install_last_active(ours, session_la, device_la, now): the
+ * session's clock on a BX P receiver.  The new holder (our connection)
+ * takes the promoter's rule; any other receiver only merges, never
+ * inventing "now": the promoter's la= behind the line supplies the value
+ * (fix round 1, M-1 / M1). */
+static void install_never_invents_now_on_a_replica(void **s)
+{
+  (void)s;
+  /* Not ours: a plain merge. */
+  assert_int_equal(bounce_install_last_active(0, 1000, 500, 5000), 1000);
+  assert_int_equal(bounce_install_last_active(0, 500, 1000, 5000), 1000);
+  assert_int_equal(bounce_install_last_active(0, 1000, 9000, 5000), 5000);
+  assert_int_equal(bounce_install_last_active(0, 9000, 1000, 5000), 5000);
+  assert_int_equal(bounce_install_last_active(0, 0, 0, 5000), 0);    /* unknown stays unknown */
+  assert_int_equal(bounce_install_last_active(0, 0, 3000, 5000), 3000);
+  /* Ours: the promoter's rule (never 0: it is the face's clock). */
+  assert_int_equal(bounce_install_last_active(1, 1000, 500, 5000), 1000);
+  assert_int_equal(bounce_install_last_active(1, 500, 1000, 5000), 1000);
+  assert_int_equal(bounce_install_last_active(1, 0, 0, 5000), 5000);
+}
+
+/* bounce_peer_device_first_active(session_la, now): the roster clock a BX C
+ * receiver files another server's device at -- the session's last
+ * activity, never past our clock; unknown (0) when that is unknown, never
+ * "now" (its server's la= right behind the BX C supplies it). */
+static void peer_device_starts_unknown_when_the_session_is(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_peer_device_first_active(1000, 5000), 1000);
+  assert_int_equal(bounce_peer_device_first_active(9000, 5000), 5000);
+  assert_int_equal(bounce_peer_device_first_active(0, 5000), 0);
+  assert_int_equal(bounce_peer_device_first_active(-1, 5000), 0);
+}
+
 static void away_all_star_is_star(void **s)
 {
   struct bounce_away_member m[3];
@@ -4030,6 +4064,8 @@ int main(void)
     cmocka_unit_test(promote_is_never_activity),
     cmocka_unit_test(device_starts_at_the_sessions_time),
     cmocka_unit_test(activity_emit_due_rule),
+    cmocka_unit_test(install_never_invents_now_on_a_replica),
+    cmocka_unit_test(peer_device_starts_unknown_when_the_session_is),
     cmocka_unit_test(away_unknown_member_counts_present),
     cmocka_unit_test(away_without_text_is_never_back),
     cmocka_unit_test(away_newest_text_wins),

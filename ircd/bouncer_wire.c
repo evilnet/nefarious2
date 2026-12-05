@@ -1020,6 +1020,19 @@ long bounce_promote_last_active(long session_la, long winner_la, long now)
   return bounce_la_clamp(t, now);
 }
 
+long bounce_install_last_active(int ours, long session_la, long device_la,
+                                long now)
+{
+  if (ours)
+    return bounce_promote_last_active(session_la, device_la, now);
+  return bounce_la_merge(bounce_la_clamp(session_la, now), device_la, now);
+}
+
+long bounce_peer_device_first_active(long session_la, long now)
+{
+  return bounce_la_merge(0, session_la, now);
+}
+
 long bounce_device_first_active(int is_activity, long session_la, long now)
 {
   if (is_activity || session_la <= 0)

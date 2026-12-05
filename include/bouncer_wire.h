@@ -1860,6 +1860,29 @@ extern long bounce_la_merge(long cur, long la, long now);
 extern long bounce_promote_last_active(long session_la, long winner_la,
                                        long now);
 
+/** The session's clock where a BX P is received.  On the new holder (the
+ * promoted connection is ours, \a ours) the promoter's rule
+ * (bounce_promote_last_active(): a face's clock is never 0).  On any other
+ * receiver only a merge -- \a session_la clamped to our clock, raised to
+ * \a device_la (bounce_la_merge()) -- and never "now": a copy that knows
+ * nothing stays unknown, and the promoter's la= behind the line supplies
+ * the value (a "now" here could never be lowered by it).
+ * @param[in] ours       1 when the new primary is our connection.
+ * @param[in] session_la Our copy of the session's clock.
+ * @param[in] device_la  The promoted device's clock as we know it.
+ * @param[in] now        This server's clock. */
+extern long bounce_install_last_active(int ours, long session_la,
+                                       long device_la, long now);
+
+/** The roster clock a BX C receiver files another server's device at: the
+ * session's last activity, clamped to our clock, and 0 (unknown) when that
+ * is unknown -- never "now", which nothing here knows (the device's server
+ * says its time right behind the BX C, BX U la=, and the merge raises it).
+ * Every reader of a roster clock takes 0 as unknown.
+ * @param[in] session_la The session's last activity here.
+ * @param[in] now        This server's clock. */
+extern long bounce_peer_device_first_active(long session_la, long now);
+
 /** The clock a device starts with on a server: now when its connect is
  * activity (bounce_connect_is_activity(), on its own server); else the
  * session's last activity, clamped to our clock, and now only when that
