@@ -2518,7 +2518,13 @@ static void bounce_repoint_file(struct BouncerSession *record, struct Client *c)
       record->hs_aliases[record->hs_alias_count++] = *from;
       bounce_db_put(record);
     } else
-      session_roster_add(record, full, NULL, CurrentTime);
+      /* A re-file is no activity: our device's own clock (now only when
+       * it has none), as its la= behind the BX C tells the receivers
+       * (bounce_announce_alias()). */
+      session_roster_add(record, full, NULL,
+                         (time_t)bounce_device_first_active(
+                           0, cli_user(c) ? (long)cli_user(c)->last : 0,
+                           (long)CurrentTime));
   }
   for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
     if (s != record)
@@ -4529,7 +4535,12 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
   }
   if (!session_roster_has(s, alias)) {
     ircd_snprintf(0, full, sizeof(full), "%s%s", cli_yxx(&me), cli_yxx(alias));
-    session_roster_add(s, full, NULL, CurrentTime);
+    /* A re-file is no activity: the device's own clock (now only when it
+     * has none), as its la= behind the BX C tells the receivers. */
+    session_roster_add(s, full, NULL,
+                       (time_t)bounce_device_first_active(
+                         0, cli_user(alias) ? (long)cli_user(alias)->last : 0,
+                         (long)CurrentTime));
   }
   bounce_announce_alias(s, alias, p);
   if (s->hs_state == BOUNCE_HOLDING && MyConnect(p) && IsBouncerHold(p))
@@ -10793,6 +10804,13 @@ static void bounce_announce_alias(struct BouncerSession *session,
    * the session from the report -- a demoted face's own away included
    * (fix round 3). */
   own_away_send(alias, NULL);
+  /* ... and its own activity time (BX U la=): a receiver files a device
+   * it did not know at the session's clock, and a re-file or a demote is
+   * no activity, so every server ends on the device's real time. */
+  if (cli_user(alias))
+    bounce_emit_last_active(alias_full,
+                            (time_t)bounce_la_clamp((long)cli_user(alias)->last,
+                                                    (long)CurrentTime));
 }
 
 /** Is the survivor of a swap plaintext for m_join's +Z rule, as this
