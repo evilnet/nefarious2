@@ -616,7 +616,9 @@ static void forward_channel_history(struct Client *sptr, struct Channel *chptr,
    * other end cannot apply it: a +P channel keeps nothing (the store
    * checks that too), and a +Y sender's line is kept as a gap row with
    * no text (store_channel_history).  A store that does not know the
-   * gap type ('G') drops the line, which keeps no text either. */
+   * gap type ('G') drops the line, which keeps no text either (empty
+   * content always goes as a plain W, whose parser rejects an unknown
+   * type; send_ch_write). */
   if (chptr->mode.exmode & EXMODE_NOSTORAGE)
     return;
   if (IsNoStorage(sptr)) {

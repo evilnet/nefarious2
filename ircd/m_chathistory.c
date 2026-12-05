@@ -4114,8 +4114,9 @@ static void process_write_forward(const char *target, const char *msgid,
       history_redact_message(target, target_msgid);
   }
 
-  /* Check if this is a new channel for Layer 1 advertisement */
-  int is_new_channel = (history_has_channel(target) == 0);
+  /* Check if this is a new channel for Layer 1 advertisement; a gap row
+   * alone does not make one, as on the local store's path. */
+  int is_new_channel = type != HISTORY_GAP && (history_has_channel(target) == 0);
 
   /* The row's trim owner: the account the forwarder named, else the
    * forwarding server (the sender's own IP and server are not on the
