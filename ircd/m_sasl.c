@@ -388,7 +388,7 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * (sasl=PLAIN,OAUTHBEARER,SCRAM-SHA-256 against services' PLAIN), and a
      * client that rebuilds its list from 908 would drop working
      * mechanisms.  Services' list only when the capability has none. */
-    const char *mechs = cap_sasl_mechanisms();
+    const char *mechs = cap_sasl_mechanisms_to(acptr);
     send_reply(acptr, ERR_SASLMECHS, mechs ? mechs : data);
     /* A 908 answers a mechanism services do not offer: the exchange
      * cannot go on.  It ends now, with its 904, as a D F ends it -- not at

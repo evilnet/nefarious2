@@ -562,8 +562,9 @@ int bounce_account_deauth_apply(struct Client *acptr)
   return 0;
 }
 
-const char *cap_sasl_mechanisms(void)
+const char *cap_sasl_mechanisms_to(struct Client *cptr)
 {
+  (void)cptr;
   return cap_mechs;
 }
 

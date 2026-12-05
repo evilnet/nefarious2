@@ -792,8 +792,9 @@ int feature_int(enum Feature feat)
 }
 
 /* m_cap.c: what the sasl capability advertises (RPL_SASLMECHS). */
-const char *cap_sasl_mechanisms(void)
+const char *cap_sasl_mechanisms_to(struct Client *cptr)
 {
+  (void)cptr;
   return "PLAIN,EXTERNAL,OAUTHBEARER,SCRAM-SHA-256,ECDSA-NIST256P-CHALLENGE";
 }
 

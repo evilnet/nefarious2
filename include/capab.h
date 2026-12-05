@@ -200,8 +200,15 @@ extern void client_check_caps(struct Client *client, struct Client *replyto);
 extern int cap_lookup(const char **caplist_p, int *neg_p, int *cap_out, unsigned long *flags_out);
 
 /* The sasl capability's current value (mechanism list), or NULL: what CAP
- * LS advertises, and what RPL_SASLMECHS (908) lists. */
+ * LS advertises, and what RPL_SASLMECHS (908) lists, to a client still
+ * registering. */
 extern const char *cap_sasl_mechanisms(void);
+/* The same for a registered client (CAP NEW goes only to them): without
+ * the mechanisms only IAuth would take, which serves no registered
+ * client. */
+extern const char *cap_sasl_mechanisms_registered(void);
+/* The value for this client: one of the two above. */
+extern const char *cap_sasl_mechanisms_to(struct Client *cptr);
 
 /* Whether CAP LS offers the sasl capability. */
 extern int cap_sasl_offered(void);

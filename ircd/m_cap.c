@@ -443,18 +443,19 @@ sasl_list_append(char *buf, size_t size, const char *list)
  * list, in @a relay's order (SASL_LOCAL_MERGE).  At most what CAP LS can
  * carry as a value (send_caplist_lines()'s "=<value>" in 128 bytes); a name that
  * does not fit whole is left out.
+ * @param[out] merged Where the list is built.
+ * @param[in] size Size of @a merged (at most SASL_MECHS_LEN - 1).
  * @param[in] local The local tier's list.
  * @param[in] relay The list IAuth or services offer.
- * @return The merged list, in a static buffer.
+ * @return @a merged.
  */
 static const char *
-sasl_merge_mechanisms(const char *local, const char *relay)
+sasl_merge_mechanisms(char *merged, size_t size, const char *local,
+                      const char *relay)
 {
-  static char merged[SASL_MECHS_LEN - 1];
-
   merged[0] = '\0';
-  sasl_list_append(merged, sizeof(merged), local);
-  sasl_list_append(merged, sizeof(merged), relay);
+  sasl_list_append(merged, size, local);
+  sasl_list_append(merged, size, relay);
   return merged;
 }
 
@@ -463,14 +464,20 @@ sasl_merge_mechanisms(const char *local, const char *relay)
  * or services'), else SASL_DEFAULT_MECHANISMS.  With SASL_LOCAL_MERGE the
  * tier's list is followed by what IAuth or services take that the tier
  * does not (while they can take it: sasl_relay_available()), since
- * m_authenticate() passes a mechanism the tier does not take on to them.
+ * m_authenticate() passes a mechanism the tier does not take on to them --
+ * except, for a registered client (@a registered), IAuth's: while IAuth
+ * handles SASL every mechanism the tier does not take goes to IAuth, which
+ * serves only clients that are registering (sendto_iauth()), so a
+ * registered client's re-authentication with one of them fails.
  * Also the list RPL_SASLMECHS (908) gives, so that a client rebuilding
  * its list from 908 keeps what CAP offered.
+ * @param[in] registered Non-zero: the value for a registered client.
  * @return Mechanism string, or NULL if none available.
  */
-const char *
-cap_sasl_mechanisms(void)
+static const char *
+sasl_mechanisms_view(int registered)
 {
+  static char merged[2][SASL_MECHS_LEN - 1];
   /* Local Keycloak mechanisms take priority.
    * Without SASL_LOCAL_MERGE this overrides any P10 SASL M broadcast from
    * X3 (stored by sasl_mechanisms_announced(), which then tells clients
@@ -480,15 +487,48 @@ cap_sasl_mechanisms(void)
     const char *relay;
 
     /* IAuth, when it handles SASL, takes every mechanism the tier does not
-     * (m_authenticate()): its own list, not one services stored. */
+     * (m_authenticate()): its own list, not one services stored -- and
+     * none for a registered client. */
     if (feature_bool(FEAT_SASL_LOCAL_MERGE) && sasl_relay_available()
+        && !(registered && auth_iauth_handles_sasl())
         && (relay = auth_iauth_handles_sasl() ? auth_iauth_sasl_mechs()
                                               : sasl_relay_mechanisms()))
-      return sasl_merge_mechanisms(local_mechs, relay);
+      return sasl_merge_mechanisms(merged[!!registered],
+                                   sizeof(merged[0]), local_mechs, relay);
     return local_mechs;
   }
 
   return sasl_relay_mechanisms();
+}
+
+/** The sasl capability's value for a client still registering: CAP LS,
+ * and 908 (sasl_mechanisms_view()).
+ * @return Mechanism string, or NULL if none available.
+ */
+const char *
+cap_sasl_mechanisms(void)
+{
+  return sasl_mechanisms_view(0);
+}
+
+/** The sasl capability's value for a registered client: CAP LS, 908, and
+ * CAP NEW, which only registered clients get (send_cap_notify()).
+ * @return Mechanism string, or NULL if none available.
+ */
+const char *
+cap_sasl_mechanisms_registered(void)
+{
+  return sasl_mechanisms_view(1);
+}
+
+/** The sasl capability's value for @a cptr (registered or not).
+ * @param[in] cptr A local client.
+ * @return Mechanism string, or NULL if none available.
+ */
+const char *
+cap_sasl_mechanisms_to(struct Client *cptr)
+{
+  return sasl_mechanisms_view(IsUser(cptr));
 }
 
 /** Check if the SASL server is available.
@@ -944,7 +984,9 @@ cap_change_untold(struct Client *cptr, const struct capabilities *cap,
 }
 
 /** The value CAP NEW gives \a cap, as CAP LS 302 spells it now: sasl's
- * mechanism list (cap_sasl_mechanisms()) and draft/webpush's vapid=<key>
+ * mechanism list as a registered client sees it -- only registered clients
+ * are sent CAP NEW (cap_sasl_mechanisms_registered()) -- and
+ * draft/webpush's vapid=<key>
  * (get_vapid_pubkey()), whatever the caller had at hand; any other
  * capability keeps \a value.  NULL or "" for none.  The webpush value is
  * in a static buffer, good until the next call. */
@@ -954,7 +996,7 @@ cap_new_value(const struct capabilities *cap, const char *value)
   static char webpush_val[sizeof("vapid=") + VAPID_KEY_LEN];
 
   if (cap->cap == CAP_SASL)
-    return cap_sasl_mechanisms();
+    return cap_sasl_mechanisms_registered();
   if (cap->cap == CAP_DRAFT_WEBPUSH) {
     const char *vapid = get_vapid_pubkey();
 
@@ -1036,7 +1078,7 @@ send_caplist_lines(struct Client *sptr, const struct CapSet *set,
     if (is_ls && cap_version >= 302) {
       /* For SASL, use effective mechanism list (dynamic or default fallback) */
       if (capab_list[i].cap == CAP_SASL) {
-        const char *mechs = cap_sasl_mechanisms();
+        const char *mechs = cap_sasl_mechanisms_to(sptr);
         if (mechs)
           val_len = ircd_snprintf(0, valbuf, sizeof(valbuf), "=%s", mechs);
       } else if (capab_list[i].cap == CAP_DRAFT_MULTILINE) {

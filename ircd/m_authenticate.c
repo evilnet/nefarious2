@@ -329,7 +329,7 @@ int m_authenticate(struct Client* cptr, struct Client* sptr, int parc, char* par
   if (!cli_saslsession(cptr) && !cli_saslcookie(cptr)
       && !(IsWebIRCPending(cptr) && cli_saslheld(cptr))
       && !sasl_mechanism_name_ok(parv[1])) {
-    const char *mechs = cap_sasl_mechanisms();
+    const char *mechs = cap_sasl_mechanisms_to(cptr);
     const char *listed = sasl_mechanism_listed(parv[1], mechs);
 
     if (!listed) {

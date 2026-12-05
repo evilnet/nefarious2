@@ -233,16 +233,17 @@ static void start_up(void)
   }
 }
 
-/** A registered local user that did CAP LS 302 (cap-notify implied);
- * its CAP LS reply stays in the sent record. */
-static struct Client *user302_ls(const char *nick)
+/** A local client that did CAP LS 302 (cap-notify implied): a
+ * registered user, or one still registering (@a status); its CAP LS
+ * reply stays in the sent record. */
+static struct Client *client302_ls(const char *nick, unsigned int status)
 {
   struct Client *c;
   char sub[] = "LS", ver[] = "302";
   char *parv[4] = { "CAP", sub, ver, NULL };
 
   start_up();
-  c = fake(nick, STAT_USER);
+  c = fake(nick, status);
 
   cli_connect(c) = calloc(1, sizeof(struct Connection));
   assert_non_null(cli_connect(c));
@@ -251,6 +252,13 @@ static struct Client *user302_ls(const char *nick)
   GlobalClientList = c;
   m_cap(c, c, 3, parv);
   return c;
+}
+
+/** A registered local user that did CAP LS 302 (cap-notify implied);
+ * its CAP LS reply stays in the sent record. */
+static struct Client *user302_ls(const char *nick)
+{
+  return client302_ls(nick, STAT_USER);
 }
 
 /** The same, its CAP LS reply not recorded: the sent record is what the
@@ -310,16 +318,17 @@ static struct Client *server_links(const char *name)
   return c;
 }
 
-/** What CAP LS 302 says of sasl to a new client: "sasl=<value>", "sasl",
- * or "" when it is not listed.  Leaves nothing in the sent record. */
-static const char *ls_sasl(void)
+/** What CAP LS 302 says of sasl to a client, registered or not (@a
+ * status): "sasl=<value>", "sasl", or "" when it is not listed.  Leaves
+ * nothing in the sent record. */
+static const char *ls_sasl_as(unsigned int status)
 {
   static char out[LINE];
   struct Client *c;
   int from = nsent, i;
 
   out[0] = '\0';
-  c = user302_ls("lsprobe");
+  c = client302_ls("lsprobe", status);
   for (i = from; i < nsent; i++) {
     const char *p = strstr(sent[i].text, "sasl");
     if (p && (p[-1] == ' ' || p[-1] == ':')) {
@@ -334,6 +343,18 @@ static const char *ls_sasl(void)
   /* Off the client list again: it is not one of the test's clients. */
   GlobalClientList = cli_next(c);
   return out;
+}
+
+/** ... to a registered user (as every cap-notify client is). */
+static const char *ls_sasl(void)
+{
+  return ls_sasl_as(STAT_USER);
+}
+
+/** ... to a client still registering. */
+static const char *ls_sasl_unregistered(void)
+{
+  return ls_sasl_as(STAT_UNKNOWN_USER);
 }
 
 static int setup(void **state)
@@ -1753,7 +1774,7 @@ static void merge_iauth_list(void **state)
   sasl_mechanisms_announced("x3.test", "PLAIN");
   user302("n");
   assert_string_equal(get_sasl_mechanisms(), "PLAIN");
-  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,EXTERNAL");
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER,EXTERNAL");
 }
 
 /** The tier going down leaves services' list alone; recovery puts the
@@ -2033,8 +2054,10 @@ static void named_match_leaving_clears_any_announcer(void **state)
  * ==================================================================== */
 
 /** IAuth sets a list, then goes: the merged value no longer names its
- * mechanisms, and clients are told (here by the event that follows, as
- * the IAuth policy line or the rehash tells). */
+ * mechanisms.  Registered clients -- the ones cap-notify tells -- were
+ * never offered IAuth's mechanisms (merge_iauth_list_not_for_registered),
+ * so the event that follows (the IAuth policy line, or the rehash) tells
+ * them nothing. */
 static void iauth_gone_list_leaves_merge(void **state)
 {
   (void)state;
@@ -2051,8 +2074,9 @@ static void iauth_gone_list_leaves_merge(void **state)
   iauth_sasl = 0;                       /* policy without S, or removed */
   assert_null(get_sasl_mechanisms());
   assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER");
-  assert_int_equal(sasl_tell_now("IAuth policy"), 1);
-  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER");
+  assert_int_equal(sasl_tell_now("IAuth policy"), 0);
+  assert_int_equal(nsent, 0);
 }
 
 /** The same with no tier under SASL_SERVER "*": IAuth's list no longer
@@ -2106,6 +2130,62 @@ static void iauth_fallback_list_goes_with_iauth(void **state)
 
   iauth_sasl = 0;
   assert_null(get_sasl_mechanisms());
+}
+
+/* ====================================================================
+ * A registered client is not offered IAuth's mechanisms
+ *
+ * IAuth serves a client only while it registers (sendto_iauth() sends
+ * nothing for a client whose check is over), and while IAuth handles
+ * SASL every mechanism the tier does not take goes to IAuth
+ * (m_authenticate()), so a registered client's re-authentication with
+ * one of them fails ("service unavailable").  CAP LS to a registered
+ * client, CAP NEW (only registered clients get it) and 908 to a
+ * registered client give the tier's list alone then.
+ * ==================================================================== */
+
+/** IAuth's list arriving: a client still registering sees it after the
+ * tier's; a registered one does not, and is told nothing. */
+static void merge_iauth_list_not_for_registered(void **state)
+{
+  struct Client *n;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  n = user302("n");
+  iauth_mechs = "PLAIN,EXTERNAL";
+  set_sasl_mechanisms("PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER,PLAIN,EXTERNAL");
+  assert_string_equal(cap_sasl_mechanisms_to(n), "OAUTHBEARER");
+
+  /* The tier going down: IAuth's list is all there is (merge or not,
+   * as before): told. */
+  local_mechs = NULL;
+  sasl_tell_now("health change");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL");
+}
+
+/** Services' list (IAuth not handling SASL) is for registered clients
+ * too: a services relay serves them. */
+static void merge_services_list_for_registered(void **state)
+{
+  struct Client *n;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  n = user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  assert_string_equal(cap_sasl_mechanisms_to(n), "OAUTHBEARER,PLAIN");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN");
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER,PLAIN");
 }
 
 int main(void)
@@ -2188,6 +2268,8 @@ int main(void)
     T(iauth_gone_any_server_no_tier_is_del),
     T(iauth_list_read_as_it_is_now),
     T(iauth_fallback_list_goes_with_iauth),
+    T(merge_iauth_list_not_for_registered),
+    T(merge_services_list_for_registered),
 #undef T
   };
 

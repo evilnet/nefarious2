@@ -312,7 +312,7 @@ void sasl_failure_count(struct Client *cptr) { counted_failures++; }
 static struct Client *abandoned;
 void sasl_exchange_abandoned(struct Client *cptr, int timeout) { abandoned = cptr; }
 /* m_cap.c: what the sasl capability advertises (none here). */
-const char *cap_sasl_mechanisms(void) { return NULL; }
+const char *cap_sasl_mechanisms_to(struct Client *cptr) { return NULL; }
 void sendrawto_one(struct Client *to, const char *pattern, ...) {}
 void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description) {}

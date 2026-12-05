@@ -56,8 +56,9 @@ static int sasl_list_announced;
  * (sasl_mechanisms_server_gone()). */
 static char sasl_list_source[HOSTLEN + 1];
 
-/** What CAP LS says of sasl: whether it is offered, and its value
- * (cap_sasl_mechanisms(); empty for none). */
+/** What CAP LS says of sasl to a registered client -- cap-notify clients
+ * are registered ones (send_cap_notify()): whether it is offered, and its
+ * value (cap_sasl_mechanisms_registered(); empty for none). */
 struct sasl_told {
   int offered;
   char value[512];
@@ -73,7 +74,7 @@ static struct sasl_told sasl_last_told;
  */
 static void sasl_told_now(struct sasl_told *told)
 {
-  const char *value = cap_sasl_mechanisms();
+  const char *value = cap_sasl_mechanisms_registered();
 
   told->offered = cap_sasl_offered();
   ircd_strncpy(told->value, value ? value : "", sizeof(told->value));

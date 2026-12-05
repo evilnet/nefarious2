@@ -4383,7 +4383,7 @@ static int iauth_cmd_sasl_mechs(struct IAuth *iauth, struct Client *cli,
 
   /* What the sasl capability advertises (cap_sasl_mechanisms(), as for
    * services' list in ms_sasl()), IAuth's own only when it has none. */
-  mechs = cap_sasl_mechanisms();
+  mechs = cap_sasl_mechanisms_to(cli);
   send_reply(cli, ERR_SASLMECHS, mechs ? mechs : params[0]);
 
   /* A 908 answers a mechanism IAuth does not offer: the exchange cannot go
