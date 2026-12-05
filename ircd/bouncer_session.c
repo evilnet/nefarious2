@@ -14591,6 +14591,10 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
    * see fakelag_grant(). */
   fakelag_grant(sptr);
 
+  /* The end of this device's registration: the registered view of sasl,
+   * if it differs from what its CAP LS gave it (cap_sasl_registered()). */
+  cap_sasl_registered(sptr);
+
   /* Step 3 copied the primary's user modes, privileges and snomask onto
    * the alias; tell its client what it is attached as, the way
    * register_user() does for a fresh connection. */

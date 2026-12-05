@@ -238,12 +238,14 @@ static void start_up(void)
 /** A local client that did CAP LS 302 (cap-notify implied): a
  * registered user, or one still registering (@a status); its CAP LS
  * reply stays in the sent record. */
-static struct Client *client302_ls(const char *nick, unsigned int status)
+static struct Client *client_ls(const char *nick, unsigned int status,
+                                const char *version)
 {
   struct Client *c;
-  char sub[] = "LS", ver[] = "302";
+  char sub[] = "LS", ver[8];
   char *parv[4] = { "CAP", sub, ver, NULL };
 
+  ircd_strncpy(ver, version ? version : "", sizeof(ver));
   start_up();
   c = fake(nick, status);
 
@@ -252,8 +254,33 @@ static struct Client *client302_ls(const char *nick, unsigned int status)
   con_client(cli_connect(c)) = c;
   cli_next(c) = GlobalClientList;
   GlobalClientList = c;
-  m_cap(c, c, 3, parv);
+  m_cap(c, c, version ? 3 : 2, parv);
   return c;
+}
+
+/** The same with CAP LS 302 (cap-notify implied). */
+static struct Client *client302_ls(const char *nick, unsigned int status)
+{
+  return client_ls(nick, status, "302");
+}
+
+/** A client still registering, after its CAP LS (@a version, NULL for a
+ * bare CAP LS), its reply not recorded. */
+static struct Client *registering(const char *nick, const char *version)
+{
+  int from = nsent;
+  struct Client *c = client_ls(nick, STAT_UNKNOWN_USER, version);
+
+  nsent = from;
+  return c;
+}
+
+/** @a c's registration ends (register_user(), a revive, an alias
+ * attach): it is a user now, and the end of registration runs. */
+static void registers(struct Client *c)
+{
+  cli_status(c) = STAT_USER;
+  cap_sasl_registered(c);
 }
 
 /** A registered local user that did CAP LS 302 (cap-notify implied);
@@ -2363,6 +2390,100 @@ static void rehash_merge_on_off_on(void **state)
   assert_int_equal(nsent, 0);
 }
 
+/* ====================================================================
+ * The end of registration: the registered view is told to a client
+ * that was given the other one
+ *
+ * A client does its CAP LS 302 before registering, so it holds the value
+ * for a client still registering; cap-notify tells registered clients the
+ * registered view.  Where the two differ (SASL_LOCAL_MERGE with IAuth
+ * handling SASL: IAuth's mechanisms are only for clients still
+ * registering), the client is sent CAP NEW with the registered value once
+ * at the end of its registration, and from then on holds what later
+ * tellings are diffed against.
+ * ==================================================================== */
+
+/** Views equal (no IAuth): nothing at registration. */
+static void registration_views_equal_tells_nothing(void **state)
+{
+  struct Client *c;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  c = registering("r", "302");
+  registers(c);
+  assert_int_equal(nsent, 0);
+}
+
+/** IAuth handles SASL with a mechanism the tier lacks: the client was
+ * given the longer value; at registration it is sent the registered
+ * value, once.  IAuth then going tells registered clients nothing (their
+ * view did not change), and a client still registering sees the shorter
+ * list on its next CAP LS. */
+static void registration_iauth_merge_tells_registered_value(void **state)
+{
+  struct Client *c;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN,EXTERNAL";
+  set_sasl_mechanisms("PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+  c = registering("r", "302");
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+
+  registers(c);
+  assert_int_equal(nsent, 1);
+  assert_ptr_equal(sent[0].to, c);
+  assert_string_equal(sent_text(0), ":irc.test CAP r NEW :sasl=OAUTHBEARER");
+  nsent = 0;
+
+  iauth_sasl = 0;
+  assert_int_equal(sasl_tell_now("IAuth policy without SASL"), 0);
+  assert_int_equal(nsent, 0);
+  assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER");
+}
+
+/** A client without cap-notify (a bare CAP LS, nothing requested): it
+ * hears of no change, at registration either. */
+static void registration_no_cap_notify_tells_nothing(void **state)
+{
+  struct Client *c;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  set_sasl_mechanisms("PLAIN");
+  c = registering("r", NULL);
+  registers(c);
+  assert_int_equal(nsent, 0);
+}
+
+/** sasl not offered (CAP_sasl off): its CAP LS did not list it, and
+ * registration tells nothing of it. */
+static void registration_sasl_not_offered_tells_nothing(void **state)
+{
+  struct Client *c;
+  (void)state;
+
+  cap_sasl_off = 1;
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  set_sasl_mechanisms("PLAIN");
+  c = registering("r", "302");
+  registers(c);
+  assert_int_equal(nsent, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2452,6 +2573,10 @@ int main(void)
     T(set_merge_same_value_tells_nothing),
     T(set_local_mechanisms_logged_by_name),
     T(rehash_merge_on_off_on),
+    T(registration_views_equal_tells_nothing),
+    T(registration_iauth_merge_tells_registered_value),
+    T(registration_no_cap_notify_tells_nothing),
+    T(registration_sasl_not_offered_tells_nothing),
 #undef T
   };
 

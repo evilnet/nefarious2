@@ -904,6 +904,9 @@ int register_user(struct Client *cptr, struct Client *sptr)
         /* Post-registration fake-lag credit, and the shared-pool allowance:
          * see fakelag_grant(). */
         fakelag_grant(ghost);
+        /* The end of this connection's registration: the registered view
+         * of sasl, if it differs from what its CAP LS gave it. */
+        cap_sasl_registered(ghost);
 
         /* Notify client if their nick changed (ghost had different nick) */
         if (ircd_strcmp(original_nick, cli_name(ghost)) != 0) {
@@ -1218,6 +1221,9 @@ int register_user(struct Client *cptr, struct Client *sptr)
     /* Post-registration fake-lag credit, and the shared-pool allowance:
      * see fakelag_grant(). */
     fakelag_grant(sptr);
+    /* The end of registration: the registered view of sasl, if it differs
+     * from what the client's CAP LS gave it (cap_sasl_registered()). */
+    cap_sasl_registered(sptr);
 
     if (cli_snomask(sptr) & SNO_NOISY)
       set_snomask(sptr, cli_snomask(sptr) & SNO_NOISY, SNO_ADD);

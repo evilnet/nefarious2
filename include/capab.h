@@ -209,6 +209,11 @@ extern const char *cap_sasl_mechanisms(void);
 extern const char *cap_sasl_mechanisms_registered(void);
 /* The value for this client: one of the two above. */
 extern const char *cap_sasl_mechanisms_to(struct Client *cptr);
+/* The end of a local client's registration (a fresh one, a bouncer
+ * revive, an alias attach): a cap-notify CAP 302 client is told the
+ * registered view of sasl when it differs from what it was given before
+ * registration. */
+extern void cap_sasl_registered(struct Client *cptr);
 
 /* Whether CAP LS offers the sasl capability. */
 extern int cap_sasl_offered(void);

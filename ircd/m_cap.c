@@ -540,6 +540,48 @@ cap_sasl_mechanisms_to(struct Client *cptr)
   return sasl_mechanisms_view(IsUser(cptr));
 }
 
+/** The end of @a cptr's registration -- register_user() for a fresh
+ * connection, its bouncer revive (the reviving connection on the ghost),
+ * and an alias attach (bounce_setup_local_alias()): each is the end of
+ * registration for that connection, and what it was told is that
+ * connection's.  A client does its CAP LS before registering, so it holds
+ * the value for a client still registering (sasl_mechanisms_view(0)),
+ * while cap-notify tells registered clients the registered view
+ * (sasl_mechanisms_view(1), what sasl_tell_now() diffs against).  Where
+ * the two differ -- SASL_LOCAL_MERGE with IAuth handling SASL: IAuth's
+ * mechanisms are only for clients still registering -- a cap-notify CAP
+ * 302 client whose CAP LS listed sasl is sent CAP NEW with the registered
+ * value, once, here; from then on it holds the value later tellings are
+ * diffed against.  Nothing for a client whose two views are equal, one
+ * without cap-notify, or an older client with cap-notify, which never saw
+ * a value (send_cap_notify() tells such a client no new value either).
+ * Whether sasl is offered does not depend on the view
+ * (cap_sasl_offered()), so this is never a CAP DEL.
+ * @param[in] cptr A local client that has just registered.
+ */
+void
+cap_sasl_registered(struct Client *cptr)
+{
+  const struct capabilities *cap = cap_named("sasl");
+  const char *before, *after;
+
+  if (!cap || !MyConnect(cptr) || !IsUser(cptr)
+      || !cap_notify_wanted(cptr) || !cap_notify_v302(cptr))
+    return;
+  if (!cap_sasl_offered() || cap_change_untold(cptr, cap, 1))
+    return;                     /* its CAP LS did not list sasl */
+  before = sasl_mechanisms_view(0);
+  after = sasl_mechanisms_view(1);
+  if (!before == !after && (!before || strcmp(before, after) == 0))
+    return;
+  if (after)
+    sendrawto_one(cptr, ":%s CAP %s NEW :sasl=%s", cli_name(&me),
+                  cli_name(cptr), after);
+  else
+    sendrawto_one(cptr, ":%s CAP %s NEW :sasl", cli_name(&me),
+                  cli_name(cptr));
+}
+
 /** Check if the SASL server is available.
  * @return 1 if SASL server is connected and mechanisms available, 0 otherwise.
  */
