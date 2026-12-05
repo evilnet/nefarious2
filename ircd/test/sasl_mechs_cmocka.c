@@ -2188,6 +2188,67 @@ static void merge_services_list_for_registered(void **state)
   assert_string_equal(ls_sasl_unregistered(), "sasl=OAUTHBEARER,PLAIN");
 }
 
+/* ====================================================================
+ * The value is a clean list: empty names and repeats dropped
+ *
+ * A respelled setting that names the same mechanisms (a trailing comma,
+ * a name twice) changes nothing clients are told.
+ * ==================================================================== */
+
+/** The tier's list respelled (SASL_LOCAL_MECHANISMS with a trailing
+ * comma, an empty name, a repeat in other case): CAP LS gives the clean
+ * list and a telling finds nothing to send; a real change is told. */
+static void respelled_tier_list_tells_nothing(void **state)
+{
+  (void)state;
+
+  local_mechs = "OAUTHBEARER";
+  user302("n");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+
+  local_mechs = "OAUTHBEARER,";
+  assert_int_equal(sasl_tell_now("rehash"), 0);
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+  local_mechs = ",OAUTHBEARER,,oauthbearer";
+  assert_int_equal(sasl_tell_now("rehash"), 0);
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER");
+  assert_int_equal(nsent, 0);
+
+  local_mechs = "OAUTHBEARER,PLAIN,";
+  assert_int_equal(sasl_tell_now("rehash"), 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN");
+}
+
+/** The same for SASL_DEFAULT_MECHANISMS (no tier, nothing stored). */
+static void respelled_default_list_tells_nothing(void **state)
+{
+  (void)state;
+
+  default_mechs = "PLAIN,EXTERNAL";
+  user302("n");
+  default_mechs = "PLAIN,,EXTERNAL,PLAIN,";
+  assert_int_equal(sasl_tell_now("rehash"), 0);
+  assert_string_equal(ls_sasl(), "sasl=PLAIN,EXTERNAL");
+}
+
+/** With SASL_LOCAL_MERGE, a respelled tier list (merged already dropped
+ * empty names): nothing told either. */
+static void respelled_tier_list_merged_tells_nothing(void **state)
+{
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  nsent = 0;
+
+  local_mechs = "OAUTHBEARER,,";
+  assert_int_equal(sasl_tell_now("rehash"), 0);
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2270,6 +2331,9 @@ int main(void)
     T(iauth_fallback_list_goes_with_iauth),
     T(merge_iauth_list_not_for_registered),
     T(merge_services_list_for_registered),
+    T(respelled_tier_list_tells_nothing),
+    T(respelled_default_list_tells_nothing),
+    T(respelled_tier_list_merged_tells_nothing),
 #undef T
   };
 

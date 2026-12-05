@@ -439,24 +439,29 @@ sasl_list_append(char *buf, size_t size, const char *list)
   }
 }
 
-/** The local tier's list followed by each mechanism of @a relay it does not
- * list, in @a relay's order (SASL_LOCAL_MERGE).  At most what CAP LS can
- * carry as a value (send_caplist_lines()'s "=<value>" in 128 bytes); a name that
- * does not fit whole is left out.
- * @param[out] merged Where the list is built.
- * @param[in] size Size of @a merged (at most SASL_MECHS_LEN - 1).
- * @param[in] local The local tier's list.
- * @param[in] relay The list IAuth or services offer.
- * @return @a merged.
+/** A clean list into @a buf: @a first's names, then each name of @a then
+ * (NULL: none) that is not listed yet, each once (case ignored, the
+ * first spelling kept), no empty name, whole names only -- at most what
+ * CAP LS can carry as a value (send_caplist_lines()'s "=<value>" in 128
+ * bytes; a name that does not fit is left out).  So a respelled setting
+ * that names the same mechanisms (a trailing comma, a name twice) gives
+ * the same value, and tells clients nothing (sasl_tell_now()).
+ * @param[out] buf Where the list is built.
+ * @param[in] size Size of @a buf (at most SASL_MECHS_LEN - 1).
+ * @param[in] first A list (the local tier's, or the only one).
+ * @param[in] then A list whose other names follow (SASL_LOCAL_MERGE:
+ *   the list IAuth or services offer), or NULL.
+ * @return @a buf, or NULL when the list has no name.
  */
 static const char *
-sasl_merge_mechanisms(char *merged, size_t size, const char *local,
-                      const char *relay)
+sasl_clean_mechanisms(char *buf, size_t size, const char *first,
+                      const char *then)
 {
-  merged[0] = '\0';
-  sasl_list_append(merged, size, local);
-  sasl_list_append(merged, size, relay);
-  return merged;
+  buf[0] = '\0';
+  sasl_list_append(buf, size, first);
+  if (then)
+    sasl_list_append(buf, size, then);
+  return buf[0] ? buf : NULL;
 }
 
 /** The mechanisms the sasl capability advertises now (CAP LS 302's
@@ -468,24 +473,27 @@ sasl_merge_mechanisms(char *merged, size_t size, const char *local,
  * except, for a registered client (@a registered), IAuth's: while IAuth
  * handles SASL every mechanism the tier does not take goes to IAuth, which
  * serves only clients that are registering (sendto_iauth()), so a
- * registered client's re-authentication with one of them fails.
+ * registered client's re-authentication with one of them fails.  Always a
+ * clean list (sasl_clean_mechanisms()).
  * Also the list RPL_SASLMECHS (908) gives, so that a client rebuilding
  * its list from 908 keeps what CAP offered.
  * @param[in] registered Non-zero: the value for a registered client.
- * @return Mechanism string, or NULL if none available.
+ * @return Mechanism string (in a static buffer, one per view), or NULL if
+ *   none available.
  */
 static const char *
 sasl_mechanisms_view(int registered)
 {
-  static char merged[2][SASL_MECHS_LEN - 1];
+  static char value[2][SASL_MECHS_LEN - 1];
+  char *buf = value[!!registered];
   /* Local Keycloak mechanisms take priority.
    * Without SASL_LOCAL_MERGE this overrides any P10 SASL M broadcast from
    * X3 (stored by sasl_mechanisms_announced(), which then tells clients
    * nothing: this value does not change). */
   const char *local_mechs = sasl_local_mechanisms();
-  if (local_mechs) {
-    const char *relay;
+  const char *relay;
 
+  if (local_mechs) {
     /* IAuth, when it handles SASL, takes every mechanism the tier does not
      * (m_authenticate()): its own list, not one services stored -- and
      * none for a registered client. */
@@ -493,12 +501,13 @@ sasl_mechanisms_view(int registered)
         && !(registered && auth_iauth_handles_sasl())
         && (relay = auth_iauth_handles_sasl() ? auth_iauth_sasl_mechs()
                                               : sasl_relay_mechanisms()))
-      return sasl_merge_mechanisms(merged[!!registered],
-                                   sizeof(merged[0]), local_mechs, relay);
-    return local_mechs;
+      return sasl_clean_mechanisms(buf, sizeof(value[0]), local_mechs, relay);
+    return sasl_clean_mechanisms(buf, sizeof(value[0]), local_mechs, NULL);
   }
 
-  return sasl_relay_mechanisms();
+  relay = sasl_relay_mechanisms();
+  return relay ? sasl_clean_mechanisms(buf, sizeof(value[0]), relay, NULL)
+               : NULL;
 }
 
 /** The sasl capability's value for a client still registering: CAP LS,
