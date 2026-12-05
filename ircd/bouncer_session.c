@@ -8071,7 +8071,9 @@ bsc_forward:
                     cli_yxx(sptr), parv[4]);
       for (i = 0; i < session->hs_alias_count; i++) {
         if (0 == strcmp(session->hs_aliases[i].ba_numeric, full_numeric)) {
-          session->hs_aliases[i].ba_last_active = la;
+          /* The holder's figure, never past our clock. */
+          session->hs_aliases[i].ba_last_active =
+            (time_t)bounce_la_clamp((long)la, (long)CurrentTime);
           session->hs_aliases[i].ba_caps = caps;
           session->hs_aliases[i].ba_caps_known = (caps != 0);
           matched_alias = 1;
@@ -8084,7 +8086,8 @@ bsc_forward:
          * line that changed nothing of ours (an alias's, or one naming
          * the peer's copy while our client holds the slot) is not our
          * primary's activity. */
-        session->hs_last_active = la;
+        session->hs_last_active =
+          (time_t)bounce_la_clamp((long)la, (long)CurrentTime);
         bsa_la_carried = 1;
       }
     }
@@ -16147,16 +16150,21 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
       struct AccountSessions *as = bounce_find_by_account(cli_user(who)->account);
       struct BouncerSession *sess;
       int i;
+      /* Grow-only, clamped to our clock (bounce_la_merge()): a peer's
+       * clock may run ahead, and a future value here would stick. */
       for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext) {
         if (!IsBouncerAlias(who)) {
-          if (sess->hs_client == who && la > sess->hs_last_active)
-            sess->hs_last_active = la;
+          if (sess->hs_client == who)
+            sess->hs_last_active =
+              (time_t)bounce_la_merge((long)sess->hs_last_active, (long)la,
+                                      (long)CurrentTime);
           continue;
         }
         for (i = 0; i < sess->hs_alias_count; i++)
-          if (0 == strcmp(sess->hs_aliases[i].ba_numeric, alias_numeric)
-              && la > sess->hs_aliases[i].ba_last_active)
-            sess->hs_aliases[i].ba_last_active = la;
+          if (0 == strcmp(sess->hs_aliases[i].ba_numeric, alias_numeric))
+            sess->hs_aliases[i].ba_last_active =
+              (time_t)bounce_la_merge((long)sess->hs_aliases[i].ba_last_active,
+                                      (long)la, (long)CurrentTime);
       }
     }
     goto forward;
