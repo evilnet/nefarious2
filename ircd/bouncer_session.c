@@ -772,6 +772,7 @@ static struct BouncerSession *bounce_find_by_token_sessid(const char *account,
 static void bounce_arm_hold_timer(struct BouncerSession *session, time_t min_delay);
 static void bounce_emit_connect_count(struct BouncerSession *session);
 static void bounce_emit_total_active(struct BouncerSession *session);
+static void bounce_emit_last_active(const char *full_numeric, time_t la);
 static void bounce_repair_realname(struct Client *ghost, const char *realname);
 static enum bounce_demote_bar demote_eligibility_for(enum bounce_demote_stage stage,
                                                      struct Client *face,
@@ -8782,7 +8783,15 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * aggregation (no recompute at a promote, user 2026-11-07). */
     face_keeps_shown_away(session, old_primary, alias);
     session->hs_state = BOUNCE_ACTIVE;
-    session->hs_last_active = CurrentTime;
+    /* A promotion is never activity: the session's clock becomes the
+     * later of its own and the promoted device's, never "now" (a
+     * declared-away device that takes over keeps the time it was given;
+     * an old primary active after the device attached is not stepped
+     * back).  Restated to every server behind the BX P (below). */
+    session->hs_last_active =
+      (time_t)bounce_promote_last_active((long)session->hs_last_active,
+                                         (long)winner_activity,
+                                         (long)CurrentTime);
     session->hs_disconnect_time = 0;
     ircd_strncpy(session->hs_origin, cli_yxx(cli_user(alias)->server),
                   sizeof(session->hs_origin));
@@ -8838,6 +8847,20 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
                         winner_server);
   /* The outgoing stretch was just accrued: the new holder gets the total. */
   bounce_emit_total_active(session);
+  /* ... and the session's clock under the new primary's numeric, forced
+   * (no quiet period, no device needed): every receiver of the BX P keeps
+   * the later of its own copy and this, so no server shows the promotion
+   * as activity and all of them end on the same time.  BX P itself stays
+   * as it was (the line a legacy server and X3 parse). */
+  {
+    char full_numeric[6];
+
+    ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
+                  cli_yxx(cli_user(alias)->server), cli_yxx(alias));
+    /* What the replicas now know of the primary's activity. */
+    session->hs_last_active_emitted = session->hs_last_active;
+    bounce_emit_last_active(full_numeric, session->hs_last_active);
+  }
 
   /* A4: Remove old primary from channels silently.
    * After this, callers' exit_client() produces no visible QUIT
@@ -9203,6 +9226,21 @@ static void bounce_emit_total_active(struct BouncerSession *session)
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
                         "U %s :ta=%Tu", full_numeric, session->hs_total_active);
+}
+
+/** Tell the BX-aware peers a connection's activity time (BX U
+ * <YYXXX> :la=<ts>), the one emitter of la= (bouncer_wire.h: the activity
+ * clocks).  Receivers merge it by max, clamped to their clock
+ * (bounce_la_merge()), into the primary's clock or the device's roster
+ * entry, whichever the numeric is there.  @a full_numeric is a live
+ * client's server YY plus its XXX (never built from hs_origin, #3).
+ * Nothing for an unknown time. */
+static void bounce_emit_last_active(const char *full_numeric, time_t la)
+{
+  if (!full_numeric || !full_numeric[0] || la <= 0)
+    return;
+  sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
+                        "U %s :la=%lu", full_numeric, (unsigned long)la);
 }
 
 /** Tell the BX-aware peers a session's connection count (BX U cc=), so a
