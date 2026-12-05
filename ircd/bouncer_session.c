@@ -6881,12 +6881,12 @@ static int bounce_held_copy_yields(struct BouncerSession *s,
   s->hs_state = BOUNCE_ACTIVE;
   s->hs_disconnect_time = 0;
   /* A merge is never activity: our copy's clock is a real observation
-   * and stays (never 0, never past our clock).  The holder's next la=
+   * and stays (never past our clock; unknown stays unknown, never
+   * "now", which an la= could not lower).  The holder's next la=
    * or BS A raises it (a promoter's la= follows its BX P); until then
    * the two copies can differ (registered: split-merge agreement). */
   s->hs_last_active =
-    (time_t)bounce_promote_last_active((long)s->hs_last_active, 0,
-                                       (long)CurrentTime);
+    (time_t)bounce_la_clamp((long)s->hs_last_active, (long)CurrentTime);
   s->hs_restore_pending = 0;
   bounce_hold_reason_done(s, 0);
   ircd_strncpy(s->hs_origin, cli_yxx(cli_user(peer)->server),
@@ -10512,12 +10512,13 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
     session->hs_client = ghost;
     handoff_set(session, NULL);   /* every install drops the hand-off */
     /* A merge is never activity: our copy's clock is a real observation
-     * and stays (never 0, never past our clock).  The holder's next la=
+     * and stays (never past our clock; unknown stays unknown, never
+     * "now", which an la= could not lower).  The holder's next la=
      * or BS A raises it (a promoter's la= follows its BX P); until then
      * the two copies can differ (registered: split-merge agreement). */
     session->hs_last_active =
-      (time_t)bounce_promote_last_active((long)session->hs_last_active, 0,
-                                         (long)CurrentTime);
+      (time_t)bounce_la_clamp((long)session->hs_last_active,
+                              (long)CurrentTime);
     session->hs_disconnect_time = 0;
   } else {
     /* The session stays held, held now by the introducing server: our
@@ -11586,12 +11587,12 @@ int bounce_yield_held_ghost(struct BouncerSession *session, struct Client *ghost
   target->hs_state = BOUNCE_ACTIVE;
   target->hs_disconnect_time = 0;
   /* A merge is never activity: our copy's clock is a real observation
-   * and stays (never 0, never past our clock).  The holder's next la=
+   * and stays (never past our clock; unknown stays unknown, never
+   * "now", which an la= could not lower).  The holder's next la=
    * or BS A raises it (a promoter's la= follows its BX P); until then
    * the two copies can differ (registered: split-merge agreement). */
   target->hs_last_active =
-    (time_t)bounce_promote_last_active((long)target->hs_last_active, 0,
-                                       (long)CurrentTime);
+    (time_t)bounce_la_clamp((long)target->hs_last_active, (long)CurrentTime);
   target->hs_restore_pending = 0;
   ircd_strncpy(target->hs_origin, cli_yxx(cli_user(new_primary)->server),
                sizeof(target->hs_origin));
@@ -14084,12 +14085,14 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
        * Without this, the session stays HOLDING on remote replicas and
        * exit_one_client destroys it instead of re-holding on disconnect. */
       bsess->hs_state = BOUNCE_ACTIVE;
-      /* A promotion is never activity (bounce_promote_alias() keeps the
-       * same rule): the later of our copy of the session's clock and the
-       * promoted device's, never "now" while either is known.  The
-       * promoter's la= behind this line raises it to its own figure. */
+      /* A promotion is never activity: the later of our copy of the
+       * session's clock and the promoted device's.  On the new holder
+       * (our connection) the promoter's rule, a face's clock never 0;
+       * anywhere else only a merge, never "now" -- the promoter's la=
+       * behind this line supplies its figure (bounce_install_last_active). */
       bsess->hs_last_active =
-        (time_t)bounce_promote_last_active((long)bsess->hs_last_active,
+        (time_t)bounce_install_last_active(MyConnect(new_client),
+                                           (long)bsess->hs_last_active,
                                            (long)device_la,
                                            (long)CurrentTime);
       /* Our connection is the primary now: say its time once, so every
@@ -15319,12 +15322,13 @@ track_alias:
   if (session && !session_roster_has(session, alias))
     /* Another server's device starts at the session's last activity, read
      * before it is filed -- never "now": nothing here knows whether its
-     * connect was activity (a declared-away one is not).  Its server says
-     * its real time right behind this line (BX U la=), and the merge
-     * raises it (bounce_device_first_active()). */
+     * connect was activity (a declared-away one is not); 0 (unknown) when
+     * the session's is unknown.  Its server says its real time right
+     * behind this line (BX U la=), and the merge raises it
+     * (bounce_peer_device_first_active()). */
     session_roster_add(session, alias_numeric, alias_profile,
-                       (time_t)bounce_device_first_active(
-                         0, (long)bounce_session_last_active(session),
+                       (time_t)bounce_peer_device_first_active(
+                         (long)bounce_session_last_active(session),
                          (long)CurrentTime));
 
   /* Add alias to each of the primary's channels with CHFL_ALIAS */
