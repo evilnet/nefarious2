@@ -690,9 +690,9 @@ extern int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
  * @a viewer may name (it may see the channel, ShowChannel(), or it is an
  * oper) and metadata_entry_viewable() lets it view the entry.  LIST's
  * avatar tag asks the same (metadata_list_avatar()), so a LIST row never
- * shows what GET would refuse: a +s channel LIST names to one it invited
- * (IsInvited()) or to a local oper listing secret channels is no GET
- * target for them.
+ * shows what GET would refuse: a +s channel LIST names to a client
+ * invited to it (IsInvited()) or to a local oper listing secret channels
+ * is no GET target for them.
  * @param[in] viewer Client the value would be sent to.
  * @param[in] chptr Channel the key belongs to.
  * @param[in] visibility METADATA_VIS_PUBLIC or METADATA_VIS_PRIVATE.
