@@ -146,6 +146,7 @@ IRCD_SRC = \
 	input_hold.c \
 	ircd_relay.c \
 	ircd_reply.c \
+	reply_tag.c \
 	ircd_res.c \
 	ircd_reslib.c \
 	ircd_signal.c \
@@ -767,8 +768,9 @@ ircd_relay.o: ircd_relay.c ../config.h ../include/ircd_relay.h \
 ircd_reply.o: ircd_reply.c ../config.h ../include/ircd_reply.h \
   ../include/client.h ../include/ircd.h ../include/ircd_log.h \
   ../include/ircd_snprintf.h ../include/msg.h ../include/msgq.h \
-  ../include/numeric.h ../include/s_conf.h ../include/s_debug.h \
-  ../include/send.h
+  ../include/numeric.h ../include/reply_tag.h ../include/s_conf.h \
+  ../include/s_debug.h ../include/send.h
+reply_tag.o: reply_tag.c ../include/reply_tag.h
 ircd_res.o: ircd_res.c ../include/client.h ../include/ircd_alloc.h \
   ../include/ircd_log.h ../include/ircd_osdep.h ../include/ircd_reply.h \
   ../include/ircd_string.h ../include/ircd_snprintf.h ../include/ircd.h \

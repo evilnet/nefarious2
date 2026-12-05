@@ -33,9 +33,11 @@
 #include "ircd_string.h"
 #include "ircd.h"
 #include "match.h"
+#include "metadata.h"
 #include "msg.h"
 #include "numeric.h"
 #include "random.h"
+#include "reply_tag.h"
 #include "send.h"
 #include "struct.h"
 #include "sys.h"
@@ -493,11 +495,15 @@ void list_next_channels(struct Client *cptr)
 
           modebuf[0] = modebuf[1] = parabuf[0] = '\0';
           channel_modes(cptr, modebuf, parabuf, sizeof(parabuf), chptr, NULL);
-          send_reply(cptr, RPL_LIST | SND_EXPLICIT, "%s %u :[%s%s%s] %s",
-                     chptr->chname, chptr->users, modebuf, (parabuf[0] ? " " : ""),
-                     parabuf, chptr->topic);
+          send_reply_tag(cptr, LIST_AVATAR_TAG,
+                         metadata_list_avatar(cptr, chptr),
+                         RPL_LIST | SND_EXPLICIT, "%s %u :[%s%s%s] %s",
+                         chptr->chname, chptr->users, modebuf,
+                         (parabuf[0] ? " " : ""), parabuf, chptr->topic);
         } else {
-          send_reply(cptr, RPL_LIST, chptr->chname, chptr->users, chptr->topic);
+          send_reply_tag(cptr, LIST_AVATAR_TAG,
+                         metadata_list_avatar(cptr, chptr), RPL_LIST,
+                         chptr->chname, chptr->users, chptr->topic);
         }
       }
     }
