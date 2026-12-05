@@ -1389,21 +1389,48 @@ SASL_LOCAL_MERGE
  * Type: boolean
  * Default: FALSE
 
-With SASL_LOCAL on and Keycloak reachable, CAP LS (sasl=) and RPL_SASLMECHS
-(908) list SASL_LOCAL_MECHANISMS alone by default, even though a mechanism that
-list does not name is still passed on to services (or IAuth) when a client asks
-for it. A client that picks its mechanism from the advertised list then never
-offers the others. When SASL_LOCAL_MERGE is on, the list is
-SASL_LOCAL_MECHANISMS followed by each mechanism services (or IAuth) offer that
-it does not name, while services can take it. For example, with
-SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL, clients
-see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords and
-certificates by X3.
+With SASL_LOCAL on and Keycloak reachable, CAP LS (sasl=), CAP NEW and
+RPL_SASLMECHS (908) list SASL_LOCAL_MECHANISMS alone by default, even though a
+mechanism that list does not name is still passed on to services (or IAuth)
+when a client asks for it. A client that picks its mechanism from the
+advertised list then never offers the others. When SASL_LOCAL_MERGE is on, the
+list is SASL_LOCAL_MECHANISMS followed by each mechanism services (or IAuth)
+offer that it does not name (case ignored), in services' order. For example,
+with SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL,
+clients see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords
+and certificates by X3.
 
-Services' part of the value drops out when the list services announced does
-(see SASL_SERVER: the services server leaving, or an empty list). Under the
-default '*', SASL_DEFAULT_MECHANISMS counts as available at all times (this
-server counts as one), even with no services server linked.
+Whose list follows the local one: IAuth's own list while IAuth handles SASL
+(its policy has S; every mechanism the local tier does not take goes to IAuth
+then); otherwise the list services announced ("SASL * * M"), or
+SASL_DEFAULT_MECHANISMS when they announced none. It follows only while that
+side can take a mechanism: IAuth with a list, or a server matching a named
+SASL_SERVER linked (under '*' always).
+
+Services' part drops out when the list services announced does (see
+SASL_SERVER: the server that announced it leaving under '*', a server matching
+a named SASL_SERVER leaving, or an empty list), or when no server matching a
+named SASL_SERVER is linked. Under the default '*', SASL_DEFAULT_MECHANISMS
+counts as available at all times (this server counts as one), even with no
+services server linked. IAuth's part drops out as soon as IAuth no longer
+handles SASL (a policy without S, its program removed by a rehash) or
+withdraws its list.
+
+IAuth serves only clients that are still registering, so a registered client
+is never offered IAuth's part: CAP LS and 908 to a registered client, and
+CAP NEW (which only registered clients receive), list SASL_LOCAL_MECHANISMS
+alone while IAuth handles SASL. Services' part is offered to registered
+clients too (SASL re-authentication goes through services for it).
+
+The value is a clean list: empty names and repeats are dropped, and it is at
+most 126 bytes, what CAP LS can carry (128 bytes with the '='): names are
+placed the local list's first, and a name that does not fit whole is left out.
+CAP LS, 908 and CAP NEW give the same value. Cap-notify clients are told a changed value with CAP NEW
+when services announce or leave, the local tier's health changes, IAuth's list
+or policy changes, a rehash ends, or this setting (or SASL_LOCAL,
+SASL_LOCAL_MECHANISMS, SASL_DEFAULT_MECHANISMS, SASL_SERVER, CAP_sasl) is
+changed with /SET; nothing when the value is the same. With Keycloak
+unreachable the value is services' or IAuth's list, as without this setting.
 
 LISTDELAY
  * Type: integer
