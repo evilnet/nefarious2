@@ -1377,6 +1377,14 @@ that is setup to handle SASL client authentication. When set to '*' the initial
 SASL request is broadcast to all servers and the first SASL provider to respond
 is used.
 
+The mechanism list services announce ("SASL * * M") is kept for the sasl
+capability's value (CAP LS sasl=, RPL_SASLMECHS 908) until it is withdrawn or
+its server leaves. With a server named here, a server matching the name leaving
+clears it. Under '*' only the server that announced the list takes it away when
+it leaves (also when it leaves behind a hub that splits); another server
+leaving keeps it. Older builds cleared it whenever any server left under '*',
+and services announce their list again only when a server links.
+
 SASL_LOCAL_MERGE
  * Type: boolean
  * Default: FALSE
@@ -1392,10 +1400,10 @@ SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL, clients
 see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords and
 certificates by X3.
 
-Name the services server in SASL_SERVER when using this. Under the default
-"*", any server leaving clears the list services announced, so their
-mechanisms drop out of the value until services announce them again, and
-SASL_DEFAULT_MECHANISMS counts as available with no services linked at all.
+Services' part of the value drops out when the list services announced does
+(see SASL_SERVER: the services server leaving, or an empty list). Under the
+default '*', SASL_DEFAULT_MECHANISMS counts as available at all times (this
+server counts as one), even with no services server linked.
 
 LISTDELAY
  * Type: integer

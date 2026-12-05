@@ -100,6 +100,7 @@ static int nreplies;
 static char logged_fmt[4][160];         /* log lines at NOTICE or above */
 static int nlogged;
 static char stored_mechs[128];
+static char stored_source[HOSTLEN + 1];   /* the server that announced it */
 static int stored_calls;
 static int relay_calls;
 static int notices_tried, notices_sent; /* rate-limited oper notices */
@@ -261,6 +262,7 @@ static int world_setup(void **state)
   nreplies = 0;
   nlogged = notices_tried = notices_sent = 0;
   stored_mechs[0] = '\0';
+  stored_source[0] = '\0';
   stored_calls = relay_calls = 0;
   nban_clears = 0;
   sasl_failures_counted = 0;
@@ -383,9 +385,10 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
   relay_calls++;
 }
 
-void sasl_mechanisms_announced(const char *m)
+void sasl_mechanisms_announced(const char *source, const char *m)
 {
   stored_calls++;
+  ircd_strncpy(stored_source, source, sizeof(stored_source));
   ircd_strncpy(stored_mechs, m, sizeof(stored_mechs));
 }
 
@@ -1623,8 +1626,27 @@ static void test_mech_list_broadcast_is_stored_and_relayed(void **state)
 
   deliver(ms_sasl, svs, svs, "* * M :PLAIN,EXTERNAL");
   assert_int_equal(stored_calls, 1);
+  assert_string_equal(stored_source, "x3.test");
   assert_string_equal(stored_mechs, "PLAIN,EXTERNAL");
   assert_int_equal(relay_calls, 1);
+}
+
+/* The list is stored with the server that announced it -- the line's
+ * source, not the link it came in on: a services server behind a hub
+ * announces through the hub.  Under SASL_SERVER "*" that server leaving
+ * is what takes the list away (sasl_mechs.c). */
+static void test_mech_list_source_is_announcing_server(void **state)
+{
+  struct Client *hub = leaf_link("hub.test", "AB");
+  struct Client *svs = services_link();
+  (void)state;
+
+  cli_serv(svs)->up = hub;
+  cli_from(svs) = hub;
+  deliver(ms_sasl, hub, svs, "* * M :PLAIN");
+  assert_int_equal(stored_calls, 1);
+  assert_string_equal(stored_source, "x3.test");
+  assert_string_equal(stored_mechs, "PLAIN");
 }
 
 static void test_empty_mech_list_is_passed_through(void **state)
@@ -1812,6 +1834,7 @@ int main(void)
     T(test_account_m_switch_of_a_member_is_told),
     T(test_account_change_forgets_cached_bans),
     T(test_mech_list_broadcast_is_stored_and_relayed),
+    T(test_mech_list_source_is_announcing_server),
     T(test_empty_mech_list_is_passed_through),
     T(test_other_network_wide_forms_are_only_relayed),
     T(test_mech_list_with_space_is_only_relayed),

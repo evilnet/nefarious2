@@ -390,13 +390,13 @@ static void local_tier_list_stored_tells_nothing(void **state)
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
   nsent = 0;
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
 
   /* A different list, and the same one again: still nothing. */
-  sasl_mechanisms_announced("PLAIN");
-  sasl_mechanisms_announced("PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
 }
@@ -412,7 +412,7 @@ static void local_tier_services_leave_tells_nothing(void **state)
   sasl_server = "x3.test";
   x3 = server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(x3);
@@ -421,21 +421,27 @@ static void local_tier_services_leave_tells_nothing(void **state)
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
 }
 
-/** (b) The same with SASL_SERVER "*": any server leaving clears the list,
- * and still tells nothing. */
+/** (b) The same with SASL_SERVER "*": another server leaving keeps the
+ * list (only the server that announced it takes it away), and the
+ * announcing server leaving clears it; neither tells anything. */
 static void local_tier_any_split_tells_nothing(void **state)
 {
-  struct Client *hub;
+  struct Client *hub, *x3;
   (void)state;
 
   local_mechs = "PLAIN,OAUTHBEARER";
-  server("x3.test");
+  x3 = server("x3.test");
   hub = server("hub.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(hub);
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+  assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
+
+  server_leaves(x3);
   assert_null(get_sasl_mechanisms());
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER");
@@ -456,7 +462,7 @@ static void no_tier_first_list_is_new(void **state)
   n = user302("n");
   assert_string_equal(ls_sasl(), "");
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 1);
   assert_ptr_equal(sent[0].to, n);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL");
@@ -474,7 +480,7 @@ static void no_tier_list_over_default_is_new_value(void **state)
   user302("n");
   assert_string_equal(ls_sasl(), "sasl=PLAIN");
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL");
 }
@@ -488,7 +494,7 @@ static void no_tier_list_equal_to_default_tells_nothing(void **state)
   server("x3.test");
   user302("n");
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=PLAIN,EXTERNAL");
 }
@@ -500,13 +506,13 @@ static void no_tier_same_list_again_tells_nothing(void **state)
 
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
 
-  sasl_mechanisms_announced("PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN");
 }
@@ -522,7 +528,7 @@ static void no_tier_other_server_leaves_list_kept(void **state)
   server("x3.test");
   leaf = server("leaf.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(leaf);
@@ -544,7 +550,7 @@ static void no_tier_named_services_leave_is_del(void **state)
   default_mechs = "PLAIN";
   x3 = server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(x3);
@@ -554,21 +560,22 @@ static void no_tier_named_services_leave_is_del(void **state)
   assert_string_equal(ls_sasl(), "");
 }
 
-/** (f) SASL_SERVER "*", a server leaving: the list is cleared and the
- * value falls back to SASL_DEFAULT_MECHANISMS: CAP NEW with it. */
+/** (f) SASL_SERVER "*", the server that announced the list leaving: the
+ * list is cleared and the value falls back to SASL_DEFAULT_MECHANISMS:
+ * CAP NEW with it. */
 static void no_tier_split_falls_back_to_default(void **state)
 {
-  struct Client *hub;
+  struct Client *x3;
   (void)state;
 
   default_mechs = "PLAIN";
-  server("x3.test");
-  hub = server("hub.test");
+  x3 = server("x3.test");
+  server("hub.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
-  server_leaves(hub);
+  server_leaves(x3);
   assert_null(get_sasl_mechanisms());
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN");
@@ -578,17 +585,17 @@ static void no_tier_split_falls_back_to_default(void **state)
 /** (f) ... nothing when the default is the value already ... */
 static void no_tier_split_default_same_tells_nothing(void **state)
 {
-  struct Client *hub;
+  struct Client *x3;
   (void)state;
 
   default_mechs = "PLAIN,EXTERNAL";
-  server("x3.test");
-  hub = server("hub.test");
+  x3 = server("x3.test");
+  server("hub.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
-  server_leaves(hub);
+  server_leaves(x3);
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=PLAIN,EXTERNAL");
 }
@@ -596,16 +603,16 @@ static void no_tier_split_default_same_tells_nothing(void **state)
 /** (f) ... and CAP DEL when there is no default. */
 static void no_tier_split_no_default_is_del(void **state)
 {
-  struct Client *hub;
+  struct Client *x3;
   (void)state;
 
-  server("x3.test");
-  hub = server("hub.test");
+  x3 = server("x3.test");
+  server("hub.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
-  server_leaves(hub);
+  server_leaves(x3);
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
   assert_string_equal(ls_sasl(), "");
@@ -618,10 +625,10 @@ static void empty_list_withdraws_announced_list(void **state)
 
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
-  sasl_mechanisms_announced("");
+  sasl_mechanisms_announced("x3.test", "");
   assert_null(get_sasl_mechanisms());
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
@@ -732,7 +739,7 @@ static void services_leave_falls_back_to_iauth_once(void **state)
   iauth_mechs = "PLAIN";
   x3 = server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(x3);
@@ -753,7 +760,7 @@ static void services_leave_falls_back_to_iauth_local_tier(void **state)
   iauth_mechs = "PLAIN";
   x3 = server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(x3);
@@ -770,7 +777,7 @@ static void iauth_replacing_announced_list_is_a_change(void **state)
   local_mechs = "PLAIN,OAUTHBEARER";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   set_sasl_mechanisms("PLAIN");
@@ -804,7 +811,7 @@ static void health_services_list_differs_is_new_value(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
 
   tier_health(NULL);
@@ -827,7 +834,7 @@ static void health_services_list_same_tells_nothing(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced(L_MECHS);
+  sasl_mechanisms_announced("x3.test", L_MECHS);
 
   tier_health(NULL);
   assert_int_equal(nsent, 0);
@@ -941,15 +948,15 @@ static void health_down_then_services_list_changes(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   tier_health(NULL);
   assert_int_equal(nsent, 1);
   nsent = 0;
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL,SCRAM-SHA-256");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL,SCRAM-SHA-256");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0),
                       ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL,SCRAM-SHA-256");
@@ -1417,8 +1424,8 @@ static void services_list_after_burst_is_new(void **state)
   assert_int_equal(nsent, 1);
   nsent = 0;
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,EXTERNAL");
 }
@@ -1435,7 +1442,7 @@ static void services_list_after_burst_same_as_default(void **state)
   assert_int_equal(nsent, 1);
   nsent = 0;
 
-  sasl_mechanisms_announced("PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
   assert_int_equal(nsent, 0);
 }
 
@@ -1456,7 +1463,7 @@ static void services_list_during_burst_told_once(void **state)
     nsent = 0;
 
     x3 = server("x3.test");
-    sasl_mechanisms_announced("PLAIN,EXTERNAL");
+    sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
     sasl_mechanisms_server_linked(x3);
     assert_int_equal(nsent, 1);
     assert_string_equal(sent_text(0),
@@ -1618,7 +1625,7 @@ static void told_and_clearing_logged(void **state)
   assert_int_equal(nlog_told, 2);
   assert_string_equal(log_told, "SASL: told clients CAP NEW :sasl=PLAIN (end of burst)");
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nlog_told, 3);
   server_leaves(x3);                    /* services' list: cleared */
   assert_int_equal(nlog_clearing, 1);
@@ -1647,7 +1654,7 @@ static void merge_services_list_follows_tier(void **state)
   user302("n");
   assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
 
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0),
                       ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
@@ -1666,16 +1673,16 @@ static void merge_shared_mechanism_listed_once(void **state)
   server("x3.test");
   user302("n");
 
-  sasl_mechanisms_announced("plain,EXTERNAL,OAUTHBEARER");
+  sasl_mechanisms_announced("x3.test", "plain,EXTERNAL,OAUTHBEARER");
   assert_string_equal(ls_sasl(), "sasl=PLAIN,OAUTHBEARER,EXTERNAL");
 
   /* Nothing services add: the tier's list, nothing more told. */
   nsent = 0;
-  sasl_mechanisms_announced("PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN,OAUTHBEARER");
   nsent = 0;
-  sasl_mechanisms_announced("OAUTHBEARER,PLAIN");
+  sasl_mechanisms_announced("x3.test", "OAUTHBEARER,PLAIN");
   assert_int_equal(nsent, 0);
 }
 
@@ -1691,7 +1698,7 @@ static void merge_services_leave_and_return(void **state)
   sasl_server = "x3.test";
   x3 = server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   server_leaves(x3);
@@ -1702,7 +1709,7 @@ static void merge_services_leave_and_return(void **state)
 
   server_links("x3.test");
   assert_int_equal(nsent, 0);
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 1);
   assert_string_equal(sent_text(0),
                       ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
@@ -1743,7 +1750,7 @@ static void merge_iauth_list(void **state)
   iauth_mechs = "EXTERNAL";
   sasl_server = "x3.test";
   server("x3.test");
-  sasl_mechanisms_announced("PLAIN");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
   user302("n");
   assert_string_equal(get_sasl_mechanisms(), "PLAIN");
   assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,EXTERNAL");
@@ -1759,7 +1766,7 @@ static void merge_tier_health(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   nsent = 0;
 
   local_mechs = NULL;
@@ -1783,7 +1790,7 @@ static void merge_off_tier_list_alone(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
   assert_int_equal(nsent, 0);
   assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
 }
@@ -1808,7 +1815,7 @@ static void merge_too_long_keeps_whole_names(void **state)
     snprintf(one, sizeof(one), "%sMECH-%02d-XXXXXXXXXX", i ? "," : "", i);
     strcat(svc, one);
   }
-  sasl_mechanisms_announced(svc);
+  sasl_mechanisms_announced("x3.test", svc);
   v = cap_sasl_mechanisms();
   assert_true(1 + strlen(v) < 128);      /* "=<value>" in CAP LS's valbuf */
   assert_true(strncmp(v, "OAUTHBEARER,MECH-00-XXXXXXXXXX,", 31) == 0);
@@ -1835,8 +1842,184 @@ static void merge_drops_empty_and_repeated(void **state)
   sasl_server = "x3.test";
   server("x3.test");
   user302("n");
-  sasl_mechanisms_announced("PLAIN,,PLAIN,EXTERNAL");
+  sasl_mechanisms_announced("x3.test", "PLAIN,,PLAIN,EXTERNAL");
   assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER,PLAIN,EXTERNAL");
+}
+
+/* ====================================================================
+ * SASL_SERVER "*" (the default): the list goes with the server that
+ * announced it, not with any server
+ *
+ * Services announce their list when a server links, not when one leaves:
+ * a list cleared by an unrelated split stayed gone until the next link
+ * (hours), and with SASL_LOCAL_MERGE services' mechanisms dropped out of
+ * CAP LS all that time.
+ * ==================================================================== */
+
+/** An unrelated server leaving keeps services' list: nothing is told,
+ * CAP LS still lists services' mechanisms after the tier's. */
+static void any_unrelated_server_leaves_list_stays(void **state)
+{
+  struct Client *leaf;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  leaf = server("leaf.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 1);
+  nsent = nlog_clearing = 0;
+
+  server_leaves(leaf);
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+  assert_int_equal(nlog_clearing, 0);
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+}
+
+/** The server that announced the list leaving takes it away: clients are
+ * told the tier's list alone. */
+static void any_announcer_leaves_list_goes(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  x3 = server("x3.test");
+  server("leaf.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  nsent = 0;
+
+  server_leaves(x3);
+  assert_null(get_sasl_mechanisms());
+  assert_int_equal(nlog_clearing, 1);
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+  assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER");
+}
+
+/** The announcing server behind a hub that leaves: exit_downlinks() frees
+ * every server behind the hub before the hub, each through free_client(),
+ * so the announcer's own leaving takes the list; one CAP NEW. */
+static void any_announcer_behind_hub_leaves(void **state)
+{
+  struct Client *hub, *x3;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  hub = server("hub.test");
+  x3 = server_via("x3.test", hub);
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  nsent = 0;
+
+  server_leaves(x3);
+  server_leaves(hub);
+  assert_null(get_sasl_mechanisms());
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+}
+
+/** The announcer returns and announces a different list: that list is
+ * told; an unrelated server leaving afterwards keeps it. */
+static void any_announcer_returns_with_other_list(void **state)
+{
+  struct Client *x3, *leaf;
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  x3 = server("x3.test");
+  leaf = server("leaf.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  server_leaves(x3);
+  nsent = 0;
+
+  server_links("x3.test");
+  assert_int_equal(nsent, 0);
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN");
+  nsent = 0;
+
+  server_leaves(leaf);
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN");
+  assert_int_equal(nsent, 0);
+}
+
+/** A later announcement from another server makes that server the
+ * list's: the first one leaving no longer takes it. */
+static void any_last_announcer_owns_list(void **state)
+{
+  struct Client *a, *b;
+  (void)state;
+
+  a = server("x3.test");
+  b = server("x3b.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  sasl_mechanisms_announced("x3b.test", "PLAIN,EXTERNAL");
+  nsent = 0;
+
+  server_leaves(a);
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN,EXTERNAL");
+  assert_int_equal(nsent, 0);
+
+  server_leaves(b);
+  assert_null(get_sasl_mechanisms());
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
+}
+
+/** "*" with SASL_DEFAULT_MECHANISMS and no tier: an unrelated server
+ * leaving keeps services' list (nothing told); the announcer leaving
+ * falls back to the default (CAP NEW with it). */
+static void any_with_default_mechanisms(void **state)
+{
+  struct Client *x3, *leaf;
+  (void)state;
+
+  default_mechs = "PLAIN";
+  x3 = server("x3.test");
+  leaf = server("leaf.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  nsent = 0;
+
+  server_leaves(leaf);
+  assert_int_equal(nsent, 0);
+  assert_string_equal(ls_sasl(), "sasl=PLAIN,EXTERNAL");
+
+  server_leaves(x3);
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=PLAIN");
+  assert_string_equal(ls_sasl(), "sasl=PLAIN");
+}
+
+/** A NAMED SASL_SERVER keeps its rule: a server matching it leaving
+ * clears the list whoever announced it. */
+static void named_match_leaving_clears_any_announcer(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  sasl_server = "x3.test";
+  x3 = server("x3.test");
+  server("other.test");
+  user302("n");
+  sasl_mechanisms_announced("other.test", "PLAIN");
+  nsent = 0;
+
+  server_leaves(x3);
+  assert_null(get_sasl_mechanisms());
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
 }
 
 int main(void)
@@ -1908,6 +2091,13 @@ int main(void)
     T(merge_off_tier_list_alone),
     T(merge_too_long_keeps_whole_names),
     T(merge_drops_empty_and_repeated),
+    T(any_unrelated_server_leaves_list_stays),
+    T(any_announcer_leaves_list_goes),
+    T(any_announcer_behind_hub_leaves),
+    T(any_announcer_returns_with_other_list),
+    T(any_last_announcer_owns_list),
+    T(any_with_default_mechanisms),
+    T(named_match_leaving_clears_any_announcer),
 #undef T
   };
 

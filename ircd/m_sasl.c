@@ -186,7 +186,12 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       static int warned;
 
       if (sasl_mech_list_clean(data)) {
-        sasl_mechanisms_announced(data);
+        /* The server that announced it: when that server leaves, the list
+         * goes with it (sasl_mechanisms_server_gone()). */
+        struct Client *from = IsServer(sptr) || !cli_user(sptr)
+                              ? sptr : cli_user(sptr)->server;
+
+        sasl_mechanisms_announced(cli_name(from), data);
         warned = 0;
       } else if (!warned) {
         warned = 1;

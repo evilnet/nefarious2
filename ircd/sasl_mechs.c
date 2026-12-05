@@ -42,6 +42,12 @@ static char SaslMechanisms[SASL_MECHS_LEN] = "";
  * empty announcement withdraws only such a list. */
 static int sasl_list_announced;
 
+/** The server that announced the stored list (the source of its
+ * "SASL * * M" line), while sasl_list_announced: under SASL_SERVER "*"
+ * that server leaving is what takes the list away
+ * (sasl_mechanisms_server_gone()). */
+static char sasl_list_source[HOSTLEN + 1];
+
 /** What CAP LS says of sasl: whether it is offered, and its value
  * (cap_sasl_mechanisms(); empty for none). */
 struct sasl_told {
@@ -140,12 +146,15 @@ static void sasl_store(const char *mechs)
 /** Store a list and tell clients what that changes in what CAP LS says of
  * sasl (sasl_tell_now()).
  * @param[in] mechs List to store; NULL or empty clears.
- * @param[in] announced Non-zero: it is the list services announced.
+ * @param[in] source The server that announced it (services' list), or
+ *   NULL (IAuth's, or none).
  */
-static void sasl_store_told(const char *mechs, int announced)
+static void sasl_store_told(const char *mechs, const char *source)
 {
   sasl_store(mechs);
-  sasl_list_announced = announced && SaslMechanisms[0];
+  sasl_list_announced = source && SaslMechanisms[0];
+  ircd_strncpy(sasl_list_source, sasl_list_announced ? source : "",
+               sizeof(sasl_list_source));
   sasl_tell_now("mechanism list");
 }
 
@@ -158,7 +167,7 @@ static void sasl_store_told(const char *mechs, int announced)
  */
 void set_sasl_mechanisms(const char *mechs)
 {
-  sasl_store_told(mechs, 0);
+  sasl_store_told(mechs, NULL);
 }
 
 /** Get the SASL mechanism list for CAP LS.
@@ -170,38 +179,61 @@ const char* get_sasl_mechanisms(void)
 }
 
 /** Store the list services announced ("<server> SASL * * M :<list>",
- * ms_sasl()); it replaces whatever list is stored, IAuth's included.
- * Clients are told only what changes in what CAP LS says of sasl.  An
- * empty list withdraws a list services announced, and leaves IAuth's.
+ * ms_sasl()) and the server that announced it; it replaces whatever list
+ * is stored, IAuth's included.  Clients are told only what changes in
+ * what CAP LS says of sasl.  An empty list withdraws a list services
+ * announced, and leaves IAuth's.
+ * @param[in] source Name of the server that announced it (the line's
+ *   source).
  * @param[in] mechs Comma-separated list of mechanism names.
  */
-void sasl_mechanisms_announced(const char *mechs)
+void sasl_mechanisms_announced(const char *source, const char *mechs)
 {
   if (EmptyString(mechs)) {
     if (sasl_list_announced) {
-      sasl_store_told(NULL, 0);
-      log_write(LS_SYSTEM, L_INFO, 0, "SASL mechanisms withdrawn by services");
+      sasl_store_told(NULL, NULL);
+      log_write(LS_SYSTEM, L_INFO, 0, "SASL mechanisms withdrawn by services (%s)",
+                source);
     }
     return;
   }
-  sasl_store_told(mechs, 1);
-  log_write(LS_SYSTEM, L_INFO, 0, "SASL mechanisms set to: %s", mechs);
+  sasl_store_told(mechs, source);
+  log_write(LS_SYSTEM, L_INFO, 0, "SASL mechanisms set to: %s (%s)", mechs,
+            source);
+}
+
+/** Does @a cptr leaving take the stored list away?  With SASL_SERVER
+ * naming the services server (a mask), a server matching it does,
+ * whoever announced the list.  Under "*" (the default) only the server
+ * that announced the list does: any server may be the services server
+ * there, and services announce their list when a server links, not when
+ * one leaves, so a list cleared by an unrelated split would stay gone
+ * until the next link.  A hub's split frees each server behind it
+ * (exit_downlinks(), each through free_client()), the announcer among
+ * them.
+ * @param[in] cptr The server that left.
+ */
+static int sasl_list_goes_with(struct Client *cptr)
+{
+  const char *sasl_server = feature_str(FEAT_SASL_SERVER);
+
+  if (strcmp(sasl_server, "*"))
+    return match(sasl_server, cli_name(cptr)) == 0;
+  return sasl_list_announced
+         && ircd_strcmp(sasl_list_source, cli_name(cptr)) == 0;
 }
 
 /** A server left (free_client(): it is already out of the server table).
- * One matching SASL_SERVER clears the stored list -- under the default
- * "*" any server does, so fork servers name the services server -- and
- * IAuth's list, when IAuth handles SASL, takes its place.  Then, for any
- * server, clients are told what that changed in what CAP LS says
- * (sasl_tell_now()).
+ * One that takes the stored list with it (sasl_list_goes_with(): one
+ * matching a named SASL_SERVER, or under "*" the server that announced
+ * the list) clears it, and IAuth's list, when IAuth handles SASL, takes
+ * its place.  Then, for any server, clients are told what that changed in
+ * what CAP LS says (sasl_tell_now()).
  * @param[in] cptr The server.
  */
 void sasl_mechanisms_server_gone(struct Client *cptr)
 {
-  const char *sasl_server = feature_str(FEAT_SASL_SERVER);
-  int is_services = (!strcmp(sasl_server, "*") || match(sasl_server, cli_name(cptr)) == 0);
-
-  if (is_services) {
+  if (sasl_list_goes_with(cptr)) {
     /* Check if SASL was available (either dynamic or default mechanisms) */
     const char *default_mechs = feature_str(FEAT_SASL_DEFAULT_MECHANISMS);
     int had_dynamic = (get_sasl_mechanisms() != NULL);
@@ -217,11 +249,13 @@ void sasl_mechanisms_server_gone(struct Client *cptr)
                 iauth_mechs ? iauth_mechs : "", cptr);
       sasl_store(iauth_mechs);
       sasl_list_announced = 0;
+      sasl_list_source[0] = '\0';
     } else if (!auth_iauth_handles_sasl() && had_dynamic) {
       log_write(LS_SYSTEM, L_INFO, 0,
                 "Services disconnect: clearing SASL (%C)", cptr);
       sasl_store(NULL);
       sasl_list_announced = 0;
+      sasl_list_source[0] = '\0';
     }
   }
 
