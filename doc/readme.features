@@ -1524,6 +1524,16 @@ The block overwrites the KEYCLOAK_* features (including any left unset in the
 block, which reset to empty), so do not split Keycloak configuration between a
 Keycloak {} block and KEYCLOAK_* F: feature lines.
 
+Note for the Keycloak admin: on a password login (SASL PLAIN) the server tells
+Keycloak the client's address in the HTTP header X-IRC-Client-Address (none
+for the unspecified address).  Keycloak's irc-brute-force module believes that
+header only from a client whose attribute irc.relay is "true".  With the module
+installed and the server's client not so marked, every login through this
+server counts under the server's own address.  And on Keycloak 26.6 and newer
+the server's client needs the client scope kc-admin-api for its admin REST
+calls (/REGISTER, certificate-fingerprint and SCRAM look-ups); without it they
+are answered 401.  Password logins do not need it.
+
 KEYCLOAK_ALLOWED_CLIENTS
   * Type: string
   * Default: (none)
