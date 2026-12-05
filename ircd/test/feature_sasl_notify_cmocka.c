@@ -1,0 +1,196 @@
+/*
+ * feature_sasl_notify_cmocka.c - each setting that changes what CAP LS
+ * says of sasl has its notifier in the feature table
+ *
+ * A /SET (or /RESET) of CAP_sasl, SASL_LOCAL, SASL_LOCAL_MECHANISMS,
+ * SASL_LOCAL_MERGE, SASL_DEFAULT_MECHANISMS or SASL_SERVER changes the sasl
+ * value or whether it is offered (m_cap.c), and cap-notify clients are told
+ * the difference through the setting's notifier, which calls
+ * sasl_setting_changed() with the setting's name (sasl_mechs.c; what it
+ * tells is sasl_mechs_cmocka's).  Dropping one of those notifiers from the
+ * table would leave clients untold until some later event: this suite sets
+ * each through the REAL feature_set() and checks the call.
+ *
+ * ircd_features.c is included, so the test reads its table; the
+ * notifiers of every other feature (and what feature_set() reports to an
+ * oper) are stubbed below, never called here.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "../ircd_features.c"
+
+/* ------------------------------------------------------------------ */
+/* What the code under test calls                                      */
+/* ------------------------------------------------------------------ */
+
+static int changed_calls;
+static char changed_name[64];
+
+void sasl_setting_changed(const char *name)
+{
+  changed_calls++;
+  ircd_strncpy(changed_name, name, sizeof(changed_name));
+}
+
+/* ------------------------------------------------------------------ */
+/* The rest of the ircd the feature table names (never called here)    */
+/* ------------------------------------------------------------------ */
+
+struct Client me;
+int log_inassert;
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...) {}
+void debug(int level, const char *form, ...) {}
+int send_reply(struct Client *to, int reply, ...) { return 0; }
+int need_more_params(struct Client *cptr, const char *cmd) { return 0; }
+void sendto_opmask_butone(struct Client *one, unsigned int mask,
+                          const char *pattern, ...) {}
+void add_isupport(const char *name) {}
+void add_isupport_i(const char *name, int value) {}
+void add_isupport_s(const char *name, const char *value) {}
+void del_isupport(const char *name) {}
+void send_isupport_update(void) {}
+int authtoken_service_count(void) { return 0; }
+void bounce_dirty_persist_restart_timer(void) {}
+void bounce_restore_crash_window_changed(void) {}
+void cap_notify_begin_batch(void) {}
+void cap_notify_flush(void) {}
+void cap_set_value(enum Capab cap, const char *value) {}
+void send_cap_notify(const char *capname, int available, const char *value) {}
+void chathistory_coverage_changed(void) {}
+void chathistory_update_retention_isupport(int announce) {}
+void compress_set_level(int level) {}
+void compress_set_threshold(size_t threshold) {}
+void feature_notify_accountreg_capvalue(void) {}
+void feature_notify_cap_accountreg(void) {}
+void feature_notify_metadata_capvalue(void) {}
+void geoip_handle_enable(void) {}
+void geoip_handle_file(void) {}
+void geoip_handle_ipv6_file(void) {}
+void geoip_handle_mmdb_file(void) {}
+void gitsync_restart_timer(void) {}
+void gitsync_start_timer(void) {}
+void gitsync_stop_timer(void) {}
+void history_purge_restart_timer(void) {}
+void history_recv_recheck_all(void) {}
+void history_trim_kick(void) {}
+void history_trim_slice_budget_changed(void) {}
+void init_class(void) {}
+void list_set_default(void) {}
+int log_async_available(void) { return 0; }
+char *log_canon(const char *subsys) { return NULL; }
+int log_feature_mark(int flag) { return 0; }
+void log_feature_report(struct Client *to, int flag) {}
+void log_feature_unmark(void) {}
+char *log_get_default(void) { return NULL; }
+char *log_get_facility(const char *subsys) { return NULL; }
+char *log_get_file(const char *subsys) { return NULL; }
+char *log_get_level(const char *subsys) { return NULL; }
+char *log_get_snomask(const char *subsys) { return NULL; }
+int log_set_default(const char *facility) { return 0; }
+int log_set_facility(const char *subsys, const char *facility) { return 0; }
+int log_set_file(const char *subsys, const char *filename) { return 0; }
+int log_set_level(const char *subsys, const char *level) { return 0; }
+int log_set_snomask(const char *subsys, const char *facility) { return 0; }
+int log_thread_muted(void) { return 0; }
+void metadata_purge_restart_timer(void) {}
+void motd_init(void) {}
+int presence_account_store_ready(void) { return 0; }
+void presence_backfill_now(void) {}
+void sasl_health_restart_timer(void) {}
+int thread_pool_workers(void) { return 0; }
+int webpush_setup(void) { return 0; }
+void whowas_realloc(void) {}
+int md_batch_cap_value(char *buf, size_t buflen, int max_lines,
+                       int max_bytes, int before_connect) { return 0; }
+int random_seed_set(struct Client *from, const char *const *fields,
+                    int count) { return 0; }
+time_t stale_limit_clamp(long configured) { return configured; }
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+/** The settings that change what CAP LS says of sasl. */
+static const char *const sasl_settings[] = {
+  "CAP_sasl", "SASL_LOCAL", "SASL_LOCAL_MECHANISMS", "SASL_LOCAL_MERGE",
+  "SASL_DEFAULT_MECHANISMS", "SASL_SERVER",
+};
+
+/** Change @a name's value through feature_set() (as /SET does): a
+ * boolean to the other value, a string to one it does not have. */
+static void set_other_value(const char *name)
+{
+  struct FeatureDesc *feat = feature_desc(NULL, name);
+  const char *fields[2];
+
+  assert_non_null(feat);
+  fields[0] = name;
+  if ((feat->flags & FEAT_MASK) == FEAT_BOOL)
+    fields[1] = feat->v_int ? "FALSE" : "TRUE";
+  else
+    fields[1] = (feat->v_str && !strcmp(feat->v_str, "TEST1")) ? "TEST2"
+                                                               : "TEST1";
+  feature_set(NULL, fields, 2);
+}
+
+/** Each of them, changed: its notifier calls sasl_setting_changed() with
+ * its name, once. */
+static void each_sasl_setting_notifies(void **state)
+{
+  size_t i;
+  (void)state;
+
+  for (i = 0; i < sizeof(sasl_settings) / sizeof(sasl_settings[0]); i++) {
+    changed_calls = 0;
+    changed_name[0] = '\0';
+    set_other_value(sasl_settings[i]);
+    if (changed_calls != 1)
+      fail_msg("%s: sasl_setting_changed() called %d times", sasl_settings[i],
+               changed_calls);
+    assert_string_equal(changed_name, sasl_settings[i]);
+  }
+}
+
+/** Setting one to the value it has changes nothing and calls nothing. */
+static void same_value_notifies_nothing(void **state)
+{
+  const char *fields[2] = { "SASL_LOCAL_MERGE", "TRUE" };
+  (void)state;
+
+  feature_set(NULL, fields, 2);
+  changed_calls = 0;
+  feature_set(NULL, fields, 2);
+  assert_int_equal(changed_calls, 0);
+}
+
+/** A setting that does not change the sasl value (SASL_TIMEOUT) does not
+ * call it. */
+static void other_setting_notifies_nothing(void **state)
+{
+  const char *fields[2] = { "SASL_TIMEOUT", "17" };
+  (void)state;
+
+  changed_calls = 0;
+  feature_set(NULL, fields, 2);
+  assert_int_equal(changed_calls, 0);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(each_sasl_setting_notifies),
+    cmocka_unit_test(same_value_notifies_nothing),
+    cmocka_unit_test(other_setting_notifies_nothing),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

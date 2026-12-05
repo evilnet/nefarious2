@@ -99,6 +99,7 @@ CMOCKA_TESTPROGS = \
 	cap_version_cmocka \
 	cap_notify_cmocka \
 	sasl_mechs_cmocka \
+	feature_sasl_notify_cmocka \
 	markread_wire_cmocka \
 	markread_join_cmocka \
 	sasl_turn_cmocka \
@@ -239,6 +240,7 @@ DEP_SRC = \
 	cap_version_cmocka.c \
 	cap_notify_cmocka.c \
 	sasl_mechs_cmocka.c \
+	feature_sasl_notify_cmocka.c \
 	markread_wire_cmocka.c \
 	markread_join_cmocka.c \
 	sasl_turn_cmocka.c \
@@ -718,6 +720,18 @@ SASL_MECHS_CMOCKA_OBJS = sasl_mechs_cmocka.o ../sasl_mechs.o ../m_cap.o \
 	../ircd_snprintf.o ../ircd_string.o ../match.o
 sasl_mechs_cmocka: $(SASL_MECHS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(SASL_MECHS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# feature_sasl_notify tests - each setting that changes what CAP LS says of
+# sasl has its notifier in the feature table: ircd_features.c is included
+# (its table is read) and every setting set through the REAL feature_set();
+# the rest of the ircd the table names is stubbed in the test.
+FEATURE_SASL_NOTIFY_CMOCKA_OBJS = feature_sasl_notify_cmocka.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+# (-Wno-unused-variable: feature_notify_chathistory_caps() keeps an unused
+# local that the ircd's own build does not warn about.)
+feature_sasl_notify_cmocka.o: ${srcdir}/feature_sasl_notify_cmocka.c ../ircd_features.c
+	${CC} ${CFLAGS} -Wno-unused-variable ${CPPFLAGS} -c -o $@ ${srcdir}/feature_sasl_notify_cmocka.c
+feature_sasl_notify_cmocka: $(FEATURE_SASL_NOTIFY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(FEATURE_SASL_NOTIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # markread_wire tests - the MARKREAD parameter forms of draft/read-marker
 # (markread_arg_kind(), markread_ts_unknown(), markread_wire.h; pure)
 MARKREAD_WIRE_CMOCKA_OBJS = markread_wire_cmocka.o
