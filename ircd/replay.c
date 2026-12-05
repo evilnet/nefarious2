@@ -820,8 +820,8 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
       unsigned long seq = ++replay_leg_counter;
 
       count = chathistory_replay_leg(sptr, channame, rs->replay_limit,
-                                             chan_since, rs->since_msgid, seq,
-                                             &messages, &flags);
+                                     chan_since, rs->since_msgid, seq,
+                                     &messages, &flags);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
@@ -869,11 +869,8 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 
     /* The channel legs' builder (issue 317): a page short of the limit
      * asks the storage peers, which may hold rows of the pair this store
-     * never saw -- the conversation moved here from another server, or
-     * neither party was here when a line was sent -- and comes back through
-     * replay_leg_done.  Complete => the opener carries
-     * @draft/chathistory-end; partial (a peer not asked, away or cut) =>
-     * the tag is withheld and the page is marked partial. */
+     * never saw, and comes back through replay_leg_done.  Complete => the
+     * opener carries @draft/chathistory-end, else the tag is withheld. */
     {
       int flags = 0;
       unsigned long seq = ++replay_leg_counter;

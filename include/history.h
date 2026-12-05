@@ -948,30 +948,12 @@ extern void history_report_store_info(struct Client *to);
  * support draft/chathistory (legacy clients).
  */
 
-/** Replay chathistory to a client since a given timestamp.
- * Used by bouncer auto-replay for legacy clients without draft/chathistory.
- * Build ONE page of history since a timestamp for a client exactly the way
- * the on-demand CHATHISTORY handlers do (presence hook + requester type
- * mask + typing veto inside the walk; context attached; redacted originals
- * dropped; presence post-filter).  The single page builder shared with the
- * bouncer reattach replay -- audit 2026-09-06 wave 1: the replay path had
- * its own bare walk and drifted (replayed redacted content, no type mask).
- * @param[in] sptr Requesting client.
- * @param[in] target Storage target (channel, or a:b pair key).
- * @param[in] limit Page size.
- * @param[in] since_timestamp Floor ("sec.mmm"); rows at/after it.
- * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
- * @param[out] complete 1 when the walk was exhausted (no more pages).
- * @return Row count (0 = empty page), or -1 on error.
- */
-extern int chathistory_page_since(struct Client *sptr, const char *target,
-                                  int limit, const char *since_timestamp,
-                                  const char *since_msgid,
-                                  struct HistoryMessage **out, int *complete);
-
 /** The bouncer catch-up's leg for @a target -- a channel, or a PM pair key
  * (issue 317) -- on a store (W5 Push F, I-2; replay.c's
- * replay_next_channel and replay_next_pm): chathistory_page_since's walk,
+ * replay_next_channel and replay_next_pm), built exactly as the on-demand
+ * CHATHISTORY handlers build a page (presence hook + requester type mask +
+ * typing veto inside the walk; context attached; redacted originals
+ * dropped; presence post-filter): the local LATEST walk from the floor,
  * then the on-demand LATEST page's receive-window and absence decision
  * (federation_wanted).  A channel leg this store did not wholly receive,
  * a PM leg that ran short of the limit (the explicit query's rule: the
