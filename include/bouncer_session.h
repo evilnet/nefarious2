@@ -559,8 +559,9 @@ struct BounceAlias {
                                  as the "most-active" disambiguator in
                                  D.2 tiebreaker rules. */
   time_t ba_last_active_emitted; /**< Local bookkeeping on the alias's own
-                                 server: when its activity was last put on
-                                 the wire (BX U la=).  Not replicated. */
+                                 server: the activity time the other
+                                 servers were last told (the value of the
+                                 last BX U la=; 0 none).  Not replicated. */
   char ba_active_profile[33]; /**< Phase 4 M4b: alias's active draft/persistence
                                    profile name (PERSISTENCE_PROFILE_NAME_MAX + NUL).
                                    Empty string resolves to "default" by the
@@ -797,8 +798,10 @@ struct BouncerSession {
 
   time_t hs_created;                  /**< When session was created */
   time_t hs_last_active;              /**< Last activity timestamp */
-  time_t hs_last_active_emitted;      /**< Primary's activity last put on the
-                                           wire (BX U la=); local bookkeeping */
+  time_t hs_last_active_emitted;      /**< The primary's activity time the
+                                           other servers were last told (the
+                                           value of the last BX U la=, 0
+                                           none); local bookkeeping */
   time_t hs_last_msg_time;            /**< Last PRIVMSG time (user idle baseline) */
   time_t hs_disconnect_time;          /**< When client disconnected (0=active) */
   unsigned int hs_attach_count;       /**< Number of times resumed from HOLDING */

@@ -1905,7 +1905,11 @@ extern long bounce_device_first_active(int is_activity, long session_la,
  * @param[in] forced  1 to send whatever the rest.
  * @param[in] readers 1 when another server reads this clock.
  * @param[in] now     This server's clock.
- * @param[in] emitted When this clock was last sent (0 never).
+ * @param[in] emitted The value the other servers were last told of this
+ *                    clock (the last la= sent; 0 never).  At a forced
+ *                    restatement it is the value sent, not the time of
+ *                    sending, so the next real activity goes out once
+ *                    that value is a quiet period old.
  * @param[in] quiet   The quiet period (seconds). */
 extern int bounce_activity_emit_due(int forced, int readers, long now,
                                     long emitted, long quiet);
