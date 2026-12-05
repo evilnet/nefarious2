@@ -97,7 +97,11 @@ extern void multiline_foreign_line(struct Client *cptr);
  * begun; no dead reference nor live tail (either kind's) kept. */
 extern void multiline_discard_batch(struct Client *cptr);
 
-/** The one way a client multiline batch ends without being delivered.
+/** How a client multiline batch that stops before its end -- its lines may
+ * still be arriving -- ends without being delivered (a batch that ends at
+ * its BATCH - without being delivered ends in m_batch.c's
+ * ml_batch_closed_unsent(), one with no socket in
+ * multiline_discard_batch(): neither begins a tail).
  * Sends FAIL BATCH <code> [<ref>] :<text> under the batch's label when
  * @a code is non-NULL and there is a socket: @a ref is the FAIL's context
  * parameter (a reference, a limit), NULL for none; charges what was read

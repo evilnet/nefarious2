@@ -1967,7 +1967,8 @@ static void md_batch_free(struct MdBatch *b)
 }
 
 /*
- * A metadata batch that ends without being run -- failed part-way, timed
+ * A metadata batch that ends without being run -- failed part-way (a
+ * member, or a line that is not part of it: parse_client()), timed
  * out, still open at CAP END, replaced by an opening of either kind,
  * dropped with its capability, refused by the meter at its close,
  * discarded at a hold or a revive -- ends in md_batch_stop(), the one

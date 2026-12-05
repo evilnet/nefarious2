@@ -809,8 +809,10 @@ clear_multiline_batch(struct Connection *con)
   }
 
   /* Nothing is charged here: a delivered batch is charged by
-   * process_multiline_batch(), every other end by ml_batch_stopped(), and
-   * a freed Connection's batch by nobody. */
+   * process_multiline_batch(), every other end by ml_batch_stop() (through
+   * ml_batch_stopped() before the batch's end, ml_batch_closed_unsent() at
+   * its BATCH -, multiline_discard_batch() with no socket), and a freed
+   * Connection's batch by nobody. */
 
   con_ml_batch_id(con)[0] = '\0';
   con_ml_target(con)[0] = '\0';
@@ -828,15 +830,19 @@ clear_multiline_batch(struct Connection *con)
 /*
  * Dead lines and stopped batches.
  *
- * A multiline batch that ends without being delivered -- failed part-way,
+ * A multiline batch that ends without being delivered -- failed part-way
+ * (a member, or a line that is not part of it: multiline_foreign_line()),
  * timed out, replaced by another opening, dropped with its capability,
- * discarded at a revive, refused at its close -- ends in ml_batch_stopped(),
+ * discarded at a revive, refused at its close -- ends in ml_batch_stop(),
  * the one place it is charged: everything read for it, by SIZE, through
  * batch_meter_dead() -- the connection's multiline meter clock, and its
  * clock for thrown-away input, which absorbs one window's worth -- and the
  * share of its ordinary price that clock did not absorb on the ordinary
- * fake-lag clock.  The lines the client still sends behind it are dead lines
+ * fake-lag clock.  One that stops before its end (ml_batch_stopped()) begins
+ * its tail: the lines the client still sends behind it are dead lines
  * (multiline_dead_line()), which the parser drops and charges the same way.
+ * One that ends at its BATCH - (ml_batch_closed_unsent()) or with no socket
+ * (multiline_discard_batch()) begins none.
  */
 
 void
@@ -1719,7 +1725,8 @@ ml_check_channel_text(const char *text, void *v)
  * effect.  A meter refusal is charged here, by size, before the wait is
  * named; an admitted batch is charged its price by the caller once it is
  * certain to be delivered, and one refused by a later check by size when
- * the caller stops it (ml_batch_stopped()).
+ * the caller ends it (ml_batch_closed_unsent(): no tail, its BATCH - has
+ * been read).
  *
  * @param[in] sptr The local sender (an alias is checked as itself, as the
  *            single-line relay checks it).
@@ -1781,8 +1788,8 @@ ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
    * and that charge is made FIRST: the wait is then computed again, so the
    * seconds the FAIL names include it and the same batch sent that many
    * seconds later fits.  The FAIL is the batch's answer (its label, armed
-   * by the caller).  The caller's ml_batch_stopped() charges nothing more:
-   * the figures are spent. */
+   * by the caller).  The caller's ml_batch_closed_unsent() charges nothing
+   * more: the figures are spent. */
   {
     int cost = con_ml_cost(con);
     int window = batch_meter_window(BATCH_METER_MULTILINE);

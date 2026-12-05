@@ -1135,12 +1135,14 @@ extern int metadata_dead_line(struct Client *cptr, const char *cmd,
 /** The reference of @a cptr's open metadata batch, "" when none. */
 extern const char *metadata_batch_ref(struct Client *cptr);
 
-/** Stop @a cptr's open metadata batch (no-op when none is open): every way
- * it ends without being run where there is a socket goes through here --
- * a failure part-way, the timeout, still open at CAP END, replaced by an
- * opening of either kind, the capability dropped, refused by the meter at
- * its close (that one with no tail: md_batch_admit()).  FAIL BATCH @a
- * code [@a context] :@a text (when @a code)
+/** Stop @a cptr's open metadata batch (no-op when none is open) before
+ * its end, where there is a socket and lines of it may still be arriving:
+ * a failure part-way (a member, or a line that is not part of it), the
+ * timeout, still open at CAP END, replaced by an opening of either kind,
+ * the capability dropped.  (A batch refused by the meter at its close
+ * ends in m_metadata.c's md_batch_stop() without a tail:
+ * md_batch_admit().)  FAIL BATCH @a code [@a context] :@a text (when
+ * @a code)
  * under the label of the batch's BATCH + line, the line being handled
  * keeping its own; what was read for it charged once, by size, to the
  * connection's metadata meter (batch_meter_dead()) -- and, for a
