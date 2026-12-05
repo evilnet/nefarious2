@@ -1389,13 +1389,40 @@ static int batch_kind_in_use(struct Client *cptr, int kind)
   return 0;
 }
 
+/** Is a client batch of @a kind (1 + its BatchMeterKind) in flight for
+ * @a cptr: its tail live (multiline_tail_live(), metadata_tail_live()), or,
+ * for a client that may send that kind (@a may: batch_kind_in_use()), one
+ * open -- or, with @a count_wait, its opening waiting in the queue
+ * (con_batch_wait)?  The one in-flight test: batch_room() counts the waiting
+ * opening, batch_in_flight() does not.  A tail counts for a registered
+ * client (its capability may have been dropped since: the tail keeps its
+ * room), and before registration only inside the window (@a may);
+ * multiline has none before registration.
+ * @param[in] cptr A local client.
+ * @param[in] kind 1 + the BatchMeterKind.
+ * @param[in] may batch_kind_in_use(cptr, kind).
+ * @param[in] count_wait Non-zero to count a waiting opening of @a kind.
+ * @return Non-zero when one is. */
+static int batch_kind_in_flight(struct Client *cptr, int kind, int may,
+                                int count_wait)
+{
+  if (kind == 1 + BATCH_METER_MULTILINE)
+    return (IsUser(cptr) && multiline_tail_live(cptr))
+           || (may && (cli_ml_batch_id(cptr)[0]
+                       || (count_wait && cli_batch_wait(cptr) == kind)));
+  return ((IsUser(cptr) || may) && metadata_tail_live(cptr))
+         || (may && (cli_md_batch(cptr)
+                     || (count_wait && cli_batch_wait(cptr) == kind)));
+}
+
 /** The room a client batch in flight adds to @a cptr's receive queue: one
  * batch as large as it can be on the wire (its max-lines members at their
  * largest and an untagged opening and closing line; tags on those two
  * lines count against the normal size) -- of the LARGER kind
  * (batch_meter_room_in_flight()).
  *
- * In flight, for each kind:
+ * In flight, for each kind (batch_kind_in_flight(), the waiting opening
+ * counted):
  *  - draft/multiline, registered clients only: for a client using it
  *    (batch_kind_in_use()) a multiline batch is open or its opening waits
  *    in the queue (con_batch_wait); or the multiline tail is live (a batch
@@ -1419,19 +1446,11 @@ static unsigned int batch_room(struct Client *cptr)
 {
   int ml_may = batch_kind_in_use(cptr, 1 + BATCH_METER_MULTILINE);
   int md_may = batch_kind_in_use(cptr, 1 + BATCH_METER_METADATA);
-  int ml_flight, md_flight;
+  int ml_flight = batch_kind_in_flight(cptr, 1 + BATCH_METER_MULTILINE,
+                                       ml_may, 1);
+  int md_flight = batch_kind_in_flight(cptr, 1 + BATCH_METER_METADATA,
+                                       md_may, 1);
 
-  /* A tail counts for a registered client (its capability may have been
-   * dropped since: the tail keeps its room), and before registration only
-   * inside the window (md_may); multiline has none before registration. */
-  ml_flight = (IsUser(cptr) && multiline_tail_live(cptr))
-              || (ml_may && (cli_ml_batch_id(cptr)[0]
-                             || cli_batch_wait(cptr)
-                                == 1 + BATCH_METER_MULTILINE));
-  md_flight = ((IsUser(cptr) || md_may) && metadata_tail_live(cptr))
-              || (md_may && (cli_md_batch(cptr)
-                             || cli_batch_wait(cptr)
-                                == 1 + BATCH_METER_METADATA));
   return batch_meter_room_in_flight(
            ml_may, ml_flight,
            batch_meter_room_multiline(feature_int(FEAT_MULTILINE_MAX_LINES)),
@@ -1444,19 +1463,18 @@ static unsigned int batch_room(struct Client *cptr)
  * waiting in the queue: a batch of either kind open, or either kind's tail
  * live -- the states in which batch_room() gives room (and in which an
  * ordinary line with more than the normal size behind it is an excess
- * flood: read_packet(), batch_meter_line_floods()).  The same conditions
- * as batch_room()'s, without con_batch_wait.
+ * flood: read_packet(), batch_meter_line_floods()).  batch_kind_in_flight()
+ * without the waiting opening.
  * @param[in] cptr A local client.
  * @return Non-zero when one is. */
 static int batch_in_flight(struct Client *cptr)
 {
-  int ml_may = batch_kind_in_use(cptr, 1 + BATCH_METER_MULTILINE);
-  int md_may = batch_kind_in_use(cptr, 1 + BATCH_METER_METADATA);
-
-  return (IsUser(cptr) && multiline_tail_live(cptr))
-      || (ml_may && cli_ml_batch_id(cptr)[0])
-      || ((IsUser(cptr) || md_may) && metadata_tail_live(cptr))
-      || (md_may && cli_md_batch(cptr));
+  return batch_kind_in_flight(cptr, 1 + BATCH_METER_MULTILINE,
+                              batch_kind_in_use(cptr,
+                                                1 + BATCH_METER_MULTILINE), 0)
+      || batch_kind_in_flight(cptr, 1 + BATCH_METER_METADATA,
+                              batch_kind_in_use(cptr,
+                                                1 + BATCH_METER_METADATA), 0);
 }
 
 /** How much a user connection's receive queue may hold before it is an
@@ -2143,8 +2161,8 @@ ssl_read_again:
          * was in flight (batch_in_flight(): open, or its tail live) that
          * is ordinary -- not the batch's own line, not a dead line, not a
          * BATCH command, as the parser finds it -- with more than the
-         * queue's normal size still behind it is an excess flood, as the
-         * check above is (batch_meter_line_floods()).  The line is
+         * queue's normal size still behind it is an excess flood, exited
+         * exactly as the check above exits one (batch_meter_line_floods()).  The line is
          * handled first: whether it is ordinary is the parser's finding.
          * The client is gone either way. */
         int in_flight = batch_in_flight(cptr);
@@ -2158,8 +2176,6 @@ ssl_read_again:
                                        cli_line_dead(cptr),
                                        cli_line_batch_cmd(cptr),
                                        behind, normal)) {
-          if (IsWebSocket(cptr))
-            websocket_set_close(cptr, 1008, "Excess Flood");
           return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood");
         }
       }
