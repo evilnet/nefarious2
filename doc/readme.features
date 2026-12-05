@@ -1383,9 +1383,10 @@ JOIN of the channel would send it, without the JOIN.  Only a public value
 is sent, and only one METADATA <channel> GET avatar would give that client
 (a +s channel it is only invited to carries none).  The value is read from
 the channel's memory, so a LIST costs no store read.  A value that does not
-fit the row's tags is left off whole.  The LIST_PRIVATE_CHANNELS row never
-carries it.  There is no capability for it: a client that does not know the
-tag ignores it.  When disabled, no row carries the tag.
+fit the row's tags is left off whole (a debug-level log line names the
+channel).  The LIST_PRIVATE_CHANNELS row never carries it.  There is no
+capability for it: a client that does not know the tag ignores it.  When
+disabled, no row carries the tag.
 
 MAXWATCHS
  * Type: integer

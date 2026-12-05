@@ -815,6 +815,17 @@ extern void metadata_send_join_notifications(struct Client *joiner, struct Chann
  */
 extern const char *metadata_list_avatar(struct Client *to, struct Channel *chptr);
 
+/** Note that @a chptr's avatar @a value was left off @a to's LIST row
+ * because it did not fit (send_reply_tag() returned 1): a debug-level
+ * log line naming the channel, no server notice.  The row itself went
+ * out whole, without the tag.
+ * @param[in] to Client the LIST is for.
+ * @param[in] chptr Channel of the row.
+ * @param[in] value The value that did not fit.
+ */
+extern void metadata_list_avatar_unsent(struct Client *to, struct Channel *chptr,
+                                        const char *value);
+
 /** Notify local draft/metadata-2 subscribers of a metadata change on @a target.
  * Walks LocalClientArray and sends `:me METADATA <target> <key> * [:value]` to
  * each qualifying local client that has CAP_DRAFT_METADATA2 and is subscribed

@@ -501,6 +501,20 @@ const char *metadata_list_avatar(struct Client *to, struct Channel *chptr)
       entry->visibility == METADATA_VIS_PUBLIC, entry->value);
 }
 
+/** See include/metadata.h. */
+void metadata_list_avatar_unsent(struct Client *to, struct Channel *chptr,
+                                 const char *value)
+{
+  /* L_DEBUG: below the default level of a build without --enable-debug,
+   * where log_write() returns before formatting anything.  No server
+   * notice in any build: a LIST of many such channels would otherwise
+   * send opers watching the debug snomask a notice per row. */
+  log_write(LS_DEBUG, L_DEBUG, LOG_NOSNOTICE,
+            "LIST: %s's avatar (%u bytes) left off %C's row: it does not "
+            "fit the row's tags", chptr ? chptr->chname : "?",
+            value ? (unsigned int)strlen(value) : 0u, to);
+}
+
 /** Check if a client can see a specific metadata entry.
  * @param[in] viewer Client requesting to view.
  * @param[in] owner Client that owns the metadata (NULL for channels).

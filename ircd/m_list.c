@@ -467,11 +467,15 @@ int m_list(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       if (!chptr)
           continue;
       if (ShowChannel(sptr, chptr)
-          || (IsAnOper(sptr) && HasPriv(sptr, PRIV_LIST_CHAN)))
-        send_reply_tag(sptr, LIST_AVATAR_TAG,
-                       metadata_list_avatar(sptr, chptr), RPL_LIST,
-                       chptr->chname, chptr->users - number_of_zombies(chptr),
-                       chptr->topic);
+          || (IsAnOper(sptr) && HasPriv(sptr, PRIV_LIST_CHAN))) {
+        const char *avatar = metadata_list_avatar(sptr, chptr);
+
+        if (send_reply_tag(sptr, LIST_AVATAR_TAG, avatar, RPL_LIST,
+                           chptr->chname,
+                           chptr->users - number_of_zombies(chptr),
+                           chptr->topic))
+          metadata_list_avatar_unsent(sptr, chptr, avatar);
+      }
     }
     send_reply(sptr, RPL_LISTEND);
   }

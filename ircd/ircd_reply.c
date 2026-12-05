@@ -211,7 +211,8 @@ int send_reply(struct Client *to, int reply, ...)
  * @param[in] name Tag name.
  * @param[in] value Tag value, unescaped, or NULL for no tag.
  * @param[in] reply Numeric of message to send.
- * @return Zero.
+ * @return Zero; 1 when a tag was to go (a local client, a value) but did
+ *   not fit and the reply went without it, for the caller to note.
  */
 int send_reply_tag(struct Client *to, const char *name, const char *value,
                    int reply, ...)
@@ -223,6 +224,7 @@ int send_reply_tag(struct Client *to, const char *name, const char *value,
   /* reply_tags()' region, the name, and a value of 600 bytes all escaped */
   char extbuf[256 + 64 + 1200];
   char *tags;
+  int dropped = 0;
 
   assert(0 != to);
   assert(0 != reply);
@@ -239,9 +241,12 @@ int send_reply_tag(struct Client *to, const char *name, const char *value,
   assert(0 != vd.vd_format);
 
   tags = reply_tags(to, tagbuf, sizeof(tagbuf));
-  if (MyConnect(to) && value && *value
-      && reply_tag_add(extbuf, sizeof(extbuf), tags, name, value))
-    tags = extbuf;
+  if (MyConnect(to) && value && *value) {
+    if (reply_tag_add(extbuf, sizeof(extbuf), tags, name, value))
+      tags = extbuf;
+    else
+      dropped = 1;
+  }
 
   if (tags)
     mb = msgq_make(cli_from(to), "%s%:#C %s %C %v", tags, &me, num->str, to, &vd);
@@ -254,7 +259,7 @@ int send_reply_tag(struct Client *to, const char *name, const char *value,
 
   msgq_clean(mb);
 
-  return 0; /* convenience return */
+  return dropped;
 }
 
 /** Send a line that is not a numeric (@a pattern carries its own prefix

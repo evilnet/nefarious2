@@ -492,18 +492,21 @@ void list_next_channels(struct Client *cptr)
         } else if (args->flags & LISTARG_SHOWMODES) {
           char modebuf[MODEBUFLEN];
           char parabuf[MODEBUFLEN];
+          const char *avatar = metadata_list_avatar(cptr, chptr);
 
           modebuf[0] = modebuf[1] = parabuf[0] = '\0';
           channel_modes(cptr, modebuf, parabuf, sizeof(parabuf), chptr, NULL);
-          send_reply_tag(cptr, LIST_AVATAR_TAG,
-                         metadata_list_avatar(cptr, chptr),
-                         RPL_LIST | SND_EXPLICIT, "%s %u :[%s%s%s] %s",
-                         chptr->chname, chptr->users, modebuf,
-                         (parabuf[0] ? " " : ""), parabuf, chptr->topic);
+          if (send_reply_tag(cptr, LIST_AVATAR_TAG, avatar,
+                             RPL_LIST | SND_EXPLICIT, "%s %u :[%s%s%s] %s",
+                             chptr->chname, chptr->users, modebuf,
+                             (parabuf[0] ? " " : ""), parabuf, chptr->topic))
+            metadata_list_avatar_unsent(cptr, chptr, avatar);
         } else {
-          send_reply_tag(cptr, LIST_AVATAR_TAG,
-                         metadata_list_avatar(cptr, chptr), RPL_LIST,
-                         chptr->chname, chptr->users, chptr->topic);
+          const char *avatar = metadata_list_avatar(cptr, chptr);
+
+          if (send_reply_tag(cptr, LIST_AVATAR_TAG, avatar, RPL_LIST,
+                             chptr->chname, chptr->users, chptr->topic))
+            metadata_list_avatar_unsent(cptr, chptr, avatar);
         }
       }
     }
