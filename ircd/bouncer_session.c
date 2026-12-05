@@ -15476,6 +15476,24 @@ track_alias:
       bounce_send_member_snomask(alias, session);
   }
 
+  /* The primary is ours and live: say its clock once (BX U <primary>
+   * :la=), so the device's server and every other copy -- which never
+   * heard its activity while it had no device (ordinary activity of a
+   * primary with no device is not sent) -- hold the same last_present
+   * from this attach on.  A restatement at the attach, not replication
+   * of ordinary activity.  Not for a held ghost: the session move below
+   * promotes the device and restates the clock behind its BX P. */
+  if (session && MyUser(primary) && !IsBouncerHold(primary)
+      && session->hs_client == primary && session->hs_last_active > 0) {
+    char primary_full[6];
+
+    ircd_snprintf(0, primary_full, sizeof(primary_full), "%s%s",
+                  cli_yxx(cli_user(primary)->server), cli_yxx(primary));
+    /* The value the replicas were last told. */
+    session->hs_last_active_emitted = session->hs_last_active;
+    bounce_emit_last_active(primary_full, session->hs_last_active);
+  }
+
   /* The primary is ours: we decide the session's away with the device in
    * it (W3 Task 16, (c)) -- when we know the device's own state: a device
    * re-filed or a face converted in place, whose server reported it
