@@ -14174,7 +14174,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   struct Client *primary;
   struct User *user;
   struct Membership *member;
-  struct BounceAlias *ba;
+  struct BounceAlias *ba = NULL;   /* our roster slot, once filed */
   struct bounce_counts was_counted;
   char chanlist_buf[512];
   size_t chanlist_len = 0;
@@ -14359,8 +14359,12 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
       ba = &session->hs_aliases[session->hs_alias_count++];
       ircd_strncpy(ba->ba_numeric, alias_full, sizeof(ba->ba_numeric));
       ircd_strncpy(ba->ba_server, cli_yxx(&me), sizeof(ba->ba_server));
-      if (!active && prior > 0 && cli_user(sptr))
-        cli_user(sptr)->last = prior;
+      /* Now for a connect that is activity; else the session's last
+       * activity (never 0: a promoted device is the face). */
+      if (cli_user(sptr))
+        cli_user(sptr)->last =
+          (time_t)bounce_device_first_active(active, (long)prior,
+                                             (long)CurrentTime);
       if (cli_connect(sptr))       /* stamped at its first AWAY to present */
         con_connect_unstamped(cli_connect(sptr)) = !active;
       /* The slot's own clock is this device's, never what a device that
@@ -14465,6 +14469,18 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
      * path (W3 Task 16, defect (b); #4).  The server of the primary
      * decides the session from it. */
     own_away_send(sptr, NULL);
+    /* ... and its activity time (BX U la=), forced: now for an ordinary
+     * connect, the kept time for a declared-away one.  The other servers
+     * filed it at the session's last activity (the BX C receiver), and the
+     * primary's server may have promoted it inside that BX C already; the
+     * merge by max makes the order irrelevant.  Only an ordinary connect
+     * counts as sent (its emit mark): a withheld one's comeback must still
+     * go out at once (away_apply()). */
+    if (cli_user(sptr)) {
+      if (ba && active)
+        ba->ba_last_active_emitted = CurrentTime;
+      bounce_emit_last_active(alias_full, cli_user(sptr)->last);
+    }
   } /* end YYXXX numeric scope */
 
   /* --- Step 9: Send welcome sequence to the alias client ---
