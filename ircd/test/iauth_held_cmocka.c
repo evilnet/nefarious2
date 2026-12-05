@@ -1206,7 +1206,7 @@ static void trusted_webirc_while_held_is_handed_over(void **state)
 /** A policy without S: IAuth no longer handles SASL, and the mechanism
  * list it gave no longer counts (get_sasl_mechanisms()), so clients are
  * told what that changed in what CAP LS says of sasl.  A policy with S
- * tells nothing: its mechanism list (the l line) does. */
+ * tells nothing: its mechanism list (the W line) does. */
 static void a_policy_without_sasl_tells_clients(void **state)
 {
   struct IAuth *ia = new_instance();

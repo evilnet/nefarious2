@@ -1395,7 +1395,8 @@ mechanism that list does not name is still passed on to services (or IAuth)
 when a client asks for it. A client that picks its mechanism from the
 advertised list then never offers the others. When SASL_LOCAL_MERGE is on, the
 list is SASL_LOCAL_MECHANISMS followed by each mechanism services (or IAuth)
-offer that it does not name (case ignored), in services' order. For example,
+offer that it does not name (case ignored), in the order of the list they
+come from (see below: IAuth's while IAuth handles SASL). For example,
 with SASL_LOCAL_MECHANISMS "OAUTHBEARER" and X3 offering PLAIN and EXTERNAL,
 clients see sasl=OAUTHBEARER,PLAIN,EXTERNAL: tokens are checked here, passwords
 and certificates by X3.
@@ -1419,18 +1420,27 @@ withdraws its list.
 IAuth serves only clients that are still registering, so a registered client
 is never offered IAuth's part: CAP LS and 908 to a registered client, and
 CAP NEW (which only registered clients receive), list SASL_LOCAL_MECHANISMS
-alone while IAuth handles SASL. Services' part is offered to registered
-clients too (SASL re-authentication goes through services for it).
+alone while IAuth handles SASL. A client did its CAP LS before registering, so
+it was given the longer value; at the end of its registration (also when it
+resumes a held bouncer session or attaches to one as another device) a
+cap-notify CAP 302 client whose CAP LS listed sasl is sent
+CAP NEW :sasl=<the registered value>, once, when the two differ. Services'
+part is offered to registered clients too (SASL re-authentication goes
+through services for it).
 
 The value is a clean list: empty names and repeats are dropped, and it is at
-most 126 bytes, what CAP LS can carry (128 bytes with the '='): names are
-placed the local list's first, and a name that does not fit whole is left out.
-CAP LS, 908 and CAP NEW give the same value. Cap-notify clients are told a changed value with CAP NEW
-when services announce or leave, the local tier's health changes, IAuth's list
-or policy changes, a rehash ends, or this setting (or SASL_LOCAL,
-SASL_LOCAL_MECHANISMS, SASL_DEFAULT_MECHANISMS, SASL_SERVER, CAP_sasl) is
-changed with /SET; nothing when the value is the same. With Keycloak
-unreachable the value is services' or IAuth's list, as without this setting.
+most 126 bytes, what CAP LS can carry (128 bytes with the '='). The local
+list's names are placed first, then the others; a name that does not fit
+whole is left out. A list that names no mechanism (empty, or only commas) is
+no list: a SASL_LOCAL_MECHANISMS of only commas lets the local tier take no
+mechanism, and what services or IAuth take decides. For a client in a given
+state (still registering, or registered) CAP LS, 908 and CAP NEW give the same
+value. Cap-notify clients are told a changed value with CAP NEW when services
+announce or leave, the local tier's health changes, IAuth's list or policy
+changes, a rehash ends, or this setting (or SASL_LOCAL, SASL_LOCAL_MECHANISMS,
+SASL_DEFAULT_MECHANISMS, SASL_SERVER, CAP_sasl) is changed with /SET; nothing
+when the value is the same. With Keycloak unreachable the value is services'
+or IAuth's list, as without this setting.
 
 LISTDELAY
  * Type: integer

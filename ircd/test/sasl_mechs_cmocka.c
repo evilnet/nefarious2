@@ -1615,7 +1615,7 @@ static void rehash_waits_for_iauth_policy(void **state)
   sasl_tell_after_rehash();
   assert_int_equal(nsent, 0);
 
-  iauth_sasl = 1;                       /* its O line, then its l line */
+  iauth_sasl = 1;                       /* its O line, then its W line */
   iauth_policy_pending = 0;
   assert_string_equal(ls_sasl(), "sasl=PLAIN");
   assert_int_equal(sasl_tell_now("check"), 0);
@@ -2076,7 +2076,7 @@ static void named_match_leaving_clears_any_announcer(void **state)
 /* ====================================================================
  * IAuth's list counts only while IAuth handles SASL
  *
- * The list IAuth gave (its "l" line) was copied into the store and stayed
+ * The list IAuth gave (its "W" line) was copied into the store and stayed
  * there after IAuth stopped handling SASL (a policy without S) or its
  * program was removed: with the tier healthy and SASL_LOCAL_MERGE on it
  * was still advertised after the tier's, and a client that picked one of
