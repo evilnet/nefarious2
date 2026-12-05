@@ -2328,6 +2328,27 @@ static void session_roster_drop_account(struct Client *c,
     session_roster_drop(s, c, s == into);
 }
 
+/** The latest activity any record of @a c's account keeps for @a c on its
+ * alias roster (ba_last_active), 0 when none lists it.  Read before a
+ * promotion drops the entries (session_roster_drop_account()). */
+static time_t session_roster_clock(struct Client *c)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+  time_t best = 0;
+  int k;
+
+  if (!c || !IsAccount(c) || !cli_user(c))
+    return 0;
+  as = bounce_find_by_account(cli_user(c)->account);
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    for (k = 0; k < s->hs_alias_count; k++)
+      if (findNUser(s->hs_aliases[k].ba_numeric) == c
+          && s->hs_aliases[k].ba_last_active > best)
+        best = s->hs_aliases[k].ba_last_active;
+  return best;
+}
+
 /** Take @a c off every roster before an end of @a s that must not exit
  * it -- the connection being handled, left to its command or the orphan
  * sweep, or a device its caller exits: every record of its account, and
@@ -13728,6 +13749,9 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   const char *nick;
   struct Membership *member;
   struct Membership *next_member;
+  time_t device_la = 0;    /* the promoted device's own last activity */
+  time_t restate_la = 0;   /* our new primary's clock, said behind the line */
+  char restate_numeric[6] = "";
 
   if (parc < 6)
     return protocol_violation(sptr, "BX P requires 4 parameters");
@@ -13973,6 +13997,14 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
     /* A merge decision pending on a link goes first, with the membership
      * before this promote (fix round 5): the install recomputes nothing. */
     away_merge_promote(bsess);
+    /* The promoted device's own clock, before its roster entries go: what
+     * we kept for it (its BX C's start, raised by its server's la=), and
+     * its own idle clock when it is our connection (newer than what the
+     * promoter knows, by up to a quiet period). */
+    device_la = session_roster_clock(new_client);
+    if (MyConnect(new_client) && cli_user(new_client)
+        && cli_user(new_client)->last > device_la)
+      device_la = cli_user(new_client)->last;
     session_roster_drop_account(new_client, bsess);
     /* A record whose primary slot holds our own client is ours to decide,
      * as at BS A and BS D (bounce_bxp_session_action): a BX P naming that
@@ -14030,7 +14062,25 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
        * Without this, the session stays HOLDING on remote replicas and
        * exit_one_client destroys it instead of re-holding on disconnect. */
       bsess->hs_state = BOUNCE_ACTIVE;
-      bsess->hs_last_active = CurrentTime;
+      /* A promotion is never activity (bounce_promote_alias() keeps the
+       * same rule): the later of our copy of the session's clock and the
+       * promoted device's, never "now" while either is known.  The
+       * promoter's la= behind this line raises it to its own figure. */
+      bsess->hs_last_active =
+        (time_t)bounce_promote_last_active((long)bsess->hs_last_active,
+                                           (long)device_la,
+                                           (long)CurrentTime);
+      /* Our connection is the primary now: say its time once, so every
+       * server ends on the same maximum (the device's own clock can be
+       * newer than the promoter's copy of it, and as a primary its
+       * activity may never be sent again). */
+      if (MyConnect(new_client)) {
+        restate_la = bsess->hs_last_active;
+        bsess->hs_last_active_emitted = restate_la;
+        ircd_snprintf(0, restate_numeric, sizeof(restate_numeric), "%s%s",
+                      cli_yxx(cli_user(new_client)->server),
+                      cli_yxx(new_client));
+      }
       bsess->hs_disconnect_time = 0;
       /* The promoted connection is ours: its attached stretch starts now
        * and accrues when this server holds the session. */
@@ -14089,6 +14139,12 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   /* Forward to other servers */
   sendcmdto_serv_butone(sptr, CMD_BOUNCER_TRANSFER, cptr,
                         "P %s %s %s %s", old_numeric, new_numeric, sessid, nick);
+
+  /* ... then our new primary's clock, to every aware link (the promoter
+   * included), under its live numeric (taken at the install: nothing of
+   * the client is read after the old face's exit). */
+  if (restate_la > 0)
+    bounce_emit_last_active(restate_numeric, restate_la);
 
   return 0;
 }
