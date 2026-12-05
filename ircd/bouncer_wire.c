@@ -1033,6 +1033,12 @@ long bounce_peer_device_first_active(long session_la, long now)
   return bounce_la_merge(0, session_la, now);
 }
 
+int bounce_attach_restates_primary(int ours, int held, int is_slot, long la)
+{
+  (void)held;               /* live or held alike (re-review 1, N-1) */
+  return ours && is_slot && la > 0;
+}
+
 long bounce_device_first_active(int is_activity, long session_la, long now)
 {
   if (is_activity || session_la <= 0)

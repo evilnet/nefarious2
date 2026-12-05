@@ -3320,6 +3320,23 @@ static void install_never_invents_now_on_a_replica(void **s)
  * receiver files another server's device at -- the session's last
  * activity, never past our clock; unknown (0) when that is unknown, never
  * "now" (its server's la= right behind the BX C supplies it). */
+/* bounce_attach_restates_primary(ours, held, is_slot, la): does the BX C
+ * receiver restate the primary's clock (BX U <primary> :la=)?  Whenever
+ * the record's primary is our connection with a known clock -- a held
+ * ghost too: a promote does not always follow (it can find no eligible
+ * device, or the record is not HOLDING), and the line names the ghost, so
+ * the receivers raise the same clock a line earlier when one does
+ * (re-review 1, N-1). */
+static void attach_restates_our_primary_live_or_held(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_attach_restates_primary(1, 0, 1, 5000), 1);
+  assert_int_equal(bounce_attach_restates_primary(1, 1, 1, 5000), 1);   /* held */
+  assert_int_equal(bounce_attach_restates_primary(0, 0, 1, 5000), 0);   /* not ours */
+  assert_int_equal(bounce_attach_restates_primary(1, 0, 0, 5000), 0);   /* not the record's */
+  assert_int_equal(bounce_attach_restates_primary(1, 0, 1, 0), 0);      /* nothing known */
+}
+
 static void peer_device_starts_unknown_when_the_session_is(void **s)
 {
   (void)s;
@@ -4066,6 +4083,7 @@ int main(void)
     cmocka_unit_test(activity_emit_due_rule),
     cmocka_unit_test(install_never_invents_now_on_a_replica),
     cmocka_unit_test(peer_device_starts_unknown_when_the_session_is),
+    cmocka_unit_test(attach_restates_our_primary_live_or_held),
     cmocka_unit_test(away_unknown_member_counts_present),
     cmocka_unit_test(away_without_text_is_never_back),
     cmocka_unit_test(away_newest_text_wins),

@@ -1883,6 +1883,21 @@ extern long bounce_install_last_active(int ours, long session_la,
  * @param[in] now        This server's clock. */
 extern long bounce_peer_device_first_active(long session_la, long now);
 
+/** Does the BX C receiver restate the session's primary's clock (BX U
+ * <primary> :la=<hs_last_active>) when a device of another server is
+ * filed?  When the record's primary is our connection (\a ours, and
+ * \a is_slot: it is the record's hs_client) and its clock is known --
+ * live or held (\a held does not matter): a held ghost's session move
+ * promotes and restates behind BX P, but not always (no eligible device,
+ * or the record not HOLDING), and the restatement names the ghost, so
+ * the receivers only raise the same clock a line earlier.
+ * @param[in] ours    1 when the primary is our connection.
+ * @param[in] held    1 when it is a held ghost.
+ * @param[in] is_slot 1 when it is the record's primary (hs_client).
+ * @param[in] la      The session's clock (hs_last_active). */
+extern int bounce_attach_restates_primary(int ours, int held, int is_slot,
+                                          long la);
+
 /** The clock a device starts with on a server: now when its connect is
  * activity (bounce_connect_is_activity(), on its own server); else the
  * session's last activity, clamped to our clock, and now only when that
