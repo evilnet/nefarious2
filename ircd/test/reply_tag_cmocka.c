@@ -91,6 +91,59 @@ static void test_does_not_fit(void **state)
   assert_null(reply_tag_add(out, 4, NULL, "abcdef", "x"));
 }
 
+/* A client every condition holds for. */
+static struct ListAvatarFor everyone_yes(void)
+{
+  struct ListAvatarFor who;
+  who.local_user = 1;
+  who.takes_tags = 1;
+  who.metadata_aware = 1;
+  who.subscribed = 1;
+  return who;
+}
+
+/* Every condition holds: the rows carry the tag. */
+static void test_wanted(void **state)
+{
+  struct ListAvatarFor who = everyone_yes();
+  (void)state;
+  assert_true(list_avatar_wanted(&who));
+  assert_false(list_avatar_wanted(NULL));
+}
+
+/* Each of the client's conditions alone stops it. */
+static void test_each_condition(void **state)
+{
+  struct ListAvatarFor who;
+  (void)state;
+
+  who = everyone_yes(); who.local_user = 0;
+  assert_false(list_avatar_wanted(&who));
+  who = everyone_yes(); who.takes_tags = 0;
+  assert_false(list_avatar_wanted(&who));
+  who = everyone_yes(); who.metadata_aware = 0;
+  assert_false(list_avatar_wanted(&who));
+  who = everyone_yes(); who.subscribed = 0;
+  assert_false(list_avatar_wanted(&who));
+}
+
+/* The value: public, readable by the client (GET's check), and set. */
+static void test_value(void **state)
+{
+  const char *v = URL;
+  (void)state;
+  assert_ptr_equal(list_avatar_value(1, 1, v), v);
+  /* GET would refuse it: no tag (a +s channel the client is only
+   * invited to, a secret channel a local oper lists) */
+  assert_null(list_avatar_value(0, 1, v));
+  /* private: never, even for one GET would show it to (a chanop) */
+  assert_null(list_avatar_value(1, 0, v));
+  assert_null(list_avatar_value(0, 0, v));
+  /* not set */
+  assert_null(list_avatar_value(1, 1, NULL));
+  assert_null(list_avatar_value(1, 1, ""));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -99,6 +152,9 @@ int main(void)
     cmocka_unit_test(test_value_is_escaped),
     cmocka_unit_test(test_nothing_to_add),
     cmocka_unit_test(test_does_not_fit),
+    cmocka_unit_test(test_wanted),
+    cmocka_unit_test(test_each_condition),
+    cmocka_unit_test(test_value),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

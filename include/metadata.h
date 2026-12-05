@@ -685,6 +685,21 @@ extern int can_view_channel_metadata(struct Client *viewer,
 extern int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
                                    struct Channel *chptr, int visibility);
 
+/** Whether @a viewer may read a key of @a visibility of channel @a chptr:
+ * the check METADATA <channel> GET applies -- the channel is a target
+ * @a viewer may name (it may see the channel, ShowChannel(), or it is an
+ * oper) and metadata_entry_viewable() lets it view the entry.  LIST's
+ * avatar tag asks the same (metadata_list_avatar()), so a LIST row never
+ * shows what GET would refuse: a +s channel LIST names to one it invited
+ * (IsInvited()) or to a local oper listing secret channels is no GET
+ * target for them.
+ * @param[in] viewer Client the value would be sent to.
+ * @param[in] chptr Channel the key belongs to.
+ * @param[in] visibility METADATA_VIS_PUBLIC or METADATA_VIS_PRIVATE.
+ * @return Non-zero if @a viewer may be sent it. */
+extern int metadata_channel_key_viewable(struct Client *viewer,
+                                         struct Channel *chptr, int visibility);
+
 /** The account half of metadata_entry_viewable(): whether @a viewer may
  * view a private entry of @a account -- an oper, or a client logged in to
  * that account when it is not empty (an empty account matches nobody).
@@ -787,11 +802,13 @@ extern void metadata_sub_move(struct Client *to, struct Client *from);
 extern void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr);
 
 /** The avatar a LIST row for @a chptr carries to @a to, as the
- * evilnet.github.io/avatar tag (reply_tag.h): the channel's `avatar` key,
- * when it is public and set, for a local client that has message-tags and
- * draft/metadata-2 and is subscribed to `avatar` -- what a JOIN of the
- * channel would send it (metadata_send_join_notifications()), without the
- * JOIN.  The caller has already decided the channel is one @a to may see.
+ * evilnet.github.io/avatar tag (reply_tag.h): to a local user that has
+ * message-tags, is metadata-aware
+ * (MetadataAware(), as metadata_send_join_notifications() asks) and is
+ * subscribed to `avatar` (list_avatar_wanted()), the channel's `avatar`
+ * key when it is public, set, and one METADATA <channel> GET avatar would
+ * give @a to (metadata_channel_key_viewable(); list_avatar_value()).
+ * Read from the channel's memory: no store read.
  * @param[in] to Client the LIST is for.
  * @param[in] chptr Channel of the row.
  * @return The value (the channel's own storage), or NULL for no tag.

@@ -55,6 +55,7 @@
 #include "metadata_sync.h"
 #include "msg.h"
 #include "numeric.h"
+#include "reply_tag.h"
 #include "s_bsd.h"
 #include "s_misc.h"
 #include "s_user.h"
@@ -102,6 +103,22 @@ static int is_valid_key(const char *key)
   return 1;
 }
 
+/** Whether @a sptr may name @a chptr as a metadata target: the channel is
+ * one it may see (ShowChannel(): not +s or +p, or it is a member), or it
+ * is an oper.  The target half of metadata_channel_key_viewable(). */
+static int md_channel_target_visible(struct Client *sptr, struct Channel *chptr)
+{
+  return ShowChannel(sptr, chptr) || IsOper(sptr);
+}
+
+/** See include/metadata.h. */
+int metadata_channel_key_viewable(struct Client *viewer, struct Channel *chptr,
+                                  int visibility)
+{
+  return viewer && chptr && md_channel_target_visible(viewer, chptr)
+         && metadata_entry_viewable(viewer, NULL, chptr, visibility);
+}
+
 /** Check if client can see metadata on target.
  * @param[in] sptr Client requesting.
  * @param[in] target Target client or channel name.
@@ -123,7 +140,7 @@ static int can_see_target(struct Client *sptr, const char *target, int *is_chann
     if (!*target_channel)
       return 0;
     /* Anyone can view channel metadata if channel is visible to them */
-    if (!ShowChannel(sptr, *target_channel) && !IsOper(sptr))
+    if (!md_channel_target_visible(sptr, *target_channel))
       return 0;
     return 1;
   } else if (*target == '*') {
@@ -455,21 +472,31 @@ void metadata_send_join_notifications(struct Client *joiner, struct Channel *chp
 /** See include/metadata.h. */
 const char *metadata_list_avatar(struct Client *to, struct Channel *chptr)
 {
+  struct ListAvatarFor who;
   struct MetadataEntry *entry;
 
-  if (!to || !chptr || !MyConnect(to)
-      || !feature_bool(FEAT_CAP_message_tags)
-      || !feature_bool(FEAT_CAP_draft_metadata_2)
-      || !CapOwnHas(to, CAP_MSGTAGS)
-      || !CapOwnHas(to, CAP_DRAFT_METADATA2)
-      || !metadata_sub_check(to, "avatar"))
+  if (!to || !chptr)
     return NULL;
 
-  entry = metadata_get_channel(chptr, "avatar");
-  if (!entry || entry->visibility == METADATA_VIS_PRIVATE
-      || !entry->value || !*entry->value)
+  /* Who: what the JOIN path asks (metadata_send_join_notifications():
+   * a local user, MetadataAware(), subscribed to the key), and
+   * message-tags on this connection for the tag itself. */
+  who.local_user = MyUser(to);
+  who.takes_tags = feature_bool(FEAT_CAP_message_tags)
+                   && CapOwnHas(to, CAP_MSGTAGS);
+  who.metadata_aware = MetadataCapOffered() && MetadataAware(to);
+  who.subscribed = metadata_sub_check(to, LIST_AVATAR_KEY);
+  if (!list_avatar_wanted(&who))
     return NULL;
-  return entry->value;
+
+  /* What: the channel's memory only (no store read), and only what
+   * METADATA <channel> GET avatar would give this client. */
+  entry = metadata_get_channel(chptr, LIST_AVATAR_KEY);
+  if (!entry)
+    return NULL;
+  return list_avatar_value(
+      metadata_channel_key_viewable(to, chptr, entry->visibility),
+      entry->visibility == METADATA_VIS_PUBLIC, entry->value);
 }
 
 /** Check if a client can see a specific metadata entry.
@@ -597,8 +624,10 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
       }
 
       if (entry) {
-        /* Check visibility */
-        if (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+        /* Check visibility (a channel's key: the check LIST's avatar
+         * tag applies too, metadata_channel_key_viewable()) */
+        if (is_channel ? metadata_channel_key_viewable(sptr, target_channel,
+                                                       entry->visibility)
                        : can_view_metadata(sptr, target_client, entry)) {
           send_keyvalue(sptr, target, key, entry->value, get_visibility_str(entry));
           found = 1;
@@ -694,8 +723,8 @@ static int metadata_cmd_get(struct Client *sptr, int parc, char *parv[])
 
           /* Check visibility for private channel metadata from LMDB */
           if (vis_str[0] == 'p') {
-            /* The one rule (metadata_entry_viewable()) */
-            if (!metadata_entry_viewable(sptr, NULL, target_channel, vis)) {
+            /* The one rule (metadata_channel_key_viewable()) */
+            if (!metadata_channel_key_viewable(sptr, target_channel, vis)) {
               /* Existence-leak fix, same as the user-branch fix above:
                * reply 766 instead of silently skipping so denied == absent. */
               send_reply(sptr, RPL_KEYNOTSET,

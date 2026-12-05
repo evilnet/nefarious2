@@ -2,7 +2,10 @@
  * @brief One more server tag on a reply's tag region (pure: no ircd deps).
  *
  * send_reply_tag() (ircd_reply.c) builds the region a numeric carries with
- * this; ircd/test/reply_tag_cmocka.c pins what goes on the wire.
+ * this; ircd/test/reply_tag_cmocka.c pins what goes on the wire.  Also who
+ * a LIST row's avatar tag goes to and with what value
+ * (list_avatar_wanted(), list_avatar_value(); m_metadata.c
+ * metadata_list_avatar() fills in the plain values).
  */
 #include "reply_tag.h"
 
@@ -70,4 +73,15 @@ char *reply_tag_add(char *out, size_t outlen, const char *tags,
 nofit:
   out[0] = '\0';
   return NULL;
+}
+
+int list_avatar_wanted(const struct ListAvatarFor *who)
+{
+  return who && who->local_user && who->takes_tags && who->metadata_aware
+         && who->subscribed;
+}
+
+const char *list_avatar_value(int viewable, int is_public, const char *value)
+{
+  return (viewable && is_public && value && *value) ? value : NULL;
 }
