@@ -18168,7 +18168,7 @@ int bounce_activity_quiet(const char *account)
  * Called from the general idle-update chokepoints so every non-trivial
  * activity from a bouncer connection bumps the right slot.
  */
-void bounce_record_activity(struct Client *from)
+static void record_activity(struct Client *from, int forced)
 {
   struct AccountSessions *as;
   struct BouncerSession *sess;
@@ -18198,12 +18198,11 @@ void bounce_record_activity(struct Client *from)
            * session idle, webpush attention) reads the replicated
            * value; before this it was frozen at link-burst time. */
           if (MyConnect(from)
-              && CurrentTime - sess->hs_aliases[i].ba_last_active_emitted
-                 >= bounce_activity_quiet(cli_user(from)->account)) {
+              && bounce_activity_emit_due(forced, 1, (long)CurrentTime,
+                                          (long)sess->hs_aliases[i].ba_last_active_emitted,
+                                          (long)bounce_activity_quiet(cli_user(from)->account))) {
             sess->hs_aliases[i].ba_last_active_emitted = CurrentTime;
-            sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                                  "U %s :la=%lu", full_numeric,
-                                  (unsigned long)CurrentTime);
+            bounce_emit_last_active(full_numeric, CurrentTime);
           }
           return;
         }
@@ -18216,21 +18215,35 @@ void bounce_record_activity(struct Client *from)
       if (sess->hs_client == from) {
         sess->hs_last_active = CurrentTime;
         /* Same transition rule as aliases; only worth a line when the
-         * session has other connections whose servers may read it. */
-        if (MyConnect(from) && sess->hs_alias_count > 0
-            && cli_user(from) && cli_user(from)->server
-            && CurrentTime - sess->hs_last_active_emitted
-               >= bounce_activity_quiet(cli_user(from)->account)) {
+         * session has other connections whose servers may read it --
+         * unless forced (a withheld connect's comeback: the other
+         * servers' last_present reads this clock). */
+        if (MyConnect(from) && cli_user(from) && cli_user(from)->server
+            && bounce_activity_emit_due(forced, sess->hs_alias_count > 0,
+                                        (long)CurrentTime,
+                                        (long)sess->hs_last_active_emitted,
+                                        (long)bounce_activity_quiet(cli_user(from)->account))) {
+          char full_numeric[6];
+
+          ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
+                        cli_yxx(cli_user(from)->server), cli_yxx(from));
           sess->hs_last_active_emitted = CurrentTime;
-          sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                                "U %s%s :la=%lu",
-                                cli_yxx(cli_user(from)->server), cli_yxx(from),
-                                (unsigned long)CurrentTime);
+          bounce_emit_last_active(full_numeric, CurrentTime);
         }
         return;
       }
     }
   }
+}
+
+void bounce_record_activity(struct Client *from)
+{
+  record_activity(from, 0);
+}
+
+void bounce_record_activity_forced(struct Client *from)
+{
+  record_activity(from, 1);
 }
 
 time_t bounce_session_last_active(struct BouncerSession *session)

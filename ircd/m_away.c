@@ -384,11 +384,14 @@ int away_apply(struct Client *cptr, struct Client *sptr, char *away_message,
      * activity()) -- is a person looking once it says it is present: the
      * withheld stamp lands now, when its return is shown anyway, so
      * webpush counts it as attending (WEBPUSH_IDLE) as it would have from
-     * the connect.  One that stays away never gets it. */
+     * the connect.  One that stays away never gets it.  The stamp goes to
+     * every server at once (forced: no quiet period, and also for a
+     * primary with no device), since every server's last_present and the
+     * holder's WHOIS idle kept the withheld time. */
     if (MyUser(sptr) && con_connect_unstamped(cli_connect(sptr))) {
       con_connect_unstamped(cli_connect(sptr)) = 0;
       cli_user(sptr)->last = CurrentTime;
-      bounce_record_activity(sptr);
+      bounce_record_activity_forced(sptr);
     }
   }
   con_pre_away_ms(cli_connect(sptr)) = away_time_ms;
