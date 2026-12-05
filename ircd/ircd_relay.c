@@ -604,9 +604,26 @@ static void forward_channel_history(struct Client *sptr, struct Channel *chptr,
    * structure. */
   char tagged_content[(512 + 512) * 2 + 3];
 
-  if (!history_is_available() || feature_bool(FEAT_CHATHISTORY_STORE)
+  /* No history_is_available() test: a server started with
+   * CHATHISTORY_STORE off never opens a backend (ircd.c), and it is
+   * exactly the server this forward exists for (issue 315).  Nothing
+   * below reads the local store. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE)
       || !feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD))
     return;
+
+  /* The local store's policy, applied here because the store at the
+   * other end cannot apply it: a +P channel keeps nothing (the store
+   * checks that too), and a +Y sender's line is kept as a gap row with
+   * no text (store_channel_history).  A store that does not know the
+   * gap type ('G') drops the line, which keeps no text either. */
+  if (chptr->mode.exmode & EXMODE_NOSTORAGE)
+    return;
+  if (IsNoStorage(sptr)) {
+    forward_history_write(chptr, sptr, msgid, timestamp, HISTORY_GAP, "");
+    return;
+  }
+
   history_forward_encode(tagged_content, sizeof(tagged_content),
                          client_tags, text);
   forward_history_write(chptr, sptr, msgid, timestamp, type, tagged_content);
