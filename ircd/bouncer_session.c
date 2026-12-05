@@ -792,7 +792,8 @@ static int bounce_markers_rewritten;
 static int session_hold_wanted(struct BouncerSession *s, struct Client *cptr);
 static void session_roster_add(struct BouncerSession *session,
                                const char *alias_numeric,
-                               const char *alias_profile);
+                               const char *alias_profile,
+                               time_t last_active);
 static void member_own_away_set(struct Client *c,
                                 const struct bounce_away_report *r,
                                 uint64_t ms, const char *msgid);
@@ -2517,7 +2518,7 @@ static void bounce_repoint_file(struct BouncerSession *record, struct Client *c)
       record->hs_aliases[record->hs_alias_count++] = *from;
       bounce_db_put(record);
     } else
-      session_roster_add(record, full, NULL);
+      session_roster_add(record, full, NULL, CurrentTime);
   }
   for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
     if (s != record)
@@ -4528,7 +4529,7 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
   }
   if (!session_roster_has(s, alias)) {
     ircd_snprintf(0, full, sizeof(full), "%s%s", cli_yxx(&me), cli_yxx(alias));
-    session_roster_add(s, full, NULL);
+    session_roster_add(s, full, NULL, CurrentTime);
   }
   bounce_announce_alias(s, alias, p);
   if (s->hs_state == BOUNCE_HOLDING && MyConnect(p) && IsBouncerHold(p))
@@ -14711,16 +14712,19 @@ static struct BouncerSession *bxc_filing_record(const char *account,
 }
 
 /** File the alias @a alias_numeric on @a session's roster, with the
- * persistence profile its BX C carries, and persist the roster. */
+ * persistence profile its BX C carries and the activity time it starts
+ * with (@a last_active: what the persisted roster carries too), and
+ * persist the roster. */
 static void session_roster_add(struct BouncerSession *session,
                                const char *alias_numeric,
-                               const char *alias_profile)
+                               const char *alias_profile,
+                               time_t last_active)
 {
   if (session && session->hs_alias_count < BOUNCER_MAX_ALIASES) {
     struct BounceAlias *ba = &session->hs_aliases[session->hs_alias_count++];
     ircd_strncpy(ba->ba_numeric, alias_numeric, sizeof(ba->ba_numeric));
     ircd_strncpy(ba->ba_server, alias_numeric, sizeof(ba->ba_server));
-    ba->ba_last_active = CurrentTime;
+    ba->ba_last_active = last_active;
     ba->ba_caps = 0;
     ba->ba_caps_known = 0;
     /* M4b: record the alias's active draft/persistence profile,
@@ -15276,7 +15280,15 @@ track_alias:
   if (!refiled)
     session = bxc_filing_record(account, sessid, primary, alias_numeric);
   if (session && !session_roster_has(session, alias))
-    session_roster_add(session, alias_numeric, alias_profile);
+    /* Another server's device starts at the session's last activity, read
+     * before it is filed -- never "now": nothing here knows whether its
+     * connect was activity (a declared-away one is not).  Its server says
+     * its real time right behind this line (BX U la=), and the merge
+     * raises it (bounce_device_first_active()). */
+    session_roster_add(session, alias_numeric, alias_profile,
+                       (time_t)bounce_device_first_active(
+                         0, (long)bounce_session_last_active(session),
+                         (long)CurrentTime));
 
   /* Add alias to each of the primary's channels with CHFL_ALIAS */
   if (chanlist && *chanlist) {
