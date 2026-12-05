@@ -1183,7 +1183,7 @@ static void send_history_batch(struct Client *sptr, const char *target,
 }
 
 /* Forward declaration — definition further down, after the per-subcommand
- * helpers it co-locates with.  Used here by chathistory_page_since. */
+ * helpers it co-locates with. */
 static int presence_filter_and_replay(struct Client *sptr,
                                        const char *target,
                                        struct HistoryMessage **head,
@@ -1207,52 +1207,6 @@ static int query_page_complete(struct HistoryRowFilter *hook, int count,
 static int redact_filter_messages(const char *target,
                                   struct HistoryMessage **head, int count,
                                   const struct hm_idset *extra);
-
-/** Build one page of history since @a since_timestamp for @a sptr on
- * @a target the way the on-demand handlers do.  See history.h.  This is
- * the ONLY page builder the bouncer reattach replay may use (wave 1). */
-int chathistory_page_since(struct Client *sptr, const char *target, int limit,
-                           const char *since_timestamp, const char *since_msgid,
-                           struct HistoryMessage **out, int *complete)
-{
-  struct HistoryMessage *messages = NULL;
-  struct PresenceQueryFilter *pf = NULL;
-  struct HistoryRowFilter bare, *hook;
-  int count;
-
-  *out = NULL;
-  *complete = 1;
-  if (!history_is_available())
-    return -1;
-
-  /* LATEST with a floor rather than AFTER: when more rows than the limit
-   * exist, the page is the NEWEST ones.  Presence hook, type mask and
-   * typing veto all run inside the walk, so `count < limit` means the
-   * walk was exhausted. */
-  if (open_query_presence(sptr, target, 0, &pf) < 0)
-    return 0;   /* fail closed: nothing visible to replay */
-  hook = query_row_filter(sptr, pf, &bare);
-  count = history_query_latest_after(target, limit, since_timestamp,
-                                     since_msgid, &messages, hook);
-  *complete = query_page_complete(hook, count, limit);
-  presence_query_filter_close(pf);
-  if (count < 0)
-    return -1;
-
-  if (count > 0 && messages) {
-    /* Same reply-side sequence as presence_filter_and_replay. */
-    history_attach_context(target, messages);
-    count = redact_filter_messages(target, &messages, count, NULL);
-    count = presence_filter_messages(sptr, target, &messages, count, 0);
-  }
-  if (count <= 0 || !messages) {
-    if (messages)
-      history_free_messages(messages);
-    return 0;
-  }
-  *out = messages;
-  return count;
-}
 
 /** Normalize a PM target to the canonical nick1:nick2 format.
  * Clients can query with just a nickname (per IRCv3 spec), but internally
@@ -7278,7 +7232,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
 
     /* No local leg: chathistory_auto_replay_fed runs only on a server
      * with no store (bouncer_session.c; a server with one replays through
-     * replay_start_catchup and chathistory_page_since), and a store never
+     * replay_start_catchup and chathistory_replay_leg), and a store never
      * opens after boot (history_init runs once).  The local leg that stood
      * here was unreachable, and replayed without the context attach or
      * the redaction filter (W5 Task 15 fix round 1). */
@@ -7413,7 +7367,7 @@ static void autoreplay_drop_through_cursor(struct HistoryMessage **head,
  * cursor's rows dropped (autoreplay_drop_through_cursor; @a since_ts NULL
  * for none), context, the fail-closed close, the redaction filter and
  * strict presence -- as presence_filter_and_replay and
- * chathistory_page_since run them.
+ * chathistory_replay_leg run them.
  * @param[out] out The page (the caller owns it), NULL when empty.
  * @param[out] merged The page's count before the reply-side filters.
  * @return Its count after them. */
@@ -7446,7 +7400,7 @@ static int autoreplay_page(struct FedRequest *req, struct Client *sptr,
   hm_splice_context(page, fed_ctx);
 
   /* Same reply-side sequence as presence_filter_and_replay and
-   * chathistory_page_since: context, redaction placeholders, then
+   * chathistory_replay_leg: context, redaction placeholders, then
    * strict presence (audit #3; re-review R7 -- this leg replayed
    * redacted originals). */
   history_attach_context(req->target, page);
@@ -7569,8 +7523,9 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
   if (!history_is_available())
     return -1;
 
-  /* The local walk chathistory_page_since makes: LATEST with a floor, the
-   * presence hook, type mask and typing veto inside it. */
+  /* LATEST with a floor rather than AFTER: when more rows than the limit
+   * exist, the page is the NEWEST ones.  The presence hook, type mask and
+   * typing veto run inside the walk, so count < limit means it ran out. */
   if (open_query_presence(sptr, target, 0, &pf) < 0)
     return 0;   /* fail closed: nothing visible to replay */
   hook = query_row_filter(sptr, pf, &bare);
@@ -7586,9 +7541,8 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
    * channel leg whose span this store did not receive, a PM leg short of
    * the limit, or either crossing a storage peer's absence, asks the
    * peers, the local rows going with the request as an on-demand page's
-   * do.  A PM leg used to be the local rows alone (chathistory_page_since),
-   * so a DM held only on another store was left out of the catch-up and
-   * the page still claimed draft/chathistory-end (issue 317). */
+   * do.  A PM leg used to be the local rows alone, so a DM held only on
+   * another store was left out of the catch-up (issue 317). */
   why = federation_wanted(target, FP_LATEST, count, limit, messages,
                           HISTORY_REF_TIMESTAMP, since_timestamp, HISTORY_REF_NONE,
                           NULL, &partial);
