@@ -3216,6 +3216,85 @@ static void bsa_keeps_the_holders_time(void **s)
   assert_int_equal(bounce_bsa_last_active(1, 0, 5000), 5000);      /* carried 0 */
 }
 
+/* bounce_la_clamp(la, now): another server's time, stored as told but
+ * never past our clock. */
+static void la_clamp_never_past_our_clock(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_la_clamp(1000, 5000), 1000);
+  assert_int_equal(bounce_la_clamp(5000, 5000), 5000);
+  assert_int_equal(bounce_la_clamp(9000, 5000), 5000);
+  assert_int_equal(bounce_la_clamp(0, 5000), 0);     /* none known stays none */
+}
+
+/* bounce_la_merge(cur, la, now): the replicated activity clocks only grow
+ * (BX U la=, the BX P install): the larger wins, the incoming value never
+ * past our clock, nothing known (0 or less) changes nothing. */
+static void la_merge_grows_and_clamps(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_la_merge(1000, 2000, 5000), 2000);
+  assert_int_equal(bounce_la_merge(2000, 1000, 5000), 2000);   /* never lowers */
+  assert_int_equal(bounce_la_merge(1000, 9000, 5000), 5000);   /* clamped */
+  assert_int_equal(bounce_la_merge(1000, 0, 5000), 1000);
+  assert_int_equal(bounce_la_merge(1000, -1, 5000), 1000);
+  assert_int_equal(bounce_la_merge(0, 0, 5000), 0);
+  assert_int_equal(bounce_la_merge(0, 3000, 5000), 3000);
+}
+
+/* bounce_promote_last_active(session_la, winner_la, now): a promotion is
+ * never activity -- the session's clock becomes the later of its own and
+ * the promoted device's, never past our clock, and now only when neither
+ * is known (controller's ruling D1). */
+static void promote_is_never_activity(void **s)
+{
+  (void)s;
+  /* The old primary was the more recent: no step back. */
+  assert_int_equal(bounce_promote_last_active(1000, 500, 5000), 1000);
+  assert_int_equal(bounce_promote_last_active(500, 1000, 5000), 1000);
+  assert_int_equal(bounce_promote_last_active(1000, 9000, 5000), 5000);
+  assert_int_equal(bounce_promote_last_active(9000, 1000, 5000), 5000);
+  assert_int_equal(bounce_promote_last_active(1000, 0, 5000), 1000);
+  assert_int_equal(bounce_promote_last_active(0, 1000, 5000), 1000);
+  /* Nothing known: never 0 (the face's idle clock). */
+  assert_int_equal(bounce_promote_last_active(0, 0, 5000), 5000);
+  assert_int_equal(bounce_promote_last_active(-1, -1, 5000), 5000);
+}
+
+/* bounce_device_first_active(is_activity, session_la, now): the clock a
+ * device starts with -- now for a connect that is activity, else the
+ * session's last activity (never past our clock, never 0).  Another
+ * server's device (BX C) is filed with is_activity 0: its own server says
+ * its time right behind the BX C (BX U la=). */
+static void device_starts_at_the_sessions_time(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_device_first_active(1, 1000, 5000), 5000);
+  assert_int_equal(bounce_device_first_active(0, 1000, 5000), 1000);
+  assert_int_equal(bounce_device_first_active(0, 9000, 5000), 5000);
+  assert_int_equal(bounce_device_first_active(0, 0, 5000), 5000);
+  assert_int_equal(bounce_device_first_active(0, -1, 5000), 5000);
+}
+
+/* bounce_activity_emit_due(forced, readers, now, emitted, quiet): is a
+ * connection's activity sent (BX U la=)?  Forced: always (a promotion's
+ * restatement, a device's attach, a withheld connect's comeback).  Else
+ * once per quiet period, and only when some other server reads it. */
+static void activity_emit_due_rule(void **s)
+{
+  (void)s;
+  /* Forced, whatever the rest. */
+  assert_int_equal(bounce_activity_emit_due(1, 0, 5000, 4999, 300), 1);
+  assert_int_equal(bounce_activity_emit_due(1, 1, 5000, 4999, 300), 1);
+  assert_int_equal(bounce_activity_emit_due(1, 0, 5000, 0, 300), 1);
+  /* Today's rule: one quiet period since the last line. */
+  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 4701, 300), 0);
+  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 4700, 300), 1);
+  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 0, 300), 1);
+  /* Nobody else reads it (a primary with no device). */
+  assert_int_equal(bounce_activity_emit_due(0, 0, 5000, 0, 300), 0);
+}
+
 static void away_all_star_is_star(void **s)
 {
   struct bounce_away_member m[3];
@@ -3946,6 +4025,11 @@ int main(void)
     cmocka_unit_test(away_all_star_is_star),
     cmocka_unit_test(connect_activity_unless_declared_away),
     cmocka_unit_test(bsa_keeps_the_holders_time),
+    cmocka_unit_test(la_clamp_never_past_our_clock),
+    cmocka_unit_test(la_merge_grows_and_clamps),
+    cmocka_unit_test(promote_is_never_activity),
+    cmocka_unit_test(device_starts_at_the_sessions_time),
+    cmocka_unit_test(activity_emit_due_rule),
     cmocka_unit_test(away_unknown_member_counts_present),
     cmocka_unit_test(away_without_text_is_never_back),
     cmocka_unit_test(away_newest_text_wins),

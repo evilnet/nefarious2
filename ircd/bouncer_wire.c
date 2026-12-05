@@ -998,6 +998,43 @@ long bounce_bsa_last_active(int carried, long la, long now)
   return la > now ? now : la;
 }
 
+long bounce_la_clamp(long la, long now)
+{
+  return la > now ? now : la;
+}
+
+long bounce_la_merge(long cur, long la, long now)
+{
+  if (la <= 0)
+    return cur;
+  la = bounce_la_clamp(la, now);
+  return la > cur ? la : cur;
+}
+
+long bounce_promote_last_active(long session_la, long winner_la, long now)
+{
+  long t = session_la > winner_la ? session_la : winner_la;
+
+  if (t <= 0)
+    return now;               /* nothing known: a face's clock is never 0 */
+  return bounce_la_clamp(t, now);
+}
+
+long bounce_device_first_active(int is_activity, long session_la, long now)
+{
+  if (is_activity || session_la <= 0)
+    return now;
+  return bounce_la_clamp(session_la, now);
+}
+
+int bounce_activity_emit_due(int forced, int readers, long now,
+                             long emitted, long quiet)
+{
+  if (forced)
+    return 1;
+  return readers && now - emitted >= quiet;
+}
+
 int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms)
 {
   return winner_ms != 0 && winner_ms > shown_ms;

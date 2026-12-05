@@ -1822,6 +1822,71 @@ extern int bounce_connect_is_activity(int own_away);
  * @param[in] now     This server's clock. */
 extern long bounce_bsa_last_active(int carried, long la, long now);
 
+/* The activity clocks (hs_last_active, a roster entry's ba_last_active)
+ * are grow-only registers: only real activity on a connection's own
+ * server makes a new value (bounce_record_activity(), a connect that is
+ * activity); every other path merges by max and clamps to our clock, and
+ * nothing else writes "now".  A promotion is never activity.  The holder
+ * restates its time with BX U <numeric> :la=<ts> after a promotion, the
+ * device's server right behind its BX C, and a withheld connect at its
+ * comeback; BX P itself is unchanged (the one bouncer line a legacy server
+ * and X3 parse). */
+
+/** Another server's activity time as we store it: as told, never past our
+ * clock (a peer's clock may run ahead, and a future value in a grow-only
+ * register would stick).  0 or less (none known) is returned as is.
+ * @param[in] la  The time told (epoch seconds).
+ * @param[in] now This server's clock. */
+extern long bounce_la_clamp(long la, long now);
+
+/** Merge an activity time into a grow-only clock (BX U la=, the BX P
+ * install): the later of the two, the incoming value clamped to our clock
+ * (bounce_la_clamp()); an incoming value of 0 or less changes nothing.
+ * @param[in] cur The clock as kept.
+ * @param[in] la  The time told.
+ * @param[in] now This server's clock.
+ * @return The clock's new value (never below \a cur). */
+extern long bounce_la_merge(long cur, long la, long now);
+
+/** The session's clock after a promotion (bounce_promote_alias() and the
+ * BX P install): a promotion is never activity, so the later of the
+ * session's own clock and the promoted device's -- never the device's
+ * alone, which would step the clock back when the old primary was active
+ * later -- clamped to our clock; now only when neither is known (0 or
+ * less: a face's clock is never 0).  Controller's ruling D1, 2026-12-05.
+ * @param[in] session_la The session's clock before the promotion.
+ * @param[in] winner_la  The promoted device's last activity.
+ * @param[in] now        This server's clock. */
+extern long bounce_promote_last_active(long session_la, long winner_la,
+                                       long now);
+
+/** The clock a device starts with on a server: now when its connect is
+ * activity (bounce_connect_is_activity(), on its own server); else the
+ * session's last activity, clamped to our clock, and now only when that
+ * is unknown.  Another server's device (the BX C receiver) is filed with
+ * \a is_activity 0: its server states its real time right behind the
+ * BX C (BX U la=), which the max-merge raises it to.
+ * @param[in] is_activity 1 when the connect counts as activity.
+ * @param[in] session_la  The session's last activity
+ *                        (bounce_session_last_active()).
+ * @param[in] now         This server's clock. */
+extern long bounce_device_first_active(int is_activity, long session_la,
+                                       long now);
+
+/** Is a connection's activity sent to the other servers (BX U la=)?
+ * Forced -- a promotion's restatement, a device's attach, a withheld
+ * connect's comeback -- always.  Otherwise once per quiet period
+ * (bounce_activity_quiet()) and only when another server reads it
+ * (\a readers: always for a device; for a primary, while the session has
+ * a device).
+ * @param[in] forced  1 to send whatever the rest.
+ * @param[in] readers 1 when another server reads this clock.
+ * @param[in] now     This server's clock.
+ * @param[in] emitted When this clock was last sent (0 never).
+ * @param[in] quiet   The quiet period (seconds). */
+extern int bounce_activity_emit_due(int forced, int readers, long now,
+                                    long emitted, long quiet);
+
 /** Does a decision's line carry its winner's event (msgid and time)?  Only
  * the first time that event is shown: when its time is newer than the
  * session's shown-event mark (hs_effective_away_ms).  A leave, a merge, an
