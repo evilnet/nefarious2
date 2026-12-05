@@ -1423,7 +1423,7 @@ CAP NEW (which only registered clients receive), list SASL_LOCAL_MECHANISMS
 alone while IAuth handles SASL. A client did its CAP LS before registering, so
 it was given the longer value; at the end of its registration (also when it
 resumes a held bouncer session or attaches to one as another device) a
-cap-notify CAP 302 client whose CAP LS listed sasl is sent
+cap-notify CAP 302 client is sent, while sasl is offered,
 CAP NEW :sasl=<the registered value>, once, when the two differ. Services'
 part is offered to registered clients too (SASL re-authentication goes
 through services for it).

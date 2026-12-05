@@ -576,9 +576,11 @@ cap_sasl_mechanisms_to(struct Client *cptr)
  * (sasl_mechanisms_view(1), what sasl_tell_now() diffs against).  Where
  * the two differ -- SASL_LOCAL_MERGE with IAuth handling SASL: IAuth's
  * mechanisms are only for clients still registering -- a cap-notify CAP
- * 302 client whose CAP LS listed sasl is sent CAP NEW with the registered
- * value, once, here; from then on it holds the value later tellings are
- * diffed against.  Nothing for a client whose two views are equal, one
+ * 302 client is sent CAP NEW with the registered value, once, here, while
+ * sasl is offered (now: what its CAP LS listed is not recorded, so a
+ * client whose CAP LS came before sasl was offered gets this CAP NEW too,
+ * which is then a correct CAP NEW of a capability now available); from
+ * then on it holds the value later tellings are diffed against.  Nothing for a client whose two views are equal, one
  * without cap-notify, or an older client with cap-notify, which never saw
  * a value (send_cap_notify() tells such a client no new value either).
  * Whether sasl is offered does not depend on the view
@@ -588,14 +590,13 @@ cap_sasl_mechanisms_to(struct Client *cptr)
 void
 cap_sasl_registered(struct Client *cptr)
 {
-  const struct capabilities *cap = cap_named("sasl");
   const char *before, *after;
 
-  if (!cap || !MyConnect(cptr) || !IsUser(cptr)
+  if (!MyConnect(cptr) || !IsUser(cptr)
       || !cap_notify_wanted(cptr) || !cap_notify_v302(cptr))
     return;
-  if (!cap_sasl_offered() || cap_change_untold(cptr, cap, 1))
-    return;                     /* its CAP LS did not list sasl */
+  if (!cap_sasl_offered())
+    return;                     /* sasl is not offered now */
   before = sasl_mechanisms_view(0);
   after = sasl_mechanisms_view(1);
   if (!before == !after && (!before || strcmp(before, after) == 0))
