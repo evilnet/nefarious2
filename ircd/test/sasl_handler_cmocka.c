@@ -1703,6 +1703,56 @@ static void plain_passes_client_address(void **state)
   assert_true(has_numeric(f, RPL_SASLSUCCESS));
 }
 
+/** One PLAIN login of \a user from \a ip (NULL: the fixture's all-zero
+ * address); returns with the grant asked of Keycloak and answered yes.
+ * Each call names its own user, so no cached answer stands in. */
+static void plain_login_from(int fd, const char *user, const char *ip)
+{
+  struct Client *c;
+  struct fake *f;
+  char data[300];
+  int requests;
+
+  c = new_client(fd, user, 0, REG_KEEPS);
+  f = fake_of(c);
+  if (ip)
+    client_at(c, ip);
+  plain_b64(user, "unspecpw", data);
+  ircd_strncpy(next_addr, "(not asked)", sizeof(next_addr));
+  requests = kc_requests;
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  assert_int_equal(authenticate(c, data), 0);
+  assert_int_equal(kc_requests, requests + 1);
+  pend_deliver(1);
+  run_event_loop();
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+}
+
+/** The unspecified address (0.0.0.0, ::) is never sent as a source: the
+ * grant carries no address, as X3 sends none for an invalid one.
+ * Loopback is an address like any other and is sent (the admin lists it
+ * as shared if a local gateway sits there). */
+static void plain_unspecified_address_sends_none(void **state)
+{
+  sasl_init_once();
+
+  plain_login_from(40, "una", NULL);           /* all zeros, as connected */
+  assert_string_equal(next_addr, "");
+
+  plain_login_from(41, "unb", "0.0.0.0");
+  assert_string_equal(next_addr, "");
+
+  plain_login_from(42, "unc", "::");
+  assert_string_equal(next_addr, "");
+
+  plain_login_from(43, "und", "127.0.0.1");
+  assert_string_equal(next_addr, "127.0.0.1");
+
+  plain_login_from(44, "une", "::1");
+  assert_true(next_addr[0] != '\0');
+  assert_string_equal(next_addr, ircd_ntoa(&cli_ip(LocalClientArray[44])));
+}
+
 /** A password refused for one address is asked again for another: a lock
  * answers exactly like a wrong password, so a refusal a stranger earned at
  * one address must not refuse the owner's same credentials at another. */
@@ -6607,6 +6657,7 @@ int main(void)
     cmocka_unit_test_setup(later_answer_inside_another_line_takes_none_of_its_label, setup),
     cmocka_unit_test_setup(negcache_hit_registration_exits, setup),
     cmocka_unit_test_setup(plain_passes_client_address, setup),
+    cmocka_unit_test_setup(plain_unspecified_address_sends_none, setup),
     cmocka_unit_test_setup(refused_login_cached_per_address, setup),
     cmocka_unit_test_setup(oauthbearer_local_check_registration_exits, setup),
     cmocka_unit_test_setup(ecdsa_response_registration_exits, setup),

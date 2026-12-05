@@ -596,7 +596,8 @@ void sasl_cache_invalidate_user(const char *username)
 }
 
 /** Invalidate the positive cache by Keycloak id.  The negative cache is
- * keyed by name only (a failed login has no id) and is left alone. */
+ * keyed by name, password and client address (a failed login has no id)
+ * and is left alone. */
 int sasl_cache_invalidate_id(const char *kc_id,
                              char names[][ACCOUNTLEN + 1], int max)
 {
@@ -1904,7 +1905,12 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
   log_write(LS_SYSTEM, L_DEBUG, 0,
             "SASL PLAIN: Verifying credentials for %s via Keycloak (client %C)",
             authcid_str, sptr);
-  if (kc_user_verify_password_from(authcid_str, password_str, client_addr,
+  /* The unspecified address (0.0.0.0, ::) is no one's: send none, as X3
+   * does for an invalid address.  Loopback and every other address go as
+   * they are (an admin lists a local gateway's as shared). */
+  if (kc_user_verify_password_from(authcid_str, password_str,
+                                   irc_in_addr_unspec(&cli_ip(sptr))
+                                   ? NULL : client_addr,
                                    sasl_plain_cb, ctx) != 0)
     return sasl_kc_not_started(sptr, ctx, "PLAIN");
 

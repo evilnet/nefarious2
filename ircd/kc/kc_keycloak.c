@@ -21,6 +21,7 @@
 #include <kc/kc_url.h>
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
