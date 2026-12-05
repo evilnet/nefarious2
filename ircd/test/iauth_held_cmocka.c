@@ -1221,6 +1221,24 @@ static void a_policy_without_sasl_tells_clients(void **state)
   drop_instance(ia);
 }
 
+/** A policy with S on an instance that already has a mechanism list (one
+ * that dropped S and takes it again): that list counts again, so clients
+ * are told.  One with no list yet tells nothing (its W line will). */
+static void a_policy_with_sasl_and_a_list_tells_clients(void **state)
+{
+  struct IAuth *ia = new_instance();
+
+  iauth = ia;
+  run_instance(ia);
+  ircd_strncpy(ia->i_sasl_mechs, "PLAIN", sizeof(ia->i_sasl_mechs));
+  announce(ia, "R");
+  assert_int_equal(sasl_tellings, 1);
+  announce(ia, "RS");
+  assert_int_equal(sasl_tellings, 2);
+  assert_string_equal(sasl_tell_event, "IAuth policy with SASL");
+  drop_instance(ia);
+}
+
 /** IAuth's global mechanism list (its W line) as the stored one: */
 static void global_mechs(struct IAuth *ia, const char *list)
 {
@@ -1292,6 +1310,7 @@ int main(void)
     cmocka_unit_test_setup(trusted_webirc_while_held_is_handed_over, setup),
     cmocka_unit_test_setup(a_policy_without_sasl_tells_clients, setup),
     cmocka_unit_test_setup(iauth_list_never_replaces_services_list, setup),
+    cmocka_unit_test_setup(a_policy_with_sasl_and_a_list_tells_clients, setup),
     cmocka_unit_test(the_rule),
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),

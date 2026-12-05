@@ -3501,11 +3501,16 @@ static int iauth_cmd_policy(struct IAuth *iauth, struct Client *cli,
 
   /* A policy without S: IAuth does not handle SASL, and the mechanism
    * list it gave no longer counts (get_sasl_mechanisms() reads IAuth's
-   * list only while it does).  Tell clients what that changed in what
-   * CAP LS says of sasl.  With S, its mechanism list (its l line) is what
-   * tells: until it comes the program offers nothing yet. */
+   * list only while it does).  With S and a list this instance gave
+   * before (it dropped S and takes it again), that list counts again.
+   * Either way tell clients what that changed in what CAP LS says of
+   * sasl.  With S and no list yet (a program just started), its mechanism
+   * list (its W line) is what tells: until it comes the program offers
+   * nothing, and telling now would take sasl away only to give it back. */
   if (!IAuthHas(iauth, IAUTH_SASL))
     sasl_tell_now("IAuth policy without SASL");
+  else if (iauth->i_sasl_mechs[0])
+    sasl_tell_now("IAuth policy with SASL");
 
   /* Optionally notify operators. */
   if (i_debug(iauth) > 0)
