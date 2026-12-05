@@ -6880,7 +6880,13 @@ static int bounce_held_copy_yields(struct BouncerSession *s,
     timer_del(&s->hs_hold_timer);
   s->hs_state = BOUNCE_ACTIVE;
   s->hs_disconnect_time = 0;
-  s->hs_last_active = CurrentTime;
+  /* A merge is never activity: our copy's clock is a real observation
+   * and stays (never 0, never past our clock).  The holder's next la=
+   * or BS A raises it (a promoter's la= follows its BX P); until then
+   * the two copies can differ (registered: split-merge agreement). */
+  s->hs_last_active =
+    (time_t)bounce_promote_last_active((long)s->hs_last_active, 0,
+                                       (long)CurrentTime);
   s->hs_restore_pending = 0;
   bounce_hold_reason_done(s, 0);
   ircd_strncpy(s->hs_origin, cli_yxx(cli_user(peer)->server),
@@ -10505,7 +10511,13 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
     session->hs_state = BOUNCE_ACTIVE;
     session->hs_client = ghost;
     handoff_set(session, NULL);   /* every install drops the hand-off */
-    session->hs_last_active = CurrentTime;
+    /* A merge is never activity: our copy's clock is a real observation
+     * and stays (never 0, never past our clock).  The holder's next la=
+     * or BS A raises it (a promoter's la= follows its BX P); until then
+     * the two copies can differ (registered: split-merge agreement). */
+    session->hs_last_active =
+      (time_t)bounce_promote_last_active((long)session->hs_last_active, 0,
+                                         (long)CurrentTime);
     session->hs_disconnect_time = 0;
   } else {
     /* The session stays held, held now by the introducing server: our
@@ -11573,7 +11585,13 @@ int bounce_yield_held_ghost(struct BouncerSession *session, struct Client *ghost
     timer_del(&target->hs_hold_timer);
   target->hs_state = BOUNCE_ACTIVE;
   target->hs_disconnect_time = 0;
-  target->hs_last_active = CurrentTime;
+  /* A merge is never activity: our copy's clock is a real observation
+   * and stays (never 0, never past our clock).  The holder's next la=
+   * or BS A raises it (a promoter's la= follows its BX P); until then
+   * the two copies can differ (registered: split-merge agreement). */
+  target->hs_last_active =
+    (time_t)bounce_promote_last_active((long)target->hs_last_active, 0,
+                                       (long)CurrentTime);
   target->hs_restore_pending = 0;
   ircd_strncpy(target->hs_origin, cli_yxx(cli_user(new_primary)->server),
                sizeof(target->hs_origin));
