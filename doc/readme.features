@@ -911,6 +911,31 @@ gates new attach attempts.  A connection refused here (and unable to
 attach any other way) is rejected with "Account already has an active
 session on this network".
 
+Idle time of a bouncer session.  WHOIS idle (answered by the server of
+the session's face, from the most recent activity of any of its
+connections) and the public last_present metadata key (each server's own
+copy of the session's last activity) follow real activity only.  A
+connection that declared itself away before registration (draft/pre-away:
+AWAY with a text, or AWAY *) is not activity when it connects -- reviving
+a held session, attaching as the primary, attaching as another device, or
+taking the session over from another server -- and a device that becomes
+the primary (its primary quit, a hold ran out, a split) is not activity
+by that alone.  Its first AWAY back to present is, on every server at
+once.  A connection that declared nothing, or itself present, counts as
+before.  After an attach, a promotion, a revive and a comeback every
+server holds the same time; the ordinary activity of a session with a
+single connection still reaches the other servers only once the session
+has a second one, so another server's last_present can be older than the
+face's.  With IDLE_FROM_MSG "FALSE" any command after registration
+counts, which undoes all of this.
+
+The automatic backlog replay for a client without draft/chathistory
+starts at the session's last real activity, which neither a declared-away
+connect nor a promotion moves.  A client that reconnects declared away
+again and again, or one that connects after a takeover, may be sent
+backlog it was sent before, or that another of the session's devices
+received live.  There is no separate replay clock.
+
 IPCHECK_CLONE_LIMIT
  * Type: integer
  * Default: 4
