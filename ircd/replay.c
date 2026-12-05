@@ -819,12 +819,13 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
       int flags = 0;
       unsigned long seq = ++replay_leg_counter;
 
-      count = chathistory_replay_channel_leg(sptr, channame, rs->replay_limit,
+      count = chathistory_replay_leg(sptr, channame, rs->replay_limit,
                                              chan_since, rs->since_msgid, seq,
                                              &messages, &flags);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
+        rs->leg_is_pm = 0;
         return -1;
       }
       if (count <= 0 || !messages)
@@ -850,7 +851,8 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 }
 
 /** Advance to the next PM target in a bouncer replay.
- * @return 1 if a new batch was started, 0 if PMs exhausted.
+ * @return 1 if a new batch was started, 0 if PMs exhausted, -1 when the
+ * pair's leg was federated (rs->leg_pending; replay_leg_done resumes).
  */
 static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 {
@@ -865,17 +867,30 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
     if (!strchr(tgt->target, ':') || !is_pm_target_for_client(tgt->target, sptr))
       continue;
 
-    /* Same page builder as the channel leg: complete => the opener
-     * carries @draft/chathistory-end, else the tag is withheld. */
+    /* The channel legs' builder (issue 317): a page short of the limit
+     * asks the storage peers, which may hold rows of the pair this store
+     * never saw -- the conversation moved here from another server, or
+     * neither party was here when a line was sent -- and comes back through
+     * replay_leg_done.  Complete => the opener carries
+     * @draft/chathistory-end; partial (a peer not asked, away or cut) =>
+     * the tag is withheld and the page is marked partial. */
     {
-      int complete = 1;
-      count = chathistory_page_since(sptr, tgt->target, rs->replay_limit,
-                                     rs->since_timestamp, rs->since_msgid,
-                                     &messages, &complete);
+      int flags = 0;
+      unsigned long seq = ++replay_leg_counter;
+
+      count = chathistory_replay_leg(sptr, tgt->target, rs->replay_limit,
+                                     rs->since_timestamp, rs->since_msgid, seq,
+                                     &messages, &flags);
+      if (count == REPLAY_LEG_PENDING) {
+        rs->leg_pending = 1;
+        rs->leg_seq = seq;
+        rs->leg_is_pm = 1;
+        return -1;
+      }
       if (count <= 0 || !messages)
         continue;
-      rs->is_last_page = complete;
-      rs->is_partial = 0;   /* a channel leg before it may have set it */
+      rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
+      rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
     }
 
     /* Set up new batch.  Storage key is "lowerNick:higherNick" — the
@@ -1063,7 +1078,11 @@ void replay_continue(struct Client *sptr)
     }
 
     if (rs->phase == REPLAY_PHASE_PMS) {
-      if (replay_next_pm(sptr, rs)) {
+      int next = replay_next_pm(sptr, rs);
+
+      if (next < 0)
+        return;   /* a federated leg is out: replay_leg_done resumes */
+      if (next) {
         /* New batch opened — send messages */
         if (!replay_send_messages(sptr, rs))
           return;  /* Paused for sendQ */
@@ -1390,7 +1409,23 @@ void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
     return;
   }
   rs->leg_pending = 0;
-  if (count > 0 && msgs) {
+  if (count > 0 && msgs && rs->leg_is_pm) {
+    /* A PM leg's page, as replay_next_pm sets one up: named after the
+     * other party, from the rows (replay_set_target_from_storage reads
+     * rs->messages), or dropped when nobody can be named. */
+    rs->messages = msgs;
+    rs->current = msgs;
+    rs->type_mask = type_mask;
+    if (replay_set_target_from_storage(sptr, rs, target)) {
+      rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
+      rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
+      rs->pm_count++;
+    } else {
+      history_free_messages(msgs);
+      rs->messages = NULL;
+      rs->current = NULL;
+    }
+  } else if (count > 0 && msgs) {
     /* The leg's page, as replay_next_channel sets up a local one; its batch
      * opens when it is sent (replay_continue opens one for a page that has
      * rows and no open batch). */

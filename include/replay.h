@@ -57,7 +57,7 @@ enum ReplayPhase {
 #define REPLAY_COMPLETE 1
 #define REPLAY_PARTIAL  2
 
-/** chathistory_replay_channel_leg: the leg was federated; its page comes
+/** chathistory_replay_leg: the leg was federated; its page comes
  * through replay_leg_done (W5 Push F, I-2). */
 #define REPLAY_LEG_PENDING (-2)
 
@@ -101,6 +101,8 @@ struct ReplayState {
    * replay_leg_done brings the leg whose number is leg_seq. */
   int leg_pending;
   unsigned long leg_seq;
+  /** The leg out is a PM pair's (replay_next_pm), not a channel's. */
+  int leg_is_pm;
 
   /** A bouncer catch-up suspended while this on-demand page is served;
    * reinstalled and continued when this state is freed (audit #26/#20:

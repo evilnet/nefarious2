@@ -7563,10 +7563,10 @@ static void complete_replay_leg(struct FedRequest *req)
                   req->type_mask);
 }
 
-int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, int limit,
-                                   const char *since_timestamp, const char *since_msgid,
-                                   unsigned long seq, struct HistoryMessage **out,
-                                   int *flags)
+int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
+                           const char *since_timestamp, const char *since_msgid,
+                           unsigned long seq, struct HistoryMessage **out,
+                           int *flags)
 {
   struct HistoryMessage *messages = NULL;
   struct PresenceQueryFilter *pf = NULL;
@@ -7580,10 +7580,10 @@ int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, in
 
   /* The local walk chathistory_page_since makes: LATEST with a floor, the
    * presence hook, type mask and typing veto inside it. */
-  if (open_query_presence(sptr, channame, 0, &pf) < 0)
+  if (open_query_presence(sptr, target, 0, &pf) < 0)
     return 0;   /* fail closed: nothing visible to replay */
   hook = query_row_filter(sptr, pf, &bare);
-  count = history_query_latest_after(channame, limit, since_timestamp,
+  count = history_query_latest_after(target, limit, since_timestamp,
                                      since_msgid, &messages, hook);
   complete = query_page_complete(hook, count, limit);
   presence_query_filter_close(pf);
@@ -7591,11 +7591,14 @@ int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, in
     return -1;
 
   /* The leg is a LATEST page from the floor: the same receive-window and
-   * absence decision as an on-demand LATEST (federation_wanted), so a leg
-   * whose span this store did not receive, or that crosses a storage
-   * peer's absence, asks the peers, the local rows going with the request
-   * as an on-demand page's do. */
-  why = federation_wanted(channame, FP_LATEST, count, limit, messages,
+   * absence decision as an on-demand LATEST (federation_wanted), so a
+   * channel leg whose span this store did not receive, a PM leg short of
+   * the limit, or either crossing a storage peer's absence, asks the
+   * peers, the local rows going with the request as an on-demand page's
+   * do.  A PM leg used to be the local rows alone (chathistory_page_since),
+   * so a DM held only on another store was left out of the catch-up and
+   * the page still claimed draft/chathistory-end (issue 317). */
+  why = federation_wanted(target, FP_LATEST, count, limit, messages,
                           HISTORY_REF_TIMESTAMP, since_timestamp, HISTORY_REF_NONE,
                           NULL, &partial);
   if (why) {
@@ -7605,7 +7608,7 @@ int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, in
 
     if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
       ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
-      req = start_fed_query_ex(sptr, channame, channame, "LATEST", ref, limit,
+      req = start_fed_query_ex(sptr, target, target, "LATEST", ref, limit,
                                messages, count, 0, NULL, complete, /*own_label=*/0);
       fed_count(req, why);
       missed = fed_start_missed();
@@ -7632,9 +7635,9 @@ int chathistory_replay_channel_leg(struct Client *sptr, const char *channame, in
 
   if (count > 0 && messages) {
     /* Same reply-side sequence as presence_filter_and_replay. */
-    history_attach_context(channame, messages);
-    count = redact_filter_messages(channame, &messages, count, NULL);
-    count = presence_filter_messages(sptr, channame, &messages, count, 0);
+    history_attach_context(target, messages);
+    count = redact_filter_messages(target, &messages, count, NULL);
+    count = presence_filter_messages(sptr, target, &messages, count, 0);
   }
   if (count <= 0 || !messages) {
     if (messages)
