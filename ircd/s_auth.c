@@ -4407,22 +4407,22 @@ static int iauth_cmd_sasl_mechs(struct IAuth *iauth, struct Client *cli,
 static int iauth_cmd_sasl_global_mechs(struct IAuth *iauth, struct Client *cli,
                                         int parc, char **params)
 {
-  /* IAuth's previous list, copied: i_sasl_mechs is rewritten below, and
-   * the global list is IAuth's only while it still equals that list. */
+  /* IAuth's previous list, copied: i_sasl_mechs is rewritten below.  The
+   * stored list is IAuth's when the store says so (it used to be judged by
+   * equal text, which let IAuth take over a list services announced with
+   * the same text -- read from IAuth from then on, it went when IAuth
+   * stopped handling SASL while services were still linked). */
   char old_mechs[sizeof(iauth->i_sasl_mechs)];
   const char *current = get_sasl_mechanisms();
-  int iauth_set_it;
+  int iauth_set_it = sasl_mechanisms_from_iauth();
 
   ircd_strncpy(old_mechs, iauth->i_sasl_mechs, sizeof(old_mechs));
-  iauth_set_it = old_mechs[0] && current && strcmp(current, old_mechs) == 0;
 
   if (EmptyString(params[0])) {
     iauth->i_sasl_mechs[0] = '\0';
 
-    /* If IAUTH was the active mechanism source, clear global mechs.
-     * Compare against what's currently advertised to avoid clearing
-     * mechanisms that services set.  (The comparison used to read the
-     * list just cleared, so it never matched.) */
+    /* If the stored list is IAuth's, it is withdrawn; a list services
+     * announced stays. */
     if (old_mechs[0]) {
       if (iauth_set_it) {
         log_write(LS_SYSTEM, L_INFO, 0,

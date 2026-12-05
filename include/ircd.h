@@ -68,6 +68,8 @@ extern unsigned long  MsgIdCounter;   /**< Counter for unique message IDs */
 extern void set_sasl_mechanisms(const char *mechs);
 /** Get the SASL mechanism list (for CAP LS value) */
 extern const char* get_sasl_mechanisms(void);
+/** Whether the stored list is IAuth's (not services') */
+extern int sasl_mechanisms_from_iauth(void);
 /** Store the list services announced ("SASL * * M :<list>"), and which
  * server announced it */
 extern void sasl_mechanisms_announced(const char *source, const char *mechs);

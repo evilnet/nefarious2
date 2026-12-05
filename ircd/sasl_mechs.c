@@ -211,6 +211,17 @@ const char* get_sasl_mechanisms(void)
   return SaslMechanisms[0] ? SaslMechanisms : NULL;
 }
 
+/** Whether the stored list is IAuth's (set_sasl_mechanisms(), or IAuth's
+ * taking the place of services' when their server left) rather than
+ * services' announcement or none: IAuth's own updates replace or withdraw
+ * only such a list (iauth_cmd_sasl_global_mechs()).
+ * @return Non-zero for IAuth's list.
+ */
+int sasl_mechanisms_from_iauth(void)
+{
+  return sasl_list_iauth;
+}
+
 /** Store the list services announced ("<server> SASL * * M :<list>",
  * ms_sasl()) and the server that announced it; it replaces whatever list
  * is stored, IAuth's included.  Clients are told only what changes in

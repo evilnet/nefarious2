@@ -2524,6 +2524,29 @@ static void unnamed_relay_lists_are_no_list(void **state)
   assert_string_equal(ls_sasl_unregistered(), "");
 }
 
+/** Whose list is stored (sasl_mechanisms_from_iauth(), which IAuth's W
+ * line asks before replacing or withdrawing): IAuth's after IAuth set it
+ * or took the place of services', services' after they announce. */
+static void stored_list_owner(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  sasl_server = "x3.test";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  assert_false(sasl_mechanisms_from_iauth());
+  set_sasl_mechanisms("PLAIN");
+  assert_true(sasl_mechanisms_from_iauth());
+  x3 = server("x3.test");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  assert_false(sasl_mechanisms_from_iauth());
+  server_leaves(x3);
+  assert_true(sasl_mechanisms_from_iauth());
+  set_sasl_mechanisms(NULL);
+  assert_false(sasl_mechanisms_from_iauth());
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2619,6 +2642,7 @@ int main(void)
     T(registration_sasl_not_offered_tells_nothing),
     T(unnamed_tier_list_is_no_list),
     T(unnamed_relay_lists_are_no_list),
+    T(stored_list_owner),
 #undef T
   };
 

@@ -62,6 +62,19 @@ void server_restart(const char *message) { fail_msg("server_restart: %s", messag
  * (sasl_mechs.c): how often, and for which event last. */
 static int sasl_tellings;
 static char sasl_tell_event[64];
+/** The stored mechanism list (sasl_mechs.c): its text, whether it is
+ * IAuth's, and what IAuth's W line set. */
+static const char *stored_list;
+static int stored_is_iauth;
+static int set_calls;
+static char set_value[128];
+const char *get_sasl_mechanisms(void) { return stored_list; }
+int sasl_mechanisms_from_iauth(void) { return stored_is_iauth; }
+void set_sasl_mechanisms(const char *mechs)
+{
+  set_calls++;
+  ircd_strncpy(set_value, mechs ? mechs : "", sizeof(set_value));
+}
 int sasl_tell_now(const char *event)
 {
   sasl_tellings++;
@@ -410,6 +423,10 @@ static int setup(void **state)
   sasl_fails = 0;
   sasl_tellings = 0;
   sasl_tell_event[0] = '\0';
+  stored_list = NULL;
+  stored_is_iauth = 0;
+  set_calls = 0;
+  set_value[0] = '\0';
   memset(&server_stats, 0, sizeof(server_stats));
   CurrentTime = time(NULL);
   iauth = NULL;
@@ -1204,6 +1221,48 @@ static void a_policy_without_sasl_tells_clients(void **state)
   drop_instance(ia);
 }
 
+/** IAuth's global mechanism list (its W line) as the stored one: */
+static void global_mechs(struct IAuth *ia, const char *list)
+{
+  char buf[128];
+  char *params[2] = { buf, NULL };
+
+  ircd_strncpy(buf, list, sizeof(buf));
+  iauth_cmd_sasl_global_mechs(ia, NULL, 1, params);
+}
+
+/** IAuth's list never replaces the list services announced, even with the
+ * same text as IAuth's previous one: that list is read from IAuth while it
+ * is IAuth's (get_sasl_mechanisms()), and would go when IAuth stops
+ * handling SASL while services are still linked.  It replaces its own
+ * list, and its empty list withdraws only its own. */
+static void iauth_list_never_replaces_services_list(void **state)
+{
+  struct IAuth *ia = new_instance();
+
+  iauth = ia;
+  run_instance(ia);
+  announce(ia, "RS");
+  ircd_strncpy(ia->i_sasl_mechs, "PLAIN", sizeof(ia->i_sasl_mechs));
+  stored_list = "PLAIN";                /* services', the same text */
+  stored_is_iauth = 0;
+  global_mechs(ia, "PLAIN");
+  assert_int_equal(set_calls, 0);
+  global_mechs(ia, "");
+  assert_int_equal(set_calls, 0);
+
+  stored_is_iauth = 1;                  /* IAuth's own */
+  stored_list = "PLAIN";
+  ircd_strncpy(ia->i_sasl_mechs, "PLAIN", sizeof(ia->i_sasl_mechs));
+  global_mechs(ia, "PLAIN,EXTERNAL");
+  assert_int_equal(set_calls, 1);
+  assert_string_equal(set_value, "PLAIN,EXTERNAL");
+  global_mechs(ia, "");
+  assert_int_equal(set_calls, 2);
+  assert_string_equal(set_value, "");
+  drop_instance(ia);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1232,6 +1291,7 @@ int main(void)
     cmocka_unit_test_setup(trusted_webirc_before_the_policy_is_told_at_it, setup),
     cmocka_unit_test_setup(trusted_webirc_while_held_is_handed_over, setup),
     cmocka_unit_test_setup(a_policy_without_sasl_tells_clients, setup),
+    cmocka_unit_test_setup(iauth_list_never_replaces_services_list, setup),
     cmocka_unit_test(the_rule),
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),
