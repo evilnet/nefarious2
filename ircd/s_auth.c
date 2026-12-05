@@ -3499,6 +3499,14 @@ static int iauth_cmd_policy(struct IAuth *iauth, struct Client *cli,
     case 'S': IAuthSet(iauth, IAUTH_SASL); break;
     }
 
+  /* A policy without S: IAuth does not handle SASL, and the mechanism
+   * list it gave no longer counts (get_sasl_mechanisms() reads IAuth's
+   * list only while it does).  Tell clients what that changed in what
+   * CAP LS says of sasl.  With S, its mechanism list (its l line) is what
+   * tells: until it comes the program offers nothing yet. */
+  if (!IAuthHas(iauth, IAUTH_SASL))
+    sasl_tell_now("IAuth policy without SASL");
+
   /* Optionally notify operators. */
   if (i_debug(iauth) > 0)
     sendto_opmask_butone(NULL, SNO_AUTH, "iauth options: %s",

@@ -57,6 +57,17 @@ int feature_int(enum Feature feat) { return 20; }   /* FEAT_POLLS_PER_LOOP */
 int feature_bool(enum Feature feat) { return 0; }
 const char *feature_str(enum Feature feat) { return ""; }
 void server_restart(const char *message) { fail_msg("server_restart: %s", message); }
+
+/** What cap-notify clients are told of sasl is brought up to date
+ * (sasl_mechs.c): how often, and for which event last. */
+static int sasl_tellings;
+static char sasl_tell_event[64];
+int sasl_tell_now(const char *event)
+{
+  sasl_tellings++;
+  ircd_strncpy(sasl_tell_event, event, sizeof(sasl_tell_event));
+  return 0;
+}
 void thread_pool_poll(void) {}
 
 /** Signals sent, through the real kill(). */
@@ -397,6 +408,8 @@ static int setup(void **state)
   killed_pid = 0;
   killed_sig = 0;
   sasl_fails = 0;
+  sasl_tellings = 0;
+  sasl_tell_event[0] = '\0';
   memset(&server_stats, 0, sizeof(server_stats));
   CurrentTime = time(NULL);
   iauth = NULL;
@@ -1173,6 +1186,24 @@ static void trusted_webirc_while_held_is_handed_over(void **state)
   drop_instance(ia);
 }
 
+/** A policy without S: IAuth no longer handles SASL, and the mechanism
+ * list it gave no longer counts (get_sasl_mechanisms()), so clients are
+ * told what that changed in what CAP LS says of sasl.  A policy with S
+ * tells nothing: its mechanism list (the l line) does. */
+static void a_policy_without_sasl_tells_clients(void **state)
+{
+  struct IAuth *ia = new_instance();
+
+  iauth = ia;
+  run_instance(ia);
+  announce(ia, "RS");
+  assert_int_equal(sasl_tellings, 0);
+  announce(ia, "R");
+  assert_int_equal(sasl_tellings, 1);
+  assert_string_equal(sasl_tell_event, "IAuth policy without SASL");
+  drop_instance(ia);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1200,6 +1231,7 @@ int main(void)
     cmocka_unit_test_setup(a_successor_without_u_gets_the_same_short_line, setup),
     cmocka_unit_test_setup(trusted_webirc_before_the_policy_is_told_at_it, setup),
     cmocka_unit_test_setup(trusted_webirc_while_held_is_handed_over, setup),
+    cmocka_unit_test_setup(a_policy_without_sasl_tells_clients, setup),
     cmocka_unit_test(the_rule),
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),

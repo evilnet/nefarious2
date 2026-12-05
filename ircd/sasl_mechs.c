@@ -37,6 +37,14 @@
 /** SASL mechanism list received from services. Empty means use default. */
 static char SaslMechanisms[SASL_MECHS_LEN] = "";
 
+/** Non-zero while the stored list is IAuth's (set_sasl_mechanisms(), or
+ * IAuth's taking the place of services' when their server left).  It is
+ * not copied: get_sasl_mechanisms() reads IAuth's list as it is now
+ * (auth_iauth_sasl_mechs()), which is none once IAuth no longer handles
+ * SASL -- a policy without S, its program removed -- so a list whose
+ * owner is gone is never advertised, nor merged after the tier's. */
+static int sasl_list_iauth;
+
 /** Non-zero while SaslMechanisms holds a list services announced
  * ("SASL * * M", sasl_mechanisms_announced()) rather than IAuth's: an
  * empty announcement withdraws only such a list. */
@@ -147,11 +155,12 @@ static void sasl_store(const char *mechs)
  * sasl (sasl_tell_now()).
  * @param[in] mechs List to store; NULL or empty clears.
  * @param[in] source The server that announced it (services' list), or
- *   NULL (IAuth's, or none).
+ *   NULL: IAuth's (then read from IAuth, sasl_list_iauth), or none.
  */
 static void sasl_store_told(const char *mechs, const char *source)
 {
-  sasl_store(mechs);
+  sasl_store(source ? mechs : NULL);
+  sasl_list_iauth = !source && mechs && *mechs;
   sasl_list_announced = source && SaslMechanisms[0];
   ircd_strncpy(sasl_list_source, sasl_list_announced ? source : "",
                sizeof(sasl_list_source));
@@ -161,7 +170,8 @@ static void sasl_store_told(const char *mechs, const char *source)
 /** Set the SASL mechanism list: IAuth's (iauth_cmd_sasl_global_mechs()),
  * or none.  Clients are told what that changes in what CAP LS says of
  * sasl (sasl_tell_now()).  The list stored afterwards is not services'
- * announcement.
+ * announcement; IAuth's is read from IAuth from now on
+ * (get_sasl_mechanisms()), so it goes when IAuth stops handling SASL.
  * @param[in] mechs Comma-separated list of mechanism names; NULL or empty
  *   clears.
  */
@@ -175,6 +185,8 @@ void set_sasl_mechanisms(const char *mechs)
  */
 const char* get_sasl_mechanisms(void)
 {
+  if (sasl_list_iauth)
+    return auth_iauth_sasl_mechs();
   return SaslMechanisms[0] ? SaslMechanisms : NULL;
 }
 
@@ -247,13 +259,15 @@ void sasl_mechanisms_server_gone(struct Client *cptr)
                 "Services disconnect: falling back to IAUTH SASL%s%s (%C)",
                 iauth_mechs ? ", mechanisms: " : "",
                 iauth_mechs ? iauth_mechs : "", cptr);
-      sasl_store(iauth_mechs);
+      sasl_store(NULL);
+      sasl_list_iauth = (iauth_mechs != NULL);
       sasl_list_announced = 0;
       sasl_list_source[0] = '\0';
     } else if (!auth_iauth_handles_sasl() && had_dynamic) {
       log_write(LS_SYSTEM, L_INFO, 0,
                 "Services disconnect: clearing SASL (%C)", cptr);
       sasl_store(NULL);
+      sasl_list_iauth = 0;
       sasl_list_announced = 0;
       sasl_list_source[0] = '\0';
     }

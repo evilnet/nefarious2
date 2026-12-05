@@ -2022,6 +2022,92 @@ static void named_match_leaving_clears_any_announcer(void **state)
   assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
 }
 
+/* ====================================================================
+ * IAuth's list counts only while IAuth handles SASL
+ *
+ * The list IAuth gave (its "l" line) was copied into the store and stayed
+ * there after IAuth stopped handling SASL (a policy without S) or its
+ * program was removed: with the tier healthy and SASL_LOCAL_MERGE on it
+ * was still advertised after the tier's, and a client that picked one of
+ * its mechanisms was sent to services and failed.
+ * ==================================================================== */
+
+/** IAuth sets a list, then goes: the merged value no longer names its
+ * mechanisms, and clients are told (here by the event that follows, as
+ * the IAuth policy line or the rehash tells). */
+static void iauth_gone_list_leaves_merge(void **state)
+{
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  user302("n");
+  set_sasl_mechanisms("PLAIN");
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER,PLAIN");
+  nsent = nlog_told = 0;
+
+  iauth_sasl = 0;                       /* policy without S, or removed */
+  assert_null(get_sasl_mechanisms());
+  assert_string_equal(cap_sasl_mechanisms(), "OAUTHBEARER");
+  assert_int_equal(sasl_tell_now("IAuth policy"), 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+}
+
+/** The same with no tier under SASL_SERVER "*": IAuth's list no longer
+ * makes sasl look available through services, so CAP DEL. */
+static void iauth_gone_any_server_no_tier_is_del(void **state)
+{
+  (void)state;
+
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  user302("n");
+  set_sasl_mechanisms("PLAIN");
+  nsent = 0;
+
+  iauth_sasl = 0;
+  iauth_policy_pending = 0;
+  sasl_tell_after_rehash();
+  assert_null(get_sasl_mechanisms());
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n DEL :sasl");
+  assert_string_equal(ls_sasl(), "");
+}
+
+/** A list IAuth gave stands for IAuth's list as it is now: a new program
+ * with another list is what counts, not the copy of the old one. */
+static void iauth_list_read_as_it_is_now(void **state)
+{
+  (void)state;
+
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  set_sasl_mechanisms("PLAIN");
+  iauth_mechs = "PLAIN,EXTERNAL";
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN,EXTERNAL");
+}
+
+/** Services' list, once their server has left and IAuth's took its
+ * place, goes the same way when IAuth goes. */
+static void iauth_fallback_list_goes_with_iauth(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  sasl_server = "x3.test";
+  iauth_sasl = 1;
+  iauth_mechs = "PLAIN";
+  x3 = server("x3.test");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  server_leaves(x3);
+  assert_string_equal(get_sasl_mechanisms(), "PLAIN");
+
+  iauth_sasl = 0;
+  assert_null(get_sasl_mechanisms());
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2098,6 +2184,10 @@ int main(void)
     T(any_last_announcer_owns_list),
     T(any_with_default_mechanisms),
     T(named_match_leaving_clears_any_announcer),
+    T(iauth_gone_list_leaves_merge),
+    T(iauth_gone_any_server_no_tier_is_del),
+    T(iauth_list_read_as_it_is_now),
+    T(iauth_fallback_list_goes_with_iauth),
 #undef T
   };
 
