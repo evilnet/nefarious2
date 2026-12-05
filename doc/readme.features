@@ -105,9 +105,10 @@ its kind's max-lines allows it to be on the wire -- of the larger kind
 the client may send, whichever kind is in flight, since what follows the
 batch may be a batch of the other kind.  A batch is in flight while it is
 open, while its BATCH + line waits in the receive buffer, and while a
-batch of that kind has stopped before its BATCH - (failed, timed out,
-replaced, refused at its opening) and its remaining lines may still be
-arriving (its tail).  A batch refused or ended at its BATCH - starts no
+batch of that kind has stopped before its BATCH - (failed at one of its
+lines or at a line that is not part of it, timed out, replaced, refused
+at its opening) and its remaining lines may still be arriving (its
+tail).  A batch refused or ended at its BATCH - starts no
 tail: none of its lines can still arrive.  A kind counts for a client
 that may send it:
  * draft/multiline, a registered client using it: MULTILINE_MAX_LINES of
@@ -134,11 +135,23 @@ for a client that may send both kinds or a multiline batch only, and
 Tags on the opening or closing line (the draft puts client-only tags and
 a label on the opening) count against the usual size above.  The
 allowance is for one batch: a client that sends several full batches at
-once can still be dropped, and whatever is in flight the allowance is
-the larger of the two kinds' rooms, never their sum.  A client that keeps
-what it has sent within one batch of the largest size it may send stays
-within it.  With no batch in flight the usual size applies, whatever
-capabilities the client has.
+once can still be dropped, and for a client that may send both kinds the
+allowance is the larger of the two kinds' rooms whichever is in flight,
+never their sum.  A client that keeps what it has sent within one batch
+of the largest size it may send stays within it.  With no batch in flight
+the usual size applies, whatever capabilities the client has.
+The allowance holds the batch, not ordinary commands queued behind it.
+Each line is judged again when it is taken from the buffer: a line taken
+while a batch is in flight (open, or its tail live; a BATCH + line still
+waiting does not count) that is an ordinary line -- not one of the open
+batch's own lines, not a dead line of a batch (one tagged with a
+reference that is not the open batch's, or a BATCH - of a batch that is
+not open), not a BATCH command -- is handled, and if the buffer then still
+holds more than the usual size behind it the client is dropped with the
+same "Excess Flood".  Lines within the usual size ahead of a batch's
+BATCH + line, and lines after a batch that was delivered, or that failed
+and whose BATCH - has been read, are judged against the usual size only
+as before.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
 seconds, plus the period of the check that notices the timeout: the
 timeout fails the batch and starts a tail of the same length.
@@ -2159,7 +2172,8 @@ at the member that breaks a rule (FAIL BATCH MULTILINE_INVALID_TARGET,
 MULTILINE_MAX_LINES, MULTILINE_MAX_BYTES, or MULTILINE_INVALID for a
 member with a tag other than batch and draft/multiline-concat, a member
 longer than a member can be, PRIVMSG mixed with NOTICE, or the concat tag
-on a blank line), or at the timeout (TIMEOUT).  Only what can be known
+on a blank line), at a line that is not part of it (MULTILINE_INVALID,
+below), or at the timeout (TIMEOUT).  Only what can be known
 at the close alone is answered at its BATCH -: the meter's refusal (see
 MULTILINE_METER_WINDOW), a batch of blank lines only
 (MULTILINE_INVALID), and the limits checked again on the whole text
@@ -2168,7 +2182,24 @@ once lines too long to relay are split).  A batch the target refuses is
 answered at its BATCH - with what a single message would get (a
 numeric, or FAIL PRIVMSG INVALID_UTF8; a NOTICE batch as silently as a
 NOTICE).  A batch still open when another is opened fails
-MULTILINE_INVALID.  Nothing of a failed batch is delivered.  The lines
+MULTILINE_INVALID.  The client-batch specification: "Once a client has
+opened a batch, it MUST NOT send any messages that are not part of the
+batch, until it is closed", and a client may not send a BATCH command
+with a batch tag.  A line taken while the batch is open that is not one
+of its own -- its own are a PRIVMSG or NOTICE tagged with its reference
+and its BATCH - without a batch tag -- fails it with MULTILINE_INVALID
+(no context parameter; the description names the reference), under the
+label of its BATCH +, as any batch that stops before its end: charged by
+size, its tail started.  That covers an untagged line of any command
+(PING and PONG included), a command tagged with the batch's reference
+that cannot be a member, a dead line, and a BATCH command with a batch
+tag.  The line itself is then handled as it would be with no batch open:
+an ordinary command runs, is charged its usual fake lag and answers its
+own label; a dead line stays dead.  An opening while the batch is open
+keeps its own answer (the batch is replaced), and so does a CAP that
+drops the capability; any other BATCH or CAP line that leaves the batch
+open fails it after it is handled.  One FAIL per batch.  Nothing of a
+failed batch is delivered.  The lines
 the client still sends behind it -- a PRIVMSG or NOTICE tagged with a
 reference that is not the open batch's, and a BATCH - naming no open
 batch -- are dead lines: dropped quietly, never delivered, a label on
@@ -2252,8 +2283,8 @@ Seconds a client batch may stay open (its BATCH + read, its BATCH - not
 yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
 nothing of it is delivered or applied.  The same seconds bound how long
 the lines a client still sends behind a batch that stopped before its
-BATCH - (failed, timed out, replaced, or refused at its opening) are
-dropped quietly (its tail; the tail also ends at a dead BATCH -, at the
+BATCH - (failed at one of its lines or at a line that is not part of
+it, timed out, replaced, or refused at its opening) are dropped quietly (its tail; the tail also ends at a dead BATCH -, at the
 next BATCH +, or after max-lines dead lines; a batch refused or ended at
 its BATCH - starts none).  A value below 1 (0 and negatives included)
 acts as 1: there is no setting for "never".  One second is a floor, not
@@ -2382,7 +2413,9 @@ metadata when it registers.
 
 A batch still open when CAP END arrives is failed (FAIL BATCH
 METADATA_BATCH_INVALID) and nothing of it is applied; registration then
-goes on. An opening sent after CAP END, while registration is still
+goes on. So is a batch open when any other line that is not part of it
+arrives (a NICK, USER, AUTHENTICATE, PING or PONG, see below): the line
+then runs as it would with no batch open, and registration completes. An opening sent after CAP END, while registration is still
 pending, is refused. A batch left open on a connection that never
 registers is failed TIMEOUT if it has been open CLIENT_BATCH_TIMEOUT
 when the server closes the connection for not registering
@@ -2425,7 +2458,8 @@ client that has not negotiated 'batch' does not have the capability in
 use: its opening before registration is ignored with no reply, its
 batch tags are not read, and each tagged SET, SUB or UNSUB runs as the
 ordinary pre-registration command it is (a SET is applied). An untagged
-METADATA SET, SUB or UNSUB before registration is handled as before, and
+METADATA SET, SUB or UNSUB before registration is handled as before (with
+a batch open inside the window it fails that batch first), and
 every other BATCH before registration (a multiline one included) is
 ignored as before. So no opening before registration is answered
 UNKNOWN_TYPE: it is refused METADATA_BATCH_INVALID while the client has
@@ -2467,6 +2501,21 @@ sent, and nothing is sent in reply to its BATCH -.
    SET in a batch opened before registration; any other command tagged
    with the batch's reference, which is not run; a line too long to read,
    answered 417).
+ * At a line that is not part of it (the client-batch specification: no
+   line that is not part of an open batch may be sent until it is
+   closed, and no BATCH command may carry a batch tag): any line taken
+   while the batch is open other than its own -- a METADATA line tagged
+   with its reference and its BATCH - without a batch tag -- and other
+   than a line tagged with its reference (above): an untagged line of any
+   command (PING and PONG included; before registration, inside the
+   before-connect window, NICK, USER, AUTHENTICATE as well), a dead line,
+   a BATCH command with a batch tag: METADATA_BATCH_INVALID, the batch's
+   answer.  The line itself is then handled as with no batch open: an
+   ordinary command runs and answers its own label (registration still
+   completes), a dead line stays dead.  An opening while the batch is
+   open, a dropped capability and CAP END keep their own answer (below);
+   any other BATCH or CAP line that leaves the batch open fails it after
+   it is handled.
  * At the BATCH -: METADATA_BATCH_COOLDOWN <seconds>, the meter's
    refusal (see METADATA_BATCH_METER_WINDOW).
  * Later: TIMEOUT <ref> (open longer than CLIENT_BATCH_TIMEOUT; noticed
