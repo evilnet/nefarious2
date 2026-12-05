@@ -627,15 +627,25 @@ static void feature_notify_cap_##featname(void) { \
 }
 
 /* Generate notify functions for simple caps (no parameters) */
-/** sasl: switching CAP_sasl changes what CAP LS says of sasl, and clients
- * are told the difference from what they were last told (sasl_tell_now(),
- * sasl_mechs.c).  Not during a configuration read: a rehash tells once,
- * when everything it changed is in effect (sasl_tell_after_rehash()). */
-static void feature_notify_cap_sasl(void)
-{
-  if (!feature_conf_loading())
-    sasl_tell_now("CAP_sasl");
+/** sasl: switching CAP_sasl, or changing a SASL setting that decides the
+ * sasl value (the local tier, its list, SASL_LOCAL_MERGE, the default
+ * list, the services server), changes what CAP LS says of sasl, and
+ * clients are told the difference from what they were last told, logged
+ * under the setting's name (sasl_setting_changed(), sasl_mechs.c).  Not
+ * during a configuration read: a rehash tells once, when everything it
+ * changed is in effect (sasl_tell_after_rehash()). */
+#define SASL_SETTING_NOTIFY(fn, name) \
+static void fn(void) \
+{ \
+  sasl_setting_changed(name); \
 }
+SASL_SETTING_NOTIFY(feature_notify_cap_sasl, "CAP_sasl")
+SASL_SETTING_NOTIFY(feature_notify_sasl_local, "SASL_LOCAL")
+SASL_SETTING_NOTIFY(feature_notify_sasl_local_mechanisms, "SASL_LOCAL_MECHANISMS")
+SASL_SETTING_NOTIFY(feature_notify_sasl_local_merge, "SASL_LOCAL_MERGE")
+SASL_SETTING_NOTIFY(feature_notify_sasl_default_mechanisms, "SASL_DEFAULT_MECHANISMS")
+SASL_SETTING_NOTIFY(feature_notify_sasl_server, "SASL_SERVER")
+#undef SASL_SETTING_NOTIFY
 
 /** draft/authtoken: CAP NEW only makes sense with a configured service. */
 static void feature_notify_cap_draft_authtoken(void)
@@ -1308,7 +1318,7 @@ static struct FeatureDesc {
   F_B(SETHOST, 0, 1, 0),
   F_B(FLEXIBLEKEYS, 0, 0, 0),
   F_B(HIS_STATS_E, 0, 1, 0),
-  F_S(SASL_SERVER, 0, "*", 0),
+  F_S(SASL_SERVER, 0, "*", feature_notify_sasl_server),  /* sasl value */
   F_I(LISTDELAY, 0, 0, 0),
   F_B(ALLOW_OPLEVEL_CHANGE, 0, 0, 0),
   F_B(NETWORK_REHASH, 0, 1, 0),
@@ -1324,10 +1334,10 @@ static struct FeatureDesc {
   F_B(HIS_IRCOPS_SERVERS, 0, 1, 0),
   F_B(SASL_SENDHOST, 0, 1, 0),
   F_B(SASL_AUTOHIDEHOST, 0, 1, 0),
-  F_S(SASL_DEFAULT_MECHANISMS, 0, "", 0),
-  F_B(SASL_LOCAL, 0, 0, 0),
-  F_S(SASL_LOCAL_MECHANISMS, 0, "PLAIN,OAUTHBEARER", 0),
-  F_B(SASL_LOCAL_MERGE, 0, 0, feature_notify_cap_sasl),  /* changes CAP LS's sasl value */
+  F_S(SASL_DEFAULT_MECHANISMS, 0, "", feature_notify_sasl_default_mechanisms),
+  F_B(SASL_LOCAL, 0, 0, feature_notify_sasl_local),
+  F_S(SASL_LOCAL_MECHANISMS, 0, "PLAIN,OAUTHBEARER", feature_notify_sasl_local_mechanisms),
+  F_B(SASL_LOCAL_MERGE, 0, 0, feature_notify_sasl_local_merge),  /* sasl value */
   F_S(SASL_TRUSTED_AUTHZID, FEAT_NULL, 0, 0),
   F_SC(SASL_REAUTH, 0, "any", 0, sasl_reauth_choices),
   F_I(SASL_MAX_FAILURES, 0, 5, 0),

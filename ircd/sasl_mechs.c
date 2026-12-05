@@ -28,6 +28,7 @@
 #include "ircd.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "match.h"
 #include "s_auth.h"
@@ -132,6 +133,25 @@ void sasl_tell_after_rehash(void)
   if (auth_iauth_policy_pending())
     return;
   sasl_tell_now("rehash");
+}
+
+/** A setting that changes what CAP LS says of sasl (CAP_sasl, SASL_LOCAL,
+ * SASL_LOCAL_MECHANISMS, SASL_LOCAL_MERGE, SASL_DEFAULT_MECHANISMS,
+ * SASL_SERVER) was changed by /SET or /RESET (its notifier,
+ * ircd_features.c): tell clients the difference, logged as
+ * "<setting> changed".  Not during a configuration read: a rehash tells
+ * once, when everything it changed is in effect, logged as "rehash"
+ * (sasl_tell_after_rehash()).
+ * @param[in] name The setting's name.
+ */
+void sasl_setting_changed(const char *name)
+{
+  char event[64];
+
+  if (feature_conf_loading())
+    return;
+  ircd_snprintf(0, event, sizeof(event), "%s changed", name);
+  sasl_tell_now(event);
 }
 
 /** Remember what CAP LS says of sasl as what clients were last told,

@@ -68,6 +68,7 @@ static int iauth_policy_pending;       /* auth_iauth_policy_pending() */
 static const char *iauth_mechs;        /* auth_iauth_sasl_mechs() */
 static int cap_sasl_off;               /* FEAT_CAP_sasl off */
 static int merge_on;                   /* FEAT_SASL_LOCAL_MERGE */
+static int conf_loading;               /* feature_conf_loading() */
 
 /* ====================================================================
  * What the code under test sent
@@ -118,6 +119,7 @@ int feature_bool(enum Feature feat)
   return 1;
 }
 int feature_int(enum Feature feat) { (void)feat; return 100; }
+int feature_conf_loading(void) { return conf_loading; }
 const char *feature_str(enum Feature feat)
 {
   if (feat == FEAT_SASL_SERVER)
@@ -368,6 +370,7 @@ static int setup(void **state)
   iauth_policy_pending = 0;
   cap_sasl_off = 0;
   merge_on = 0;
+  conf_loading = 0;
   nlog_linked = nlog_told = nlog_clearing = 0;
   log_told[0] = '\0';
   started = 0;
@@ -2249,6 +2252,117 @@ static void respelled_tier_list_merged_tells_nothing(void **state)
   assert_string_equal(ls_sasl(), "sasl=OAUTHBEARER,PLAIN");
 }
 
+/* ====================================================================
+ * Changing a setting at runtime: /SET (each SASL setting that changes
+ * the sasl value has a notifier that calls sasl_setting_changed() with
+ * its name) and a rehash (which tells once, at its end)
+ * ==================================================================== */
+
+/** /SET SASL_LOCAL_MERGE on -> off: CAP NEW with the shorter value, logged
+ * under the setting's name; off -> on: CAP NEW with the longer one. */
+static void set_merge_on_off_on(void **state)
+{
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  nsent = nlog_told = 0;
+
+  merge_on = 0;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+  assert_string_equal(log_told,
+                      "SASL: told clients CAP NEW :sasl=OAUTHBEARER (SASL_LOCAL_MERGE changed)");
+  nsent = 0;
+
+  merge_on = 1;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN");
+  assert_string_equal(log_told,
+                      "SASL: told clients CAP NEW :sasl=OAUTHBEARER,PLAIN (SASL_LOCAL_MERGE changed)");
+}
+
+/** ... and nothing either way when the value is the same (services add
+ * nothing the tier does not list). */
+static void set_merge_same_value_tells_nothing(void **state)
+{
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "PLAIN,OAUTHBEARER";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  nsent = nlog_told = 0;
+
+  merge_on = 0;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  merge_on = 1;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  assert_int_equal(nsent, 0);
+  assert_int_equal(nlog_told, 0);
+}
+
+/** Another SASL setting changed by /SET is logged under its own name. */
+static void set_local_mechanisms_logged_by_name(void **state)
+{
+  (void)state;
+
+  local_mechs = "OAUTHBEARER";
+  user302("n");
+  local_mechs = "OAUTHBEARER,PLAIN";
+  sasl_setting_changed("SASL_LOCAL_MECHANISMS");
+  assert_int_equal(nsent, 1);
+  assert_string_equal(log_told,
+                      "SASL: told clients CAP NEW :sasl=OAUTHBEARER,PLAIN (SASL_LOCAL_MECHANISMS changed)");
+}
+
+/** A rehash: the notifiers run while the configuration is read and tell
+ * nothing; the end of the rehash tells once.  On -> off and off -> on, as
+ * for /SET. */
+static void rehash_merge_on_off_on(void **state)
+{
+  (void)state;
+
+  merge_on = 1;
+  local_mechs = "OAUTHBEARER";
+  server("x3.test");
+  user302("n");
+  sasl_mechanisms_announced("x3.test", "PLAIN,EXTERNAL");
+  nsent = nlog_told = 0;
+
+  conf_loading = 1;
+  merge_on = 0;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  assert_int_equal(nsent, 0);
+  conf_loading = 0;
+  sasl_tell_after_rehash();
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0), ":irc.test CAP n NEW :sasl=OAUTHBEARER");
+  assert_string_equal(log_told,
+                      "SASL: told clients CAP NEW :sasl=OAUTHBEARER (rehash)");
+  nsent = 0;
+
+  conf_loading = 1;
+  merge_on = 1;
+  sasl_setting_changed("SASL_LOCAL_MERGE");
+  conf_loading = 0;
+  sasl_tell_after_rehash();
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_text(0),
+                      ":irc.test CAP n NEW :sasl=OAUTHBEARER,PLAIN,EXTERNAL");
+  nsent = 0;
+
+  /* A rehash that changes nothing: nothing. */
+  sasl_tell_after_rehash();
+  assert_int_equal(nsent, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2334,6 +2448,10 @@ int main(void)
     T(respelled_tier_list_tells_nothing),
     T(respelled_default_list_tells_nothing),
     T(respelled_tier_list_merged_tells_nothing),
+    T(set_merge_on_off_on),
+    T(set_merge_same_value_tells_nothing),
+    T(set_local_mechanisms_logged_by_name),
+    T(rehash_merge_on_off_on),
 #undef T
   };
 

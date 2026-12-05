@@ -82,6 +82,9 @@ extern void sasl_mechanisms_server_linked(struct Client *sptr);
 extern int sasl_tell_now(const char *event);
 /** The end of a rehash: tell the difference, once IAuth has settled */
 extern void sasl_tell_after_rehash(void);
+/** A setting that changes what CAP LS says of sasl was changed by /SET or
+ * /RESET: tell the difference, logged under the setting's name */
+extern void sasl_setting_changed(const char *name);
 /** Remember what CAP LS says of sasl as told, telling nobody (start-up) */
 extern void sasl_told_set_now(void);
 
