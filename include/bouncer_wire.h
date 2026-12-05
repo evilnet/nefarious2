@@ -1898,15 +1898,17 @@ extern long bounce_peer_device_first_active(long session_la, long now);
 extern int bounce_attach_restates_primary(int ours, int held, int is_slot,
                                           long la);
 
-/** The clock a device starts with on a server: now when its connect is
- * activity (bounce_connect_is_activity(), on its own server); else the
- * session's last activity, clamped to our clock, and now only when that
- * is unknown.  Another server's device (the BX C receiver) is filed with
- * \a is_activity 0: its server states its real time right behind the
- * BX C (BX U la=), which the max-merge raises it to.
+/** The clock one of OUR devices starts with (its own idle clock, which
+ * is never 0: a promoted device is the face): now when its connect is
+ * activity (bounce_connect_is_activity()); else \a session_la clamped to
+ * our clock, and now only when that is unknown.  Used where a device of
+ * ours registers (bounce_setup_local_alias(): \a session_la is the
+ * session's last activity) and where one is re-filed (bounce_repoint_file(),
+ * orphan_follow(): \a session_la is the device's own clock, \a is_activity
+ * 0).  Another server's device is filed by the BX C receiver with
+ * bounce_peer_device_first_active() instead (0 when unknown).
  * @param[in] is_activity 1 when the connect counts as activity.
- * @param[in] session_la  The session's last activity
- *                        (bounce_session_last_active()).
+ * @param[in] session_la  The clock to start from (see above).
  * @param[in] now         This server's clock. */
 extern long bounce_device_first_active(int is_activity, long session_la,
                                        long now);

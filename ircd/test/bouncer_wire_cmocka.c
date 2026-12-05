@@ -3261,11 +3261,11 @@ static void promote_is_never_activity(void **s)
   assert_int_equal(bounce_promote_last_active(-1, -1, 5000), 5000);
 }
 
-/* bounce_device_first_active(is_activity, session_la, now): the clock a
- * device starts with -- now for a connect that is activity, else the
- * session's last activity (never past our clock, never 0).  Another
- * server's device (BX C) is filed with is_activity 0: its own server says
- * its time right behind the BX C (BX U la=). */
+/* bounce_device_first_active(is_activity, session_la, now): the clock one
+ * of our devices starts with -- now for a connect that is activity, else
+ * the given clock (the session's at registration, the device's own at a
+ * re-file), never past our clock, never 0.  Another server's device is
+ * filed with bounce_peer_device_first_active() (below). */
 static void device_starts_at_the_sessions_time(void **s)
 {
   (void)s;

@@ -938,9 +938,11 @@ new primary's time to every server.  Ordinary activity of a primary with
 no other connection reaches the other servers only at one of those
 moments, so until then (and for a device attaching on the primary's own
 server, which restates nothing) another server's last_present can be
-older than the primary's server's.  Ordinary activity of a session with
-devices reaches them at most one quiet period late (300 seconds or
-less).  With IDLE_FROM_MSG "FALSE" any command after registration
+older than the primary's server's.  In a session with devices, ordinary
+activity is sent at most once per quiet period (300 seconds or less):
+another server's copy is at most one quiet period behind, and a message
+inside that period after the last value sent is not sent by itself (a
+later message, or a promotion, carries it).  With IDLE_FROM_MSG "FALSE" any command after registration
 counts, which undoes all of this.
 
 The automatic backlog replay for a client without draft/chathistory

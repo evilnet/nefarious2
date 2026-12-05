@@ -10804,9 +10804,12 @@ static void bounce_announce_alias(struct BouncerSession *session,
    * the session from the report -- a demoted face's own away included
    * (fix round 3). */
   own_away_send(alias, NULL);
-  /* ... and its own activity time (BX U la=): a receiver files a device
-   * it did not know at the session's clock, and a re-file or a demote is
-   * no activity, so every server ends on the device's real time. */
+  /* ... and its own activity time (BX U la=): a re-file or a demote is
+   * no activity, so a receiver that already holds the device below this
+   * time is raised to it.  A receiver that did not know the device filed
+   * it at its own session clock and keeps that when it is later (the
+   * merge only raises): its roster clock can then be ahead of ours.  Only
+   * the promote ranking reads it; WHOIS idle and last_present do not. */
   if (cli_user(alias))
     bounce_emit_last_active(alias_full,
                             (time_t)bounce_la_clamp((long)cli_user(alias)->last,
