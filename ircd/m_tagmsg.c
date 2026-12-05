@@ -147,7 +147,11 @@ static void store_tagmsg_history(struct Client *sptr, struct Channel *chptr,
   char owner[HTC_OWNER_MAX];
   const char *account;
 
-  if (!history_is_available())
+  /* A store needs its backend; a storeless server (CHATHISTORY_STORE
+   * off, so started with no backend at all) forwards below instead and
+   * must not stop here (issue 315). */
+  if (feature_bool(FEAT_CHATHISTORY_STORE) ? !history_is_available()
+      : !feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD))
     return;
 
   /* No event-playback gate: TAGMSG is always SENT in history replies

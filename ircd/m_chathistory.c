@@ -4017,6 +4017,7 @@ static void process_write_forward(const char *target, const char *msgid,
     case 'T': type = HISTORY_TAGMSG; break;
     case 'K': type = HISTORY_NICK; break;
     case 'R': type = HISTORY_REDACT; break;
+    case 'G': type = HISTORY_GAP; break;
     default:
       Debug((DEBUG_DEBUG, "CH W: Unknown type '%c' for %s", type_char, target));
       return;
@@ -4321,6 +4322,7 @@ void forward_history_write(struct Channel *chptr, struct Client *sptr,
     case HISTORY_TAGMSG:  type_char = 'T'; break;
     case HISTORY_NICK:    type_char = 'K'; break;
     case HISTORY_REDACT:  type_char = 'R'; break;
+    case HISTORY_GAP:     type_char = 'G'; break;
     default: type_char = 'P'; break;
   }
 
@@ -9891,6 +9893,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         case 'T': type_int = HISTORY_TAGMSG; break;
         case 'K': type_int = HISTORY_NICK; break;
         case 'R': type_int = HISTORY_REDACT; break;   /* re-review R15 */
+        case 'G': type_int = HISTORY_GAP; break;
       }
       chunk = create_write_chunk(target, msgid, parv[4], type_int, parv[5], parv[6]);
       if (!chunk) {
@@ -9922,6 +9925,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         case HISTORY_TAGMSG:  type_char = 'T'; break;
         case HISTORY_NICK:    type_char = 'K'; break;
         case HISTORY_REDACT:  type_char = 'R'; break;
+        case HISTORY_GAP:     type_char = 'G'; break;
         default: type_char = 'P'; break;
       }
 
