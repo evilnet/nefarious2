@@ -91,10 +91,15 @@ static struct {
   char dead_cmd[16];       /* its command */
   char dead_params[64];    /* its parameters */
   char dead_tag[64];       /* the batch= tag read from the line by then */
+  int ml_foreign;          /* multiline_foreign_line() with a batch open */
+  int handler_ends;        /* a BATCH or CAP handler ended the batch itself */
+  int handler_saw_open;    /* the open batch was still open when the handler ran */
 } seen;
 
 static void record_handler(const char *cmd, int parc, char *parv[])
 {
+  if (cli_ml_batch_id(&user)[0] || metadata_batch_ref(&user)[0])
+    seen.handler_saw_open++;
   seen.handler_calls++;
   snprintf(seen.handler_cmd, sizeof(seen.handler_cmd), "%s", cmd);
   snprintf(seen.handler_par1, sizeof(seen.handler_par1), "%s",
@@ -155,6 +160,43 @@ static int h_metadata(struct Client *cptr, struct Client *sptr, int parc, char *
   return 0;
 }
 
+/* What the BATCH and CAP handlers do to an open client batch, as m_batch()
+ * and m_cap() may: nothing (a refused opening, CAP LIST), end it themselves
+ * (a "replaced" FAIL, a capability dropped: test_handler_ends), or end it
+ * and open another (test_handler_opens: a replacing opening, given this
+ * reference -- the same one, perhaps). */
+static int test_handler_ends;
+static char test_handler_opens[65];
+static char test_md_ref[65];
+
+static int h_batch_or_cap(struct Client *cptr, const char *cmd, int parc,
+                          char *parv[])
+{
+  record_handler(cmd, parc, parv);
+  if (test_handler_ends || test_handler_opens[0]) {
+    seen.handler_ends++;
+    cli_ml_batch_id(cptr)[0] = '\0';
+    test_md_ref[0] = '\0';
+  }
+  if (test_handler_opens[0]) {
+    strcpy(cli_ml_batch_id(cptr), test_handler_opens);
+    cli_batch_opened(cptr)++;
+  }
+  return 0;
+}
+
+static int h_batch(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
+{
+  (void)sptr;
+  return h_batch_or_cap(cptr, "BATCH", parc, parv);
+}
+
+static int h_cap(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
+{
+  (void)sptr;
+  return h_batch_or_cap(cptr, "CAP", parc, parv);
+}
+
 #define ALL_HANDLERS(h) { h, h, h, h, h }   /* LAST_HANDLER_TYPE */
 static struct Message test_msgs[] = {
   { "PING", "G", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_ping), NULL },
@@ -163,7 +205,8 @@ static struct Message test_msgs[] = {
   { "KILL", "D", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_kill), NULL },
   { "NICK", "N", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_nick), NULL },
   { "PRIVMSG", "P", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
-  { "BATCH", "BT", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
+  { "BATCH", "BT", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_batch), NULL },
+  { "CAP", "CAP", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_cap), NULL },
   { "BOUNCER_TRANSFER", "BX", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_privmsg), NULL },
   { "METADATA", "MD", 0, MAXPARA, 0, 0, NULL, ALL_HANDLERS(h_metadata), NULL },
 };
@@ -385,9 +428,18 @@ void multiline_fail_batch(struct Client *cptr)
   seen.ml_fails++;
 }
 
-/* m_metadata.c's open metadata batch: its reference is the test's. */
-static char test_md_ref[65];
+/* m_batch.c's: the open multiline batch fails for a line that is not part
+ * of it (its FAIL, label and charge: ml_discard_cmocka); here it ends. */
+void multiline_foreign_line(struct Client *cptr)
+{
+  if (!cli_ml_batch_id(cptr)[0])
+    return;
+  seen.ml_foreign++;
+  cli_ml_batch_id(cptr)[0] = '\0';
+}
 
+/* m_metadata.c's open metadata batch: its reference is the test's
+ * (test_md_ref, above). */
 const char *metadata_batch_ref(struct Client *cptr)
 {
   (void)cptr;
@@ -479,6 +531,16 @@ int metadata_tail_live(struct Client *cptr)
 {
   (void)cptr;
   return test_md_tail;
+}
+
+/* m_batch.c's before-connect window: a metadata batch open before
+ * registration counts only inside it. */
+static int test_prereg_window;
+
+int md_batch_prereg_window(struct Client *sptr)
+{
+  (void)sptr;
+  return test_prereg_window;
 }
 
 int batch_meter_window(enum BatchMeterKind kind)
@@ -1380,23 +1442,26 @@ static void client_multiline_tags_need_batch(void **state)
 }
 
 /* Inside an open multiline batch only the batch's own lines -- a PRIVMSG
- * or NOTICE tagged with its reference, while draft/multiline is in use --
- * skip the per-line fake lag (the batch is charged by the multiline
- * cooldown at its close).  Any other line sent meanwhile is charged as
- * usual: an open batch is not a licence to flood. */
+ * or NOTICE tagged with its reference, and its untagged "BATCH -<ref>",
+ * while draft/multiline is in use -- skip the per-line fake lag (the batch
+ * is judged and charged by the meter at its close).  Any other line sent
+ * meanwhile is charged as usual: an open batch is not a licence to flood;
+ * and it is not part of the batch, which it fails (multiline_foreign_line();
+ * the dead-line rule is answered "no" here, test_dead 0). */
 static void client_batch_fakelag_only_its_own_lines(void **state)
 {
-  static const struct { const char *line; int charged; } cases[] = {
-    { "@batch=B1 PRIVMSG #c :in the batch", 0 },
-    { "@batch=B1;draft/multiline-concat PRIVMSG #c :more", 0 },
-    { "PRIVMSG #c :untagged, during the batch", 1 },
-    { "PRIVMSG elsewhere :untagged, another target", 1 },
-    { "@batch=B2 PRIVMSG #c :another reference", 1 },
-    { "@batch=B1 PING :tagged, but not a batch line", 1 },
-    { "PING :plain", 1 },
-    { "BATCH -B1", 0 },            /* the batch's own end: as on the tip */
-    { "BATCH -B2", 1 },            /* another reference */
-    { "BATCH +B3 draft/multiline #c", 1 },
+  static const struct { const char *line; int charged, fails; } cases[] = {
+    { "@batch=B1 PRIVMSG #c :in the batch", 0, 0 },
+    { "@batch=B1;draft/multiline-concat PRIVMSG #c :more", 0, 0 },
+    { "PRIVMSG #c :untagged, during the batch", 1, 1 },
+    { "PRIVMSG elsewhere :untagged, another target", 1, 1 },
+    { "@batch=B2 PRIVMSG #c :another reference", 1, 1 },
+    { "@batch=B1 PING :tagged, but not a batch line", 1, 1 },
+    { "PING :plain", 1, 1 },
+    { "BATCH -B1", 0, 0 },         /* the batch's own end */
+    { "@batch=B1 BATCH -B1", 1, 1 },  /* nested: a BATCH with a batch tag */
+    { "BATCH -B2", 1, 1 },         /* another reference */
+    { "BATCH +B3 draft/multiline #c", 1, 1 },
   };
   char buf[128];
   size_t i;
@@ -1405,20 +1470,26 @@ static void client_batch_fakelag_only_its_own_lines(void **state)
   user_cap(CAP_DRAFT_MULTILINE, 1);
   user_cap(CAP_BATCH, 1);
   test_lagfactor = 120;
-  strcpy(cli_ml_batch_id(&user), "B1");
 
   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    strcpy(cli_ml_batch_id(&user), "B1");
     cli_since(&user) = 1000;
     cli_lagcredit(&user) = 0;
+    memset(&seen, 0, sizeof(seen));
     strcpy(buf, cases[i].line);
     assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
     if (cases[i].charged)
       assert_true(cli_since(&user) > 1000);
     else
       assert_int_equal(cli_since(&user), 1000);
+    if (seen.ml_foreign != cases[i].fails)
+      fail_msg("\"%s\": the batch failed %d times, want %d", cases[i].line,
+               seen.ml_foreign, cases[i].fails);
+    assert_int_equal(seen.handler_calls, 1);     /* the line itself runs */
   }
 
   /* batch dropped with the batch still open: nothing is exempt */
+  strcpy(cli_ml_batch_id(&user), "B1");
   user_cap(CAP_BATCH, 0);
   cli_since(&user) = 1000;
   strcpy(buf, "@batch=B1 PRIVMSG #c :inert now");
@@ -1937,18 +2008,21 @@ static void client_tail_reads_the_batch_tag(void **state)
  * rule does not take, charged as any.  A line tagged with its reference
  * that is not METADATA -- a PRIVMSG, a command no one knows -- fails the
  * batch (METADATA_BATCH_INVALID), is charged and is not run; so does a
- * line too long to read. */
+ * line too long to read.  Every other line that is not the batch's own
+ * fails it too, and is then run as the command it is. */
 static void client_md_batch_fakelag_only_its_own_lines(void **state)
 {
-  static const struct { const char *line; int charged; } cases[] = {
-    { "@batch=M1 METADATA * SET k :v", 0 },
-    { "@batch=M1 METADATA #c SUB k", 0 },    /* the batch judges it, not the parser */
-    { "METADATA * SET k :untagged", 1 },
-    { "@batch=M2 METADATA * SET k :another reference", 1 },
-    { "PING :plain", 1 },
-    { "BATCH -M1", 0 },                      /* the batch's own end */
-    { "BATCH -M2", 1 },
-    { "BATCH +M3 evilnet.github.io/metadata-batch *", 1 },
+  static const struct { const char *line; int charged, fails; } cases[] = {
+    { "@batch=M1 METADATA * SET k :v", 0, 0 },
+    { "@batch=M1 METADATA #c SUB k", 0, 0 },  /* the batch judges it, not the parser */
+    { "METADATA * SET k :untagged", 1, 1 },
+    { "@batch=M2 METADATA * SET k :another reference", 1, 1 },
+    { "PING :plain", 1, 1 },
+    { "BATCH -M1", 0, 0 },                   /* the batch's own end */
+    { "@batch=M2 BATCH -M1", 1, 1 },         /* nested: a BATCH with a batch tag */
+    { "BATCH -M2", 1, 1 },
+    { "BATCH +M3 evilnet.github.io/metadata-batch *", 1, 1 },
+    { "CAP LIST", 1, 1 },
   };
   char buf[128];
   size_t i;
@@ -1966,7 +2040,11 @@ static void client_md_batch_fakelag_only_its_own_lines(void **state)
     memset(&seen, 0, sizeof(seen));
     strcpy(buf, cases[i].line);
     assert_int_equal(parse_client(&user, buf, buf + strlen(buf)), 0);
-    assert_int_equal(seen.md_fails, 0);
+    if (seen.md_fails != cases[i].fails)
+      fail_msg("\"%s\": the batch failed %d times, want %d", cases[i].line,
+               seen.md_fails, cases[i].fails);
+    if (cases[i].fails)
+      assert_string_equal(seen.md_code, "METADATA_BATCH_INVALID");
     assert_int_equal(seen.handler_calls, 1);
     if (cases[i].charged)
       assert_true(cli_since(&user) > 1000);
@@ -2161,6 +2239,208 @@ static void client_md_dead_line_is_not_dispatched(void **state)
   dead_teardown();
 }
 
+/* The client-batch draft: "Once a client has opened a batch, it MUST NOT
+ * send any messages that are not part of the batch, until it is closed".
+ * Such a line fails the open batch -- once, before the line is run -- and
+ * is then handled as it would be with no batch open: run, charged its
+ * ordinary fake lag, its label its own. */
+static void client_line_outside_open_ml_batch_fails_it(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  user_cap(CAP_LABELEDRESP, 1);
+
+  /* an untagged line */
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@label=P1 PING :x"), 0);
+  assert_int_equal(seen.ml_foreign, 1);
+  assert_int_equal(seen.handler_calls, 1);
+  assert_int_equal(seen.handler_saw_open, 0);       /* failed before it ran */
+  assert_string_equal(seen.label, "P1");            /* its own label */
+  assert_int_equal(seen.charges, 1);                /* ordinary fake lag */
+  assert_string_equal(cli_ml_batch_id(&user), "");
+  /* once: the next line meets no batch */
+  assert_int_equal(parse_client_copy(&user, "PING :y"), 0);
+  assert_int_equal(seen.ml_foreign, 0);
+
+  /* a line tagged with the open batch's reference that cannot be a member */
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@batch=B1 PING :x"), 0);
+  assert_int_equal(seen.ml_foreign, 1);
+  assert_int_equal(seen.handler_calls, 1);
+
+  /* a command no one knows: the batch fails, the 421 is sent */
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "NOSUCHCMD x"), -1);
+  assert_int_equal(seen.ml_foreign, 1);
+  assert_int_equal(seen.last_numeric, ERR_UNKNOWNCOMMAND);
+
+  /* the batch's own lines do not */
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@batch=B1 PRIVMSG #c :in it"), 0);
+  assert_int_equal(parse_client_copy(&user, "BATCH -B1"), 0);
+  assert_int_equal(seen.ml_foreign, 0);
+  assert_string_equal(cli_ml_batch_id(&user), "B1");
+
+  /* draft/multiline out of use: no multiline batch is open for the rule
+   * (dropping it ends the batch, multiline_cap_dropped()) */
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_equal(seen.ml_foreign, 0);
+
+  user_cap(CAP_LABELEDRESP, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+/* A dead line -- tagged with a reference that is not the open batch's, a
+ * BATCH - of a batch that is not open -- fails the open batch too, and
+ * stays dead: dropped, charged by size, its label answered with ACK. */
+static void client_dead_line_inside_open_batch_fails_it(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  user_cap(CAP_LABELEDRESP, 1);
+  test_dead = 1;
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@label=E3 BATCH -other"), 0);
+  assert_int_equal(seen.ml_foreign, 1);
+  assert_int_equal(seen.handler_calls, 0);
+  assert_int_equal(seen.acks, 1);
+  assert_string_equal(seen.ack_label, "E3");
+  assert_int_equal(seen.charges, 0);                /* by size, the meter */
+  assert_int_equal(cli_batch_meter(&user).since[BATCH_METER_MULTILINE],
+                   1000 + 1);
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@batch=gone PRIVMSG #c :x"), 0);
+  assert_int_equal(seen.ml_foreign, 1);
+  assert_int_equal(seen.handler_calls, 0);
+
+  user_cap(CAP_LABELEDRESP, 0);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+/* A BATCH line without a batch tag and a CAP line are judged after their
+ * handler: one that ended the batch itself (a replacing opening -- its
+ * "replaced" FAIL --, a capability dropped, CAP END) keeps that answer, and
+ * the batch a replacing opening opened is a new one, whatever its
+ * reference; one that left the same batch open (a refused opening, CAP
+ * LIST) fails it then.  One FAIL a batch, every way. */
+static void client_batch_and_cap_lines_judged_after_their_handler(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  strcpy(test_handler_opens, "B2");
+  assert_int_equal(parse_client_copy(&user, "BATCH +B2 draft/multiline #c"), 0);
+  assert_int_equal(seen.handler_ends, 1);
+  assert_int_equal(seen.ml_foreign, 0);
+  assert_string_equal(cli_ml_batch_id(&user), "B2");
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  strcpy(test_handler_opens, "B1");                 /* the same reference */
+  assert_int_equal(parse_client_copy(&user, "BATCH +B1 draft/multiline #c"), 0);
+  assert_int_equal(seen.handler_ends, 1);
+  assert_int_equal(seen.ml_foreign, 0);
+  assert_string_equal(cli_ml_batch_id(&user), "B1");
+  test_handler_opens[0] = '\0';
+
+  test_handler_ends = 1;
+  assert_int_equal(parse_client_copy(&user, "CAP REQ :-draft/multiline"), 0);
+  assert_int_equal(seen.handler_ends, 1);
+  assert_int_equal(seen.ml_foreign, 0);
+  test_handler_ends = 0;
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "CAP LIST"), 0);
+  assert_int_equal(seen.handler_saw_open, 1);
+  assert_int_equal(seen.ml_foreign, 1);
+
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "BATCH +B2 draft/multiline #c"), 0);
+  assert_int_equal(seen.handler_saw_open, 1);
+  assert_int_equal(seen.ml_foreign, 1);
+
+  /* a BATCH carrying a batch tag is judged before its handler (nested) */
+  strcpy(cli_ml_batch_id(&user), "B1");
+  assert_int_equal(parse_client_copy(&user, "@batch=B1 BATCH +B2 draft/multiline #c"), 0);
+  assert_int_equal(seen.handler_saw_open, 0);
+  assert_int_equal(seen.ml_foreign, 1);
+
+  /* the metadata batch: CAP END fails it itself (cap_end()) */
+  cli_ml_batch_id(&user)[0] = '\0';
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  user_cap(CAP_DRAFT_METADATA2, 1);
+  strcpy(test_md_ref, "M1");
+  test_handler_ends = 1;
+  assert_int_equal(parse_client_copy(&user, "CAP END"), 0);
+  assert_int_equal(seen.handler_ends, 1);
+  assert_int_equal(seen.md_fails, 0);
+  test_handler_ends = 0;
+
+  /* nothing open: nothing fails */
+  assert_int_equal(parse_client_copy(&user, "CAP LIST"), 0);
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_equal(seen.md_fails + seen.ml_foreign, 0);
+
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
+  user_cap(CAP_DRAFT_METADATA2, 0);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
+/* Before registration a metadata batch is open for the rule inside the
+ * before-connect window, where mr_batch() takes it: NICK, USER,
+ * AUTHENTICATE, PING, PONG sent inside it fail it, and still run. */
+static void client_md_batch_before_registration(void **state)
+{
+  (void)state;
+  dead_setup();
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  user_cap(CAP_DRAFT_METADATA2, 1);
+  user_cap(CAP_BATCH, 1);
+  cli_status(&user) = STAT_UNKNOWN_USER;
+  test_lagfactor = 0;
+  test_prereg_window = 1;
+
+  strcpy(test_md_ref, "M1");
+  assert_int_equal(parse_client_copy(&user, "@batch=M1 METADATA * SUB k"), 0);
+  assert_int_equal(seen.md_fails, 0);
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_equal(seen.md_fails, 1);
+  assert_string_equal(seen.md_code, "METADATA_BATCH_INVALID");
+  assert_int_equal(seen.handler_calls, 1);
+  strcpy(test_md_ref, "M1");
+  assert_int_equal(parse_client_copy(&user, "NICK someone"), 0);
+  assert_int_equal(seen.md_fails, 1);
+  assert_int_equal(seen.handler_calls, 1);
+
+  /* outside the window: none open for the rule */
+  test_prereg_window = 0;
+  strcpy(test_md_ref, "M1");
+  assert_int_equal(parse_client_copy(&user, "PING :x"), 0);
+  assert_int_equal(seen.md_fails, 0);
+
+  test_md_ref[0] = '\0';
+  cli_status(&user) = STAT_USER;
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
+  user_cap(CAP_DRAFT_METADATA2, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2204,6 +2484,10 @@ int main(void)
     cmocka_unit_test(client_dead_batch_end_is_dropped),
     cmocka_unit_test(client_open_batch_own_line_is_not_dead),
     cmocka_unit_test(client_tail_reads_the_batch_tag),
+    cmocka_unit_test(client_line_outside_open_ml_batch_fails_it),
+    cmocka_unit_test(client_dead_line_inside_open_batch_fails_it),
+    cmocka_unit_test(client_batch_and_cap_lines_judged_after_their_handler),
+    cmocka_unit_test(client_md_batch_before_registration),
   };
 
   return cmocka_run_group_tests(tests, group_setup, NULL);

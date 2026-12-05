@@ -84,6 +84,14 @@ extern void s2s_multiline_cleanup_link(struct Client *link);
  * MULTILINE_INVALID (a line of it was cut); it stops (ml_batch_stopped()). */
 extern void multiline_fail_batch(struct Client *cptr);
 
+/** Fail @a cptr's open client multiline batch: a line that is not part of
+ * it was taken while it was open (parse_client() decides which; the
+ * client-batch draft: none may be sent until the batch is closed).  FAIL
+ * BATCH MULTILINE_INVALID, no context parameter, the reference named in
+ * the description, under the batch's label; it stops (ml_batch_stopped():
+ * charged by size, its tail begun).  No-op without an open batch. */
+extern void multiline_foreign_line(struct Client *cptr);
+
 /** Stop @a cptr's open client multiline batch where there is no socket to
  * tell (a ghost at its revive): nothing sent, charged by size, no tail
  * begun; no dead reference nor live tail (either kind's) kept. */

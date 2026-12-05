@@ -1089,6 +1089,28 @@ void multiline_fail_batch(struct Client *cptr)
   ml_batch_stopped(cptr, NULL, NULL, NULL);
 }
 
+/** A line that is not part of @a cptr's open client multiline batch was
+ * taken while it was open (parse_client() decides which: the client-batch
+ * draft, "Once a client has opened a batch, it MUST NOT send any messages
+ * that are not part of the batch, until it is closed").  The batch fails
+ * there, as any batch stopped before its end: FAIL BATCH
+ * MULTILINE_INVALID, no context parameter (the draft's form), its
+ * reference named in the description, under its label (ml_batch_stop());
+ * charged by size; its tail begun, its lines may still be arriving.  The
+ * line itself is then handled by the parser as with no batch open.
+ * No-op without an open batch. */
+void multiline_foreign_line(struct Client *cptr)
+{
+  char desc[160];
+
+  if (!cptr || !MyConnect(cptr) || !cli_ml_batch_id(cptr)[0])
+    return;
+  ircd_snprintf(0, desc, sizeof(desc),
+                "A line that is not part of batch %s was sent while it "
+                "was open", cli_ml_batch_id(cptr));
+  ml_batch_stopped(cptr, NULL, "MULTILINE_INVALID", desc);
+}
+
 /** draft/multiline goes inert for @a cptr (cap_dependents_drop(), before
  * the CAP ACK) with a batch open: the batch fails, FAIL BATCH
  * MULTILINE_INVALID :<description> (no context parameter; the description
@@ -2868,6 +2890,9 @@ static void ml_batch_begin(struct Client *sptr, const char *ref,
   con_ml_cost(con) = 0;
   con_ml_dead_cost(con) = 0;
   con_ml_batch_start(con) = CurrentTime;
+  /* A new batch, whatever its reference: parse_client() tells it from the
+   * one a BATCH line's handler found open by this count. */
+  con_batch_opened(con)++;
   /* The batch's command is not known until its first line.  Only
    * clear_multiline_batch() set this to "not set" (-1); a new
    * Connection is zeroed, which reads as PRIVMSG, so a connection's

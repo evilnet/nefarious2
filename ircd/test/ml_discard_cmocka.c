@@ -472,6 +472,56 @@ static void test_fail_batch_answers_the_batch_label(void **state)
   assert_string_equal(con_dead_batch_id(&con), "md0");  /* not multiline's */
 }
 
+/* A line that is not part of the open batch (the client-batch draft: none
+ * may be sent until it is closed; parse_client() decides which): the batch
+ * fails, FAIL BATCH MULTILINE_INVALID with no context parameter and its
+ * reference named in the text, under the batch's label -- the line's own
+ * label left as it was, still to be answered by the line itself -- and
+ * stops as any batch stopped before its end: charged by size, its tail
+ * begun.  Once: with none open, nothing. */
+static void test_foreign_line_fails_the_batch(void **state)
+{
+  (void)state;
+  multiline_foreign_line(&cli);                    /* none open: nothing */
+  assert_int_equal(failed.n, 0);
+  assert_int_equal(con_batch_tail(&con), 0);
+  open_batch("r7", "m7", 2);
+  ircd_strncpy(cli_label(&cli), "p7", sizeof(con.con_label));
+  cli_label_responded(&cli) = 0;
+  multiline_foreign_line(&cli);
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "MULTILINE_INVALID");
+  assert_string_equal(failed.context, "");
+  assert_non_null(strstr(failed.desc, "r7"));
+  assert_non_null(strstr(failed.desc, "not part of"));
+  assert_string_equal(failed.label, "m7");
+  assert_string_equal(cli_label(&cli), "p7");
+  assert_int_equal(cli_label_responded(&cli), 0);
+  assert_int_equal(n_acked, 0);
+  assert_int_equal(links_freed, 2);
+  assert_string_equal(con_ml_batch_id(&con), "");
+  assert_int_equal(ml_clock(), 1000 + 2);
+  assert_int_equal(cli_since(&cli), 1000);
+  assert_tail_live();
+  multiline_foreign_line(&cli);
+  assert_int_equal(failed.n, 1);
+}
+
+/* Every opening of a batch counts on the connection (con_batch_opened):
+ * the parser tells the batch open after a BATCH line's handler from the
+ * one open before it by this, whatever the references. */
+static void test_open_counts_on_the_connection(void **state)
+{
+  (void)state;
+  assert_int_equal(con_batch_opened(&con), 0);
+  ml_batch_begin(&cli, "r8", "#c");
+  assert_int_equal(con_batch_opened(&con), 1);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+  ml_batch_begin(&cli, "r8", "#c");
+  assert_int_equal(con_batch_opened(&con), 2);
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+}
+
 /* An unlabeled batch: the FAIL is unlabeled, whatever the cut line's own
  * label; none open: nothing. */
 static void test_fail_batch_unlabeled(void **state)
@@ -1202,6 +1252,8 @@ int main(void)
     cmocka_unit_test_setup(test_free_connection_frees_the_lines, setup),
     cmocka_unit_test_setup(test_fail_batch_answers_the_batch_label, setup),
     cmocka_unit_test_setup(test_fail_batch_unlabeled, setup),
+    cmocka_unit_test_setup(test_foreign_line_fails_the_batch, setup),
+    cmocka_unit_test_setup(test_open_counts_on_the_connection, setup),
     cmocka_unit_test_setup(test_stopped_charges_once, setup),
     cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
     cmocka_unit_test_setup(test_stopped_partly_fitting_charges_its_share, setup),

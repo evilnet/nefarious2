@@ -1543,11 +1543,34 @@ static int client_tag_member_ok(const char *tag, size_t len)
       || (key == 22 && 0 == strncmp(tag, "draft/multiline-concat", 22));
 }
 
+/** The line being handled belongs to @a cptr's open multiline batch
+ * (draft/multiline), while the capability is in use: a PRIVMSG or NOTICE
+ * tagged with the batch's reference, or the batch's own "BATCH -<ref>"
+ * carrying no batch tag (the client-batch draft: "Clients MUST NOT send
+ * nested batches, i.e. clients may not send BATCH commands with a batch
+ * tag").  Those are charged with the batch, at its close
+ * (ml_batch_refused()), not one by one. */
+static int ml_batch_own_line(struct Client *cptr, const char *cmd,
+                             const char *params)
+{
+  const char *ref;
+
+  if (!MultilineInUse(cptr))
+    return 0;
+  ref = cli_ml_batch_id(cptr);
+  if (!ref[0])
+    return 0;
+  if (0 == strcmp(cmd, MSG_PRIVATE) || 0 == strcmp(cmd, MSG_NOTICE))
+    return 0 == strcmp(cli_msg_batch_tag(cptr), ref);
+  return 0 == strcmp(cmd, MSG_BATCH_CMD) && !cli_msg_batch_tag(cptr)[0]
+         && params && batch_end_names(params, ref);
+}
+
 /** The line being handled belongs to @a cptr's open metadata batch
  * (evilnet.github.io/metadata-batch), while the capability is in use: a
  * METADATA line tagged with the batch's reference, or the batch's own
- * "BATCH -<ref>".  Those are charged with the batch, at its close
- * (metadata_batch_close()), not one by one. */
+ * "BATCH -<ref>" carrying no batch tag.  Those are charged with the batch,
+ * at its close (metadata_batch_close()), not one by one. */
 static int md_batch_own_line(struct Client *cptr, const char *cmd,
                              const char *params)
 {
@@ -1560,8 +1583,21 @@ static int md_batch_own_line(struct Client *cptr, const char *cmd,
     return 0;
   if (0 == strcmp(cmd, MSG_METADATA))
     return 0 == strcmp(cli_msg_batch_tag(cptr), ref);
-  return 0 == strcmp(cmd, MSG_BATCH_CMD) && params
-         && batch_end_names(params, ref);
+  return 0 == strcmp(cmd, MSG_BATCH_CMD) && !cli_msg_batch_tag(cptr)[0]
+         && params && batch_end_names(params, ref);
+}
+
+/** The line being handled is tagged with the reference of @a cptr's open
+ * metadata batch, while the capability is in use (md_batch_foreign_line()
+ * judges such a line when it is not a METADATA command). */
+static int md_batch_ref_tagged(struct Client *cptr)
+{
+  const char *ref;
+
+  if (!MetadataBatchInUse(cptr) || !cli_msg_batch_tag(cptr)[0])
+    return 0;
+  ref = metadata_batch_ref(cptr);
+  return ref[0] && 0 == strcmp(cli_msg_batch_tag(cptr), ref);
 }
 
 /** A line tagged with the reference of @a cptr's open metadata batch that
@@ -1574,12 +1610,7 @@ static int md_batch_own_line(struct Client *cptr, const char *cmd,
  * @return 1 the batch failed and the line is dropped, 0 not. */
 static int md_batch_foreign_line(struct Client *cptr, const char *cmd)
 {
-  const char *ref;
-
-  if (!MetadataBatchInUse(cptr) || !cli_msg_batch_tag(cptr)[0])
-    return 0;
-  ref = metadata_batch_ref(cptr);
-  if (!ref[0] || 0 != strcmp(cli_msg_batch_tag(cptr), ref))
+  if (!md_batch_ref_tagged(cptr))
     return 0;
   if (cmd && 0 == ircd_strcmp(cmd, MSG_METADATA))
     return 0;
@@ -1589,6 +1620,75 @@ static int md_batch_foreign_line(struct Client *cptr, const char *cmd)
    * sent nothing. */
   send_labeled_ack(cptr);
   return 1;
+}
+
+/** Is a client batch open on @a cptr, for the rule on lines that are not
+ * part of it (batch_line_rule())?  A multiline batch while draft/multiline
+ * is in use; a metadata batch while the capability is in use once
+ * registered, and before registration inside the before-connect window
+ * (md_batch_prereg_window()), where mr_batch() takes one. */
+static int client_batch_open(struct Client *cptr)
+{
+  if (cli_ml_batch_id(cptr)[0] && MultilineInUse(cptr))
+    return 1;
+  if (!metadata_batch_ref(cptr)[0])
+    return 0;
+  return IsUser(cptr) ? MetadataBatchInUse(cptr)
+                      : md_batch_prereg_window(cptr);
+}
+
+/** Fail @a cptr's open client batch: a line that is not part of it was
+ * taken.  FAIL BATCH MULTILINE_INVALID (multiline_foreign_line()) or
+ * METADATA_BATCH_INVALID, under the BATCH + line's label, charged by size,
+ * its tail begun -- the kind's way of a batch stopped before its end. */
+static void client_batch_foreign_line(struct Client *cptr)
+{
+  if (cli_ml_batch_id(cptr)[0] && MultilineInUse(cptr))
+    multiline_foreign_line(cptr);
+  else if (metadata_batch_ref(cptr)[0])
+    metadata_batch_fail(cptr, NULL, "METADATA_BATCH_INVALID", NULL,
+                        "Invalid metadata batch");
+}
+
+/** Where a line that is not part of the open batch fails it. */
+enum batch_line_when {
+  BATCH_LINE_PART,    /**< no batch open, or the line is part of it (or it
+                       * is md_batch_foreign_line()'s to judge) */
+  BATCH_LINE_BEFORE,  /**< not part of it: fails it before it is handled */
+  BATCH_LINE_AFTER    /**< a BATCH line without a batch tag that is not a
+                       * dead line, or a CAP line: after its handler, when
+                       * the same batch is still open (its handler may end
+                       * the batch itself -- a replacing opening, a
+                       * capability dropped, CAP END -- with an answer of
+                       * its own) */
+};
+
+/** The client-batch draft (client-batch, "The client-to-server BATCH
+ * verb"): "Once a client has opened a batch, it MUST NOT send any messages
+ * that are not part of the batch, until it is closed (with BATCH
+ * -reference-tag)", and "Clients MUST NOT send nested batches, i.e.
+ * clients may not send BATCH commands with a batch tag".  A line taken
+ * while a client batch is open (client_batch_open()) that is not one of
+ * its own (@a own: ml_batch_own_line(), md_batch_own_line()) fails it --
+ * once -- and is then handled exactly as it would be with no batch open:
+ * an ordinary command is run, charged its ordinary fake lag and answers its
+ * own label; a dead line stays dead.  A line tagged with the open metadata
+ * batch's reference is md_batch_foreign_line()'s, which fails the batch and
+ * drops the line.
+ * @param[in] cptr The client.
+ * @param[in] cmd The command, as known or as written.
+ * @param[in] own Non-zero when the line is the open batch's own.
+ * @return When the batch fails (enum batch_line_when). */
+static enum batch_line_when batch_line_rule(struct Client *cptr,
+                                            const char *cmd, int own)
+{
+  if (own || !client_batch_open(cptr) || md_batch_ref_tagged(cptr))
+    return BATCH_LINE_PART;
+  if (!cli_line_dead(cptr)
+      && ((0 == strcmp(cmd, MSG_BATCH_CMD) && !cli_msg_batch_tag(cptr)[0])
+          || 0 == strcmp(cmd, MSG_CAP)))
+    return BATCH_LINE_AFTER;
+  return BATCH_LINE_BEFORE;
 }
 
 /** The body of parse_client(): one line from a user. */
@@ -1605,6 +1705,9 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   int             lagfactor = -1;
   struct Message* mptr;
   MessageHandler  handler = 0;
+  int             own;
+  enum batch_line_when when;
+  unsigned int    opened = 0;
 
   Debug((DEBUG_DEBUG, "Client Parsing: %s", buffer));
 
@@ -1894,6 +1997,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * not one the batch may hold: the batch fails, nothing else is sent. */
     if (!isshun && md_batch_foreign_line(cptr, ch))
       return (-1);
+    /* Any other is not part of an open client batch, which it fails
+     * (batch_line_rule()); it is then answered as with none open. */
+    if (!isshun && batch_line_rule(cptr, ch, 0) != BATCH_LINE_PART)
+      client_batch_foreign_line(cptr);
     if (buffer[0] != '\0' && !isshun)
     {
       if (IsUser(from))
@@ -1950,6 +2057,19 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
                             ? FEAT_METADATA_BATCH_MAX_LINES
                             : FEAT_MULTILINE_MAX_LINES)))
     cli_batch_tail(cptr) = 0;
+  /* A line that is not part of an open client batch fails it
+   * (batch_line_rule()): here, before it is charged and handled -- a dead
+   * line too, after it was counted in a tail as with the batch open, so the
+   * tail the failure begins is not ended by it -- or, for a BATCH line
+   * without a batch tag and a CAP line, after its handler (below), and
+   * only if the batch open now is still open then (con_batch_opened). */
+  own = ml_batch_own_line(cptr, mptr->cmd, s)
+        || md_batch_own_line(cptr, mptr->cmd, s);
+  when = batch_line_rule(cptr, mptr->cmd, own);
+  if (when == BATCH_LINE_BEFORE)
+    client_batch_foreign_line(cptr);
+  else if (when == BATCH_LINE_AFTER)
+    opened = cli_batch_opened(cptr);
   if (((mptr->flags & MFLG_SLOW) || !IsAnOper(cptr)) && lagfactor > 0) {
     int lag = lagmin + i / lagfactor;
     /*
@@ -1961,23 +2081,25 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * the batch is judged and charged once, at its BATCH -, on the
      * multiline meter (batch_meter.h; m_batch.c ml_batch_refused()).
      *
-     * Exempt are only the batch's OWN lines: a PRIVMSG or NOTICE tagged
-     * with the open batch's reference, while draft/multiline is in use.
-     * A PRIVMSG or NOTICE tagged with another reference is a dead line,
-     * charged by size (above, and here once the meter's connection clock
-     * is a window ahead).  Every other line sent while a batch is open --
-     * untagged, or a command that does not join the batch
-     * (`@batch=<ref> WHOIS x`) -- is charged as usual: testing only that
-     * a batch was open let a client flood anything for the batch timeout,
-     * renewably.  The batch's own "BATCH -<ref>" stays exempt as on the
-     * tip: the meter judges the batch at it, uncharged itself.  A
-     * batch left open by a client that then dropped batch (or
-     * draft/multiline) has been stopped (multiline_cap_dropped()).
+     * Exempt are only the batch's OWN lines (ml_batch_own_line()): a
+     * PRIVMSG or NOTICE tagged with the open batch's reference, while
+     * draft/multiline is in use, and its "BATCH -<ref>" without a batch
+     * tag: the meter judges the batch at it, uncharged itself.  A PRIVMSG
+     * or NOTICE tagged with another reference is a dead line, charged by
+     * size (above, and here once the meter's connection clock is a window
+     * ahead).  Every other line sent while a batch is open -- untagged, or
+     * a command that does not join the batch (`@batch=<ref> WHOIS x`) --
+     * is charged as usual, and has failed the batch (batch_line_rule()):
+     * testing only that a batch was open let a client flood anything for
+     * the batch timeout, renewably.  A batch left open by a client that
+     * then dropped batch (or draft/multiline) has been stopped
+     * (multiline_cap_dropped()).
      *
      * An open metadata batch (evilnet.github.io/metadata-batch) the same
      * way, and only its own lines (md_batch_own_line()): a METADATA line
-     * tagged with its reference and its "BATCH -<ref>", while the
-     * capability is in use; its "BATCH +" was charged as any command.
+     * tagged with its reference and its "BATCH -<ref>" without a batch
+     * tag, while the capability is in use; its "BATCH +" was charged as
+     * any command.
      * Each member's price is added to the batch's, which is judged and
      * charged once, at its close, on the metadata batch meter
      * (metadata_batch_close()).  The lines tagged with any other
@@ -2002,14 +2124,7 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
     /* The PONG to a server PING an orphan hold sent (s_bsd.c): a line
      * the server caused, parsed with the held lines at the release --
      * not charged, within the bounds input_hold_pong_free() keeps. */
-    else if (!(MultilineInUse(cptr)
-          && cli_ml_batch_id(cptr)[0]
-          && ((0 == strcmp(cli_msg_batch_tag(cptr), cli_ml_batch_id(cptr))
-               && (0 == strcmp(mptr->cmd, MSG_PRIVATE)
-                   || 0 == strcmp(mptr->cmd, MSG_NOTICE)))
-              || (0 == strcmp(mptr->cmd, MSG_BATCH_CMD) && s
-                  && batch_end_names(s, cli_ml_batch_id(cptr)))))
-        && !md_batch_own_line(cptr, mptr->cmd, s)
+    else if (!own
         && !(0 == strcmp(mptr->cmd, MSG_PONG) && cli_connect(cptr)
              && input_hold_pong_free(&con_input_hold(cli_connect(cptr)),
                                      CurrentTime, s, cli_name(&me))))
@@ -2117,6 +2232,15 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
      * its line; an asynchronous owner (LIST) has detached its own. */
     if (result != CPTR_KILLED)
       batch_end_line(cptr);
+    /* A BATCH line without a batch tag, or a CAP line, that is not part of
+     * the open client batch (batch_line_rule()): it fails the batch now if
+     * its handler left that same batch open -- no opening since
+     * (con_batch_opened), and still open.  A handler that ended it (a
+     * replacing opening, a capability dropped, CAP END) gave its own
+     * answer, the batch's one FAIL. */
+    if (result != CPTR_KILLED && when == BATCH_LINE_AFTER
+        && opened == cli_batch_opened(cptr) && client_batch_open(cptr))
+      client_batch_foreign_line(cptr);
     /* IRCv3 labeled-response: send ACK if command produced no response */
     if (result != CPTR_KILLED)
       send_labeled_ack(cptr);

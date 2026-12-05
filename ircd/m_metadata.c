@@ -2190,6 +2190,9 @@ int metadata_batch_open(struct Client *sptr, const char *ref,
     cli_label_responded(sptr) = 1;
   }
   cli_md_batch(sptr) = b;
+  /* A new batch, whatever its reference: parse_client() tells it from the
+   * one a BATCH line's handler found open by this count. */
+  con_batch_opened(con)++;
   /* A fresh open clears the dead reference of an earlier failure, as a
    * multiline open does, and ends a tail (the replacement above may have
    * begun one): this opening is the client's next step. */

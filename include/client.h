@@ -661,6 +661,7 @@ struct Connection
   time_t              con_batch_minute;   /**< Start of current rate limit window */
   int                 con_batch_count;    /**< Number of batches in current window: ONE count for multiline and metadata openings (batch_open_rate_limited()), per device -- a bouncer revive gives the held client the reviving connection's, with its minute (metadata_batch_state_move()) */
   int                 con_ml_is_notice;    /**< 1=NOTICE batch, 0=PRIVMSG batch, -1=not yet set */
+  unsigned int        con_batch_opened;   /**< Client batches opened on this connection so far, either kind (ml_batch_begin(), metadata_batch_open()): parse_client() tells the batch open after a BATCH or CAP line's handler from the one open before it by this, whatever their references */
   /* Client metadata batch state (evilnet.github.io/metadata-batch) */
   struct MdBatch*     con_md_batch;   /**< The open metadata batch: its reference, target, label and held lines (m_metadata.c); NULL when none.  One client batch per connection: opening a multiline batch stops it (FAIL BATCH METADATA_BATCH_INVALID, md_batch_stopped()), and opening it stops an open multiline batch (FAIL BATCH MULTILINE_INVALID, ml_batch_stopped()) */
   /* Current message @batch tag for PRIVMSG interception */
@@ -969,6 +970,8 @@ struct Client {
 #define cli_batch_count(cli)	con_batch_count(cli_connect(cli))
 /** Get whether batch is NOTICE (1), PRIVMSG (0), or unset (-1). */
 #define cli_ml_is_notice(cli)	con_ml_is_notice(cli_connect(cli))
+/** Get the count of client batches opened on the client's connection. */
+#define cli_batch_opened(cli)	con_batch_opened(cli_connect(cli))
 /** Get the client's open metadata batch (NULL when none). */
 #define cli_md_batch(cli)	con_md_batch(cli_connect(cli))
 /** Get current message @batch tag. */
@@ -1443,6 +1446,8 @@ struct Client {
 #define con_batch_count(con)	((con)->con_batch_count)
 /** Get whether batch is NOTICE (1), PRIVMSG (0), or unset (-1). */
 #define con_ml_is_notice(con)	((con)->con_ml_is_notice)
+/** Get the count of client batches opened on the connection. */
+#define con_batch_opened(con)	((con)->con_batch_opened)
 /** Get the open client metadata batch (NULL when none). */
 #define con_md_batch(con)	((con)->con_md_batch)
 /** Get the current message @batch tag. */

@@ -597,6 +597,50 @@ static void test_cap_dropped(void **state)
   assert_string_equal(failed.label, "");
 }
 
+/* A line that is not part of the open batch (parse_client() decides which)
+ * fails it as parse.c asks: FAIL BATCH METADATA_BATCH_INVALID, no context
+ * parameter, under the BATCH + line's label, the line's own label left for
+ * the line; nothing of it applied, charged by size, its tail begun.  Once:
+ * with none open, nothing. */
+static void test_foreign_line_fails_once(void **state)
+{
+  (void)state;
+  assert_int_equal(open_batch("f1", "*", "L7"), 1);
+  assert_int_equal(take("f1", 5, "*", "SET", "k", "v"), 1);
+  ircd_strncpy(cli_label(&cli), "ping", sizeof(con.con_label));
+  cli_label_responded(&cli) = 0;
+  metadata_batch_fail(&cli, NULL, "METADATA_BATCH_INVALID", NULL,
+                      "Invalid metadata batch");
+  assert_int_equal(failed.n, 1);
+  assert_string_equal(failed.code, "METADATA_BATCH_INVALID");
+  assert_string_equal(failed.context, "");
+  assert_string_equal(failed.label, "L7");
+  assert_string_equal(cli_label(&cli), "ping");
+  assert_int_equal(cli_label_responded(&cli), 0);
+  assert_null(cli_md_batch(&cli));
+  assert_int_equal(allocs, frees);
+  assert_int_equal(md_clock(), 1000 + 1);
+  assert_int_equal(con_batch_tail(&con), 1 + BATCH_METER_METADATA);
+  metadata_batch_fail(&cli, NULL, "METADATA_BATCH_INVALID", NULL,
+                      "Invalid metadata batch");
+  assert_int_equal(failed.n, 1);
+}
+
+/* Every opening of a batch counts on the connection (con_batch_opened); a
+ * refused one does not.  The parser tells the batch open after a BATCH
+ * line's handler from the one open before it by this. */
+static void test_open_counts_on_the_connection(void **state)
+{
+  (void)state;
+  assert_int_equal(con_batch_opened(&con), 0);
+  assert_int_equal(open_batch("n1", "*", ""), 1);
+  assert_int_equal(con_batch_opened(&con), 1);
+  assert_int_equal(open_batch("n1", "*", ""), 1);   /* replaced, same reference */
+  assert_int_equal(con_batch_opened(&con), 2);
+  assert_int_equal(open_batch("n2", "other", ""), 0);
+  assert_int_equal(con_batch_opened(&con), 2);
+}
+
 /* A batch keeps the limits in effect when it was opened: lowering
  * METADATA_BATCH_MAX_LINES / MAX_BYTES while it is open does not refuse
  * its later lines; the next batch opened is held to the new ones. */
@@ -1273,6 +1317,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_timeout, setup, teardown),
     cmocka_unit_test_setup_teardown(test_discard, setup, teardown),
     cmocka_unit_test_setup_teardown(test_cap_dropped, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_foreign_line_fails_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_open_counts_on_the_connection, setup, teardown),
     cmocka_unit_test_setup_teardown(test_members_priced_before_validation, setup, teardown),
     cmocka_unit_test_setup_teardown(test_member_with_other_tag_fails_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_member_longer_than_a_member_fails_batch, setup, teardown),
