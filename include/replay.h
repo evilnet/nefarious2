@@ -101,8 +101,8 @@ struct ReplayState {
    * replay_leg_done brings the leg whose number is leg_seq. */
   int leg_pending;
   unsigned long leg_seq;
-  /** The leg out is a PM pair's (replay_next_pm), not a channel's. */
-  int leg_is_pm;
+  /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
+  int pm_fed_legs;
 
   /** A bouncer catch-up suspended while this on-demand page is served;
    * reinstalled and continued when this state is freed (audit #26/#20:

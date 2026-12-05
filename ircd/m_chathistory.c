@@ -7510,8 +7510,8 @@ static void complete_replay_leg(struct FedRequest *req)
 
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
                            const char *since_timestamp, const char *since_msgid,
-                           unsigned long seq, struct HistoryMessage **out,
-                           int *flags)
+                           unsigned long seq, int may_federate,
+                           struct HistoryMessage **out, int *flags)
 {
   struct HistoryMessage *messages = NULL;
   struct PresenceQueryFilter *pf = NULL;
@@ -7541,12 +7541,15 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
    * channel leg whose span this store did not receive, a PM leg short of
    * the limit, or either crossing a storage peer's absence, asks the
    * peers, the local rows going with the request as an on-demand page's
-   * do.  A PM leg used to be the local rows alone, so a DM held only on
-   * another store was left out of the catch-up (issue 317). */
+   * do.  A caller out of federations for this catch-up (!may_federate)
+   * gets the local rows, partial when a peer could have been asked. */
   why = federation_wanted(target, FP_LATEST, count, limit, messages,
                           HISTORY_REF_TIMESTAMP, since_timestamp, HISTORY_REF_NONE,
                           NULL, &partial);
-  if (why) {
+  if (why && !may_federate) {
+    if (why != FED_WHY_CONTEXT && count_storage_servers(target, 0) > 0)
+      partial = 1;
+  } else if (why) {
     char iso[64], ref[80];
     struct FedRequest *req = NULL;
     int missed = 1;
