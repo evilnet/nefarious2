@@ -8818,11 +8818,23 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * later of its own and the promoted device's, never "now" (a
      * declared-away device that takes over keeps the time it was given;
      * an old primary active after the device attached is not stepped
-     * back).  Restated to every server behind the BX P (below). */
-    session->hs_last_active =
-      (time_t)bounce_promote_last_active((long)session->hs_last_active,
-                                         (long)winner_activity,
-                                         (long)CurrentTime);
+     * back).  Restated to every server behind the BX P (below).  The
+     * session's side includes the old primary's own idle clock when it
+     * is ours: a primary that attached or revived declared away holds
+     * user->last = the session's latest activity then, a device's
+     * included, which can be later than hs_last_active (WHOIS idle read
+     * it; leaving it out stepped idle back). */
+    {
+      time_t old_la = session->hs_last_active;
+
+      if (old_primary && MyConnect(old_primary) && cli_user(old_primary)
+          && cli_user(old_primary)->last > old_la)
+        old_la = cli_user(old_primary)->last;
+      session->hs_last_active =
+        (time_t)bounce_promote_last_active((long)old_la,
+                                           (long)winner_activity,
+                                           (long)CurrentTime);
+    }
     session->hs_disconnect_time = 0;
     ircd_strncpy(session->hs_origin, cli_yxx(cli_user(alias)->server),
                   sizeof(session->hs_origin));
