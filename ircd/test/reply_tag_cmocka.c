@@ -95,6 +95,7 @@ static void test_does_not_fit(void **state)
 static struct ListAvatarFor everyone_yes(void)
 {
   struct ListAvatarFor who;
+  who.setting = 1;
   who.local_user = 1;
   who.takes_tags = 1;
   who.metadata_aware = 1;
@@ -109,6 +110,15 @@ static void test_wanted(void **state)
   (void)state;
   assert_true(list_avatar_wanted(&who));
   assert_false(list_avatar_wanted(NULL));
+}
+
+/* The operator's setting off: no row carries it, whoever asks. */
+static void test_setting_off(void **state)
+{
+  struct ListAvatarFor who = everyone_yes();
+  (void)state;
+  who.setting = 0;
+  assert_false(list_avatar_wanted(&who));
 }
 
 /* Each of the client's conditions alone stops it. */
@@ -153,6 +163,7 @@ int main(void)
     cmocka_unit_test(test_nothing_to_add),
     cmocka_unit_test(test_does_not_fit),
     cmocka_unit_test(test_wanted),
+    cmocka_unit_test(test_setting_off),
     cmocka_unit_test(test_each_condition),
     cmocka_unit_test(test_value),
   };

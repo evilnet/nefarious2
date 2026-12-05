@@ -478,9 +478,11 @@ const char *metadata_list_avatar(struct Client *to, struct Channel *chptr)
   if (!to || !chptr)
     return NULL;
 
-  /* Who: what the JOIN path asks (metadata_send_join_notifications():
-   * a local user, MetadataAware(), subscribed to the key), and
-   * message-tags on this connection for the tag itself. */
+  /* Who: the operator's setting, then what the JOIN path asks
+   * (metadata_send_join_notifications(): a local user, MetadataAware(),
+   * subscribed to the key), and message-tags on this connection for the
+   * tag itself. */
+  who.setting = feature_bool(FEAT_LIST_AVATAR_TAG);
   who.local_user = MyUser(to);
   who.takes_tags = feature_bool(FEAT_CAP_message_tags)
                    && CapOwnHas(to, CAP_MSGTAGS);

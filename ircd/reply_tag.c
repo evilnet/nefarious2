@@ -77,8 +77,8 @@ nofit:
 
 int list_avatar_wanted(const struct ListAvatarFor *who)
 {
-  return who && who->local_user && who->takes_tags && who->metadata_aware
-         && who->subscribed;
+  return who && who->setting && who->local_user && who->takes_tags
+         && who->metadata_aware && who->subscribed;
 }
 
 const char *list_avatar_value(int viewable, int is_public, const char *value)

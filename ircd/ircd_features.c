@@ -1314,6 +1314,7 @@ static struct FeatureDesc {
   F_B(NETWORK_REHASH, 0, 1, 0),
   F_B(LIST_SHOWMODES_OPERONLY, 0, 0, 0),
   F_S(LIST_PRIVATE_CHANNELS, FEAT_NULL, 0, 0),
+  F_B(LIST_AVATAR_TAG, 0, 1, 0),
   F_I(MAXWATCHS, 0, 128, set_isupport_watchs),
   F_I(NICKDELAY, 0, 30, 0),
   F_B(HIS_STATS_Z, 0, 1, 0),

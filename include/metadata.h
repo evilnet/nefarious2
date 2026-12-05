@@ -802,8 +802,8 @@ extern void metadata_sub_move(struct Client *to, struct Client *from);
 extern void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr);
 
 /** The avatar a LIST row for @a chptr carries to @a to, as the
- * evilnet.github.io/avatar tag (reply_tag.h): to a local user that has
- * message-tags, is metadata-aware
+ * evilnet.github.io/avatar tag (reply_tag.h): with the LIST_AVATAR_TAG
+ * feature on, to a local user that has message-tags, is metadata-aware
  * (MetadataAware(), as metadata_send_join_notifications() asks) and is
  * subscribed to `avatar` (list_avatar_wanted()), the channel's `avatar`
  * key when it is public, set, and one METADATA <channel> GET avatar would

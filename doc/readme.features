@@ -1371,6 +1371,22 @@ shown and their name replaced by the value of LIST_PRIVATE_CHANNELS as per
 RFC 1459. The reccomended value for LIST_PRIVATE_CHANNELS is '*' however
 RFC 1459 states that +p channels should be shown in LIST as 'Prv'.
 
+LIST_AVATAR_TAG
+ * Type: boolean
+ * Default: TRUE
+
+When enabled, a LIST row (322) that names a channel carries the channel's
+draft/metadata-2 "avatar" key as the message tag evilnet.github.io/avatar,
+to a local client that has message-tags, is metadata-aware (draft/metadata-2
+and batch) and is subscribed to "avatar" (METADATA * SUB avatar): what a
+JOIN of the channel would send it, without the JOIN.  Only a public value
+is sent, and only one METADATA <channel> GET avatar would give that client
+(a +s channel it is only invited to carries none).  The value is read from
+the channel's memory, so a LIST costs no store read.  A value that does not
+fit the row's tags is left off whole.  The LIST_PRIVATE_CHANNELS row never
+carries it.  There is no capability for it: a client that does not know the
+tag ignores it.  When disabled, no row carries the tag.
+
 MAXWATCHS
  * Type: integer
  * Default: 128

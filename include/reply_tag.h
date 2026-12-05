@@ -17,6 +17,7 @@
 /** Who a LIST's rows carry the avatar tag to, as plain values
  * (m_metadata.c metadata_list_avatar() fills them in). */
 struct ListAvatarFor {
+  int setting;        /**< The LIST_AVATAR_TAG feature is on. */
   int local_user;     /**< The LIST is a local user's. */
   int takes_tags;     /**< message-tags is offered and on for this
                            connection. */
@@ -27,8 +28,8 @@ struct ListAvatarFor {
 };
 
 /** Whether a LIST's rows carry the avatar tag to a client at all: the
- * client is a local user that takes tags, is metadata-aware and is
- * subscribed to the key.
+ * setting is on, and the client is a local user that takes tags, is
+ * metadata-aware and is subscribed to the key.
  * @param[in] who The client, as plain values (NULL: no).
  * @return Non-zero for yes.
  */
