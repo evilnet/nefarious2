@@ -2484,6 +2484,46 @@ static void registration_sasl_not_offered_tells_nothing(void **state)
   assert_int_equal(nsent, 0);
 }
 
+/* ====================================================================
+ * A list with no name in it (only commas) is no list
+ * ==================================================================== */
+
+/** The tier's list only commas: the tier advertises nothing, so what CAP
+ * LS says is what services take (AUTHENTICATE passes every mechanism on to
+ * them: the tier takes none), never a bare "sasl". */
+static void unnamed_tier_list_is_no_list(void **state)
+{
+  struct Client *x3;
+  (void)state;
+
+  local_mechs = ",";
+  sasl_server = "x3.test";
+  x3 = server("x3.test");
+  sasl_mechanisms_announced("x3.test", "PLAIN");
+  assert_string_equal(ls_sasl(), "sasl=PLAIN");
+  assert_string_equal(ls_sasl_unregistered(), "sasl=PLAIN");
+
+  /* With nothing behind it, sasl is not offered at all. */
+  server_leaves(x3);
+  assert_string_equal(ls_sasl(), "");
+}
+
+/** The same for SASL_DEFAULT_MECHANISMS and for IAuth's list. */
+static void unnamed_relay_lists_are_no_list(void **state)
+{
+  (void)state;
+
+  default_mechs = ",,";
+  assert_string_equal(ls_sasl(), "");
+
+  default_mechs = "";
+  iauth_sasl = 1;
+  iauth_mechs = ",";
+  set_sasl_mechanisms(",");
+  assert_string_equal(ls_sasl(), "");
+  assert_string_equal(ls_sasl_unregistered(), "");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2577,6 +2617,8 @@ int main(void)
     T(registration_iauth_merge_tells_registered_value),
     T(registration_no_cap_notify_tells_nothing),
     T(registration_sasl_not_offered_tells_nothing),
+    T(unnamed_tier_list_is_no_list),
+    T(unnamed_relay_lists_are_no_list),
 #undef T
   };
 

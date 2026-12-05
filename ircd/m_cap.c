@@ -339,20 +339,46 @@ void cap_notify_flush(void)
   cap_batch.count = 0;
 }
 
+/** Whether @a list names a mechanism at all: a list with no name in it
+ * (empty, or only commas) is no list, on every path -- the value, whether
+ * sasl is offered, and the merge.
+ * @param[in] list A comma-separated list, or NULL.
+ */
+static int
+sasl_list_named(const char *list)
+{
+  return list && list[strspn(list, ",")] != '\0';
+}
+
+/** The local Keycloak tier's list while the tier is available and the list
+ * names a mechanism (sasl_list_named()).  A tier whose list names none
+ * takes no mechanism (sasl_start()), and AUTHENTICATE passes every one on
+ * to IAuth or services, as with the tier down.
+ * @return The list, or NULL.
+ */
+static const char *
+sasl_local_list(void)
+{
+  const char *mechs = sasl_local_mechanisms();
+
+  return sasl_list_named(mechs) ? mechs : NULL;
+}
+
 /** The mechanisms SASL relayed past the local Keycloak tier would offer:
- * the dynamic list (IAuth's, or services'), else SASL_DEFAULT_MECHANISMS.
+ * the dynamic list (IAuth's, or services'), else SASL_DEFAULT_MECHANISMS
+ * -- each only when it names a mechanism (sasl_list_named()).
  * @return Mechanism string, or NULL if none.
  */
 static const char *
 sasl_relay_mechanisms(void)
 {
   const char *mechs = get_sasl_mechanisms();
-  if (mechs)
+  if (sasl_list_named(mechs))
     return mechs;
 
   /* Fall back to configured default mechanisms (for legacy X3) */
   mechs = feature_str(FEAT_SASL_DEFAULT_MECHANISMS);
-  if (mechs && *mechs)
+  if (sasl_list_named(mechs))
     return mechs;
 
   return NULL;
@@ -374,7 +400,7 @@ sasl_relay_available(void)
    * IAUTH's own mechanism list directly - SASL_DEFAULT_MECHANISMS is only
    * for legacy X3 that can't advertise mechanisms dynamically. */
   if (auth_iauth_handles_sasl())
-    return (auth_iauth_sasl_mechs() != NULL);
+    return sasl_list_named(auth_iauth_sasl_mechs());
 
   /* No mechanisms = no SASL, regardless of server connectivity */
   if (!sasl_relay_mechanisms())
@@ -490,7 +516,7 @@ sasl_mechanisms_view(int registered)
    * Without SASL_LOCAL_MERGE this overrides any P10 SASL M broadcast from
    * X3 (stored by sasl_mechanisms_announced(), which then tells clients
    * nothing: this value does not change). */
-  const char *local_mechs = sasl_local_mechanisms();
+  const char *local_mechs = sasl_local_list();
   const char *relay;
 
   if (local_mechs) {
@@ -590,8 +616,9 @@ sasl_server_available(void)
 {
   /* Local Keycloak SASL — only if Keycloak is actually reachable.
    * Per IRCv3 spec: "Servers MUST NOT advertise the sasl capability
-   * if the authentication layer is unavailable." */
-  if (sasl_local_available())
+   * if the authentication layer is unavailable."  A tier whose list names
+   * no mechanism takes none: what IAuth or services take decides. */
+  if (sasl_local_list())
     return 1;
 
   return sasl_relay_available();
