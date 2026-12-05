@@ -14409,18 +14409,21 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
     ircd_snprintf(0, primary_full, sizeof(primary_full), "%s%s",
                   cli_yxx(cli_user(primary)->server), cli_yxx(primary));
 
+    /* The device's own clock: now for a connect that is activity; else
+     * the session's last activity (never 0: a promoted device is the
+     * face).  Whether or not a roster slot is free -- a full roster files
+     * nothing here, but the device is still announced (BX C, la=). */
+    if (cli_user(sptr))
+      cli_user(sptr)->last =
+        (time_t)bounce_device_first_active(active, (long)prior,
+                                           (long)CurrentTime);
+    if (cli_connect(sptr))         /* stamped at its first AWAY to present */
+      con_connect_unstamped(cli_connect(sptr)) = !active;
+
     if (session->hs_alias_count < BOUNCER_MAX_ALIASES) {
       ba = &session->hs_aliases[session->hs_alias_count++];
       ircd_strncpy(ba->ba_numeric, alias_full, sizeof(ba->ba_numeric));
       ircd_strncpy(ba->ba_server, cli_yxx(&me), sizeof(ba->ba_server));
-      /* Now for a connect that is activity; else the session's last
-       * activity (never 0: a promoted device is the face). */
-      if (cli_user(sptr))
-        cli_user(sptr)->last =
-          (time_t)bounce_device_first_active(active, (long)prior,
-                                             (long)CurrentTime);
-      if (cli_connect(sptr))       /* stamped at its first AWAY to present */
-        con_connect_unstamped(cli_connect(sptr)) = !active;
       /* The slot's own clock is this device's, never what a device that
        * used the slot before left there (the roster shifts down on a
        * leave without clearing the slot past its end). */
