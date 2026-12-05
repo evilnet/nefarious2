@@ -1012,11 +1012,14 @@ extern int chathistory_page_since(struct Client *sptr, const char *target,
                                   const char *since_msgid,
                                   struct HistoryMessage **out, int *complete);
 
-/** The bouncer catch-up's leg for channel @a channame on a store (W5 Push
- * F, I-2; replay.c's replay_next_channel): chathistory_page_since's walk,
+/** The bouncer catch-up's leg for @a target -- a channel, or a PM pair key
+ * (issue 317) -- on a store (W5 Push F, I-2; replay.c's
+ * replay_next_channel and replay_next_pm): chathistory_page_since's walk,
  * then the on-demand LATEST page's receive-window and absence decision
- * (federation_wanted).  A leg this store did not wholly receive, or that
- * crosses a storage peer's absence, is federated -- the local rows with
+ * (federation_wanted).  A channel leg this store did not wholly receive,
+ * a PM leg that ran short of the limit (the explicit query's rule: the
+ * pair's rows may be on other stores), or either crossing a storage
+ * peer's absence, is federated -- the local rows with
  * the request, as an on-demand page's -- and its page arrives later
  * through replay_leg_done(@a sptr, @a seq, ...): REPLAY_LEG_PENDING.  A leg
  * that cannot be federated while a storage peer that may hold the rest is
@@ -1026,10 +1029,10 @@ extern int chathistory_page_since(struct Client *sptr, const char *target,
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
  * @return Row count (0 = nothing to replay), -1 on error, or
  *   REPLAY_LEG_PENDING. */
-extern int chathistory_replay_channel_leg(struct Client *sptr, const char *channame,
-                                          int limit, const char *since_timestamp,
-                                          const char *since_msgid, unsigned long seq,
-                                          struct HistoryMessage **out, int *flags);
+extern int chathistory_replay_leg(struct Client *sptr, const char *target,
+                                  int limit, const char *since_timestamp,
+                                  const char *since_msgid, unsigned long seq,
+                                  struct HistoryMessage **out, int *flags);
 
 /** Free partial federation chunk reassembly buffers (CH B read responses and
  *  CH WB writes) that arrived from a server link that is now exiting, so they
