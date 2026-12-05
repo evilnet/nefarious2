@@ -152,6 +152,17 @@ same "Excess Flood".  Lines within the usual size ahead of a batch's
 BATCH + line, and lines after a batch that was delivered, or that failed
 and whose BATCH - has been read, are judged against the usual size only
 as before.
+A server PING can reach a client that has a batch open: the PING of the
+periodic check of an idle connection, and the PING sent every 4 seconds
+to a bouncer device whose input is held while its session has no
+primary (its lines wait unparsed meanwhile, and are parsed in order at
+the release).  A client answers it after the batch's BATCH -.  A PONG
+sent inside the open batch is a line that is not part of it: it fails
+the batch like any other such line (FAIL BATCH MULTILINE_INVALID or
+METADATA_BATCH_INVALID), and it is an ordinary line, so with more than the usual size still queued
+behind it the client is dropped for Excess Flood.  The usual size is
+twice the above while a device's input is held, and for up to 15
+seconds after its release.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
 seconds, plus the period of the check that notices the timeout: the
 timeout fails the batch and starts a tail of the same length.
@@ -2284,9 +2295,10 @@ yet): past it the batch fails with "FAIL BATCH TIMEOUT <ref> :..." and
 nothing of it is delivered or applied.  The same seconds bound how long
 the lines a client still sends behind a batch that stopped before its
 BATCH - (failed at one of its lines or at a line that is not part of
-it, timed out, replaced, or refused at its opening) are dropped quietly (its tail; the tail also ends at a dead BATCH -, at the
-next BATCH +, or after max-lines dead lines; a batch refused or ended at
-its BATCH - starts none).  A value below 1 (0 and negatives included)
+it, timed out, replaced, or refused at its opening) are dropped quietly
+(its tail; the tail also ends at a dead BATCH -, at the next BATCH +,
+or after max-lines dead lines; a batch refused or ended at its BATCH -
+starts none).  A value below 1 (0 and negatives included)
 acts as 1: there is no setting for "never".  One second is a floor, not
 a recommended value; realistically the setting should not be less than
 5 seconds: the remaining lines of a batch refused at its opening keep
@@ -2415,8 +2427,9 @@ A batch still open when CAP END arrives is failed (FAIL BATCH
 METADATA_BATCH_INVALID) and nothing of it is applied; registration then
 goes on. So is a batch open when any other line that is not part of it
 arrives (a NICK, USER, AUTHENTICATE, PING or PONG, see below): the line
-then runs as it would with no batch open, and registration completes. An opening sent after CAP END, while registration is still
-pending, is refused. A batch left open on a connection that never
+then runs as it would with no batch open, and registration completes.
+An opening sent after CAP END, while registration is still pending, is
+refused. A batch left open on a connection that never
 registers is failed TIMEOUT if it has been open CLIENT_BATCH_TIMEOUT
 when the server closes the connection for not registering
 (CONNECTTIMEOUT, counted from the connect): the periodic client check
@@ -2461,11 +2474,13 @@ ordinary pre-registration command it is (a SET is applied). An untagged
 METADATA SET, SUB or UNSUB before registration is handled as before (with
 a batch open inside the window it fails that batch first), and
 every other BATCH before registration (a multiline one included) is
-ignored as before. So no opening before registration is answered
-UNKNOWN_TYPE: it is refused METADATA_BATCH_INVALID while the client has
-the capability, 'draft/metadata-2' and 'batch' acknowledged (even when
-the capability has been withdrawn since), and ignored otherwise; the
-UNKNOWN_TYPE refusals below are a registered client's.
+ignored as before, except that with a metadata batch open inside the
+window it then fails that batch (FAIL BATCH METADATA_BATCH_INVALID).
+So no opening before registration is answered UNKNOWN_TYPE: it is
+refused METADATA_BATCH_INVALID while the client has the capability,
+'draft/metadata-2' and 'batch' acknowledged (even when the capability
+has been withdrawn since), and ignored otherwise; the UNKNOWN_TYPE
+refusals below are a registered client's.
 
 What a batch costs.  Its BATCH + is charged as any command.  Its lines
 and its BATCH - are not charged fake lag one by one: the batch is priced
@@ -2549,7 +2564,9 @@ kind that opens a batch, or is refused for its target, fails the open
 metadata batch (METADATA_BATCH_INVALID), and a metadata opening fails an
 open multiline batch (MULTILINE_INVALID).  An opening that is refused
 before that (no target, an invalid reference, an unknown type, or over
-BATCH_RATE_LIMIT) leaves the open batch open.
+BATCH_RATE_LIMIT) is answered as it is (its own FAIL BATCH, or 461), and
+then, being a line that is not part of the open batch, fails that batch
+too: one FAIL BATCH for each batch.
 
 Send queue.  The server writes each of these answers in one pass, and
 what has not left the server when the pass ends waits in the client's
