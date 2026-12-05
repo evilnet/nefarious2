@@ -674,6 +674,8 @@ struct Connection
   unsigned char       con_line_other_tags; /**< 1 when its tag region held a tag other than batch and draft/multiline-concat (read or not, whatever capabilities are negotiated) */
   unsigned char       con_line_concat_tag; /**< 1 when its tag region held draft/multiline-concat (read or not): a tag a member of a metadata batch may not carry (metadata_batch_take()) */
   unsigned char       con_line_dead;  /**< 1 + the BatchMeterKind when it is a dead line of a client batch (multiline_dead_line(), metadata_dead_line()), 0 when not: dropped before its handler, charged by size to that kind's meter clock of the connection */
+  unsigned char       con_line_own;   /**< 1 when it is a line of the open client batch, taken with it (parse_client(): ml_batch_own_line(), md_batch_own_line()) */
+  unsigned char       con_line_batch_cmd; /**< 1 when its command is BATCH.  A line that is none of own, dead or BATCH -- one the parser did not get that far with (cut too long, empty, refused for its tags) included -- is an ordinary line: taken while a client batch is in flight with more than the receive queue's normal size behind it, it is an excess flood (s_bsd.c, read_packet(); batch_meter_line_floods()) */
   /* The tail of a client batch that ended without being delivered
    * (ml_batch_stopped(), md_batch_stopped(), or a refused opening): while
    * it is live that kind's dead rule holds for the connection even without
@@ -1340,6 +1342,14 @@ struct Client {
 #define con_line_dead(con)	((con)->con_line_dead)
 /** Is a client's current line a dead line of a client batch? */
 #define cli_line_dead(cli)	con_line_dead(cli_connect(cli))
+/** Is a connection's current line one of its open client batch's own? */
+#define con_line_own(con)	((con)->con_line_own)
+/** Is a client's current line one of its open client batch's own? */
+#define cli_line_own(cli)	con_line_own(cli_connect(cli))
+/** Is a connection's current line a BATCH command? */
+#define con_line_batch_cmd(con)	((con)->con_line_batch_cmd)
+/** Is a client's current line a BATCH command? */
+#define cli_line_batch_cmd(cli)	con_line_batch_cmd(cli_connect(cli))
 /** Get the kind (1 + BatchMeterKind) of a connection's live batch tail, 0 none. */
 #define con_batch_tail(con)	((con)->con_batch_tail)
 #define cli_batch_tail(cli)	con_batch_tail(cli_connect(cli))

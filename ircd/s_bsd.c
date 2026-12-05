@@ -1440,6 +1440,25 @@ static unsigned int batch_room(struct Client *cptr)
              feature_int(FEAT_METADATA_BATCH_MAX_LINES)));
 }
 
+/** Is a client batch in flight for @a cptr, apart from an opening still
+ * waiting in the queue: a batch of either kind open, or either kind's tail
+ * live -- the states in which batch_room() gives room (and in which an
+ * ordinary line with more than the normal size behind it is an excess
+ * flood: read_packet(), batch_meter_line_floods()).  The same conditions
+ * as batch_room()'s, without con_batch_wait.
+ * @param[in] cptr A local client.
+ * @return Non-zero when one is. */
+static int batch_in_flight(struct Client *cptr)
+{
+  int ml_may = batch_kind_in_use(cptr, 1 + BATCH_METER_MULTILINE);
+  int md_may = batch_kind_in_use(cptr, 1 + BATCH_METER_METADATA);
+
+  return (IsUser(cptr) && multiline_tail_live(cptr))
+      || (ml_may && cli_ml_batch_id(cptr)[0])
+      || ((IsUser(cptr) || md_may) && metadata_tail_live(cptr))
+      || (md_may && cli_md_batch(cptr));
+}
+
 /** How much a user connection's receive queue may hold before it is an
  * excess flood: its normal size (recvq_normal()), plus the room for one
  * client batch while one is in flight (batch_room()).  With no batch in
@@ -2118,8 +2137,32 @@ ssl_read_again:
           send_reply(cptr, ERR_INPUTTOOLONG);
         }
       }
-      else if (client_dopacket(cptr, dolen) == CPTR_KILLED)
-        return CPTR_KILLED;
+      else {
+        /* The room of a batch in flight (batch_room()) holds that batch,
+         * not ordinary lines queued under it: a line taken while a batch
+         * was in flight (batch_in_flight(): open, or its tail live) that
+         * is ordinary -- not the batch's own line, not a dead line, not a
+         * BATCH command, as the parser finds it -- with more than the
+         * queue's normal size still behind it is an excess flood, as the
+         * check above is (batch_meter_line_floods()).  The line is
+         * handled first: whether it is ordinary is the parser's finding.
+         * The client is gone either way. */
+        int in_flight = batch_in_flight(cptr);
+        unsigned int behind = DBufLength(&(cli_recvQ(cptr)));
+        unsigned int normal = in_flight ? recvq_normal(cptr) : 0;
+
+        if (client_dopacket(cptr, dolen) == CPTR_KILLED)
+          return CPTR_KILLED;
+        if (in_flight && cli_fd(cptr) >= 0 && !IsDead(cptr)
+            && batch_meter_line_floods(in_flight, cli_line_own(cptr),
+                                       cli_line_dead(cptr),
+                                       cli_line_batch_cmd(cptr),
+                                       behind, normal)) {
+          if (IsWebSocket(cptr))
+            websocket_set_close(cptr, 1008, "Excess Flood");
+          return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood");
+        }
+      }
       /*
        * If it has become registered as a Server
        * then skip the per-message parsing below.

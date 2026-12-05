@@ -214,6 +214,15 @@ unsigned int batch_meter_room_in_flight(int ml_may, int ml_flight,
   return ml > md ? ml : md;
 }
 
+int batch_meter_line_floods(int in_flight, int own, int dead, int batch_cmd,
+                            unsigned int queued, unsigned int normal)
+{
+  /* The room is for the batch in flight: a line of it, a dead line, a
+   * BATCH line may be queued under it; an ordinary line only within the
+   * normal size, as with no batch in flight. */
+  return in_flight && !own && !dead && !batch_cmd && queued > normal;
+}
+
 int batch_meter_clamp(int window, int max_lines, unsigned int room,
                       int lagmin, int lagfactor)
 {

@@ -2441,6 +2441,71 @@ static void client_md_batch_before_registration(void **state)
   dead_teardown();
 }
 
+/* What the read loop judges an ordinary line by (s_bsd.c, read_packet():
+ * batch_meter_line_floods()): the parser leaves, for every line, whether it
+ * was the open batch's own (con_line_own: taken before the line could end
+ * the batch) and whether its command is BATCH (con_line_batch_cmd), with
+ * con_line_dead; a line the parser did not get that far with has neither
+ * -- an ordinary line. */
+static void client_line_class_for_the_flood_check(void **state)
+{
+  static const struct { const char *line; int dead, own, batch_cmd; } cases[] = {
+    { "@batch=B1 PRIVMSG #c :in it", 0, 1, 0 },
+    { "BATCH -B1", 0, 1, 1 },                      /* its close: own */
+    { "@batch=B1 BATCH -B1", 0, 0, 1 },            /* nested */
+    { "BATCH +B2 draft/multiline #c", 0, 0, 1 },
+    { "PING :x", 0, 0, 0 },
+    { "@batch=B1 PING :x", 0, 0, 0 },
+    { "NOSUCHCMD x", 0, 0, 0 },
+    { "   ", 0, 0, 0 },                             /* empty */
+    { "@batch=gone PRIVMSG #c :x", 1, 0, 0 },
+    { "BATCH -gone", 1, 0, 1 },
+  };
+  size_t i;
+
+  (void)state;
+  dead_setup();
+  user_cap(CAP_DRAFT_MULTILINE, 1);
+  user_cap(CAP_BATCH, 1);
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    strcpy(cli_ml_batch_id(&user), "B1");
+    test_dead = cases[i].dead;
+    /* what the line before left */
+    cli_line_own(&user) = 1;
+    cli_line_batch_cmd(&user) = 1;
+    (void)parse_client_copy(&user, cases[i].line);
+    if (!!cli_line_dead(&user) != cases[i].dead
+        || cli_line_own(&user) != cases[i].own
+        || cli_line_batch_cmd(&user) != cases[i].batch_cmd)
+      fail_msg("\"%s\": dead %d own %d BATCH %d, want %d %d %d",
+               cases[i].line, cli_line_dead(&user), cli_line_own(&user),
+               cli_line_batch_cmd(&user), cases[i].dead, cases[i].own,
+               cases[i].batch_cmd);
+  }
+  /* the metadata batch's own */
+  cli_ml_batch_id(&user)[0] = '\0';
+  test_dead = 0;
+  user_cap(CAP_EVILNET_METADATA_BATCH, 1);
+  user_cap(CAP_DRAFT_METADATA2, 1);
+  strcpy(test_md_ref, "M1");
+  (void)parse_client_copy(&user, "@batch=M1 METADATA * SET k v");
+  assert_int_equal(cli_line_own(&user), 1);
+  (void)parse_client_copy(&user, "BATCH -M1");
+  assert_int_equal(cli_line_own(&user), 1);
+  assert_int_equal(cli_line_batch_cmd(&user), 1);
+  strcpy(test_md_ref, "M1");
+  (void)parse_client_copy(&user, "@batch=M1 PRIVMSG #c :x");  /* md_batch_foreign_line()'s */
+  assert_int_equal(cli_line_own(&user), 0);
+  assert_int_equal(cli_line_batch_cmd(&user), 0);
+
+  test_md_ref[0] = '\0';
+  user_cap(CAP_EVILNET_METADATA_BATCH, 0);
+  user_cap(CAP_DRAFT_METADATA2, 0);
+  user_cap(CAP_DRAFT_MULTILINE, 0);
+  user_cap(CAP_BATCH, 0);
+  dead_teardown();
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2488,6 +2553,7 @@ int main(void)
     cmocka_unit_test(client_dead_line_inside_open_batch_fails_it),
     cmocka_unit_test(client_batch_and_cap_lines_judged_after_their_handler),
     cmocka_unit_test(client_md_batch_before_registration),
+    cmocka_unit_test(client_line_class_for_the_flood_check),
   };
 
   return cmocka_run_group_tests(tests, group_setup, NULL);

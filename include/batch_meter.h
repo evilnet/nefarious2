@@ -162,6 +162,23 @@ extern unsigned int batch_meter_room_in_flight(int ml_may, int ml_flight,
                                                int md_may, int md_flight,
                                                unsigned int md_room);
 
+/** Is a line just taken from a user connection's receive queue an excess
+ * flood (s_bsd.c, read_packet())?  The room of a batch in flight
+ * (batch_meter_room_in_flight()) holds that batch, not ordinary lines
+ * queued under it: yes when ALL of these hold --
+ *  - @a in_flight: a client batch was in flight when the line was taken
+ *    (one of either kind open, or either kind's tail live; an opening
+ *    still waiting in the queue does not count);
+ *  - the line is ordinary: not the open batch's own line (@a own), not a
+ *    dead line (@a dead), not a BATCH command (@a batch_cmd);
+ *  - the queue still holds more than its normal size (@a queued bytes
+ *    left behind the line, @a normal its normal size).
+ * A client that sends nothing but its batch while one is in flight is
+ * never one. */
+extern int batch_meter_line_floods(int in_flight, int own, int dead,
+                                   int batch_cmd, unsigned int queued,
+                                   unsigned int normal);
+
 /** The largest a debt is ever taken to be: max(window, the price of one
  * maximum batch = max_lines*lagmin + room/lagfactor + max_lines), or
  * window when lagfactor <= 0.  A wall clock stepped back cannot lock an

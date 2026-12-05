@@ -1718,6 +1718,8 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
   cli_line_other_tags(cptr) = 0;
   cli_line_concat_tag(cptr) = 0;
   cli_line_dead(cptr) = 0;
+  cli_line_own(cptr) = 0;
+  cli_line_batch_cmd(cptr) = 0;
 
   if (IsDead(cptr))
     return 0;
@@ -2065,6 +2067,10 @@ parse_client_line(struct Client *cptr, char *buffer, char *bufend)
    * only if the batch open now is still open then (con_batch_opened). */
   own = ml_batch_own_line(cptr, mptr->cmd, s)
         || md_batch_own_line(cptr, mptr->cmd, s);
+  /* What the read loop judges an ordinary line by (s_bsd.c,
+   * read_packet(): batch_meter_line_floods()), with con_line_dead. */
+  cli_line_own(cptr) = own ? 1 : 0;
+  cli_line_batch_cmd(cptr) = 0 == strcmp(mptr->cmd, MSG_BATCH_CMD);
   when = batch_line_rule(cptr, mptr->cmd, own);
   if (when == BATCH_LINE_BEFORE)
     client_batch_foreign_line(cptr);

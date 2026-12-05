@@ -183,6 +183,46 @@ static void test_room_in_flight(void **state)
                    BATCH_METER_ROOM_MAX);
 }
 
+/* The room holds one batch, not ordinary lines queued under it: a line
+ * taken while a batch is in flight (open, or its tail live) that is
+ * ordinary -- not the batch's own line, not a dead line, not a BATCH
+ * command -- with more than the queue's normal size still behind it is an
+ * excess flood.  Every row of the four facts, each with the queue behind
+ * the line one byte under, at and one byte over the normal size (1000). */
+static void test_line_floods(void **state)
+{
+  static const unsigned int behind[] = { 999, 1000, 1001, 0, UINT_MAX };
+  int row, wrong = 0;
+  size_t i;
+  (void)state;
+
+  for (row = 0; row < 16; row++) {
+    int in_flight = (row & 8) != 0, own = (row & 4) != 0;
+    int dead = (row & 2) != 0, batch_cmd = (row & 1) != 0;
+
+    for (i = 0; i < sizeof(behind) / sizeof(behind[0]); i++) {
+      int want = in_flight && !own && !dead && !batch_cmd
+                 && behind[i] > 1000;
+      int got = batch_meter_line_floods(in_flight, own, dead, batch_cmd,
+                                        behind[i], 1000);
+
+      if (got != want) {
+        print_error("in flight %d, own %d, dead %d, BATCH %d, %u behind: "
+                    "%d, want %d\n", in_flight, own, dead, batch_cmd,
+                    behind[i], got, want);
+        wrong++;
+      }
+    }
+  }
+  assert_int_equal(wrong, 0);
+  /* Any non-zero flag counts as set. */
+  assert_int_equal(batch_meter_line_floods(2, 0, 0, 0, 1001, 1000), 1);
+  assert_int_equal(batch_meter_line_floods(1, 0, 3, 0, 1001, 1000), 0);
+  /* A normal size of 0 (no recvq): anything behind is over it. */
+  assert_int_equal(batch_meter_line_floods(1, 0, 0, 0, 1, 0), 1);
+  assert_int_equal(batch_meter_line_floods(1, 0, 0, 0, 0, 0), 0);
+}
+
 /* Admitted while debt + cost stays within the window. */
 static void test_admit_and_refuse(void **state)
 {
@@ -758,6 +798,7 @@ int main(void)
     cmocka_unit_test_setup(test_room, setup),
     cmocka_unit_test_setup(test_room_total, setup),
     cmocka_unit_test_setup(test_room_in_flight, setup),
+    cmocka_unit_test_setup(test_line_floods, setup),
     cmocka_unit_test_setup(test_admit_and_refuse, setup),
     cmocka_unit_test_setup(test_empty_meter_admits_oversize, setup),
     cmocka_unit_test_setup(test_refusal_charges_nothing, setup),
