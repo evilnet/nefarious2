@@ -1395,9 +1395,10 @@ static int batch_kind_in_use(struct Client *cptr, int kind)
  * open -- or, with @a count_wait, its opening waiting in the queue
  * (con_batch_wait)?  The one in-flight test: batch_room() counts the waiting
  * opening, batch_in_flight() does not.  A tail counts for a registered
- * client (its capability may have been dropped since: the tail keeps its
- * room), and before registration only inside the window (@a may);
- * multiline has none before registration.
+ * client whether or not it may still send that kind (its capability may
+ * have been dropped since: the tail keeps its room).  Before registration
+ * only the metadata batch has a tail, and it counts only inside the
+ * before-connect window (@a may); multiline has none there.
  * @param[in] cptr A local client.
  * @param[in] kind 1 + the BatchMeterKind.
  * @param[in] may batch_kind_in_use(cptr, kind).
@@ -2162,8 +2163,9 @@ ssl_read_again:
          * is ordinary -- not the batch's own line, not a dead line, not a
          * BATCH command, as the parser finds it -- with more than the
          * queue's normal size still behind it is an excess flood, exited
-         * exactly as the check above exits one (batch_meter_line_floods()).  The line is
-         * handled first: whether it is ordinary is the parser's finding.
+         * exactly as the check above exits one
+         * (batch_meter_line_floods()).  The line is handled first: whether
+         * it is ordinary is the parser's finding.
          * The client is gone either way. */
         int in_flight = batch_in_flight(cptr);
         unsigned int behind = DBufLength(&(cli_recvQ(cptr)));

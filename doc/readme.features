@@ -152,6 +152,14 @@ same "Excess Flood".  Lines within the usual size ahead of a batch's
 BATCH + line, and lines after a batch that was delivered, or that failed
 and whose BATCH - has been read, are judged against the usual size only
 as before.
+A batch that failed before its BATCH - stays in flight (its tail) until
+that BATCH - is read, max-lines of its dead lines have been read, another
+BATCH + is read, or CLIENT_BATCH_TIMEOUT seconds have passed.  So a
+client that reads a FAIL BATCH for a batch whose BATCH - it has not sent
+yet stops sending the batch's lines and sends that BATCH - before any
+other line (it is dropped quietly): an ordinary line read before it --
+one sent ahead of a new batch, for example -- with more than the usual
+size queued behind it drops the client.
 A server PING can reach a client that has a batch open: the PING of the
 periodic check of an idle connection, and the PING sent every 4 seconds
 to a bouncer device whose input is held while its session has no
@@ -159,8 +167,9 @@ primary (its lines wait unparsed meanwhile, and are parsed in order at
 the release).  A client answers it after the batch's BATCH -.  A PONG
 sent inside the open batch is a line that is not part of it: it fails
 the batch like any other such line (FAIL BATCH MULTILINE_INVALID or
-METADATA_BATCH_INVALID), and it is an ordinary line, so with more than the usual size still queued
-behind it the client is dropped for Excess Flood.  The usual size is
+METADATA_BATCH_INVALID), and it is an ordinary line, so with more than
+the usual size still queued behind it the client is dropped for Excess
+Flood.  The usual size is
 twice the above while a device's input is held, and for up to 15
 seconds after its release.
 A batch left open keeps that room at most twice CLIENT_BATCH_TIMEOUT
