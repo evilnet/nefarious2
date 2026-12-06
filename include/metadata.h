@@ -79,8 +79,10 @@
  * enforced"): a client with the metadata capability may SET, SUB and
  * UNSUB before batch arrives (their replies are not batches), and
  * metadata_burst_self_to_client() decides once, at registration
- * (metadata_registration_check()).  Per connection: a bouncer device's
- * own caps. */
+ * (metadata_registration_check()).  CapActive() reads the capabilities of
+ * every connection of a bouncer session on its primary, so there this is
+ * the session's answer, not one device's (CapOwnHas() is the test of one
+ * connection). */
 #define MetadataAware(cli) (MetadataCapActive(cli) && CapActive((cli), CAP_BATCH))
 
 struct Client;
