@@ -613,13 +613,12 @@ static void forward_channel_history(struct Client *sptr, struct Channel *chptr,
     return;
 
   /* The local store's policy, applied here because the store at the
-   * other end cannot apply it: a +P channel keeps nothing (the store
-   * checks that too), and a +Y sender's line is kept as a gap row with
-   * no text (store_channel_history).  A store that does not know the
-   * gap type ('G') drops the line, which keeps no text either (empty
-   * content always goes as a plain W, whose parser rejects an unknown
-   * type; send_ch_write). */
-  if (chptr->mode.exmode & EXMODE_NOSTORAGE)
+   * other end cannot apply it: a local (&) channel and a +P channel send
+   * nothing (the store checks both too), and a +Y sender's line goes as a
+   * gap row with no text (store_channel_history).  Its empty content
+   * always goes as a plain W, whose parser drops a type it does not know,
+   * so an older store keeps nothing of it. */
+  if (IsLocalChannel(chptr->chname) || (chptr->mode.exmode & EXMODE_NOSTORAGE))
     return;
   if (IsNoStorage(sptr)) {
     forward_history_write(chptr, sptr, msgid, timestamp, HISTORY_GAP, "");

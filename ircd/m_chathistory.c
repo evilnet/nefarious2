@@ -3990,8 +3990,8 @@ static void process_write_forward(const char *target, const char *msgid,
   char *client_tags = NULL;
   char owner[HTC_OWNER_MAX];
 
-  /* Only process channels */
-  if (!IsChannelName(target))
+  /* Only global channels: a local (&) channel is each server's own */
+  if (!IsGlobalChannel(target))
     return;
 
   /* Check if we're a storage server */
@@ -4027,6 +4027,11 @@ static void process_write_forward(const char *target, const char *msgid,
    * the sender): a raw leading \x06 is the composer's tag bracket,
    * never client bytes.  Everything below sees clean content. */
   content = history_forward_split(content, &client_tags);
+  /* A gap row keeps no text and no tags, whatever the line carried. */
+  if (type == HISTORY_GAP) {
+    content = "";
+    client_tags = NULL;
+  }
 
   /* Find channel */
   chptr = FindChannel(target);
@@ -4114,9 +4119,8 @@ static void process_write_forward(const char *target, const char *msgid,
       history_redact_message(target, target_msgid);
   }
 
-  /* Check if this is a new channel for Layer 1 advertisement; a gap row
-   * alone does not make one, as on the local store's path. */
-  int is_new_channel = type != HISTORY_GAP && (history_has_channel(target) == 0);
+  /* Check if this is a new channel for Layer 1 advertisement */
+  int is_new_channel = (history_has_channel(target) == 0);
 
   /* The row's trim owner: the account the forwarder named, else the
    * forwarding server (the sender's own IP and server are not on the
@@ -9894,7 +9898,6 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         case 'T': type_int = HISTORY_TAGMSG; break;
         case 'K': type_int = HISTORY_NICK; break;
         case 'R': type_int = HISTORY_REDACT; break;   /* re-review R15 */
-        case 'G': type_int = HISTORY_GAP; break;
       }
       chunk = create_write_chunk(target, msgid, parv[4], type_int, parv[5], parv[6]);
       if (!chunk) {
@@ -9926,7 +9929,6 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         case HISTORY_TAGMSG:  type_char = 'T'; break;
         case HISTORY_NICK:    type_char = 'K'; break;
         case HISTORY_REDACT:  type_char = 'R'; break;
-        case HISTORY_GAP:     type_char = 'G'; break;
         default: type_char = 'P'; break;
       }
 
