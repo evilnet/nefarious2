@@ -3316,10 +3316,6 @@ static void install_never_invents_now_on_a_replica(void **s)
   assert_int_equal(bounce_install_last_active(1, 0, 0, 5000), 5000);
 }
 
-/* bounce_peer_device_first_active(session_la, now): the roster clock a BX C
- * receiver files another server's device at -- the session's last
- * activity, never past our clock; unknown (0) when that is unknown, never
- * "now" (its server's la= right behind the BX C supplies it). */
 /* bounce_attach_restates_primary(ours, held, is_slot, la): does the BX C
  * receiver restate the primary's clock (BX U <primary> :la=)?  Whenever
  * the record's primary is our connection with a known clock -- a held
@@ -3337,6 +3333,10 @@ static void attach_restates_our_primary_live_or_held(void **s)
   assert_int_equal(bounce_attach_restates_primary(1, 0, 1, 0), 0);      /* nothing known */
 }
 
+/* bounce_peer_device_first_active(session_la, now): the roster clock a BX C
+ * receiver files another server's device at -- the session's last
+ * activity, never past our clock; unknown (0) when that is unknown, never
+ * "now" (its server's la= right behind the BX C supplies it). */
 static void peer_device_starts_unknown_when_the_session_is(void **s)
 {
   (void)s;
