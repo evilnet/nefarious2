@@ -71,10 +71,10 @@ static int is_pm_target_for_client(const char *target, struct Client *cptr)
 /** Cap on the session's own PM conversations listed for one replay. */
 #define REPLAY_PM_TARGETS_MAX 200
 /** The PM legs one catch-up may federate.  A PM leg short of the limit --
- * nearly every one -- asks every storage peer and waits for them (up to
- * CHATHISTORY_TIMEOUT) before the next pair is read, holding one of the
- * server's federation request slots; this bounds how long a catch-up
- * with many pairs can take.  Later legs go out partial instead. */
+ * nearly every one -- waits for the eligible stores (up to
+ * CHATHISTORY_TIMEOUT) before the next pair is read.  Later legs, and
+ * every leg after one that came back partial, are the local rows,
+ * partial. */
 #define REPLAY_PM_FED_LEGS_MAX 16
 
 /* Recover the counterparty DISPLAY nick from the batch's messages.
@@ -872,12 +872,10 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
     if (!strchr(tgt->target, ':') || !is_pm_target_for_client(tgt->target, sptr))
       continue;
 
-    /* The channel legs' builder: a page short of the limit asks the
-     * storage peers, which may hold rows of the pair this store never saw,
-     * and comes back through replay_leg_done -- for the first
-     * REPLAY_PM_FED_LEGS_MAX such pairs; past them a leg is the local rows,
-     * partial while a peer could have been asked.  Complete => the opener
-     * carries @draft/chathistory-end, else the tag is withheld. */
+    /* The channel legs' builder: a short page asks the eligible stores
+     * (within REPLAY_PM_FED_LEGS_MAX) and comes back through
+     * replay_leg_done.  Complete => the opener carries
+     * @draft/chathistory-end, else the tag is withheld. */
     {
       int flags = 0;
       unsigned long seq = ++replay_leg_counter;
@@ -1414,6 +1412,20 @@ void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
     return;
   }
   rs->leg_pending = 0;
+  if (rs->phase == REPLAY_PHASE_PMS) {
+    /* A PM leg that came back partial (a store timed out or was cut)
+     * starts no more PM federations: each would wait as long again. */
+    if (flags & REPLAY_PARTIAL)
+      rs->pm_fed_legs = REPLAY_PM_FED_LEGS_MAX;
+    /* The pair was the client's own when the leg went out; it may not be
+     * now (deauthenticated meanwhile). */
+    if (!is_pm_target_for_client(target, sptr)) {
+      if (msgs)
+        history_free_messages(msgs);
+      msgs = NULL;
+      count = 0;
+    }
+  }
   if (count > 0 && msgs) {
     /* The leg's page, as replay_next_channel / replay_next_pm set up a
      * local one: a channel keeps its name, a PM page is named after the
