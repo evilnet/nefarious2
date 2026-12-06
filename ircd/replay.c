@@ -32,6 +32,7 @@
 #include "capab.h"
 #include "channel.h"
 #include "class.h"
+#include "chathistory_recv.h"
 #include "client.h"
 #include "hash.h"
 #include "chathistory_ephemeral.h"
@@ -73,8 +74,10 @@ static int is_pm_target_for_client(const char *target, struct Client *cptr)
 /** The PM legs one catch-up may federate.  A PM leg short of the limit --
  * nearly every one -- waits for the eligible stores (up to
  * CHATHISTORY_TIMEOUT) before the next pair is read.  Later legs, and
- * every leg after one that came back partial, are the local rows,
- * partial. */
+ * every leg after one that waited out that timeout for a store that never
+ * answered, are the local rows, partial (rcv_pm_leg_may_federate).  A
+ * store that is away is not asked and costs no wait: a leg that is partial
+ * only for that stops nothing. */
 #define REPLAY_PM_FED_LEGS_MAX 16
 
 /* Recover the counterparty DISPLAY nick from the batch's messages.
@@ -882,7 +885,9 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 
       count = chathistory_replay_leg(sptr, tgt->target, rs->replay_limit,
                                      rs->since_timestamp, rs->since_msgid, seq,
-                                     rs->pm_fed_legs < REPLAY_PM_FED_LEGS_MAX,
+                                     rcv_pm_leg_may_federate(rs->pm_fed_legs,
+                                                             REPLAY_PM_FED_LEGS_MAX,
+                                                             rs->pm_fed_timed_out),
                                      &messages, &flags);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
@@ -1413,10 +1418,12 @@ void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
   }
   rs->leg_pending = 0;
   if (rs->phase == REPLAY_PHASE_PMS) {
-    /* A PM leg that came back partial (a store timed out or was cut)
-     * starts no more PM federations: each would wait as long again. */
-    if (flags & REPLAY_PARTIAL)
-      rs->pm_fed_legs = REPLAY_PM_FED_LEGS_MAX;
+    /* A PM leg that waited out the timeout for a store that never
+     * answered starts no more PM federations: each would wait as long
+     * again.  Partial alone does not: a store that is away was not asked,
+     * and the stores that are linked answered at once. */
+    if (flags & REPLAY_TIMED_OUT)
+      rs->pm_fed_timed_out = 1;
     /* The pair was the client's own when the leg went out; it may not be
      * now (deauthenticated meanwhile). */
     if (!is_pm_target_for_client(target, sptr)) {

@@ -522,6 +522,28 @@ static void test_rcv_forward_wanted(void **state)
   assert_int_equal(rcv_forward_wanted(0, 0), 0);
 }
 
+/* The bouncer catch-up's PM legs ask the other stores one at a time, each
+ * waiting for them before the next pair is read: at most @a max legs do,
+ * and none after a leg that waited out the timeout for a store that never
+ * answered.  A leg that is partial only because a store is away (never
+ * asked, no wait) stops nothing: that is not an input at all. */
+static void test_rcv_pm_leg_may_federate(void **state)
+{
+  (void)state;
+
+  /* Under the bound, nobody timed out: ask. */
+  assert_int_equal(rcv_pm_leg_may_federate(0, 16, 0), 1);
+  assert_int_equal(rcv_pm_leg_may_federate(15, 16, 0), 1);
+  /* The bound reached or passed: the local rows only. */
+  assert_int_equal(rcv_pm_leg_may_federate(16, 16, 0), 0);
+  assert_int_equal(rcv_pm_leg_may_federate(17, 16, 0), 0);
+  /* A store never answered an earlier leg: no further leg waits again. */
+  assert_int_equal(rcv_pm_leg_may_federate(1, 16, 1), 0);
+  assert_int_equal(rcv_pm_leg_may_federate(0, 16, 1), 0);
+  /* A bound of 0 federates nothing. */
+  assert_int_equal(rcv_pm_leg_may_federate(0, 0, 0), 0);
+}
+
 /* A window may start at the channel's creation only when this very join
  * created it (created this second), its one member's session is all that is
  * there, and the storage rule has held since the creation (R43): a channel
@@ -567,6 +589,7 @@ int main(void)
     cmocka_unit_test(test_rcv_ms_pack),
     cmocka_unit_test(test_rcv_store_open),
     cmocka_unit_test(test_rcv_forward_wanted),
+    cmocka_unit_test(test_rcv_pm_leg_may_federate),
     cmocka_unit_test(test_rcv_creation_start_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

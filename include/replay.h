@@ -56,6 +56,11 @@ enum ReplayPhase {
  * evilnet.github.io/chathistory-partial and never chathistory-end. */
 #define REPLAY_COMPLETE 1
 #define REPLAY_PARTIAL  2
+/** replay_leg_done only: the leg's request ran into CHATHISTORY_TIMEOUT
+ * with a store it asked still silent, so the catch-up waited that long for
+ * it.  Always with REPLAY_PARTIAL; a leg that is partial because a store is
+ * away (never asked) does not carry it. */
+#define REPLAY_TIMED_OUT 4
 
 /** chathistory_replay_leg: the leg was federated; its page comes
  * through replay_leg_done (W5 Push F, I-2). */
@@ -103,6 +108,9 @@ struct ReplayState {
   unsigned long leg_seq;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
   int pm_fed_legs;
+  /** A federated PM leg of this catch-up came back REPLAY_TIMED_OUT: no
+   * later PM leg asks the stores (rcv_pm_leg_may_federate). */
+  int pm_fed_timed_out;
 
   /** A bouncer catch-up suspended while this on-demand page is served;
    * reinstalled and continued when this state is freed (audit #26/#20:

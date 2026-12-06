@@ -245,6 +245,11 @@ int rcv_forward_wanted(int ours, int local_interest)
   return ours || local_interest;
 }
 
+int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out)
+{
+  return !timed_out && fed_legs < max;
+}
+
 int rcv_creation_start_ok(int64_t creation_s, int64_t now_s,
                           int sole_session, int store_shut)
 {

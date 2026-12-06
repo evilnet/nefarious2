@@ -184,6 +184,16 @@ extern int rcv_store_open(int require_auth, unsigned int authusers,
  * @return 1 to forward, 0 not to. */
 extern int rcv_forward_wanted(int ours, int local_interest);
 
+/** May the bouncer catch-up's next PM leg ask the other stores?  A PM leg
+ * that asks waits for them before the next pair is read, so at most
+ * @a max legs of one catch-up do (@a fed_legs have), and none after a leg
+ * that waited out CHATHISTORY_TIMEOUT for a store that never answered
+ * (@a timed_out): each later one would wait as long again.  A store that
+ * is away is never asked and costs no wait, so a leg that is partial for
+ * that reason alone is no input here and stops nothing.
+ * @return 1 to ask, 0 for the local rows only. */
+extern int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out);
+
 /** May a receive window opening now start at the channel's creation?  Only
  * when this very join created it (@a creation_s, unix seconds, is set and
  * not before @a now_s), its one member's session is all that is there

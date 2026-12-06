@@ -2834,6 +2834,9 @@ struct FedRequest {
                                        *   the aggregate cap dropped rows (partial);
                                        *   NOT a responder's own full page (that is
                                        *   fed_truncated = "more exists") */
+  int timed_out;                      /**< the timer ran out with a store asked still
+                                       *   silent: the requester waited
+                                       *   CHATHISTORY_TIMEOUT for it (always with cut) */
   int local_count;                    /**< Number of local messages */
   int servers_pending;                /**< Servers we're waiting for */
   time_t start_time;                  /**< When request started */
@@ -6254,6 +6257,7 @@ static void fed_timeout_callback(struct Event *ev)
     if (req->servers_pending > 0) {
       req->fed_truncated = 1;
       req->cut = 1;   /* a responder never answered: partial */
+      req->timed_out = 1;
     }
     /* A children-leg store that never answered (W5 Task 14) costs the page
      * context only: counted, never partial. */
@@ -7503,7 +7507,8 @@ static void complete_replay_leg(struct FedRequest *req)
   total = autoreplay_page(req, sptr, ctx->since_ts, ctx->since_msgid, &page, &merged);
   flags = ((merged < req->limit && !req->fed_truncated && !req->local_incomplete
             && !req->cut) ? REPLAY_COMPLETE : 0)
-          | ((req->cut || req->partial) ? REPLAY_PARTIAL : 0);
+          | ((req->cut || req->partial) ? REPLAY_PARTIAL : 0)
+          | (req->timed_out ? REPLAY_TIMED_OUT : 0);
   replay_leg_done(sptr, ctx->seq, req->target, page, total, flags,
                   req->type_mask);
 }
