@@ -505,6 +505,23 @@ static void test_rcv_store_open(void **state)
   assert_int_equal(rcv_store_open(1, 0, 1, 1), 0);
 }
 
+/* The write-forward's interest rule (owner, 2026-12-06): a server with no
+ * store forwards a channel row only when it made the row (a local client's
+ * line) or a member of its own is in the channel -- never a row it only
+ * relays toward other servers. */
+static void test_rcv_forward_wanted(void **state)
+{
+  (void)state;
+
+  /* Ours: forwarded with or without a member of ours in the channel. */
+  assert_int_equal(rcv_forward_wanted(1, 0), 1);
+  assert_int_equal(rcv_forward_wanted(1, 1), 1);
+  /* Another server's line: only for a member of ours. */
+  assert_int_equal(rcv_forward_wanted(0, 1), 1);
+  /* Only relayed: not forwarded. */
+  assert_int_equal(rcv_forward_wanted(0, 0), 0);
+}
+
 /* A window may start at the channel's creation only when this very join
  * created it (created this second), its one member's session is all that is
  * there, and the storage rule has held since the creation (R43): a channel
@@ -549,6 +566,7 @@ int main(void)
     cmocka_unit_test(test_rcv_floor_boot_bound),
     cmocka_unit_test(test_rcv_ms_pack),
     cmocka_unit_test(test_rcv_store_open),
+    cmocka_unit_test(test_rcv_forward_wanted),
     cmocka_unit_test(test_rcv_creation_start_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

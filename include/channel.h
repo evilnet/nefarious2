@@ -621,9 +621,14 @@ extern int channel_store_open(const struct Channel *chptr);
 /** The storage gate for a channel row on a store (W5 Task 13): (@a ours
  * || channel_has_local_interest()) AND channel_store_open().  @a ours =
  * the event was made here: a local client's command, this server's own
- * act.  Per-user exclusions (+Y) stay at their sites.  Not used by CH W
- * (process_write_forward), REDACT rows, PM stores or any write-forward. */
+ * act.  Per-user exclusions (+Y) stay at their sites.  Not used by CH W's
+ * receiving side (process_write_forward), REDACT rows or PM stores. */
 extern int channel_store_wanted(const struct Channel *chptr, int ours);
+/** Whether a server with no store write-forwards a channel row (CH W):
+ * @a ours || channel_has_local_interest() (rcv_forward_wanted) -- a row it
+ * only relays toward other servers is not forwarded.  @a ours as for
+ * channel_store_wanted(). */
+extern int channel_forward_wanted(const struct Channel *chptr, int ours);
 /** Add @a delta (+1 or -1; a decrement never goes below 0) to @a chptr's
  * authenticated-member count, and re-decide the receive window when the
  * count crosses 0 (it is an input of channel_store_open()).  Every change

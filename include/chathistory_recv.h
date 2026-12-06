@@ -175,6 +175,15 @@ extern int rcv_ms_unpack(const unsigned char *buf, size_t len, int64_t *ms);
 extern int rcv_store_open(int require_auth, unsigned int authusers,
                           int public_history, int nostorage);
 
+/** The write-forward's interest rule: does a server with no store forward
+ * a channel row to a store (CH W)?  Only a row it made (@a ours: a local
+ * client's line) or one for a channel a member of its own is in
+ * (@a local_interest) -- the same two cases a store keeps a row for.  A row
+ * it only relays toward other servers is not forwarded: their own servers
+ * store or forward it (owner, 2026-12-06).
+ * @return 1 to forward, 0 not to. */
+extern int rcv_forward_wanted(int ours, int local_interest);
+
 /** May a receive window opening now start at the channel's creation?  Only
  * when this very join created it (@a creation_s, unix seconds, is set and
  * not before @a now_s), its one member's session is all that is there

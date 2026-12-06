@@ -620,6 +620,11 @@ static void forward_channel_history(struct Client *sptr, struct Channel *chptr,
    * so an older store keeps nothing of it. */
   if (IsLocalChannel(chptr->chname) || (chptr->mode.exmode & EXMODE_NOSTORAGE))
     return;
+  /* Only a line made here or one for a channel a member of ours is in
+   * (channel_forward_wanted): a line this server only relays toward
+   * others is theirs to store or forward. */
+  if (!channel_forward_wanted(chptr, MyUser(sptr)))
+    return;
   if (IsNoStorage(sptr)) {
     forward_history_write(chptr, sptr, msgid, timestamp, HISTORY_GAP, "");
     return;

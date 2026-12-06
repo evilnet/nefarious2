@@ -174,9 +174,12 @@ static void store_tagmsg_history(struct Client *sptr, struct Channel *chptr,
   /* A store keeps the row only past the one gate every channel row
    * passes (channel_store_wanted, W5 Task 13): a local client's TAGMSG,
    * or a member of ours in the channel now; and the
-   * CHATHISTORY_REQUIRE_AUTH rule.  The write-forward below is not
-   * gated: the store it reaches keeps a storeless server's channels. */
-  if (feature_bool(FEAT_CHATHISTORY_STORE) && !channel_store_wanted(chptr, ours))
+   * CHATHISTORY_REQUIRE_AUTH rule.  The write-forward below passes the
+   * interest half only (channel_forward_wanted): the store it reaches
+   * keeps a storeless server's channels, but a TAGMSG this server only
+   * relays toward others is theirs to store or forward. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE) ? !channel_store_wanted(chptr, ours)
+      : !channel_forward_wanted(chptr, ours))
     return;
 
   /* Use broadcast msgid so clients can deduplicate */

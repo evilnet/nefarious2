@@ -968,13 +968,23 @@ int channel_store_open(const struct Channel *chptr)
  * (+Y) are their sites' own.
  *
  * Not for the CH W write-forward (process_write_forward stores what a
- * storeless server sends it), REDACT rows and tombstones, PM stores, or
- * the forwarding side of any store. */
+ * storeless server sends it; the sending side asks
+ * channel_forward_wanted), REDACT rows and tombstones, or PM stores. */
 int channel_store_wanted(const struct Channel *chptr, int ours)
 {
   if (!ours && !channel_has_local_interest(chptr))
     return 0;
   return channel_store_open(chptr);
+}
+
+/* The interest half of that gate, for the sending side of the CH W
+ * write-forward (rcv_forward_wanted): a storeless server forwards a row it
+ * made or one for a channel a member of its own is in, never one it only
+ * relays.  The channel half is not asked here: +P is the forward's own
+ * check, and CHATHISTORY_REQUIRE_AUTH is the store's setting. */
+int channel_forward_wanted(const struct Channel *chptr, int ours)
+{
+  return rcv_forward_wanted(ours, channel_has_local_interest(chptr));
 }
 
 /* Every change of the authenticated-member count (R43): it is an input of
