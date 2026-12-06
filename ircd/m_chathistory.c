@@ -3975,7 +3975,7 @@ static void append_write_chunk_data(struct WriteChunkEntry *chunk, const char *b
  * @param[in] timestamp Unix timestamp.
  * @param[in] sender Full sender mask.
  * @param[in] account Sender's account or "*".
- * @param[in] type_char Type character (P, N, T).
+ * @param[in] type_char The type letter (history_wf_type_char).
  * @param[in] content Message content.
  * @param[in] origin Name of the server that sent the CH W / CH WB.
  */
@@ -4004,23 +4004,16 @@ static void process_write_forward(const char *target, const char *msgid,
     return;
   }
 
-  /* Convert type char to enum */
-  switch (type_char) {
-    case 'P': type = HISTORY_PRIVMSG; break;
-    case 'N': type = HISTORY_NOTICE; break;
-    case 'J': type = HISTORY_JOIN; break;
-    case 'L': type = HISTORY_PART; break;
-    case 'Q': type = HISTORY_QUIT; break;
-    case 'I': type = HISTORY_KICK; break;
-    case 'M': type = HISTORY_MODE; break;
-    case 'O': type = HISTORY_TOPIC; break;
-    case 'T': type = HISTORY_TAGMSG; break;
-    case 'K': type = HISTORY_NICK; break;
-    case 'R': type = HISTORY_REDACT; break;
-    case 'G': type = HISTORY_GAP; break;
-    default:
+  /* The type letter (history_wf_type_from_char); one this build does not
+   * know drops the line. */
+  {
+    int t = history_wf_type_from_char(type_char);
+
+    if (t < 0) {
       Debug((DEBUG_DEBUG, "CH W: Unknown type '%c' for %s", type_char, target));
       return;
+    }
+    type = (enum HistoryMessageType)t;
   }
 
   /* Split + unescape the federation payload (history_forward_encode on
@@ -4130,10 +4123,8 @@ static void process_write_forward(const char *target, const char *msgid,
       && htc_owner_key(owner, sizeof(owner), NULL, NULL, origin) < 0)
     ircd_strncpy(owner, HTC_OWNER_NONE, sizeof(owner));
 
-  /* Store the message.  original_target is NULL on the federation
-   * write-forward path — the federated source doesn't (yet) carry that
-   * field, so replay's direction-reconstruction fallback handles PMs
-   * stored via this path. */
+  /* Store the row.  original_target is NULL: a write-forward is a
+   * channel row (the target check above), and a channel row has none. */
   if (history_store_message(msgid, timestamp, target, NULL, sender,
                             (account[0] == '*') ? NULL : account,
                             type, content, client_tags, owner) == 0) {
@@ -4179,7 +4170,7 @@ static void ch_write_line(struct Client *server, const char *pattern, ...)
  * @param[in] timestamp Unix timestamp.
  * @param[in] sender Full sender mask.
  * @param[in] account Sender's account or "*".
- * @param[in] type_char Type character (P, N, T).
+ * @param[in] type_char The type letter (history_wf_type_char).
  * @param[in] content Message content.
  */
 static void send_ch_write(struct Client *server, const char *target,
@@ -4280,7 +4271,8 @@ static void send_ch_write(struct Client *server, const char *target,
  * @param[in] sptr Sender client.
  * @param[in] msgid Message ID.
  * @param[in] timestamp Unix timestamp.
- * @param[in] type Message type (HISTORY_PRIVMSG, HISTORY_NOTICE, HISTORY_TAGMSG).
+ * @param[in] type Row type: PRIVMSG, NOTICE, TAGMSG, REDACT or GAP today
+ *   (any type history_wf_type_char names).
  * @param[in] content Message content.
  */
 void forward_history_write(struct Channel *chptr, struct Client *sptr,
@@ -4314,21 +4306,13 @@ void forward_history_write(struct Channel *chptr, struct Client *sptr,
   account = (cli_user(sptr) && cli_user(sptr)->account[0])
             ? cli_user(sptr)->account : "*";
 
-  /* Convert type to char */
-  switch (type) {
-    case HISTORY_PRIVMSG: type_char = 'P'; break;
-    case HISTORY_NOTICE:  type_char = 'N'; break;
-    case HISTORY_JOIN:    type_char = 'J'; break;
-    case HISTORY_PART:    type_char = 'L'; break;
-    case HISTORY_QUIT:    type_char = 'Q'; break;
-    case HISTORY_KICK:    type_char = 'I'; break;
-    case HISTORY_MODE:    type_char = 'M'; break;
-    case HISTORY_TOPIC:   type_char = 'O'; break;
-    case HISTORY_TAGMSG:  type_char = 'T'; break;
-    case HISTORY_NICK:    type_char = 'K'; break;
-    case HISTORY_REDACT:  type_char = 'R'; break;
-    case HISTORY_GAP:     type_char = 'G'; break;
-    default: type_char = 'P'; break;
+  /* The type letter (history_wf_type_char).  A type the write-forward
+   * does not carry is not sent under another type's letter. */
+  type_char = history_wf_type_char(type);
+  if (!type_char) {
+    Debug((DEBUG_DEBUG, "forward_history_write: type %d has no CH W letter (%s)",
+           (int)type, chptr->chname));
+    return;
   }
 
   /* Find nearest server with storage advertisement */
@@ -9883,21 +9867,15 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         return 0;
       }
     } else {
-      /* Parse type character */
-      char type_char = parv[7][0];
-      int type_int = 0;
-      switch (type_char) {
-        case 'P': type_int = HISTORY_PRIVMSG; break;
-        case 'N': type_int = HISTORY_NOTICE; break;
-        case 'J': type_int = HISTORY_JOIN; break;
-        case 'L': type_int = HISTORY_PART; break;
-        case 'Q': type_int = HISTORY_QUIT; break;
-        case 'I': type_int = HISTORY_KICK; break;
-        case 'M': type_int = HISTORY_MODE; break;
-        case 'O': type_int = HISTORY_TOPIC; break;
-        case 'T': type_int = HISTORY_TAGMSG; break;
-        case 'K': type_int = HISTORY_NICK; break;
-        case 'R': type_int = HISTORY_REDACT; break;   /* re-review R15 */
+      /* The type letter, as the plain W reads it: one this build does not
+       * know drops the row (its later chunks find no start and are dropped
+       * too).  It used to be reassembled and stored as a PRIVMSG -- a 'G'
+       * gap row with its text included. */
+      int type_int = history_wf_type_from_char(parv[7][0]);
+
+      if (type_int < 0) {
+        Debug((DEBUG_DEBUG, "CH WB: Unknown type '%c' for %s", parv[7][0], chunk_key));
+        return 0;
       }
       chunk = create_write_chunk(target, msgid, parv[4], type_int, parv[5], parv[6]);
       if (!chunk) {
@@ -9914,23 +9892,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       /* Final chunk - decode and process */
       char *decoded;
       size_t decoded_len;
-      char type_char;
-
-      /* Convert type enum back to char for process_write_forward */
-      switch (chunk->type) {
-        case HISTORY_PRIVMSG: type_char = 'P'; break;
-        case HISTORY_NOTICE:  type_char = 'N'; break;
-        case HISTORY_JOIN:    type_char = 'J'; break;
-        case HISTORY_PART:    type_char = 'L'; break;
-        case HISTORY_QUIT:    type_char = 'Q'; break;
-        case HISTORY_KICK:    type_char = 'I'; break;
-        case HISTORY_MODE:    type_char = 'M'; break;
-        case HISTORY_TOPIC:   type_char = 'O'; break;
-        case HISTORY_TAGMSG:  type_char = 'T'; break;
-        case HISTORY_NICK:    type_char = 'K'; break;
-        case HISTORY_REDACT:  type_char = 'R'; break;
-        default: type_char = 'P'; break;
-      }
+      /* The letter the first chunk named (checked there), back for
+       * process_write_forward: a 'G' row loses its text there. */
+      char type_char = history_wf_type_char(chunk->type);
 
       if (ch_base64_decode(chunk->b64_data, chunk->b64_len, &decoded, &decoded_len)) {
         Debug((DEBUG_DEBUG, "CH WB: Decoded %zu bytes for %s", decoded_len, target));

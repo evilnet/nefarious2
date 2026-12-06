@@ -141,6 +141,49 @@ static inline int history_type_valid(int type)
   return (unsigned int)type < (unsigned int)HISTORY_TYPE_COUNT;
 }
 
+/** The letter a row type goes by in a write-forward (CH W / CH WB): the
+ * one table for the sender (forward_history_write) and for both receiving
+ * forms (process_write_forward; the CH WB reassembly).
+ * @return The letter, or 0 for a type the write-forward does not carry. */
+static inline char history_wf_type_char(int type)
+{
+  switch (type) {
+    case HISTORY_PRIVMSG: return 'P';
+    case HISTORY_NOTICE:  return 'N';
+    case HISTORY_JOIN:    return 'J';
+    case HISTORY_PART:    return 'L';
+    case HISTORY_QUIT:    return 'Q';
+    case HISTORY_KICK:    return 'I';
+    case HISTORY_MODE:    return 'M';
+    case HISTORY_TOPIC:   return 'O';
+    case HISTORY_TAGMSG:  return 'T';
+    case HISTORY_NICK:    return 'K';
+    case HISTORY_REDACT:  return 'R';
+    case HISTORY_GAP:     return 'G';
+    default:              return 0;
+  }
+}
+
+/** The row type a write-forward's type letter names (history_wf_type_char).
+ * @return The type, or -1 for a letter this build does not know: the line
+ *   is dropped, whichever form it came in. */
+static inline int history_wf_type_from_char(char c)
+{
+  static const int types[] = {
+    HISTORY_PRIVMSG, HISTORY_NOTICE, HISTORY_JOIN, HISTORY_PART,
+    HISTORY_QUIT, HISTORY_KICK, HISTORY_MODE, HISTORY_TOPIC,
+    HISTORY_TAGMSG, HISTORY_NICK, HISTORY_REDACT, HISTORY_GAP
+  };
+  unsigned int i;
+
+  if (!c)
+    return -1;
+  for (i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+    if (history_wf_type_char(types[i]) == c)
+      return types[i];
+  return -1;
+}
+
 /** Does a row of @a type pass the type mask @a mask (0 = every type)?  A
  * type out of range never does -- shifting by it is undefined. */
 static inline int history_type_wanted(unsigned int mask, int type)

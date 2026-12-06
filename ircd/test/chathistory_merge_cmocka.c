@@ -2208,6 +2208,37 @@ static void test_fed_slots_admit_own_bound_and_reserve(void **state)
   assert_int_equal(hm_fed_slots_admit(0, 0, 1, 8, 16), 0);
 }
 
+/* The CH W / CH WB type letters (history_wf_type_char / _from_char): one
+ * table for the sender and both receiving forms.  A letter this build does
+ * not know names no type -- the line is dropped, in the chunked form too
+ * (it used to be stored there as a PRIVMSG with its text, a 'G' gap row
+ * included). */
+static void test_wf_type_letters(void **state)
+{
+  static const struct { int type; char c; } known[] = {
+    { HISTORY_PRIVMSG, 'P' }, { HISTORY_NOTICE, 'N' }, { HISTORY_JOIN, 'J' },
+    { HISTORY_PART, 'L' },    { HISTORY_QUIT, 'Q' },   { HISTORY_KICK, 'I' },
+    { HISTORY_MODE, 'M' },    { HISTORY_TOPIC, 'O' },  { HISTORY_TAGMSG, 'T' },
+    { HISTORY_NICK, 'K' },    { HISTORY_REDACT, 'R' }, { HISTORY_GAP, 'G' },
+  };
+  size_t i;
+
+  (void)state;
+  for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+    assert_int_equal(history_wf_type_char(known[i].type), known[i].c);
+    assert_int_equal(history_wf_type_from_char(known[i].c), known[i].type);
+  }
+  /* Unknown letters, lower case, NUL: no type. */
+  assert_int_equal(history_wf_type_from_char('X'), -1);
+  assert_int_equal(history_wf_type_from_char('g'), -1);
+  assert_int_equal(history_wf_type_from_char('0'), -1);
+  assert_int_equal(history_wf_type_from_char('\0'), -1);
+  /* A type the write-forward does not carry, or no type at all: no letter. */
+  assert_int_equal(history_wf_type_char(HISTORY_MULTILINE), 0);
+  assert_int_equal(history_wf_type_char(HISTORY_TYPE_COUNT), 0);
+  assert_int_equal(history_wf_type_char(-1), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2284,6 +2315,7 @@ int main(void)
     cmocka_unit_test(test_search_agg_hold_and_limit),
     cmocka_unit_test(test_search_agg_part_freed_and_empty),
     cmocka_unit_test(test_fed_slots_admit_own_bound_and_reserve),
+    cmocka_unit_test(test_wf_type_letters),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
