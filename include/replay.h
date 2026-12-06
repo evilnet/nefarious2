@@ -101,9 +101,10 @@ struct ReplayState {
   int framed;
   int is_partial;                     /**< evilnet.github.io/chathistory-partial on the opener */
 
-  /** A bouncer catch-up waiting for a federated channel leg (W5 Push F,
-   * I-2): nothing is sent and no further channel is read until
-   * replay_leg_done brings the leg whose number is leg_seq. */
+  /** A bouncer catch-up waiting for a federated leg, a channel's or a PM
+   * pair's (W5 Push F, I-2): nothing is sent and no further channel or
+   * pair is read until replay_leg_done brings the leg whose number is
+   * leg_seq.  No writable interest meanwhile (replay_wants_write). */
   int leg_pending;
   unsigned long leg_seq;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
@@ -204,12 +205,23 @@ extern void replay_batch_drop(struct Client *sptr);
 
 /** A federated catch-up leg's page arrived (m_chathistory.c's
  * complete_replay_leg; W5 Push F, I-2): @a msgs (@a count rows, owned from
- * here; NULL/0 for none) for channel @a target with @a flags
- * (REPLAY_COMPLETE / REPLAY_PARTIAL), for the catch-up of @a sptr waiting
+ * here; NULL/0 for none) for @a target, a channel or a PM pair key, with
+ * @a flags (REPLAY_COMPLETE / REPLAY_PARTIAL / REPLAY_TIMED_OUT), for the
+ * catch-up of @a sptr waiting
  * on leg @a seq -- the active one, or one suspended behind an on-demand
  * page.  It is sent in the leg's place, in the same order and batching as
  * a local leg, and the catch-up goes on.  Freed when no such catch-up is
  * waiting (cancelled, replaced). */
+/** Whether writable events can move @a cptr's replay on: it has one
+ * installed and that one is not waiting for a federated leg (leg_pending).
+ * update_write() keeps writable interest for a replay only then.  A replay
+ * waiting for a leg has nothing to write until replay_leg_done() brings
+ * the page, which calls update_write() again; the engines are
+ * level-triggered, so interest held meanwhile on a writable socket woke
+ * the event loop on every pass for as long as the leg was out (up to
+ * CHATHISTORY_TIMEOUT against a silent store). */
+extern int replay_wants_write(struct Client *cptr);
+
 extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
                             struct HistoryMessage *msgs, int count, int flags,
                             unsigned int type_mask);

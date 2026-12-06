@@ -1217,10 +1217,13 @@ void update_write(struct Client* cptr)
    * that interest.  A WebSocket frame left pending on the wire (an
    * out-of-band PING or PONG that went want-write, with nothing queued
    * behind it) counts: without the event, send_queued never completes it
-   * and it waits for the next line.
+   * and it waits for the next line.  A replay waiting for a federated
+   * leg does not count (replay_wants_write): it has nothing to write
+   * until replay_leg_done brings the page and calls this again, and
+   * interest held meanwhile wakes the loop on every pass.
    */
   socket_events(&(cli_socket(cptr)),
-		((MsgQLength(&cli_sendQ(cptr)) || cli_listing(cptr) || cli_replay(cptr)
+		((MsgQLength(&cli_sendQ(cptr)) || cli_listing(cptr) || replay_wants_write(cptr)
 		  || (IsWebSocket(cptr) && con_ws_txrem(cli_connect(cptr)))) ?
 		 SOCK_ACTION_ADD : SOCK_ACTION_DEL) | SOCK_EVENT_WRITABLE);
 }

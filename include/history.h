@@ -996,7 +996,8 @@ extern void history_report_store_info(struct Client *to);
  * LATEST walk from the floor, then federation_wanted's on-demand rule.  A
  * page that wants the eligible stores asks them (unless @a may_federate
  * is 0) and arrives later through replay_leg_done(@a sptr, @a seq, ...);
- * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL.
+ * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL
+ * while a storage peer that may hold the rest is linked or away.
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
  * @return Row count (0 = nothing to replay), -1 on error, or

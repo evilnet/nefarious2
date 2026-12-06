@@ -301,8 +301,9 @@ static int pm_other_nick_from_messages(struct Client *sptr,
  * `rs->other_nick`, so BATCH and per-message wire output never carry
  * the literal `nick1:nick2` storage key.
  *
- * Shared between the bouncer auto-replay path (replay_next_pm) and
- * the on-demand CHATHISTORY query path (replay_start_batch).
+ * Shared between the bouncer auto-replay path (replay_next_pm, and
+ * replay_leg_done for a leg that was federated) and the on-demand
+ * CHATHISTORY query path (replay_start_batch).
  */
 /** @return 1 when the wire target names a person (channel, a nick from
  * the rows, or the live client on the other half's account); 0 when it
@@ -996,6 +997,13 @@ int sendq_replay_ok(struct Client *sptr)
  * Called from ET_WRITE handler and from replay_start_* functions.
  * Like list_next_channels() for LIST.
  */
+int replay_wants_write(struct Client *cptr)
+{
+  struct ReplayState *rs = cli_replay(cptr);
+
+  return rs && !rs->leg_pending;
+}
+
 void replay_continue(struct Client *sptr)
 {
   struct ReplayState *rs = cli_replay(sptr);
@@ -1009,8 +1017,8 @@ void replay_continue(struct Client *sptr)
     return;
   }
 
-  /* A federated channel leg is out (W5 Push F, I-2): replay_leg_done
-   * resumes. */
+  /* A federated leg is out, a channel's or a PM pair's (W5 Push F, I-2):
+   * replay_leg_done resumes. */
   if (rs->leg_pending)
     return;
 

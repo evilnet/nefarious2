@@ -6452,7 +6452,7 @@ static int send_children_request(struct Client *server, const char *dest_yxx,
   return lines;
 }
 
-/** start_fed_query, and the bouncer catch-up's channel leg (W5 Push F, I-2)
+/** start_fed_query, and the bouncer catch-up's legs (W5 Push F, I-2)
  * with @a own_label 0: a leg started while the client's command is still
  * being processed (an alias attach at registration) must not take that
  * command's label nor suppress its acknowledgement -- its rows go to the
@@ -7474,7 +7474,7 @@ static void complete_autoreplay_channel(struct FedRequest *req)
 }
 
 /* ---------------------------------------------------------------- */
-/* A store's bouncer catch-up, channel leg (W5 Push F, I-2)          */
+/* A store's bouncer catch-up: a federated leg (W5 Push F, I-2)      */
 /* ---------------------------------------------------------------- */
 
 /** What a federated catch-up leg carries to its completion. */
