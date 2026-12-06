@@ -7491,7 +7491,7 @@ struct ReplayLegCtx {
 
 /** A catch-up leg's federation ended: hand its page to the catch-up
  * (replay_leg_done), which sends it in the leg's place and goes on to the
- * next channel.  Complete as a LATEST page is (send_fed_response): short
+ * next channel or pair.  Complete as a LATEST page is (send_fed_response): short
  * of the limit before the reply-side filters, nobody truncated or cut, the
  * local walk exhausted; partial when a responder was cut or a store is
  * away over the leg. */
@@ -7545,13 +7545,9 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
   if (count < 0)
     return -1;
 
-  /* The leg is a LATEST page from the floor: the same receive-window and
-   * absence decision as an on-demand LATEST (federation_wanted), so a
-   * channel leg whose span this store did not receive, a PM leg short of
-   * the limit, or either crossing a storage peer's absence, asks the
-   * peers, the local rows going with the request as an on-demand page's
-   * do.  A caller out of federations for this catch-up (!may_federate)
-   * gets the local rows, partial when a peer could have been asked. */
+  /* The on-demand LATEST rule (federation_wanted); the local rows go with
+   * the request.  !may_federate: the local rows, partial while a store
+   * could have been asked. */
   why = federation_wanted(target, FP_LATEST, count, limit, messages,
                           HISTORY_REF_TIMESTAMP, since_timestamp, HISTORY_REF_NONE,
                           NULL, &partial);

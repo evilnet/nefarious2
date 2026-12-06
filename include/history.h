@@ -948,23 +948,12 @@ extern void history_report_store_info(struct Client *to);
  * support draft/chathistory (legacy clients).
  */
 
-/** The bouncer catch-up's leg for @a target -- a channel, or a PM pair key
- * (issue 317) -- on a store (W5 Push F, I-2; replay.c's
- * replay_next_channel and replay_next_pm), built exactly as the on-demand
- * CHATHISTORY handlers build a page (presence hook + requester type mask +
- * typing veto inside the walk; context attached; redacted originals
- * dropped; presence post-filter): the local LATEST walk from the floor,
- * then the on-demand LATEST page's receive-window and absence decision
- * (federation_wanted).  A channel leg this store did not wholly receive,
- * a PM leg that ran short of the limit (the explicit query's rule: the
- * pair's rows may be on other stores), or either crossing a storage
- * peer's absence, is federated -- the local rows with
- * the request, as an on-demand page's -- and its page arrives later
- * through replay_leg_done(@a sptr, @a seq, ...): REPLAY_LEG_PENDING.  A leg
- * that cannot be federated while a storage peer that may hold the rest is
- * linked (no request slot, federation off here), or while one is away, is
- * the local rows, REPLAY_PARTIAL; so is a leg that would be federated
- * when @a may_federate is 0 and a storage peer is linked.
+/** The bouncer catch-up's page for @a target, a channel or a PM pair key
+ * (replay.c), built as the on-demand handlers build a page: the local
+ * LATEST walk from the floor, then federation_wanted's on-demand rule.  A
+ * page that wants the eligible stores asks them (unless @a may_federate
+ * is 0) and arrives later through replay_leg_done(@a sptr, @a seq, ...);
+ * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL.
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
  * @return Row count (0 = nothing to replay), -1 on error, or
