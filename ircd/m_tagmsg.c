@@ -209,7 +209,8 @@ static void store_tagmsg_history(struct Client *sptr, struct Channel *chptr,
   if (feature_bool(FEAT_CHATHISTORY_STORE)) {
     history_store_message(msgid, timestamp, chptr->chname, NULL, sender,
                           account, HISTORY_TAGMSG, "", client_tags, owner);
-  } else if (feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD)) {
+  } else if (feature_bool(FEAT_CHATHISTORY_WRITE_FORWARD)
+             && !IsLocalChannel(chptr->chname)) {
     /* Bracket + sentinel-escape the tags for transparent forwarding
      * (split back out in process_write_forward). */
     char tagged_content[512 * 2 + 3];
