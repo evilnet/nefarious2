@@ -1268,3 +1268,15 @@ int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits)
 {
   return ctags_len > 0 && ctags_len <= BX_M_BODY_CTAGS_MAX && line_fits;
 }
+
+int bounce_account_change_refiles(int from_services, int from_users_server,
+                                  int had_account)
+{
+  return from_services && !from_users_server && had_account;
+}
+
+int bounce_rename_moves_session(int primary_is_client, int on_roster,
+                                int primary_follows)
+{
+  return primary_is_client || (on_roster && primary_follows);
+}

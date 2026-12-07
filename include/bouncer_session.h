@@ -1397,6 +1397,21 @@ extern const char *bounce_held_elsewhere(struct BouncerSession *session);
  */
 extern int bounce_client_in_session(struct Client *c);
 
+/** Services renamed @a c's account (an AC M from a services server, X3's
+ * RENAME): @a c already carries the new name, @a old_account is the one
+ * it had.  Every session here filed under @a old_account that @a c is the
+ * primary of (or a device of, when the primary already follows:
+ * bounce_rename_moves_session()) is re-filed under the new name -- its
+ * hs_account, its account list -- and, when we hold it, persisted again,
+ * so the record (keyed by session id) comes back under the new name after
+ * a restart.  The marks of another server's sessions BS C left unmirrored
+ * under @a old_account move too.  Each server does this on its own line:
+ * services send the rename to the whole network (#280).
+ * @param[in] c           The renamed client.
+ * @param[in] old_account Its former account.
+ * @return The number of sessions re-filed. */
+extern int bounce_account_renamed(struct Client *c, const char *old_account);
+
 /** Detach a client from its session (disconnect, entering HOLDING).
  * @param[in] session Session to detach.
  * @return 0 on success.

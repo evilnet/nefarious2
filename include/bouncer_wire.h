@@ -2214,4 +2214,36 @@ extern const char *bounce_bxm_start_ctags(const struct bounce_bx_event *ev,
  * @param[in] line_fits  The untagged start line with the parameter fits. */
 extern int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits);
 
+/** Whether an account change ("AC <user> M <new>") re-files, on this
+ * server, the bouncer sessions the user is a connection of from the
+ * user's former account to the new one (#280).  Only a services rename
+ * does: X3's RENAME (irc_rename()) sends the M from its own server to the
+ * whole network, for the same owner under a new name, so every server
+ * moves its own copy and a later burst (BS C, BS A) and promotion use the
+ * new name.  An M from the user's own server is a re-authentication to
+ * another account, which the session does not follow (a member's is
+ * refused there; m_account.c warns when one arrives all the same).
+ *
+ * @param[in] from_services     The line's source is a services server
+ *                              (the 's' in its SERVER flags).
+ * @param[in] from_users_server The source is the user's own server.
+ * @param[in] had_account       The user had an account before the line. */
+extern int bounce_account_change_refiles(int from_services,
+                                         int from_users_server,
+                                         int had_account);
+
+/** Whether a services rename of client C moves a session filed under C's
+ * former account (#280).  Services rename the faces they know: a
+ * session's primary, live or a held ghost.  A session is moved whole, and
+ * never apart from its primary: a device's rename (on its roster) moves
+ * the session only when its primary already carries the new name, or it
+ * has none; otherwise the primary's own rename moves it.
+ *
+ * @param[in] primary_is_client The session's primary is C.
+ * @param[in] on_roster         C is on the session's alias roster.
+ * @param[in] primary_follows   The session has no primary, or its primary
+ *                              is already on the new account. */
+extern int bounce_rename_moves_session(int primary_is_client, int on_roster,
+                                       int primary_follows);
+
 #endif /* INCLUDED_bouncer_wire_h */
