@@ -5,8 +5,8 @@
  * and JSON event parsing. The host application provides a callback to handle
  * parsed events.
  *
- * Extracted from X3's keycloak_webhook.c to allow both X3 and Nefarious
- * to receive Keycloak admin events without duplicating HTTP server code.
+ * The ircd's Keycloak webhook receiver: it accepts the signed deliveries of
+ * the keycloak-webhook-spi listener and hands each parsed event to the host.
  *
  * Usage:
  *   kc_init(ops, log);                  // Must be called first
@@ -119,7 +119,7 @@ typedef void (*kc_webhook_event_cb)(const struct kc_webhook_event *event,
 struct kc_webhook_config {
     int         port;               /* Listen port (0 = disabled) */
     const char *bind_address;       /* Bind address (NULL = all interfaces) */
-    const char *secret;             /* X-Webhook-Secret value (NULL = no auth) */
+    const char *secret;             /* Shared signing secret (NULL or empty: every delivery is refused) */
     const char *path;               /* URL path to accept (NULL = default paths) */
     size_t      max_request_size;   /* Max HTTP request size (0 = 64KB default) */
     int         max_connections;    /* Max concurrent connections (0 = 16 default) */

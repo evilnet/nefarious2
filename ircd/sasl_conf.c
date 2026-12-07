@@ -170,11 +170,6 @@ void sasl_conf_webhook_set_legacy_secret(int v)
 void sasl_conf_webhook_set_realm(const char *s)
                                            { copy_str(wh_pending.realm, sizeof wh_pending.realm, s); wh_pending.seen = 1; }
 
-const char *sasl_conf_keycloak_realm(void)
-{
-  return kc_active.realm[0] ? kc_active.realm : (kc_pending.realm[0] ? kc_pending.realm : NULL);
-}
-
 /* ---- Apply (push pending → active, re-init libkc on change) ---- */
 
 #ifdef USE_LIBKC
