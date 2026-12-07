@@ -6732,6 +6732,56 @@ void bounce_burst(struct Client *cptr)
       bounce_announce_session_to(s, cptr, 1);
 }
 
+/** Send a BS O clear of @a account's session @a sessid, from @a from,
+ * to every IRCv3-aware link but @a one's direction: one that announced
+ * 'K' gets it with the Keycloak id @a kc of the session it is for (when
+ * there is one), any other the bare form, which is all an older receiver
+ * reads (#309). */
+static void bso_clear_send(struct Client *from, struct Client *one,
+                           const char *account, const char *sessid,
+                           const char *kc)
+{
+  struct DLink *lp;
+
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+    struct Client *link = lp->value.cptr;
+
+    if (one && link == cli_from(one))
+      continue;
+    if (!IsIRCv3Aware(link) || IsBurstGated(link))
+      continue;
+    if (kc && kc[0] && IsBsoKcid(link))
+      sendcmdto_one(from, CMD_BOUNCER_SESSION, link, "O %s %s kcid=%s",
+                    account, sessid, kc);
+    else
+      sendcmdto_one(from, CMD_BOUNCER_SESSION, link, "O %s %s",
+                    account, sessid);
+  }
+}
+
+/** The record a BS O for @a account's session @a sessid, granted or
+ * cleared for Keycloak user @a kc ("" when the line names none), is
+ * about: a record under that id whose user is not another one.  Every
+ * record under the id is read, not the first only.  *@a refused is set
+ * when a record under the id belongs to another Keycloak user (#309). */
+static struct BouncerSession *bso_target(const char *account,
+                                         const char *sessid, const char *kc,
+                                         int *refused)
+{
+  struct AccountSessions *as = bounce_find_by_account(account);
+  struct BouncerSession *s;
+
+  *refused = 0;
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    if (0 != strcmp(s->hs_sessid, sessid))
+      continue;
+    if (!bounce_rebind_kc_conflict(bounce_session_kc_id(s), kc))
+      return s;
+    *refused = 1;
+  }
+  return NULL;
+}
+
 /** Broadcast a session state change to all other servers. */
 void bounce_broadcast(struct BouncerSession *session, char subcmd,
                       const char *extra)
@@ -6833,10 +6883,8 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
                             session->hs_oper_granted_at, extra,
                             kc[0] ? " kcid=" : "", kc);
     } else
-      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
-                            NULL,
-                            "O %s %s",
-                            session->hs_account, session->hs_sessid);
+      bso_clear_send(&me, NULL, session->hs_account, session->hs_sessid,
+                     bounce_session_kc_id(session));
     break;
   }
 }
@@ -8496,26 +8544,36 @@ bsc_forward:
   {
     /* Wire forms:
      *   BS O <account> <sessid> <granted_at> <opername> [kcid=<id>]  (set)
-     *   BS O <account> <sessid>                                      (clear)
-     * A set names the Keycloak user of the granting server's session
-     * (#309): an account deleted and recreated while the network was split
-     * can leave two sessions of two users under one id, and a grant for
-     * one must not be written into the other's record (a restart of its
-     * holder would give it oper).  A server on an older build sends no
-     * id; a missing one never vetoes.  A clear carries none: the old
-     * receivers take only its bare form, and it only takes a grant away. */
+     *   BS O <account> <sessid> [kcid=<id>]                          (clear)
+     * Both name the Keycloak user of the sending server's session (#309):
+     * an account deleted and recreated while the network was split can
+     * leave two sessions of two users under one id, and a grant for one
+     * must not be written into the other's record (a restart of its
+     * holder would give it oper), nor a clear de-oper the other's user.
+     * A server on an older build sends no id; a missing one never vetoes.
+     * A clear carries the id only toward a link that announced 'K': an
+     * older receiver takes only its bare form. */
     time_t granted_at = 0;
     const char *opername = NULL;
-    const char *grant_kc = "";
+    const char *line_kc = "";
+    const char *kcarg = NULL;
+    int refused;
 
     if (parc >= 6) {
       granted_at = (time_t)atol(parv[4]);
       opername = parv[5];
-      if (parc >= 7 && 0 == strncmp(parv[6], "kcid=", 5)
-          && account_id_valid(parv[6] + 5))
-        grant_kc = parv[6] + 5;
+      if (parc >= 7)
+        kcarg = parv[6];
+    } else if (parc == 5) {
+      kcarg = parv[4];            /* a clear that names its user */
     } else if (parc != 4) {
       break;  /* malformed */
+    }
+    if (kcarg) {
+      if (0 == strncmp(kcarg, "kcid=", 5) && account_id_valid(kcarg + 5))
+        line_kc = kcarg + 5;
+      else if (parc == 5)
+        break;  /* malformed: a clear's one extra word is its id */
     }
 
     /* Forward to other peers first (this server bounces it onward like
@@ -8528,20 +8586,19 @@ bsc_forward:
                             cptr,
                             "O %s %s %Tu %s%s%s",
                             account, sessid, granted_at, opername,
-                            grant_kc[0] ? " kcid=" : "", grant_kc);
+                            line_kc[0] ? " kcid=" : "", line_kc);
     else
-      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
-                            cptr,
-                            "O %s %s",
-                            account, sessid);
+      bso_clear_send(sptr, cptr, account, sessid, line_kc);
 
-    session = bounce_find_by_token_sessid(account, sessid);
-    if (session && opername && *opername
-        && bounce_rebind_kc_conflict(bounce_session_kc_id(session), grant_kc)) {
-      log_write(LS_USER, L_INFO, 0, "BS O: %s grants oper %s to %s's session "
-                "%s of Keycloak id %s; ours belongs to %s: not applied",
-                cli_name(sptr), opername, account, sessid, grant_kc,
-                bounce_session_kc_id(session));
+    session = bso_target(account, sessid, line_kc, &refused);
+    if (!session && refused) {
+      log_write(LS_USER, L_INFO, 0, "BS O: %s %s oper%s%s on %s's session %s "
+                "of Keycloak id %s; ours under that id belongs to another "
+                "user: not applied", cli_name(sptr),
+                (opername && *opername) ? "grants" : "clears",
+                (opername && *opername) ? " " : "",
+                (opername && *opername) ? opername : "", account, sessid,
+                line_kc);
       break;
     }
     if (session)

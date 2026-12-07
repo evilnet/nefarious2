@@ -256,6 +256,12 @@ enum Flag
                                          flags.  A link without it gets the
                                          WALLCHOPS / WALLHOPS / WALLVOICES
                                          line it always did. */
+    FLAG_BSO_KCID,                  /**< server reads a BS O clear that
+                                         names its Keycloak user
+                                         ("O <account> <sessid> kcid=<id>",
+                                         #309).  Advertised via 'K' in
+                                         SERVER flags.  A link without it
+                                         gets the bare clear. */
     FLAG_GOTID,                     /**< successful ident lookup achieved */
     FLAG_DOID,                      /**< I-lines say must use ident return */
     FLAG_NONL,                      /**< No \n in buffer */
@@ -1701,6 +1707,8 @@ struct Client {
 /** Return non-zero if the server relays status messages as tagged
  * PRIVMSG/NOTICE ('S'). */
 #define IsStatusMsgAware(x)     HasFlag(x, FLAG_STATUSMSG_AWARE)
+/** Return non-zero if the server reads a BS O clear with kcid= ('K'). */
+#define IsBsoKcid(x)            HasFlag(x, FLAG_BSO_KCID)
 /** Return non-zero if the client has an account stamp. */
 #define IsAccount(x)            HasFlag(x, FLAG_ACCOUNT)
 /** Return non-zero if the client has set mode +x (hidden host). */
@@ -1888,6 +1896,8 @@ struct Client {
 #define SetNickWriter(x)        SetFlag(x, FLAG_NICKWRITER)
 /** Mark a server as relaying status messages as tagged PRIVMSG/NOTICE. */
 #define SetStatusMsgAware(x)    SetFlag(x, FLAG_STATUSMSG_AWARE)
+/** Mark a server as reading a BS O clear with kcid=. */
+#define SetBsoKcid(x)           SetFlag(x, FLAG_BSO_KCID)
 /** Mark a client as having an account stamp. */
 #define SetAccount(x)           SetFlag(x, FLAG_ACCOUNT)
 /** Mark a client as having mode +x (hidden host). */
