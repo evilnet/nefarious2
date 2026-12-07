@@ -358,6 +358,13 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return send_reply(sptr, ERR_NOSUCHNICK, target);
     }
 
+    /* A recipient who silences the sender gets nothing from them, as for
+     * PRIVMSG and NOTICE (relay_private_refused()): no delivery, no echo,
+     * nothing stored.  For a remote target this is the part of its list
+     * this server knows; the target's server checks the rest. */
+    if (is_silenced(sptr, acptr, 0))
+      return 0;
+
     {
       char dm_msgid[64];
       uint64_t dm_ms;
@@ -563,6 +570,12 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     if (!acptr)
       acptr = FindUser(target);
     if (!acptr)
+      return 0;
+
+    /* The recipient's SILENCE list, as server_relay_private_message()
+     * applies it: a device speaks as its session's primary. */
+    if (is_silenced((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+                    ? cli_user(sptr)->alias_primary : sptr, acptr, 0))
       return 0;
 
     /* Unified msgid (see the channel arm above): reuse or mint into
