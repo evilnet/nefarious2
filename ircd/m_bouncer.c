@@ -89,6 +89,13 @@ static int bouncer_token(struct Client *sptr)
     return 0;
   }
 
+  /* BOUNCER_REQUIRE_TLS: a plaintext connection makes no session (#308). */
+  if (bounce_tls_refused(sptr)) {
+    send_fail(sptr, "BOUNCER", "TLS_REQUIRED", NULL,
+              "Bouncer sessions require a TLS connection; reconnect with TLS");
+    return 0;
+  }
+
   ret = bounce_create(sptr, &session);
   if (ret < 0) {
     send_fail(sptr, "BOUNCER", "SESSION_LIMIT", NULL,
@@ -165,6 +172,14 @@ static int bouncer_resume(struct Client *sptr, const char *token)
   if (bounce_client_in_session(sptr)) {
     send_fail(sptr, "BOUNCER", "SESSION_CONFLICT", session->hs_sessid,
               "This connection already belongs to a session");
+    return 0;
+  }
+
+  /* BOUNCER_REQUIRE_TLS: a plaintext connection goes into no session, by
+   * a token no more than by its login (#308). */
+  if (bounce_tls_refused(sptr)) {
+    send_fail(sptr, "BOUNCER", "TLS_REQUIRED", session->hs_sessid,
+              "Bouncer sessions require a TLS connection; reconnect with TLS");
     return 0;
   }
 
