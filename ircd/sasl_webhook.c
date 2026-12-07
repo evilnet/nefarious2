@@ -444,20 +444,27 @@ static void handle_sessions_for_account(const char *account, const char *reason,
   MyFree(hits);
 }
 
-/* ---- Credential events (password change, cert revoke) ---- */
+/* ---- Credential events (a credential changed or removed) ---- */
 
 static void handle_credential_event(const struct kc_webhook_event *event)
 {
+  /* The SPI names the user of a changed credential, but only gives the
+   * Keycloak id of a removed one: either reaches the cached answers. */
+  char kc_id[ACCOUNT_ID_LEN + 1] = "";
+
   wh_stats.credential_events++;
 
-  if (!event->username)
+  if (event->user_id)
+    (void)account_id_from_uuid(event->user_id, kc_id);
+  if (!event->username && !kc_id[0])
     return;
 
   /* Every server receives every event: one that arrived here already,
    * directly or through a peer's relay, is done. */
   if (event->id) {
     eventlog_ensure();
-    if (webhook_eventlog_record(event->id, WH_RELAY_PURGE, NULL, event->username, CurrentTime)) {
+    if (webhook_eventlog_record(event->id, WH_RELAY_PURGE, kc_id[0] ? kc_id : NULL,
+                                event->username, CurrentTime)) {
       wh_stats.already_direct++;
       log_write(LS_SYSTEM, L_DEBUG, 0, "WEBHOOK: event %s already applied: dropped", event->id);
       return;
@@ -465,26 +472,21 @@ static void handle_credential_event(const struct kc_webhook_event *event)
     wh_stats.applied_direct++;
   }
 
+  /* The SPI sends a credential's change (UPDATE_PASSWORD, RESET_PASSWORD,
+   * UPDATE_CREDENTIAL: UPDATE) and its removal (REMOVE_CREDENTIAL: DELETE),
+   * both as user events, which carry no representation: which credential
+   * changed is not said.  Either way an answer cached from the old
+   * credentials may no longer be true, so every cached answer for the user
+   * goes. */
   if (event->operation_type == KC_WH_OP_CREATE ||
-      event->operation_type == KC_WH_OP_UPDATE) {
-    /* Password change — invalidate all auth caches for this user */
+      event->operation_type == KC_WH_OP_UPDATE ||
+      event->operation_type == KC_WH_OP_DELETE) {
     log_write(LS_SYSTEM, L_INFO, 0,
-              "WEBHOOK: Password change for %s — invalidating auth caches",
-              event->username);
-    cache_invalidate_subject(event->username, NULL, event->id, WH_RELAY_PURGE, NULL, 0);
-  }
-  else if (event->operation_type == KC_WH_OP_DELETE && event->representation) {
-    /* Credential deleted — check if it's an x509 cert */
-    json_t *type = json_object_get(event->representation, "type");
-    if (type && json_is_string(type) &&
-        strcmp(json_string_value(type), "x509") == 0) {
-      log_write(LS_SYSTEM, L_INFO, 0,
-                "WEBHOOK: Certificate revoked for %s", event->username);
-      /* Future: fingerprint cache invalidation */
-    } else {
-      /* Password deleted — invalidate caches */
-      cache_invalidate_subject(event->username, NULL, event->id, WH_RELAY_PURGE, NULL, 0);
-    }
+              "WEBHOOK: Credentials of %s (id %s) %s: invalidating auth caches",
+              event->username ? event->username : "-", kc_id[0] ? kc_id : "-",
+              event->operation_type == KC_WH_OP_DELETE ? "removed" : "changed");
+    cache_invalidate_subject(event->username, kc_id[0] ? kc_id : NULL, event->id,
+                             WH_RELAY_PURGE, NULL, 0);
   }
 }
 
@@ -674,23 +676,21 @@ static void handle_user_event(const struct kc_webhook_event *event)
   }
 }
 
-/* ---- Session events (logout) ---- */
+/* ---- Session events (login, logout) ---- */
 
+/* The SPI sends LOGIN, LOGOUT and LOGIN_ERROR as USER_SESSION with the
+ * operation ACTION, and only when it is set to send every event: nothing
+ * here acts on them.  They are counted and logged. */
 static void handle_session_event(const struct kc_webhook_event *event)
 {
+  const char *username = event->username;
+
   wh_stats.session_events++;
-
-  if (event->operation_type == KC_WH_OP_DELETE) {
-    const char *username = event->username;
-    if (!username && event->has_auth_details)
-      username = event->auth_details.username;
-
-    if (username) {
-      log_write(LS_SYSTEM, L_DEBUG, 0,
-                "WEBHOOK: Session logout for %s", username);
-      /* Future: revoke OAUTHBEARER tokens for this user */
-    }
-  }
+  if (!username && event->has_auth_details)
+    username = event->auth_details.username;
+  log_write(LS_SYSTEM, L_DEBUG, 0, "WEBHOOK: Session event %s for %s",
+            event->operation_type_str ? event->operation_type_str : "?",
+            username ? username : "(unknown)");
 }
 
 /* ---- Main event dispatcher ---- */

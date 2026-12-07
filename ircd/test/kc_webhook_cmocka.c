@@ -52,10 +52,19 @@ static void fake_socket_remove(int fd)
   if (fd >= 0 && fd < MAX_FDS)
     fds[fd].used = 0;
 }
+/* The event queue's tick (the one timer armed for 0 ms; a connection's
+ * timeout is not), so a test can run the queue.  Armed once while events
+ * wait, so it is kept across tests. */
+static void (*queue_tick)(void *data);
+static void *queue_tick_data;
+
 static void *fake_timer_add(unsigned long ms, void (*cb)(void *data), void *data)
 {
-  (void)ms; (void)cb; (void)data;
   timers_added++;
+  if (ms == 0) {
+    queue_tick = cb;
+    queue_tick_data = data;
+  }
   return &dummy_timer;
 }
 static void fake_timer_cancel(void *h) { (void)h; }
@@ -89,9 +98,15 @@ static const struct kc_log_ops fake_log_ops = { fake_log };
 static int port;
 static int listener = -1;
 
+/* What the last event handed to the host carried. */
+static int events_seen;
+static char seen_user_id[64];
+
 static void on_event(const struct kc_webhook_event *ev, void *data)
 {
-  (void)ev; (void)data;
+  (void)data;
+  events_seen++;
+  snprintf(seen_user_id, sizeof(seen_user_id), "%s", ev->user_id ? ev->user_id : "");
 }
 
 static int free_port(void)
@@ -408,6 +423,53 @@ static void test_overlong_id_is_refused_on_the_legacy_path(void **s)
   start(0);                                          /* legacy off again */
 }
 
+static int post_raw_length(const char *length_header)
+{
+  char raw[1024];
+  snprintf(raw, sizeof(raw),
+           "POST / HTTP/1.1\r\nHost: x\r\n%s\r\n\r\n{}", length_header);
+  return request(raw, NULL, 0);
+}
+
+/* #169: a Content-Length that is not a length is refused, not read with
+ * atoi (which took "-1" and "12abc"); a second one that disagrees is
+ * refused; one larger than any request the listener takes is refused at
+ * once rather than waited for. */
+static void test_content_length_must_be_a_length(void **s)
+{
+  (void)s;
+  start(0);
+  assert_int_equal(post_raw_length("Content-Length: -1"), 400);
+  assert_int_equal(post_raw_length("Content-Length: 2abc"), 400);
+  assert_int_equal(post_raw_length("Content-Length: "), 400);
+  assert_int_equal(post_raw_length("Content-Length: 99999999999999999999999"), 400);
+  assert_int_equal(post_raw_length("Content-Length: 2\r\nContent-Length: 3"), 400);
+  assert_int_equal(post_raw_length("Content-Length: 10000000"), 413);
+  /* A well-formed one still reaches the signature check. */
+  assert_int_equal(post_raw_length("Content-Length:  2 "), 401);
+}
+
+/* #169: a user event (the SPI's REMOVE_CREDENTIAL, as CREDENTIAL/DELETE)
+ * has no resource path and no username; its subject is the root userId,
+ * which the event handed to the host must carry. */
+static void test_user_event_subject_is_its_user_id(void **s)
+{
+  const char *body = "{\"id\":\"cred-1\",\"time\":1,\"realmName\":\"testnet\","
+                     "\"type\":\"REMOVE_CREDENTIAL\",\"resourceType\":\"CREDENTIAL\","
+                     "\"operationType\":\"DELETE\","
+                     "\"userId\":\"0b4a2f0e-1d4c-4c4a-9a1e-000000000002\"}";
+  char sig[128];
+  (void)s;
+  start(0);
+  sign(body, (long long)time(NULL), sig, sizeof(sig));
+  events_seen = 0;
+  assert_int_equal(post("/", body, sig), 200);
+  assert_non_null(queue_tick);
+  queue_tick(queue_tick_data);                       /* runs what earlier tests queued too */
+  assert_true(events_seen >= 1);
+  assert_string_equal(seen_user_id, "0b4a2f0e-1d4c-4c4a-9a1e-000000000002");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -421,6 +483,8 @@ int main(void)
     cmocka_unit_test(test_exactly_full_first_read_is_parsed),
     cmocka_unit_test(test_too_large_is_refused),
     cmocka_unit_test(test_overlong_id_is_refused_on_the_legacy_path),
+    cmocka_unit_test(test_content_length_must_be_a_length),
+    cmocka_unit_test(test_user_event_subject_is_its_user_id),
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }

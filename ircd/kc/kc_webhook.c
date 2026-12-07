@@ -2,8 +2,7 @@
  * kc_webhook.c - Keycloak webhook HTTP server for libkc
  *
  * Generic TCP listener with HTTP/1.1 parsing, secret validation,
- * async event queue, and JSON event parsing. Extracted from X3's
- * keycloak_webhook.c.
+ * async event queue, and JSON event parsing.
  *
  * Uses POSIX socket API for the listener (curl has no server mode),
  * but all fd monitoring and timers go through kc_event_ops.
@@ -14,6 +13,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <errno.h>
@@ -92,6 +92,7 @@ struct wh_conn {
     size_t      buf_used;
     int         headers_complete;
     size_t      content_length;
+    int         content_length_seen;  /* a Content-Length header was read */
     char        method[16];
     char        path[256];
     char        secret_header[256];   /* X-Webhook-Secret or Authorization value */
@@ -579,6 +580,12 @@ conn_readable(int fd, int events, void *data)
     /* Try to parse headers if not done yet */
     if (!conn->headers_complete) {
         int rc = parse_http_headers(conn);
+        if (rc == -2) {
+            kc_log_warning("kc_webhook: declared request body too large");
+            send_response(conn->fd, 413, "Request Too Large");
+            conn_close(conn);
+            return;
+        }
         if (rc < 0) {
             stats.requests_malformed++;
             send_response(conn->fd, 400, "Bad Request");
@@ -651,6 +658,35 @@ conn_close(struct wh_conn *conn)
  * HTTP parsing
  * =================================================================== */
 
+/* The value of a Content-Length header: decimal digits only, after
+ * optional blanks, with nothing but blanks after them.  0 when it is one,
+ * -1 when it is not a length (a sign, no digits, junk after them, or more
+ * than a size_t holds). */
+static int
+parse_content_length(const char *v, size_t *out)
+{
+    size_t n = 0;
+
+    while (*v == ' ' || *v == '\t')
+        v++;
+    if (*v < '0' || *v > '9')
+        return -1;
+    for (; *v >= '0' && *v <= '9'; v++) {
+        if (n > (SIZE_MAX - (size_t)(*v - '0')) / 10)
+            return -1;
+        n = n * 10 + (size_t)(*v - '0');
+    }
+    while (*v == ' ' || *v == '\t')
+        v++;
+    if (*v)
+        return -1;
+    *out = n;
+    return 0;
+}
+
+/* Returns 0 for "headers read, or more data needed" (headers_complete
+ * says which), -1 for a request to answer 400, -2 for one whose declared
+ * body is larger than any request this listener takes (413). */
 static int
 parse_http_headers(struct wh_conn *conn)
 {
@@ -683,7 +719,17 @@ parse_http_headers(struct wh_conn *conn)
         *line_end = '\0';
 
         if (strncasecmp(p, "Content-Length:", 15) == 0) {
-            conn->content_length = (size_t)atoi(p + 15);
+            size_t len;
+
+            /* A length that is not one, or a second header that disagrees
+             * with the first, is refused: the body's end would be a guess. */
+            if (parse_content_length(p + 15, &len) < 0
+                || (conn->content_length_seen && len != conn->content_length))
+                return -1;
+            if (len > cfg_max_request_size)
+                return -2;
+            conn->content_length = len;
+            conn->content_length_seen = 1;
         } else if (strncasecmp(p, "X-Webhook-Secret:", 17) == 0) {
             const char *val = p + 17;
             while (*val == ' ') val++;
@@ -1157,6 +1203,16 @@ dispatch_event(const char *payload, size_t payload_len)
                     user_id_buf[uid_len] = '\0';
                     event.user_id = user_id_buf;
                 }
+            }
+        } else {
+            /* A user event (the SPI's credential changes and removals, its
+             * logins) has no resource path: its subject is the root
+             * "userId". */
+            json_t *u = json_object_get(root, "userId");
+            if (u && json_is_string(u)
+                && strlen(json_string_value(u)) < sizeof(user_id_buf)) {
+                snprintf(user_id_buf, sizeof(user_id_buf), "%s", json_string_value(u));
+                event.user_id = user_id_buf;
             }
         }
     }
