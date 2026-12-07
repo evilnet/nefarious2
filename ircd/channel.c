@@ -1413,6 +1413,53 @@ static int nonmember_speak_rules(struct Client *who, struct Client *tls,
   return !client_quiet_banned(who, chptr);
 }
 
+/** Does +Z keep a JOIN of @a chptr out?  Judged per connection (bouncer
+ * invariant #17, #165): the client that becomes the member -- the
+ * session's primary, for a device's JOIN (m_join's alias rewrite) --
+ * must be on TLS, and so must the connection that asked, since a
+ * plaintext device is kept out of a +Z channel (bounce_sync_alias_join())
+ * and its JOIN would join only its primary.  The session's other devices
+ * do not count: a plaintext one is kept out the same way.  Every client
+ * is read by FLAG_SSL, which another server's client carries in its
+ * modes, never by a socket (a remote client's is the link's).
+ * @param[in] chptr The channel.
+ * @param[in] member The client that would become the member.
+ * @param[in] asker The device whose JOIN it is, or NULL for the member's
+ *            own JOIN.
+ * @return Non-zero when +Z refuses the JOIN. */
+int join_sslonly_refused(const struct Channel *chptr, struct Client *member,
+                         struct Client *asker)
+{
+  if (!(chptr->mode.exmode & EXMODE_SSLONLY))
+    return 0;
+  return !IsSSL(member) || (asker && !IsSSL(asker));
+}
+
+/** Is a plaintext connection of @a who's in @a chptr, for +Z?  @a who
+ * itself, or a device of its session whose alias membership is in this
+ * channel (the mirror files one wherever its primary is, bouncer invariant
+ * #17).  The session's devices that are not members here do not count:
+ * the mirror keeps a plaintext one out of a +Z channel, and a +Z that
+ * arrives later does not reach a channel they are not in (#165).  A zombie
+ * membership is out of the channel and does not count either.  Read by
+ * FLAG_SSL, as join_sslonly_refused() reads it.
+ * @param[in] chptr The channel.
+ * @param[in] who A member that is no device: a session's primary, or a
+ *            client in no session.
+ * @return Non-zero when one of them is plaintext. */
+int channel_has_plaintext_of(const struct Channel *chptr, struct Client *who)
+{
+  const struct Membership *m;
+
+  if (!IsSSL(who))
+    return 1;
+  for (m = chptr->members; m; m = m->next_member)
+    if (IsMemberAlias(m) && !IsZombie(m) && m->user != who
+        && cli_alias_primary(m->user) == who && !IsSSL(m->user))
+      return 1;
+  return 0;
+}
+
 /** May a bouncer device of ours speak in a channel?  A device speaks
  * where, and only where, its primary may: everyone else sees only the
  * primary's face (nick, user, host, account), and the device's own host

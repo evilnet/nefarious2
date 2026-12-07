@@ -2260,7 +2260,7 @@ static void reconcile_demote_converts_nothing(void **s)
     memset(&f, 0, sizeof f);
     f.face_alias = bits & 1;       f.zombie = (bits >> 1) & 1;
     f.local_channel = (bits >> 2) & 1; f.survivor_member = (bits >> 3) & 1;
-    f.ssl_only = (bits >> 4) & 1;  f.plaintext = (bits >> 5) & 1;
+    f.ssl_only = (bits >> 4) & 1;  f.survivor_plaintext = (bits >> 5) & 1;
     f.oper_only = (bits >> 6) & 1; f.survivor_oper = (bits >> 7) & 1;
     f.admin_only = (bits >> 8) & 1; f.survivor_admin = (bits >> 9) & 1;
     assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
@@ -2277,7 +2277,7 @@ static void swap_skips_what_no_server_holds_as_the_sessions(void **s)
    * not join: nothing holds it as the session's, nothing is kicked. */
   f = swap_member(); f.face_alias = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
-  f.ssl_only = 1; f.plaintext = 1;
+  f.ssl_only = 1; f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
   f = swap_member(); f.zombie = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
@@ -2293,7 +2293,7 @@ static void swap_keeps_the_survivors_own_membership(void **s)
    * own server admitted it). */
   f.survivor_member = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
-  f.ssl_only = 1; f.plaintext = 1;
+  f.ssl_only = 1; f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
 }
 
@@ -2301,11 +2301,17 @@ static void swap_kicks_from_a_tls_only_channel_a_plaintext_session(void **s)
 {
   struct bounce_swap_facts f = swap_member();
   (void)s;
-  /* +Z: m_join refuses a plaintext survivor, or one whose session has a
-   * plaintext device; the face leaves the channel. */
+  /* +Z, per connection (#165): a plaintext survivor may not take the
+   * membership, and a plaintext face may not keep it as its device's;
+   * either way the face leaves the channel.  The session's other devices
+   * are no fact: a plaintext one is kept out by the mirror. */
   f.ssl_only = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
-  f.plaintext = 1;
+  f.survivor_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
+  f.survivor_plaintext = 0; f.face_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
+  f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
   f.ssl_only = 0;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
@@ -2332,7 +2338,7 @@ static void swap_membership_matrix(void **s)
 {
   int bits;
   (void)s;
-  for (bits = 0; bits < 2048; bits++) {
+  for (bits = 0; bits < 4096; bits++) {
     struct bounce_swap_facts f;
     enum bounce_swap_member want;
     int refused;
@@ -2340,10 +2346,12 @@ static void swap_membership_matrix(void **s)
     f.swap = bits & 1;             f.face_alias = (bits >> 1) & 1;
     f.zombie = (bits >> 2) & 1;    f.local_channel = (bits >> 3) & 1;
     f.survivor_member = (bits >> 4) & 1;
-    f.ssl_only = (bits >> 5) & 1;  f.plaintext = (bits >> 6) & 1;
+    f.ssl_only = (bits >> 5) & 1;  f.survivor_plaintext = (bits >> 6) & 1;
     f.oper_only = (bits >> 7) & 1; f.survivor_oper = (bits >> 8) & 1;
     f.admin_only = (bits >> 9) & 1; f.survivor_admin = (bits >> 10) & 1;
-    refused = (f.ssl_only && f.plaintext) || (f.oper_only && !f.survivor_oper)
+    f.face_plaintext = (bits >> 11) & 1;
+    refused = (f.ssl_only && (f.survivor_plaintext || f.face_plaintext))
+              || (f.oper_only && !f.survivor_oper)
               || (f.admin_only && !f.survivor_admin);
     if (!f.swap || f.face_alias || f.zombie || f.local_channel || f.survivor_member)
       want = BOUNCE_SWAP_SKIP;

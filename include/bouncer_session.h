@@ -2533,12 +2533,6 @@ extern int bounce_enabled_for(struct Client *cptr);
  * in a build without USE_SSL. */
 extern int bounce_tls_refused(struct Client *cptr);
 
-/** Check if a bouncer session has any non-TLS connection.
- * Returns 1 if any connection (primary or alias) lacks TLS.
- * Returns 0 for non-bouncer clients or if all connections are TLS.
- */
-extern int bounce_session_has_plaintext(struct Client *cptr);
-
 /** Get the number of sessions for an account. */
 extern int bounce_count(const char *account);
 

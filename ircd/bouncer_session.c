@@ -1257,44 +1257,6 @@ struct BouncerSession *bounce_find_best_held(const char *account)
   return best >= 0 ? sessions[best] : NULL;
 }
 
-/** Check if a bouncer session has any non-TLS connection.
- * Used for session-wide TLS enforcement: one plaintext connection
- * means the entire session is treated as non-TLS for +Z purposes.
- * @param[in] cptr Client to check (must be the primary).
- * @return 1 if any connection (primary or alias) lacks TLS, 0 otherwise.
- * Local primaries only: for a remote primary cli_socket() is the server
- * link's socket, so the primary check would read the link's TLS state.
- */
-int bounce_session_has_plaintext(struct Client *cptr)
-{
-#ifdef USE_SSL
-  struct BouncerSession *session;
-
-  session = bounce_get_session(cptr);
-  if (!session || session->hs_state != BOUNCE_ACTIVE)
-    return 0;
-
-  /* Check primary */
-  if (session->hs_client && !cli_socket(session->hs_client).ssl)
-    return 1;
-
-  /* Check aliases — remote clients, so check FLAG_SSL (set from their
-   * actual socket on the remote server) rather than a local socket. */
-  if (session->hs_alias_count > 0) {
-    int i;
-    for (i = 0; i < session->hs_alias_count; i++) {
-      struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
-      if (alias && IsBouncerAlias(alias) && !IsSSL(alias))
-        return 1;
-    }
-  }
-
-  return 0;
-#else
-  return 0;
-#endif
-}
-
 /** Recover a session's hs_client from its recorded ghost numeric.
  *
  * A replica's hs_client can legitimately be NULL while hs_ghost_numeric is
@@ -10841,24 +10803,6 @@ static void bounce_announce_alias(struct BouncerSession *session,
                                                     (long)CurrentTime));
 }
 
-/** Is the survivor of a swap plaintext for m_join's +Z rule, as this
- * server knows the session at the swap: the survivor itself, the face
- * being demoted, or a device of the session's record here not on TLS. */
-static int swap_session_plaintext(struct BouncerSession *s, struct Client *face,
-                                  struct Client *survivor)
-{
-  int i;
-
-  if (!IsSSL(survivor) || !IsSSL(face))
-    return 1;
-  for (i = 0; s && i < s->hs_alias_count; i++) {
-    struct Client *a = findNUser(s->hs_aliases[i].ba_numeric);
-    if (a && IsBouncerAlias(a) && !IsSSL(a))
-      return 1;
-  }
-  return 0;
-}
-
 /** A swap's survivor may not be in @a chptr by its admission modes
  * (bounce_swap_membership() KICK): @a face, the face being demoted, leaves
  * it everywhere it is held, as the netjoin's Net Rider KICK makes a member
@@ -11247,8 +11191,10 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
     f.local_channel = IsLocalChannel(chptr->chname);
     f.survivor_member = find_member_link(chptr, new_primary) != NULL;
     f.ssl_only = (chptr->mode.exmode & EXMODE_SSLONLY) != 0;
-    f.plaintext = f.ssl_only && swap_session_plaintext(session, acptr,
-                                                       new_primary);
+    /* +Z per connection (#165): the survivor's and the face's own TLS,
+     * not the session's other devices (kept out by the mirror). */
+    f.survivor_plaintext = !IsSSL(new_primary);
+    f.face_plaintext = !IsSSL(acptr);
     f.oper_only = (chptr->mode.exmode & EXMODE_OPERONLY) != 0;
     f.survivor_oper = IsAnOper(new_primary) ? 1 : 0;
     f.admin_only = (chptr->mode.exmode & EXMODE_ADMINONLY) != 0;
