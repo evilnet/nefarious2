@@ -111,7 +111,7 @@ static int free_port(void)
 
 /* Start (or restart, as a rehash does) the listener on loopback.  batch
  * stands for any setting other than the secret. */
-static void start(int batch)
+static void start_window(int batch, int window)
 {
   struct kc_webhook_config cfg;
   int fd;
@@ -121,12 +121,18 @@ static void start(int batch)
   cfg.bind_address = "127.0.0.1";
   cfg.secret = SECRET;
   cfg.batch_size = batch;
+  cfg.signature_window = window;
   assert_int_equal(kc_webhook_init(&cfg, on_event, NULL), 0);
   listener = -1;
   for (fd = 0; fd < MAX_FDS; fd++)
     if (fds[fd].used && fds[fd].data == NULL)
       listener = fd;
   assert_true(listener >= 0);
+}
+
+static void start(int batch)
+{
+  start_window(batch, 0);
 }
 
 static void sign(const char *body, long long t, char *out, size_t outlen)
@@ -269,6 +275,26 @@ static void test_refusals_do_not_flood_the_log(void **s)
   assert_non_null(strstr(last_warning, "rejected request"));
 }
 
+/* Review of #325: a rehash that widens the signature window cannot bring
+ * back the ids the narrower one let go (kept twice the window).  A
+ * delivery signed before the ring's memory begins is refused; one after
+ * it is taken as before. */
+static void test_widened_window_does_not_reopen_replay(void **s)
+{
+  long long now = (long long)time(NULL);
+  struct kc_webhook_stats st;
+  char sig[128];
+  (void)s;
+  start_window(0, 300);
+  start_window(0, 3000);                 /* the ring kept ids for 600 s */
+  sign(EVENT("widen-old"), now - 900, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("widen-old"), sig), 401);
+  kc_webhook_stats_get(&st);
+  assert_string_equal(st.last_reject_cause, "signed before a widened window");
+  sign(EVENT("widen-new"), now - 500, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("widen-new"), sig), 200);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -276,6 +302,7 @@ int main(void)
     cmocka_unit_test(test_replay_is_refused_after_a_restart),
     cmocka_unit_test(test_signed_event_without_an_id_is_refused),
     cmocka_unit_test(test_refusals_do_not_flood_the_log),
+    cmocka_unit_test(test_widened_window_does_not_reopen_replay),
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }
