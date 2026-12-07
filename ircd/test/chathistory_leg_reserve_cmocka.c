@@ -596,6 +596,7 @@ static void never(const char *what)
 
 struct Client *findNUser(const char *p0) { never("findNUser"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
+struct Membership *find_acting_member(struct Channel *p0, struct Client *p1) { never("find_acting_member"); }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
 int history_msgid_ref_timestamp(const char *p0, const char *p1, char *p2) { never("history_msgid_ref_timestamp"); }
 int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }

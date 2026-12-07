@@ -83,7 +83,10 @@ static int check_history_permission(struct Client *sptr, struct Channel *chptr,
     return -1;
   }
 
-  if (!IsChanOp(member)) {
+  /* Op by the acting membership: a device of ours by its primary's
+   * (find_acting_member(), #305). */
+  if (!((member = find_acting_member(chptr, sptr)) && !IsZombie(member)
+        && IsChanOp(member))) {
     send_reply(sptr, ERR_CHANOPRIVSNEEDED, chptr->chname);
     return -1;
   }

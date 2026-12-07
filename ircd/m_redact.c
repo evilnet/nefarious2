@@ -169,6 +169,7 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   const char *reason = NULL;
   struct Channel *chptr = NULL;
   struct Membership *member = NULL;
+  struct Membership *amember;
   struct HistoryMessage *msg = NULL;
   int is_chanop = 0;
   int is_oper = 0;
@@ -243,7 +244,10 @@ int m_redact(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   /* Determine authorization level */
   is_oper = IsOper(sptr);
-  is_chanop = IsChanOp(member);
+  /* Op by the acting membership: a device of ours by its primary's
+   * (find_acting_member(), #305); being in the channel is its own. */
+  is_chanop = (amember = find_acting_member(chptr, sptr))
+              && !IsZombie(amember) && IsChanOp(amember);
 
   /* If chathistory is available, validate ownership and check time window */
   if (history_is_available()) {

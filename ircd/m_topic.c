@@ -260,6 +260,7 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
 int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Channel *chptr;
+  struct Membership *amember;
   char *topic = 0, *name, *p = 0;
   const char *topicnocolor = 0;
   int hascolor = 0;
@@ -329,8 +330,12 @@ int m_topic(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       }
       continue;
     }
+    /* Under +t, op or halfop by the acting membership: a device of ours
+     * by its primary's (find_acting_member(), #305). */
     else if ((chptr->mode.mode & MODE_TOPICLIMIT) &&
-             !is_chan_op(sptr, chptr) && !is_half_op(sptr, chptr))
+             !((amember = find_acting_member(chptr, sptr))
+               && !IsZombie(amember)
+               && (IsChanOp(amember) || IsHalfOp(amember))))
     {
       send_reply(sptr, ERR_CHANOPRIVSNEEDED, chptr->chname);
       continue;

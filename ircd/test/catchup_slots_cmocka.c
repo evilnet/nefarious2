@@ -129,6 +129,10 @@ struct Membership *find_member_link(struct Channel *c, const struct Client *p)
 {
   return &memb;
 }
+struct Membership *find_acting_member(struct Channel *c, struct Client *p)
+{
+  return &memb;
+}
 /* Writable interest as s_bsd.c's update_write sets it for a replay (no
  * sendQ here): on while the client has one that is not waiting. */
 void update_write(struct Client *c)

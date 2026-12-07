@@ -227,7 +227,9 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (!(chptr = get_channel(sptr, name, CGT_NO_CREATE)))
     return send_reply(sptr, ERR_NOSUCHCHANNEL, name);
 
-  if (!(member2 = find_member_link(chptr, sptr)) || IsZombie(member2)
+  /* The kicker's status: a device of ours acts by its primary's
+   * (find_acting_member(), #305). */
+  if (!(member2 = find_acting_member(chptr, sptr)) || IsZombie(member2)
       || !(IsChanOp(member2) || IsHalfOp(member2)))
     return send_reply(sptr, ERR_CHANOPRIVSNEEDED, name);
 

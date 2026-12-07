@@ -1948,6 +1948,7 @@ struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_re
 struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *p0) { never("presence_query_filter_hook"); }
 struct HistoryView *history_view_open(void) { never("history_view_open"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
+struct Membership *find_acting_member(struct Channel *p0, struct Client *p1) { never("find_acting_member"); }
 struct PmNickMap *replay_pm_nick_map(struct Client *p0) { never("replay_pm_nick_map"); }
 struct PresenceQueryFilter *presence_query_filter_open(struct Client *p0, const char *p1, int p2, int *p3) { never("presence_query_filter_open"); }
 /* A request's timer (fed_timer_start): started, never run. */

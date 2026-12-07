@@ -100,6 +100,7 @@ CMOCKA_TESTPROGS = \
 	mdsync_floor_cmocka \
 	md_floor_line_cmocka \
 	mdsync_legacy_cmocka \
+	chathistory_ops_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -249,6 +250,7 @@ DEP_SRC = \
 	mdsync_floor_cmocka.c \
 	md_floor_line_cmocka.c \
 	mdsync_legacy_cmocka.c \
+	chathistory_ops_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -951,8 +953,12 @@ burst_modes_cmocka: $(BURST_MODES_CMOCKA_OBJS)
 # the case if called.  exit_client and set_user_mode are wrapped: the
 # handlers' references go to the test's own (which fail the case), and
 # the real ones are left to s_misc.c and s_user.c.
+# Also the status a bouncer device of ours acts by in TOPIC, KICK, MODE,
+# INVITE and HISTORY SET (#305): the REAL m_invite.c and m_history.c
+# beside the handlers above.
 REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o \
-	rv_m_clearmode.o rv_m_kick.o rv_m_burst.o rv_s_misc.o rv_s_user.o
+	rv_m_clearmode.o rv_m_kick.o rv_m_burst.o rv_s_misc.o rv_s_user.o \
+	rv_m_invite.o rv_m_history.o
 rv_channel.o: ../channel.c
 rv_send.o: ../send.c
 rv_m_topic.o: ../m_topic.c
@@ -962,6 +968,8 @@ rv_m_kick.o: ../m_kick.c
 rv_m_burst.o: ../m_burst.c
 rv_s_misc.o: ../s_misc.c
 rv_s_user.o: ../s_user.c
+rv_m_invite.o: ../m_invite.c
+rv_m_history.o: ../m_history.c
 ${REVEAL_HANDLERS_REAL}:
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused-function -Wno-format-truncation -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
 
@@ -1277,6 +1285,17 @@ mdsync_legacy_cmocka.o: ${srcdir}/mdsync_legacy_cmocka.c ../metadata_sync.c
 
 mdsync_legacy_cmocka: $(MDSYNC_LEGACY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MDSYNC_LEGACY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# chathistory_ops tests - the ops override's channel operator: the
+# membership a client acts by (find_acting_member(), a bouncer device of
+# ours by its primary's, #305), not its own.  Built as chathistory_absence
+# is: the real m_chathistory.c, included and garbage-collected.
+CHATHISTORY_OPS_CMOCKA_OBJS = chathistory_ops_cmocka.o
+chathistory_ops_cmocka.o: ${srcdir}/chathistory_ops_cmocka.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_ops_cmocka.c
+
+chathistory_ops_cmocka: $(CHATHISTORY_OPS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_OPS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
 # alloc_nomem tests - an allocation that fails off the main thread never
 # runs the out-of-memory handler (the restart): the other handler says

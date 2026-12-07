@@ -156,6 +156,7 @@ int m_invite(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Client *acptr;
   struct Channel *chptr;
+  struct Membership *amember;
   int lb = labeled_batch_start(sptr);
 
   if (parc < 2 ) {
@@ -206,7 +207,10 @@ int m_invite(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     return 0;
   }
 
-  if (!is_chan_op(sptr, chptr) && !is_half_op(sptr, chptr)) {
+  /* Op or halfop by the acting membership: a device of ours by its
+   * primary's (find_acting_member(), #305). */
+  if (!((amember = find_acting_member(chptr, sptr)) && !IsZombie(amember)
+        && (IsChanOp(amember) || IsHalfOp(amember)))) {
     send_reply(sptr, ERR_CHANOPRIVSNEEDED, chptr->chname);
     if (lb) labeled_batch_end(sptr);
     return 0;

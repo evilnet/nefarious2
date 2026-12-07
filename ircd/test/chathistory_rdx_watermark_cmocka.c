@@ -181,6 +181,7 @@ static void never(const char *what)
 }
 struct Client *findNUser(const char *p0) { never("findNUser"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
+struct Membership *find_acting_member(struct Channel *p0, struct Client *p1) { never("find_acting_member"); }
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }
 int history_attach_context_max(const char *p0, struct HistoryMessage *p1, int p2, int p3) { never("history_attach_context_max"); }
 uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
