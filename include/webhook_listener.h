@@ -150,6 +150,8 @@ struct kc_webhook_stats {
     unsigned long events_unsigned_legacy; /* accepted on the plain secret header alone (transition) */
     unsigned long events_no_realm;        /* accepted without a realmName (a pre-signing SPI) */
     unsigned long events_duplicate;       /* the sender's re-signed retries of accepted events: answered 200, not queued */
+    unsigned long events_no_id;           /* signed, but no event id to guard against replay: refused */
+    unsigned long replay_ids;             /* event ids remembered against replay now */
     time_t        last_reject_time;
     char          last_reject_cause[32];
 };

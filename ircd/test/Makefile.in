@@ -23,7 +23,7 @@ TESTPROGS = \
 # @KC_CMOCKA_TESTPROGS@ is kc_url_cmocka kc_base64_cmocka kc_cache_cmocka ... webhook_subject_cmocka
 # kc_jwt_cmocka kc_cred_derive_cmocka kc_error_classify_cmocka kc_keycloak_cmocka kc_http_cmocka
 # ircd_kc_adapter_cmocka under --enable-keycloak, and empty otherwise: the
-# kc suites link ../kc/*.o (kc_webhook_sig_cmocka: ../webhook_sig.o), which
+# kc suites link ../kc/*.o (the two kc_webhook suites: ../webhook_*.o), which
 # ircd/Makefile only builds when Keycloak
 # is enabled (see configure.in's Keycloak block), and the adapter's body is
 # #ifdef USE_LIBKC.  Their build rules stay defined below either way; they
@@ -304,6 +304,7 @@ DEP_SRC = \
 	services_reply_cmocka.c \
 	webhook_subject_cmocka.c \
 	kc_webhook_sig_cmocka.c \
+	kc_webhook_cmocka.c \
 	ircd_events_cmocka.c \
 	paste_listener_cmocka.c \
 	close_connection_cmocka.c \
@@ -1116,6 +1117,13 @@ webhook_subject_cmocka: $(WEBHOOK_SUBJECT_CMOCKA_OBJS)
 KC_WEBHOOK_SIG_CMOCKA_OBJS = kc_webhook_sig_cmocka.o ../webhook_sig.o
 kc_webhook_sig_cmocka: $(KC_WEBHOOK_SIG_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(KC_WEBHOOK_SIG_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# kc_webhook tests - the listener over a loopback socket: status codes,
+# the replay ring across a re-init, refusals without an id, the refusal
+# log's limit.  The event loop is a fake in the test.
+KC_WEBHOOK_CMOCKA_OBJS = kc_webhook_cmocka.o ../webhook_listener.o ../webhook_sig.o ../kc/kc.o ../kc/kc_http.o ../kc/kc_url.o
+kc_webhook_cmocka: $(KC_WEBHOOK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(KC_WEBHOOK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
 
 # ircd_events tests - an engine error never runs a socket's callback
 # inside the socket_add/socket_events/socket_state call that caused it.

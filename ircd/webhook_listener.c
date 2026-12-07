@@ -54,7 +54,11 @@ static int         cfg_legacy_secret = 0;
 static char       *cfg_realm_name = NULL;
 static void      (*cfg_on_reject)(const char *, const char *, void *) = NULL;
 static void       *cfg_reject_data = NULL;
+/* The ids of accepted events.  Set up once, on the first init, and never
+ * emptied by a later one: a rehash that re-creates the listener must not
+ * forget an id whose signature is still fresh. */
 static struct kc_replay_ring replay_ring;
+static int         replay_ring_ready = 0;
 
 /* Listener */
 static int         listener_fd = -1;
@@ -217,7 +221,10 @@ kc_webhook_init(const struct kc_webhook_config *config,
     cfg_realm_name = (config->realm_name && config->realm_name[0]) ? strdup(config->realm_name) : NULL;
     cfg_on_reject = config->on_reject;
     cfg_reject_data = config->reject_data;
-    kc_replay_ring_init(&replay_ring);
+    if (!replay_ring_ready) {
+        kc_replay_ring_init(&replay_ring);
+        replay_ring_ready = 1;
+    }
 
     event_callback = cb;
     event_cb_data = cb_data;
@@ -241,6 +248,21 @@ kc_webhook_init(const struct kc_webhook_config *config,
         kc_log_error("kc_webhook: getaddrinfo failed: %s", gai_strerror(res));
         return -1;
     }
+
+    /* The listener speaks plain HTTP.  The signature keeps a delivery from
+     * being forged or altered, not from being read: the event (who was
+     * deleted, disabled, changed a password) and, while legacy_secret is
+     * set, the secret itself cross the wire in the clear.  Off loopback,
+     * that wire has to be one nobody else can read, or a TLS proxy has to
+     * end the connection in front of this port. */
+    if (((const struct sockaddr_in *)ai->ai_addr)->sin_family != AF_INET
+        || (ntohl(((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr) >> 24) != 127)
+        kc_log_warning("kc_webhook: listening on %s:%d, not a loopback address: deliveries "
+                       "arrive as plain HTTP (signed, but readable%s); bind to 127.0.0.1 "
+                       "behind a TLS proxy, or keep the path between Keycloak and this "
+                       "server private",
+                       cfg_bind_address ? cfg_bind_address : "*", cfg_port,
+                       cfg_legacy_secret ? ", and the plain secret header with them" : "");
 
     /* Create, bind, listen */
     listener_fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -357,6 +379,7 @@ kc_webhook_stats_get(struct kc_webhook_stats *out)
         *out = stats;
         out->queue_depth = queue_size;
         out->connections_active = active_connections;
+        out->replay_ids = (unsigned long)kc_replay_ring_count(&replay_ring);
     }
 }
 
@@ -614,20 +637,60 @@ parse_http_headers(struct wh_conn *conn)
  * Request processing
  * =================================================================== */
 
-/* Record a refusal: counters (the caller's), the last cause, a warning and
- * the ircd's callback.  The HTTP status is the caller's to answer with. */
+/* The refusal warning is written at most once per cause per
+ * REJECT_LOG_INTERVAL seconds, with the number held back since the last
+ * line: anyone who can reach the port can make refusals, and must not be
+ * able to fill the log with them.  Causes past the table's size share its
+ * last slot. */
+#define REJECT_LOG_SLOTS    12
+#define REJECT_LOG_INTERVAL 60
+static struct {
+    char          cause[32];
+    time_t        last;
+    unsigned long held;
+} reject_log[REJECT_LOG_SLOTS];
+
+static void
+reject_log_line(const char *peer, const char *cause, time_t now)
+{
+    int i;
+
+    for (i = 0; i < REJECT_LOG_SLOTS - 1; i++)
+        if (!reject_log[i].cause[0] || strcmp(reject_log[i].cause, cause) == 0)
+            break;
+    if (!reject_log[i].cause[0])
+        snprintf(reject_log[i].cause, sizeof(reject_log[i].cause), "%s", cause);
+    if (reject_log[i].last && now - reject_log[i].last < REJECT_LOG_INTERVAL) {
+        reject_log[i].held++;
+        return;
+    }
+    if (reject_log[i].held)
+        kc_log_warning("kc_webhook: rejected request from %s: %s (and %lu more refusals "
+                       "not logged in the last %d s)", peer, cause,
+                       reject_log[i].held, REJECT_LOG_INTERVAL);
+    else
+        kc_log_warning("kc_webhook: rejected request from %s: %s", peer, cause);
+    reject_log[i].last = now;
+    reject_log[i].held = 0;
+}
+
+/* Record a refusal: counters (the caller's), the last cause, a warning (at
+ * most one a minute per cause) and the ircd's callback.  The HTTP status is
+ * the caller's to answer with. */
 static void
 reject(struct wh_conn *conn, const char *cause)
 {
     stats.last_reject_time = time(NULL);
     snprintf(stats.last_reject_cause, sizeof(stats.last_reject_cause), "%s", cause);
-    kc_log_warning("kc_webhook: rejected request from %s: %s", conn->peer, cause);
+    reject_log_line(conn->peer, cause, stats.last_reject_time);
     if (cfg_on_reject)
         cfg_on_reject(conn->peer, cause, cfg_reject_data);
 }
 
 /* Returns the HTTP status to answer with; 200 means the event was queued
- * (or the request was one to ignore).  *msg names the reason otherwise. */
+ * (or was the sender's retry of one already queued).  *msg names the reason
+ * otherwise.  A request that is not a POST to the webhook path is not one of
+ * ours: 405 or 404, so nothing probing the port sees a healthy endpoint. */
 static int
 process_request(struct wh_conn *conn, const char **msg)
 {
@@ -635,29 +698,33 @@ process_request(struct wh_conn *conn, const char **msg)
     size_t body_len;
     enum kc_sig_result sig;
     long long now, t_sig;
-    char event_id[40] = "";         /* the id the ring remembered, to forget on a full queue */
+    char *event_id = NULL;          /* the id the ring remembered, to forget on a full queue */
+    int status;
 
     *msg = "OK";
 
     /* Verify method */
     if (strcmp(conn->method, "POST") != 0) {
-        kc_log_debug("kc_webhook: ignoring %s request", conn->method);
-        return 200;
+        kc_log_debug("kc_webhook: refusing %s request", conn->method);
+        *msg = "Method Not Allowed";
+        return 405;
     }
 
     /* Verify path */
     if (cfg_path) {
         if (strcmp(conn->path, cfg_path) != 0) {
-            kc_log_debug("kc_webhook: ignoring request to %s", conn->path);
-            return 200;
+            kc_log_debug("kc_webhook: no webhook at %s", conn->path);
+            *msg = "Not Found";
+            return 404;
         }
     } else {
         /* Default: accept /keycloak-webhook, /webhook, or / */
         if (strcmp(conn->path, "/keycloak-webhook") != 0 &&
             strcmp(conn->path, "/webhook") != 0 &&
             strcmp(conn->path, "/") != 0) {
-            kc_log_debug("kc_webhook: ignoring request to %s", conn->path);
-            return 200;
+            kc_log_debug("kc_webhook: no webhook at %s", conn->path);
+            *msg = "Not Found";
+            return 404;
         }
     }
 
@@ -729,12 +796,26 @@ process_request(struct wh_conn *conn, const char **msg)
                 kc_log_debug("kc_webhook: event %s names no realm", id ? id : "(no id)");
             }
 
+            /* Every SPI that signs puts the event's id in the body, and
+             * without one a signed delivery could be played back for the
+             * whole window: refused.  (A delivery on the plain secret
+             * header, the transition path, has no signature time either;
+             * it is let through as before.) */
+            if (sig == KC_SIG_OK && !(id && id[0])) {
+                stats.events_no_id++;
+                reject(conn, "no id");
+                json_decref(root);
+                *msg = "Bad Request";
+                return 400;
+            }
+
             /* The ring holds the ids we accepted with their newest signature
-             * time.  A copy signed no later than that is a replay; a copy the
+             * time, for as long as a copy could still pass the signature
+             * check.  A copy signed no later than that is a replay; a copy the
              * SPI signed again later is its own retry of an event we already
              * queued (its answer was lost): answered 200 so the retries stop,
              * not queued again. */
-            switch (kc_replay_ring_check(&replay_ring, id, t_sig)) {
+            switch (kc_replay_ring_check(&replay_ring, id, t_sig, now, cfg_signature_window)) {
             case KC_RING_REPLAY:
                 stats.events_replayed++;
                 reject(conn, "replay");
@@ -747,9 +828,18 @@ process_request(struct wh_conn *conn, const char **msg)
                              "the sender's retry, not queued again", id);
                 json_decref(root);
                 return 200;
+            case KC_RING_FULL:
+                /* So many ids are still fresh that a new one cannot be
+                 * remembered; taking the event anyway would leave it open
+                 * to replay.  The sender retries. */
+                stats.events_dropped++;
+                reject(conn, "replay store full");
+                json_decref(root);
+                *msg = "Service Unavailable";
+                return 503;
             case KC_RING_NEW:
-                if (id)
-                    snprintf(event_id, sizeof(event_id), "%s", id);
+                if (id && id[0])
+                    event_id = strdup(id);
                 break;
             }
             json_decref(root);
@@ -761,14 +851,15 @@ process_request(struct wh_conn *conn, const char **msg)
     stats.events_received++;      /* authenticated, fresh, ours */
 
     /* Queue for async processing */
+    status = 200;
     if (queue_event(body, body_len) < 0) {
         stats.events_dropped++;
         kc_replay_ring_forget(&replay_ring, event_id);   /* never accepted: the retry is new */
         *msg = "Service Unavailable";
-        return 503;
+        status = 503;
     }
-
-    return 200;
+    free(event_id);
+    return status;
 }
 
 static void
@@ -783,6 +874,7 @@ send_response(int fd, int status, const char *message)
     case 401: status_text = "Unauthorized"; break;
     case 403: status_text = "Forbidden"; break;
     case 404: status_text = "Not Found"; break;
+    case 405: status_text = "Method Not Allowed"; break;
     case 408: status_text = "Request Timeout"; break;
     case 413: status_text = "Payload Too Large"; break;
     case 503: status_text = "Service Unavailable"; break;
@@ -792,12 +884,14 @@ send_response(int fd, int status, const char *message)
 
     snprintf(response, sizeof(response),
              "HTTP/1.1 %d %s\r\n"
+             "%s"
              "Content-Type: text/plain\r\n"
              "Content-Length: %zu\r\n"
              "Connection: close\r\n"
              "\r\n"
              "%s",
-             status, status_text, strlen(message), message);
+             status, status_text, status == 405 ? "Allow: POST\r\n" : "",
+             strlen(message), message);
 
     /* Best-effort send - connection closing anyway */
     (void)send(fd, response, strlen(response), MSG_NOSIGNAL);
