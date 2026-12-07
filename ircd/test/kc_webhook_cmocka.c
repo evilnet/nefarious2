@@ -1,0 +1,281 @@
+/* cmocka suite for the webhook listener (ircd/kc/kc_webhook.c) over a real
+ * loopback socket.  The event loop is a fake that records the callbacks the
+ * listener registers; each test connects, writes a request, runs the
+ * listener's accept and read callbacks by hand, and reads the answer. */
+#include <stdarg.h>
+#include <stddef.h>
+#include <setjmp.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <cmocka.h>
+
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+
+#include "../../include/kc/kc.h"
+#include "../../include/kc/kc_webhook.h"
+
+#define SECRET "x3-webhook-secret"
+
+/* --- fake event loop: remembers callbacks, fires only when told --- */
+
+#define MAX_FDS 64
+static struct {
+  int used;
+  void (*cb)(int fd, int events, void *data);
+  void *data;
+} fds[MAX_FDS];
+static int dummy_timer;
+static int timers_added;
+
+static int fake_socket_add(int fd, int events,
+                           void (*cb)(int fd, int events, void *data), void *data)
+{
+  (void)events;
+  if (fd < 0 || fd >= MAX_FDS)
+    return -1;
+  fds[fd].used = 1;
+  fds[fd].cb = cb;
+  fds[fd].data = data;
+  return 0;
+}
+static int fake_socket_update(int fd, int events) { (void)fd; (void)events; return 0; }
+static void fake_socket_remove(int fd)
+{
+  if (fd >= 0 && fd < MAX_FDS)
+    fds[fd].used = 0;
+}
+static void *fake_timer_add(unsigned long ms, void (*cb)(void *data), void *data)
+{
+  (void)ms; (void)cb; (void)data;
+  timers_added++;
+  return &dummy_timer;
+}
+static void fake_timer_cancel(void *h) { (void)h; }
+static unsigned long fake_now(void) { return (unsigned long)time(NULL); }
+static void fake_poll_hint_ms(long ms) { (void)ms; }
+
+static const struct kc_event_ops fake_ops = {
+  fake_socket_add, fake_socket_update, fake_socket_remove,
+  fake_timer_add, fake_timer_cancel, fake_now, fake_poll_hint_ms
+};
+
+/* --- log capture --- */
+
+static int warnings;
+static char last_warning[512];
+
+static void fake_log(enum kc_log_level level, const char *fmt, ...)
+{
+  va_list ap;
+  if (level != KC_LOG_WARNING)
+    return;
+  warnings++;
+  va_start(ap, fmt);
+  vsnprintf(last_warning, sizeof(last_warning), fmt, ap);
+  va_end(ap);
+}
+static const struct kc_log_ops fake_log_ops = { fake_log };
+
+/* --- listener --- */
+
+static int port;
+static int listener = -1;
+
+static void on_event(const struct kc_webhook_event *ev, void *data)
+{
+  (void)ev; (void)data;
+}
+
+static int free_port(void)
+{
+  struct sockaddr_in a;
+  socklen_t len = sizeof(a);
+  int fd = socket(AF_INET, SOCK_STREAM, 0), p;
+
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert_int_equal(bind(fd, (struct sockaddr *)&a, sizeof(a)), 0);
+  assert_int_equal(getsockname(fd, (struct sockaddr *)&a, &len), 0);
+  p = ntohs(a.sin_port);
+  close(fd);
+  return p;
+}
+
+/* Start (or restart, as a rehash does) the listener on loopback.  batch
+ * stands for any setting other than the secret. */
+static void start(int batch)
+{
+  struct kc_webhook_config cfg;
+  int fd;
+
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.port = port;
+  cfg.bind_address = "127.0.0.1";
+  cfg.secret = SECRET;
+  cfg.batch_size = batch;
+  assert_int_equal(kc_webhook_init(&cfg, on_event, NULL), 0);
+  listener = -1;
+  for (fd = 0; fd < MAX_FDS; fd++)
+    if (fds[fd].used && fds[fd].data == NULL)
+      listener = fd;
+  assert_true(listener >= 0);
+}
+
+static void sign(const char *body, long long t, char *out, size_t outlen)
+{
+  unsigned char mac[32];
+  unsigned int maclen = sizeof(mac);
+  char msg[4096];
+  int i, n;
+
+  n = snprintf(msg, sizeof(msg), "%lld.%s", t, body);
+  HMAC(EVP_sha256(), SECRET, (int)strlen(SECRET), (unsigned char *)msg, (size_t)n, mac, &maclen);
+  n = snprintf(out, outlen, "t=%lld,v1=", t);
+  for (i = 0; i < 32; i++)
+    n += snprintf(out + n, outlen - (size_t)n, "%02x", mac[i]);
+}
+
+/* Send raw over a fresh connection, drive the listener, and return the
+ * status line's code; *resp (if given) gets the whole answer. */
+static int request(const char *raw, char *resp, size_t resplen)
+{
+  struct sockaddr_in a;
+  char buf[2048];
+  ssize_t n;
+  int c, fd, guard, code = -1;
+
+  c = socket(AF_INET, SOCK_STREAM, 0);
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons((unsigned short)port);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert_int_equal(connect(c, (struct sockaddr *)&a, sizeof(a)), 0);
+  assert_true(write(c, raw, strlen(raw)) == (ssize_t)strlen(raw));
+
+  fds[listener].cb(listener, 1, fds[listener].data);         /* accept */
+  for (guard = 0; guard < 16; guard++) {                     /* read until it answers and closes */
+    int any = 0;
+    for (fd = 0; fd < MAX_FDS; fd++)
+      if (fds[fd].used && fd != listener && fds[fd].data) {
+        fds[fd].cb(fd, 1, fds[fd].data);
+        any = 1;
+        break;
+      }
+    if (!any)
+      break;
+  }
+  n = read(c, buf, sizeof(buf) - 1);
+  close(c);
+  if (n <= 0)
+    return -1;
+  buf[n] = '\0';
+  sscanf(buf, "HTTP/1.1 %d", &code);
+  if (resp)
+    snprintf(resp, resplen, "%s", buf);
+  return code;
+}
+
+static int post(const char *path, const char *body, const char *sig)
+{
+  char raw[4096];
+  snprintf(raw, sizeof(raw),
+           "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+           "%s%s%sContent-Length: %zu\r\n\r\n%s",
+           path, sig ? "X-Webhook-Signature: " : "", sig ? sig : "", sig ? "\r\n" : "",
+           strlen(body), body);
+  return request(raw, NULL, 0);
+}
+
+static int setup_group(void **s)
+{
+  (void)s;
+  port = free_port();
+  return kc_init(&fake_ops, &fake_log_ops);
+}
+
+static int teardown_group(void **s)
+{
+  (void)s;
+  kc_webhook_shutdown();
+  kc_shutdown();
+  return 0;
+}
+
+#define EVENT(id) "{\"id\":\"" id "\",\"time\":1,\"realmName\":\"testnet\",\"resourceType\":\"USER\"," \
+                  "\"operationType\":\"DELETE\",\"resourcePath\":\"users/0b4a2f0e-1d4c-4c4a-9a1e-000000000001\"}"
+
+/* #301: a request that is not a POST to the webhook path is refused, not
+ * answered 200 as if a healthy endpoint had taken it. */
+static void test_wrong_method_or_path_is_refused(void **s)
+{
+  char resp[2048];
+  (void)s;
+  start(0);
+  assert_int_equal(request("GET / HTTP/1.1\r\nHost: x\r\n\r\n", resp, sizeof(resp)), 405);
+  assert_non_null(strstr(resp, "\r\nAllow: POST\r\n"));
+  assert_int_equal(post("/admin", "{}", NULL), 404);
+}
+
+/* #300: a rehash that re-creates the listener keeps the ids it accepted, so
+ * a captured delivery is still refused after it. */
+static void test_replay_is_refused_after_a_restart(void **s)
+{
+  char sig[128];
+  long long t = (long long)time(NULL);
+  (void)s;
+  start(0);
+  sign(EVENT("restart-1"), t, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("restart-1"), sig), 200);
+  assert_int_equal(post("/", EVENT("restart-1"), sig), 401);
+  start(7);                                          /* a setting other than the secret changed */
+  assert_int_equal(post("/", EVENT("restart-1"), sig), 401);
+}
+
+/* #300: a signed delivery that names no event id cannot be guarded against
+ * replay, and every signing SPI sends one: refused. */
+static void test_signed_event_without_an_id_is_refused(void **s)
+{
+  const char *body = "{\"time\":1,\"realmName\":\"testnet\",\"resourceType\":\"USER\","
+                     "\"operationType\":\"DELETE\",\"resourcePath\":\"users/x\"}";
+  struct kc_webhook_stats st;
+  char sig[128];
+  (void)s;
+  start(0);
+  sign(body, (long long)time(NULL), sig, sizeof(sig));
+  assert_int_equal(post("/", body, sig), 400);
+  kc_webhook_stats_get(&st);
+  assert_int_equal(st.events_no_id, 1);
+}
+
+/* #301: a flood of refusals writes one warning per cause per minute, and the
+ * next one says how many were held back. */
+static void test_refusals_do_not_flood_the_log(void **s)
+{
+  int i, before;
+  (void)s;
+  start(0);
+  before = warnings;
+  for (i = 0; i < 20; i++)
+    assert_int_equal(post("/", EVENT("flood"), "t=1,v1=00"), 401);   /* malformed */
+  assert_int_equal(warnings - before, 1);
+  assert_non_null(strstr(last_warning, "rejected request"));
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(test_wrong_method_or_path_is_refused),
+    cmocka_unit_test(test_replay_is_refused_after_a_restart),
+    cmocka_unit_test(test_signed_event_without_an_id_is_refused),
+    cmocka_unit_test(test_refusals_do_not_flood_the_log),
+  };
+  return cmocka_run_group_tests(tests, setup_group, teardown_group);
+}
