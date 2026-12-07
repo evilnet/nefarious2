@@ -105,6 +105,16 @@ static int stored_calls;
 static int relay_calls;
 static int notices_tried, notices_sent; /* rate-limited oper notices */
 static struct Client *session_member;   /* bounce_client_in_session() */
+/* bounce_account_renamed() calls: the client, the former account it was
+ * passed, the account the client carried then, and the order of the call
+ * among it and bounce_emit_alias_update(). */
+static struct Client *renamed[MAXREC];
+static char renamed_from[MAXREC][ACCOUNTLEN + 1];
+static char renamed_now[MAXREC][ACCOUNTLEN + 1];
+static int renamed_at[MAXREC];
+static int nrenamed;
+static int alias_update_at;             /* last bounce_emit_alias_update() */
+static int bouncer_calls;               /* the order counter */
 static struct Client *ban_cleared[MAXREC];  /* member_ban_cache_clear() */
 static int nban_clears;
 static int sasl_failures_counted;       /* sasl_failure_count() calls */
@@ -267,6 +277,7 @@ static int world_setup(void **state)
   nban_clears = 0;
   sasl_failures_counted = 0;
   session_member = NULL;
+  nrenamed = alias_update_at = bouncer_calls = 0;
   auth_result = 0;
   memset(LocalClientArray, 0, sizeof(LocalClientArray));
 
@@ -549,6 +560,19 @@ void bounce_emit_alias_update(struct Client *primary, const char *field,
                               const char *value)
 {
   (void)primary; (void)field; (void)value;
+  alias_update_at = ++bouncer_calls;
+}
+
+int bounce_account_renamed(struct Client *c, const char *old_account)
+{
+  assert_true(nrenamed < MAXREC);
+  renamed[nrenamed] = c;
+  ircd_strncpy(renamed_from[nrenamed], old_account ? old_account : "",
+               ACCOUNTLEN + 1);
+  ircd_strncpy(renamed_now[nrenamed], cli_user(c)->account, ACCOUNTLEN + 1);
+  renamed_at[nrenamed] = ++bouncer_calls;
+  nrenamed++;
+  return 1;
 }
 
 void bounce_sync_alias_identity(struct Client *primary)
@@ -1570,6 +1594,60 @@ static void test_account_m_switch_of_a_member_is_told(void **state)
   assert_int_equal(nlogged, 2);
 }
 
+/* A services rename re-files the user's bouncer session under the new
+ * name on every server (#280): left under the old one, the two halves of a
+ * split burst different accounts at the heal and both copies of the nick
+ * were killed.  The move is asked for with the client already on the new
+ * name and its former one, before the aliases are told (they find the
+ * session through the new name).  The user's own server's switch, a
+ * first login and a logout move nothing. */
+static void test_account_m_rename_refiles_the_session(void **state)
+{
+  struct Client *svs, *leaf, *hub2, *c, *r;
+  (void)state;
+
+  svs = services_link();
+  c = registered_user("own", 9);                       /* a primary of ours */
+  deliver(ms_account, svs, svs, "%s%s R xavier 1700000000", NumNick(c));
+  assert_int_equal(nrenamed, 0);                       /* R: no former name */
+
+  deliver(ms_account, svs, svs, "%s%s M yvonne", NumNick(c));
+  assert_string_equal(cli_user(c)->account, "yvonne");
+  assert_int_equal(nrenamed, 1);
+  assert_ptr_equal(renamed[0], c);
+  assert_string_equal(renamed_from[0], "xavier");
+  assert_string_equal(renamed_now[0], "yvonne");
+  assert_true(alias_update_at > renamed_at[0]);        /* aliases after */
+
+  /* Another server's primary, the rename relayed by its server. */
+  leaf = leaf_link("leaf.test", "AC]]]");
+  hub2 = leaf_link("hub2.test", "AD]]]");
+  r = remote_user("rem", leaf, "ACAAB", "zed");
+  deliver(ms_account, leaf, svs, "ACAAB M zed2");
+  assert_int_equal(nrenamed, 2);
+  assert_ptr_equal(renamed[1], r);
+  assert_string_equal(renamed_from[1], "zed");
+  assert_string_equal(renamed_now[1], "zed2");
+
+  /* A name the casemapping folds together is no change at all. */
+  deliver(ms_account, svs, svs, "ACAAB M ZED2");
+  assert_int_equal(nrenamed, 2);
+
+  /* The user's own server's switch, direct or relayed: no move. */
+  deliver(ms_account, leaf, leaf, "ACAAB M quinn 0");
+  deliver(ms_account, hub2, leaf, "ACAAB M rhea 0");
+  assert_string_equal(cli_user(r)->account, "rhea");
+  assert_int_equal(nrenamed, 2);
+
+  /* A server that is not services, not the user's: no move either. */
+  deliver(ms_account, hub2, hub2, "ACAAB M sam 0");
+  assert_int_equal(nrenamed, 2);
+
+  /* A logout leaves the session to the deauth. */
+  deliver(ms_account, svs, svs, "ACAAB U");
+  assert_int_equal(nrenamed, 2);
+}
+
 /* Account bans (~a:) match by account: a LOCAL member's cached ban
  * verdicts are forgotten whenever its account changes -- a login (R), a
  * change (M: a services rename or the user's own server's switch), a
@@ -1833,6 +1911,7 @@ int main(void)
     T(test_account_m_switch_carries_no_presence),
     T(test_account_r_carries_presence),
     T(test_account_m_switch_of_a_member_is_told),
+    T(test_account_m_rename_refiles_the_session),
     T(test_account_change_forgets_cached_bans),
     T(test_mech_list_broadcast_is_stored_and_relayed),
     T(test_mech_list_source_is_announcing_server),

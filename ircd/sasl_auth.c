@@ -972,9 +972,13 @@ int sasl_restart_mechanism_allowed(int token)
  * slot or a roster entry of ANY session (bounce_client_in_session(), the
  * check BOUNCER RESUME makes), or a held ghost.  Not bounce_get_session():
  * it looks a session up through the client's CURRENT account, and a
- * primary whose account services renamed (AC M) stays in a session filed
- * under the old name -- read as no member, its switch would leave that
- * session's primary on another account than its devices (#219's shape). */
+ * member can carry another account than the one its session is filed
+ * under.  A services rename (AC M from services) no longer leaves one:
+ * the session follows it (bounce_account_renamed(), #280).  A switch
+ * announced by the member's own server still does (an older build or a
+ * race; m_account.c applies it and warns, and the session keeps its
+ * name) -- read as no member, a further switch would leave that session's
+ * primary on another account than its devices (#219's shape). */
 static int sasl_session_member(struct Client *sptr)
 {
   return bounce_client_in_session(sptr) || IsBouncerHold(sptr);
