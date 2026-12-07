@@ -110,6 +110,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   struct Channel *chptr = 0;
   struct ModeBuf mbuf;
   struct Membership *member;
+  struct Membership *own_member;
   int hoflags = 0;
   int lb;
 
@@ -150,7 +151,11 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   ClrFlag(sptr, FLAG_TS8);
 
-  member = find_member_link(chptr, sptr);
+  /* The setter's status: a device of ours acts by its primary's
+   * (find_acting_member(), #305); whether it is on the channel at all is
+   * its own membership. */
+  own_member = find_member_link(chptr, sptr);
+  member = find_acting_member(chptr, sptr);
 
   if (parc < 3) {
     char modebuf[MODEBUFLEN];
@@ -178,7 +183,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       return modebuf_flush(&mbuf);
     } else
       mode_parse(0, cptr, sptr, chptr, parc - 2, parv + 2,
-		 (member ? MODE_PARSE_NOTOPER : MODE_PARSE_NOTMEMBER), member);
+		 (own_member ? MODE_PARSE_NOTOPER : MODE_PARSE_NOTMEMBER), member);
     return 0;
   }
 

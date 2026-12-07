@@ -994,10 +994,11 @@ static int has_ops_override(struct Client *sptr, struct Channel *chptr)
   if (IsOper(sptr) || IsAnOper(sptr))
     return 1;
 
-  /* Check if user is channel op */
+  /* Check if user is channel op: by the acting membership, a device of
+   * ours by its primary's (find_acting_member(), #305). */
   if (chptr) {
-    member = find_member_link(chptr, sptr);
-    if (member && IsChanOp(member))
+    member = find_acting_member(chptr, sptr);
+    if (member && !IsZombie(member) && IsChanOp(member))
       return 1;
   }
 

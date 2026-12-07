@@ -1239,6 +1239,42 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
   return 0;
 }
 
+/** The membership whose status says what @a cptr may do in @a chptr as
+ * a channel operator (TOPIC under +t, KICK, MODE, INVITE, REDACT of
+ * another's message, HISTORY SET, RENAME, the chathistory ops override).
+ * A bouncer device of ours acts by its primary's status (#305), as it
+ * speaks by it (device_can_send_to_channel()): everyone else sees only
+ * the primary's face, the device's MODE and KICK reach the other servers
+ * as the primary's, and a device's own alias membership is not kept in
+ * step with the primary's status everywhere (a status the primary lost
+ * while the device's server could not hear of it stays on the device).
+ * So for a device that is a member here: the primary's membership when
+ * the primary is a member (not a zombie); else, in a local (&) channel,
+ * the device's own -- another server's primary can never be a member
+ * there, so a device left in one (its face swapped to another server's
+ * client, or its primary parted) is judged as the member it is; else
+ * NULL, no status (an orphan, or a primary not in a global channel).  A
+ * device's zombie membership is returned as is.  Anyone else: its own
+ * membership (find_member_link()).
+ * @param chptr The channel.
+ * @param cptr The client acting.
+ * @returns The membership to judge by, or NULL. */
+struct Membership *find_acting_member(struct Channel *chptr,
+                                      struct Client *cptr)
+{
+  struct Membership *own = find_member_link(chptr, cptr);
+  struct Membership *pm;
+  struct Client *primary;
+
+  if (!own || IsZombie(own) || !MyUser(cptr) || !IsBouncerAlias(cptr))
+    return own;
+  if (!(primary = cli_alias_primary(cptr)))
+    return NULL;
+  if ((pm = find_member_link(chptr, primary)) && !IsZombie(pm))
+    return pm;
+  return IsLocalChannel(chptr->chname) && !pm ? own : NULL;
+}
+
 /** Check if a user is a Zombie on a specific channel.
  *
  * @param cptr		The client to check.
@@ -4401,8 +4437,12 @@ mode_parse_apass(struct ParseState *state, int *flag_p)
 	 channel manager) during a net.break, and only sets the Apass
 	 after the net rejoined, they will have oplevel MAXOPLEVEL on
 	 all remote servers. */
-      if (state->member)
+      if (state->member) {
         SetOpLevel(state->member, 0);
+        /* A primary's devices keep its level, as for its op status
+         * (their alias memberships mirror the primary's, #305). */
+        bounce_sync_alias_chanmodes(state->chptr, state->member->user);
+      }
     } else { /* remove the old apass */
       *state->chptr->mode.apass = '\0';
       /* Clear Upass so that there is never a Upass set when a zannel is burst. */

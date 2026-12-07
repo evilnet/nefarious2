@@ -493,8 +493,12 @@ void pending_rename_complete(struct PendingRename *pr)
    * request time — requester still a chanop member, channel still
    * MODE_REGISTERED — before letting the approved rename land on it. */
   {
-    struct Membership *member = find_channel_member(pr->client, chptr);
-    if (!member || !IsChanOp(member) || !rename_oplevel_ok(chptr, member)
+    /* By the acting membership, as m_rename judged it (#305). */
+    struct Membership *member = find_channel_member(pr->client, chptr)
+                                ? find_acting_member(chptr, pr->client)
+                                : NULL;
+    if (!member || IsZombie(member) || !IsChanOp(member)
+        || !rename_oplevel_ok(chptr, member)
         || !(chptr->mode.mode & MODE_REGISTERED)) {
       log_write(LS_DEBUG, L_WARNING, 0,
                 "pending_rename_complete: channel %s changed identity while "
@@ -4080,8 +4084,11 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return send_reply(sptr, ERR_NOTONCHANNEL, oldname);
   }
 
-  /* Check if user is a channel operator */
-  if (!IsChanOp(member)) {
+  /* Check if user is a channel operator: by the acting membership, a
+   * device of ours by its primary's (find_acting_member(), #305).  The
+   * oplevel below is read from the same one. */
+  if (!(member = find_acting_member(chptr, sptr)) || IsZombie(member)
+      || !IsChanOp(member)) {
     return send_reply(sptr, ERR_CHANOPRIVSNEEDED, oldname);
   }
 
