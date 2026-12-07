@@ -182,13 +182,10 @@ netride_exmodes(int parc, char **parv, const char *curr_key)
 
 /** Whether a BURST's winning modes shut @a victim out of @a chptr (the
  * Net Rider rule): a key it did not match, or +i/+r/+a/+O/+Z it does not
- * pass.  @a victim is never a bouncer device on its own.  +Z counts the
- * session's connections that are in this channel: the victim itself and
- * the devices whose alias memberships are here (channel_has_plaintext_of(),
- * #165).  Nothing yet drops a plaintext device's membership alone when +Z
- * arrives, so one in the channel takes its primary out with it; a device
- * that is not in the channel does not, as it does not keep its primary
- * out of a +Z JOIN (join_sslonly_refused()).
+ * pass.  @a victim is never a bouncer device on its own.  +Z judges the
+ * victim's own connection: its plaintext devices' alias memberships have
+ * left the channel before this pass (sslonly_drop_plaintext_devices(),
+ * #165), so a device no longer takes its primary out with it.
  * @param[in] chptr The channel.
  * @param[in] victim A local user, a session's primary when it is in one.
  * @param[in] check_modes netride_modes() of the BURST.
@@ -208,8 +205,7 @@ netride_kicks(struct Channel *chptr, struct Client *victim, int check_modes,
     return 1;
   if ((check_exmodes & EXMODE_OPERONLY) && !IsAnOper(victim))
     return 1;
-  if ((check_exmodes & EXMODE_SSLONLY)
-      && channel_has_plaintext_of(chptr, victim))
+  if ((check_exmodes & EXMODE_SSLONLY) && !IsSSL(victim))
     return 1;
   return 0;
 }
@@ -633,6 +629,11 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       {
         /* Clear any outstanding rogue invites */
         mode_invite_clear(chptr);
+        /* The winning +Z takes our plaintext devices out first, alone
+         * (#165): it does not take their primaries.  No channel goes: a
+         * device leaves only while its primary is a live member. */
+        if (check_exmodes & EXMODE_SSLONLY)
+          sslonly_drop_plaintext_devices(chptr);
         /* Kick as netrider each local user the winning modes shut out
          * (netride_kicks()).  A bouncer session is kicked once, as its
          * primary: a device's alias membership is never kicked on its own

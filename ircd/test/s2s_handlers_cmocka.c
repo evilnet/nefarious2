@@ -808,10 +808,9 @@ void metadata_burst_mark(struct Client *link, struct Channel *chptr, int lost)
   (void)link; (void)chptr; (void)lost;
 }
 
-int channel_has_plaintext_of(const struct Channel *chptr, struct Client *who)
+void sslonly_drop_plaintext_devices(struct Channel *chptr)
 {
   (void)chptr;
-  return !IsSSL(who);
 }
 
 struct Channel *hSeekChannel(const char *name)
