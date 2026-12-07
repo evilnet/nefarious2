@@ -59,6 +59,14 @@ static void       *cfg_reject_data = NULL;
  * forget an id whose signature is still fresh. */
 static struct kc_replay_ring replay_ring;
 static int         replay_ring_ready = 0;
+/* How long the ring keeps an id: by the widest signature window configured
+ * since it was set up, never a narrower later one -- an id let go under a
+ * window a rehash then widened would let its delivery play back.  And the
+ * oldest signature time the ring is complete for: a widening rehash cannot
+ * bring back ids the narrower window already let go, so a delivery signed
+ * before the ring's memory of that time began is refused (0: none). */
+static int         replay_window = 0;
+static long long   replay_floor = 0;
 
 /* Listener */
 static int         listener_fd = -1;
@@ -224,6 +232,16 @@ kc_webhook_init(const struct kc_webhook_config *config,
     if (!replay_ring_ready) {
         kc_replay_ring_init(&replay_ring);
         replay_ring_ready = 1;
+    }
+    if (cfg_signature_window > replay_window) {
+        /* Ids older than twice the old window are already gone (the
+         * ring's own retention, kc_webhook_sig.c). */
+        if (replay_window) {
+            long long floor_t = (long long)time(NULL) - 2LL * replay_window;
+            if (floor_t > replay_floor)
+                replay_floor = floor_t;
+        }
+        replay_window = cfg_signature_window;
     }
 
     event_callback = cb;
@@ -815,7 +833,17 @@ process_request(struct wh_conn *conn, const char **msg)
              * SPI signed again later is its own retry of an event we already
              * queued (its answer was lost): answered 200 so the retries stop,
              * not queued again. */
-            switch (kc_replay_ring_check(&replay_ring, id, t_sig, now, cfg_signature_window)) {
+            /* Signed before the ring's memory begins (a rehash widened the
+             * window past what the ring kept): whether it was accepted
+             * before cannot be told, so it is refused like a stale one. */
+            if (sig == KC_SIG_OK && t_sig < replay_floor) {
+                stats.events_rejected_auth++;
+                reject(conn, "signed before a widened window");
+                json_decref(root);
+                *msg = "Unauthorized";
+                return 401;
+            }
+            switch (kc_replay_ring_check(&replay_ring, id, t_sig, now, replay_window)) {
             case KC_RING_REPLAY:
                 stats.events_replayed++;
                 reject(conn, "replay");
