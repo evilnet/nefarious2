@@ -1337,8 +1337,10 @@ struct bounce_swap_facts {
   int local_channel;     /**< the channel is a local (&) one */
   int survivor_member;   /**< the survivor is in the channel already */
   int ssl_only;          /**< the channel is +Z */
-  int plaintext;         /**< the survivor, or a device of its session this
-                          *   server knows, is not on TLS (m_join's +Z rule) */
+  int survivor_plaintext; /**< the survivor is not on TLS (m_join's +Z
+                           *   rule, per connection: #165) */
+  int face_plaintext;    /**< the face, whose membership stays in place as
+                          *   its device's, is not on TLS */
   int oper_only;         /**< the channel is +O */
   int survivor_oper;     /**< the survivor is an IRC operator */
   int admin_only;        /**< the channel is +a */
@@ -1356,8 +1358,12 @@ struct bounce_swap_facts {
  * member of it.
  *
  * Unless the survivor may not be in the channel by the channel's
- * admission modes -- +Z while the survivor or a device of its session is
- * plaintext, +O for a non-oper, +a for a non-admin, m_join's rules: then
+ * admission modes -- +Z while the survivor is plaintext, +O for a
+ * non-oper, +a for a non-admin, m_join's rules -- or the face may not stay
+ * in it as a device (+Z while the face is plaintext: nothing would drop
+ * that device's membership later).  The session's other devices do not
+ * count: a plaintext one is kept out of a +Z channel by the mirror
+ * (bouncer invariant #17; per connection, #165).  Then
  * the face leaves the channel (KICK), on its server and on the legacy
  * links that hold it there, the one outcome every server agrees on.
  *

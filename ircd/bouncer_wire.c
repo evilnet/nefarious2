@@ -606,8 +606,9 @@ bounce_swap_membership(const struct bounce_swap_facts *f)
    * client of another server can be in, that the survivor is not in. */
   if (f->face_alias || f->zombie || f->local_channel || f->survivor_member)
     return BOUNCE_SWAP_SKIP;
-  /* The channel's admission modes, as m_join reads them. */
-  if ((f->ssl_only && f->plaintext)
+  /* The channel's admission modes, as m_join reads them, for the
+   * survivor; +Z for the face too, which stays in as a device. */
+  if ((f->ssl_only && (f->survivor_plaintext || f->face_plaintext))
       || (f->oper_only && !f->survivor_oper)
       || (f->admin_only && !f->survivor_admin))
     return BOUNCE_SWAP_KICK;
