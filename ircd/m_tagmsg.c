@@ -359,11 +359,24 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     }
 
     /* A recipient who silences the sender gets nothing from them, as for
-     * PRIVMSG and NOTICE (relay_private_refused()): no delivery, no echo,
-     * nothing stored.  For a remote target this is the part of its list
-     * this server knows; the target's server checks the rest. */
-    if (is_silenced(sptr, acptr, 0))
+     * PRIVMSG and NOTICE (relay_private_refused()): no delivery, nothing
+     * stored.  The sender is answered as for a delivered TAGMSG -- the
+     * echo, with a msgid of its own -- so that a bare ACK does not tell
+     * them they are silenced (#227).  For a remote target this is the
+     * part of its list this server knows; the target's server checks the
+     * rest. */
+    if (is_silenced(sptr, acptr, 0)) {
+      if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
+        char dm_msgid[64];
+
+        generate_msgid(dm_msgid, sizeof(dm_msgid));
+        sendcmdto_set_client_event(dm_msgid, history_event_time_ms(NULL));
+        sendcmdto_one_client_tags(sptr, MSG_TAGMSG, sptr, client_tags,
+                                  "%C", acptr);
+        sendcmdto_set_client_msgid(NULL);
+      }
       return 0;
+    }
 
     {
       char dm_msgid[64];
