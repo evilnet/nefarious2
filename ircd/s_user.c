@@ -4414,25 +4414,24 @@ int has_positive_silence(const struct Client *cptr)
   return 0;
 }
 
-/** Check whether \a sptr is allowed to send a message to \a acptr.
- * If \a sptr is a remote user, it means some server has an outdated
- * SILENCE list for \a acptr, so send the missing SILENCE mask(s) back
- * in the direction of \a sptr.  Skip the check if \a sptr is a server.
+/** Whether \a owner's SILENCE list refuses \a sptr.  When it does, \a sptr
+ * is a remote user and \a tell is set, some server has an outdated
+ * SILENCE list for \a owner: the missing mask(s) are sent back in the
+ * direction of \a sptr, under \a owner.
  * @param[in] sptr Client trying to send a message.
- * @param[in] acptr Destination of message.
- * @return Non-zero if \a sptr is SILENCEd by \a acptr, zero if not.
- */
-int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
+ * @param[in] owner Client whose SILENCE list is read.
+ * @param[in] ischanmsg Non-zero for a channel message.
+ * @param[in] tell Non-zero when the mask may be sent back under \a owner.
+ * @return Non-zero if \a owner's list refuses \a sptr. */
+static int silenced_by(struct Client *sptr, struct Client *owner,
+                       int ischanmsg, int tell)
 {
   struct Ban *found;
   struct User *user;
   size_t buf_used, slen;
   char buf[BUFSIZE];
 
-  if (ischanmsg && !feature_bool(FEAT_SILENCE_CHANMSGS))
-    return 0;
-
-  if (IsServer(sptr) || IsMe(sptr) || !(user = cli_user(acptr))
+  if (!(user = cli_user(owner))
       || !(found = find_ban(sptr, user->silence, EBAN_NONE, 0)))
     return 0;
   assert(!(found->flags & BAN_EXCEPTION));
@@ -4440,7 +4439,7 @@ int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
   if (ischanmsg && feature_bool(FEAT_SILENCE_CHANMSGS))
     return 1;
 
-  if (!MyConnect(sptr)) {
+  if (!MyConnect(sptr) && tell) {
     /* Buffer positive silence to send back. */
     buf_used = strlen(found->banstr);
     memcpy(buf, found->banstr, buf_used);
@@ -4451,7 +4450,7 @@ int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
       slen = strlen(found->banstr);
       if (buf_used + slen + 4 > 400) {
         buf[buf_used] = '\0';
-        sendcmdto_one(acptr, CMD_SILENCE, cli_from(sptr), "%C %s", sptr, buf);
+        sendcmdto_one(owner, CMD_SILENCE, cli_from(sptr), "%C %s", sptr, buf);
         buf_used = 0;
       }
       if (buf_used)
@@ -4464,11 +4463,52 @@ int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
     /* Flush silence buffer. */
     if (buf_used) {
       buf[buf_used] = '\0';
-      sendcmdto_one(acptr, CMD_SILENCE, cli_from(sptr), "%C %s", sptr, buf);
+      sendcmdto_one(owner, CMD_SILENCE, cli_from(sptr), "%C %s", sptr, buf);
       buf_used = 0;
     }
   }
   return 1;
+}
+
+/** Check whether \a sptr is allowed to send a message to \a acptr.
+ * If \a sptr is a remote user, it means some server has an outdated
+ * SILENCE list for \a acptr, so send the missing SILENCE mask(s) back
+ * in the direction of \a sptr.  Skip the check if \a sptr is a server.
+ *
+ * A private message for a bouncer device is the session's (#305): its
+ * copy reaches the device's server addressed to the device (the forward
+ * of a single line, a multiline batch's fallback lines), and everyone
+ * else sees only the primary's face, so the primary's list decides, as
+ * this server knows it; the device's own list (a SILENCE typed on the
+ * device) still counts too.  A mask found in the primary's list is sent
+ * back under the primary only when the primary is not in the sender's
+ * direction: the network is a tree, so then the next server toward the
+ * sender reaches the primary through us; otherwise the line would arrive
+ * over a link that is not the primary's direction there, and the
+ * primary's own server sends it back when its copy arrives.  A channel
+ * message keeps the member's own list: what a server is routed for its
+ * channels (channel_has_local_member()) reads that list.
+ * @param[in] sptr Client trying to send a message.
+ * @param[in] acptr Destination of message.
+ * @param[in] ischanmsg Non-zero for a channel message.
+ * @return Non-zero if \a sptr is SILENCEd by \a acptr, zero if not.
+ */
+int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
+{
+  struct Client *primary;
+
+  if (ischanmsg && !feature_bool(FEAT_SILENCE_CHANMSGS))
+    return 0;
+
+  if (IsServer(sptr) || IsMe(sptr))
+    return 0;
+
+  if (!ischanmsg && IsBouncerAlias(acptr)
+      && (primary = cli_alias_primary(acptr)) && primary != acptr
+      && silenced_by(sptr, primary, 0, cli_from(primary) != cli_from(sptr)))
+    return 1;
+
+  return silenced_by(sptr, acptr, ischanmsg, 1);
 }
 
 /** Set a users cloaked host and IP
