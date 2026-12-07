@@ -1076,6 +1076,18 @@ int bounce_enabled_for(struct Client *cptr)
   return bounce_enabled();
 }
 
+/** See include/bouncer_session.h. */
+int bounce_tls_refused(struct Client *cptr)
+{
+#ifdef USE_SSL
+  /* FLAG_SSL (+z), as +Z reads it: a WEBIRC gateway's "secure" sets it on
+   * a connection whose own socket is not TLS, and clears it otherwise. */
+  return feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !IsSSL(cptr);
+#else
+  return 0;
+#endif
+}
+
 /* ---------------------------------------------------------------- */
 /* M4b reconciler helpers                                            */
 /* ---------------------------------------------------------------- */
@@ -1672,11 +1684,8 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     struct bounce_choose_row rows[BOUNCE_CHOOSE_MAX_ROWS];
     struct bounce_choice ch;
     enum bounce_choose_kind kind;
-    int n, i, idx, tls_refused = 0;
+    int n, i, idx, tls_refused = bounce_tls_refused(cptr);
 
-#ifdef USE_SSL
-    tls_refused = feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !cli_socket(cptr).ssl;
-#endif
   rechoose:
     n = bounce_choose_read(cptr, account, sessions, rows, "Keycloak-id check", 1);
     bounce_choose(rows, n, tls_refused, &ch);
@@ -1888,16 +1897,22 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       return BOUNCE_RESUME_ALIAS_LOCAL;
 
     case BOUNCE_CHOOSE_TLS:
+      /* A plaintext login under BOUNCER_REQUIRE_TLS, where the account has
+       * a session it would go into: held or live, its primary here or on
+       * another server, or none to reclaim (#308).  Registering beside it
+       * would collide with its primary, as for FULL: refuse. */
+      log_write(LS_USER, L_INFO, 0,
+                "Bouncer: refusing plaintext client of %s: session %s requires "
+                "TLS (BOUNCER_REQUIRE_TLS)", account, session->hs_sessid);
+      *out_session = session;
+      return BOUNCE_RESUME_REJECT_TLS;
+
     case BOUNCE_CHOOSE_FULL:
       /* ACTIVE session with live primary but no alias slot available
-       * (max reached, or TLS policy).  Letting this connection proceed
-       * to register_user's NICK N broadcast would collide with the
-       * primary (same user@host) on any upstream hub that already has
-       * the primary.  Reject instead. */
-      if (kind == BOUNCE_CHOOSE_TLS)
-        log_write(LS_USER, L_INFO, 0,
-                  "Bouncer: skipping alias for plaintext client of %s (REQUIRE_TLS)",
-                  account);
+       * (max reached).  Letting this connection proceed to
+       * register_user's NICK N broadcast would collide with the primary
+       * (same user@host) on any upstream hub that already has the
+       * primary.  Reject instead. */
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: REJECT_DUPLICATE for %s session %s "
                 "(alias_count=%u)",
@@ -1907,6 +1922,16 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       return BOUNCE_RESUME_REJECT_DUPLICATE;
 
     case BOUNCE_CHOOSE_NONE:
+      /* BOUNCER_REQUIRE_TLS: a plaintext login makes no session either
+       * (#308).  Its session's revive and every attach would refuse that
+       * same login once it disconnected, for as long as the hold lasts:
+       * it registers on its own, in no session, as an ordinary client. */
+      if (tls_refused) {
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session: plaintext "
+                  "under BOUNCER_REQUIRE_TLS", cli_name(cptr), account);
+        return 0;
+      }
       break;
 
     case BOUNCE_CHOOSE_FOREIGN:
@@ -11764,9 +11789,7 @@ static enum bounce_hold_on_plan hold_on_read(struct Client *cptr,
   }
   if (!f.member && !f.foreign_member) {
     f.burst = bounce_links_mid_burst();
-#ifdef USE_SSL
-    f.tls_refused = feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !cli_socket(cptr).ssl;
-#endif
+    f.tls_refused = bounce_tls_refused(cptr);
     n = bounce_choose_read(cptr, cli_account(cptr), sessions, rows, "hold on", 0);
     bounce_choose(rows, n, f.tls_refused, &f.choice);
     if (f.choice.index >= 0) {
@@ -11998,8 +12021,8 @@ void bounce_hold_on_fail(struct Client *to, const char *command,
     break;
   case BOUNCE_HOLD_REFUSE_TLS:
     code = "TLS_REQUIRED";
-    text = "The account's session requires a TLS connection; reconnect "
-           "with TLS to join it";
+    /* Joining the account's session or making one alike (#308). */
+    text = "Bouncer sessions require a TLS connection; reconnect with TLS";
     break;
   case BOUNCE_HOLD_REFUSE_UNREACHABLE:
     /* Not a passing state: no "try again" (fix round 1, item 4), and no
