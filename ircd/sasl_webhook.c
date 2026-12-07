@@ -49,7 +49,11 @@ static struct sasl_webhook_stats wh_stats;
 
 #define WH_SUBJECT_MAX_NAMES WH_RELAY_MAX_NAMES
 
-/** Add a name to the list unless it is there; the cap is a rename race. */
+/** Add a name to the list unless it is there; the cap is a rename race.
+ * A name longer than ACCOUNTLEN is no account's (a login refuses one, see
+ * sasl_handle_plain()): it is left out, not cut to ACCOUNTLEN, which would
+ * name the account that has its first ACCOUNTLEN bytes and log that one
+ * out or kill it instead. */
 static int names_add(char names[][ACCOUNTLEN + 1], int n, int max,
                      const char *name)
 {
@@ -57,6 +61,12 @@ static int names_add(char names[][ACCOUNTLEN + 1], int n, int max,
 
   if (!name || !name[0])
     return n;
+  if (!webhook_name_is_account(name)) {
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "WEBHOOK: name %.64s is longer than an account name (%d); "
+              "no account has it, so it is not walked", name, ACCOUNTLEN);
+    return n;
+  }
   for (i = 0; i < n; i++)
     if (0 == ircd_strcmp(names[i], name))
       return n;

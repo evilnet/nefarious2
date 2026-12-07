@@ -283,6 +283,24 @@ static void test_relay_parse_rejects_junk(void **s)
   assert_int_equal(webhook_relay_parse(5, badkind, NULL), 0);
 }
 
+/* #302: a name longer than ACCOUNTLEN is no account's. */
+static void test_name_is_account(void **state)
+{
+  char at[ACCOUNTLEN + 1], over[ACCOUNTLEN + 2];
+
+  (void)state;
+  memset(at, 'a', ACCOUNTLEN);
+  at[ACCOUNTLEN] = '\0';
+  memset(over, 'a', ACCOUNTLEN + 1);
+  over[ACCOUNTLEN + 1] = '\0';
+  assert_true(webhook_name_is_account("alice"));
+  assert_true(webhook_name_is_account(at));
+  assert_false(webhook_name_is_account(over));
+  assert_false(webhook_name_is_account("averyveryverylongkeycloakname"));
+  assert_false(webhook_name_is_account(""));
+  assert_false(webhook_name_is_account(NULL));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -297,6 +315,7 @@ int main(void)
     cmocka_unit_test(test_since_honours_max),
     cmocka_unit_test(test_valid_id_and_kind),
     cmocka_unit_test(test_entry_carries_kind_id_and_name),
+    cmocka_unit_test(test_name_is_account),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

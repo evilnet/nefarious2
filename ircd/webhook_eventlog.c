@@ -242,3 +242,8 @@ int webhook_relay_parse(int parc, char *parv[], struct WebhookRelay *out)
   out->catchup  = parc >= 6;
   return 1;
 }
+
+int webhook_name_is_account(const char *name)
+{
+  return name && name[0] && strlen(name) <= ACCOUNTLEN;
+}

@@ -109,4 +109,11 @@ struct WebhookRelay {
  * than B). */
 extern int webhook_relay_parse(int parc, char *parv[], struct WebhookRelay *out);
 
+/** Can \a name be an account's?  Not when it is empty or longer than
+ * ACCOUNTLEN: a login refuses such a name, so no account has it.  An
+ * event's name is copied into an ACCOUNTLEN buffer only when this says
+ * yes, so a cut copy never names the account that happens to have its
+ * first ACCOUNTLEN bytes. */
+extern int webhook_name_is_account(const char *name);
+
 #endif /* INCLUDED_webhook_eventlog_h */
