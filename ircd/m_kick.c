@@ -441,7 +441,9 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * operator, bounce the kick
    */
   if (!IsServer(sptr) && !IsChannelService(sptr) && member && cli_from(who) != cptr &&
-      (!(sptr_link = find_member_link(chptr, sptr)) ||
+      /* A device by its primary's status (find_acting_member(), #305),
+       * as its own server judged it. */
+      (!(sptr_link = find_acting_member(chptr, sptr)) ||
         (!IsChanOp(sptr_link) && !IsHalfOp(sptr_link)))) {
     sendto_opmask_butone(0, SNO_HACK2, "HACK: %C KICK %H %C %s", sptr, chptr,
 			 who, comment);
