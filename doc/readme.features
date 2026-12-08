@@ -924,6 +924,7 @@ one, by any route:
  - A plaintext login of an account that has no session registers as an
    ordinary client in no session (its disconnect ends it, nothing is
    held), even on a bouncer-class port or with BOUNCER_DEFAULT_HOLD.
+   It is told so by NOTE BOUNCER TLS_REQUIRED.
  - A plaintext login of an account that has a session -- held or live,
    on this server or another -- is refused with "This account's session
    requires TLS; connect with TLS".  It is not attached, and it cannot

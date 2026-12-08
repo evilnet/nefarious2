@@ -32,6 +32,10 @@
 struct UserStatistics UserStats;
 void bounce_sync_alias_part(struct Channel *chptr, struct Client *who)
 { (void)chptr; (void)who; fail(); }
+/* ... and -Z's return of the devices (sslonly_restore_devices()): no
+ * member here has a session, so the mirror files nothing. */
+void bounce_sync_alias_join(struct Channel *chptr, struct Client *who)
+{ (void)chptr; (void)who; }
 void presence_on_channel_remove(struct Client *who, struct Channel *chptr)
 { (void)who; (void)chptr; fail(); }
 void schedule_destruct_event_48h(struct Channel *chptr) { (void)chptr; fail(); }

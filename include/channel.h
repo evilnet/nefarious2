@@ -659,6 +659,8 @@ extern int join_sslonly_refused(const struct Channel *chptr,
 extern int sslonly_drops_member(struct Channel *chptr,
                                 const struct Membership *m);
 extern void sslonly_drop_plaintext_devices(struct Channel *chptr);
+extern void sslonly_drop_device_memberships(struct Client *device);
+extern void sslonly_restore_devices(struct Channel *chptr);
 
 extern void remove_user_from_channel(struct Client *sptr, struct Channel *chptr);
 #ifdef USE_ROCKSDB

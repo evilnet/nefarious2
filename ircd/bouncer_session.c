@@ -1916,6 +1916,11 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
         log_write(LS_USER, L_INFO, 0,
                   "Bouncer: %s for %s registers in no session: plaintext "
                   "under BOUNCER_REQUIRE_TLS", cli_name(cptr), account);
+        /* Told, as a refused attach is (TLS_REQUIRED), so a client that
+         * expected its session knows why it has none. */
+        send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
+                  "Connected without a bouncer session: bouncer sessions "
+                  "require a TLS connection");
         return 0;
       }
       break;
@@ -9769,8 +9774,10 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
 
 #ifdef USE_SSL
   /* Gate: Refuse revival if ghost is in +Z channels and temp is plaintext.
-   * A non-TLS connection cannot be in SSL-only channels. */
-  if (!con_socket(temp_con).ssl && cli_user(ghost)) {
+   * A non-TLS connection cannot be in SSL-only channels.  FLAG_SSL, as
+   * +Z and BOUNCER_REQUIRE_TLS read it (a WEBIRC gateway's "secure" sets
+   * it on a plaintext socket); Step 10 carries the same flag over. */
+  if (!IsSSL(temp) && cli_user(ghost)) {
     for (member = cli_user(ghost)->channel; member; member = member->next_channel) {
       if (member->channel->mode.exmode & EXMODE_SSLONLY) {
         Debug((DEBUG_INFO,
@@ -10185,10 +10192,12 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   }
 
 #ifdef USE_SSL
-  /* Step 10: Update FLAG_SSL and channel nonsslusers counters */
+  /* Step 10: Update FLAG_SSL and channel nonsslusers counters.  The new
+   * connection's own FLAG_SSL, the flag the gates above judged, not the
+   * socket: a WEBIRC gateway's "secure" sets it on a plaintext socket. */
   {
     int was_ssl = IsSSL(ghost) ? 1 : 0;   /* flag beyond bit 31: never store the mask in an int */
-    int now_ssl = (con_socket(ghost_con).ssl != NULL);
+    int now_ssl = IsSSL(temp) ? 1 : 0;
     if (now_ssl && !was_ssl) {
       SetSSL(ghost);
       if (cli_user(ghost)) {
@@ -11382,6 +11391,10 @@ int bounce_finish_live_primary_demote(struct Client *demoted_alias,
    * goes to the channels: the BX C below is the network's identity update,
    * and an alias membership is not shown in NAMES. */
   bounce_alias_take_face(demoted_alias, new_primary, BOUNCE_FACE_LIVE);
+  /* A plaintext face that stayed in a +Z channel beside its survivor (the
+   * swap's SKIP) is a device there now: it leaves, as every plaintext
+   * device does (#165), before the BX C below lists its channels. */
+  sslonly_drop_device_memberships(demoted_alias);
 
   /* Broadcast BX C so other peers learn about the newly-aliased
    * local connection — they'll create a remote-alias replica with
@@ -14231,6 +14244,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   char *parv[2] = { NULL, NULL };
   int active;
   time_t prior;
+  int own_ssl = IsSSL(sptr) ? 1 : 0;   /* before bounce_copy_umodes() */
 
   assert(sptr != NULL);
   assert(session != NULL);
@@ -14379,9 +14393,12 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   }
 
   /* Re-assert the alias's own SSL state — bounce_copy_umodes copies the
-   * primary's FLAG_SSL, but local aliases have their own TLS connection. */
+   * primary's FLAG_SSL, but local aliases have their own TLS connection.
+   * Its own flag as it registered, not the socket: a WEBIRC gateway's
+   * "secure" sets it on a plaintext socket, and BOUNCER_REQUIRE_TLS and
+   * +Z judged that flag. */
 #ifdef USE_SSL
-  if (cli_socket(sptr).ssl)
+  if (own_ssl)
     SetSSL(sptr);
   else
     ClearSSL(sptr);
@@ -15347,6 +15364,9 @@ track_alias:
   /* ... and the primary's privileges, on this copy too: the device may be
    * the session's primary one day (bounce_copy_privs()). */
   bounce_copy_privs(primary, alias);
+  /* A plaintext device keeps no +Z membership it held as a face (a
+   * demote's, #165): its own server drops it there as here. */
+  sslonly_drop_device_memberships(alias);
 
   /* Track the alias in its session's record (a re-filed alias has its
    * record chosen above), once. */

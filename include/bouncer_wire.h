@@ -1557,7 +1557,9 @@ enum bounce_resume_route {
   BOUNCE_ROUTE_RECLAIM,          /**< a live session with no primary:
                                   *   become its primary */
   BOUNCE_ROUTE_REJECT_KC,        /**< refuse: another Keycloak user's */
-  BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room, or TLS */
+  BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room */
+  BOUNCE_ROUTE_REJECT_TLS,       /**< refuse: a plaintext login under
+                                  *   BOUNCER_REQUIRE_TLS (#308) */
   BOUNCE_ROUTE_DEFER             /**< wait: the session's primary is on its
                                   *   way (the login is deferred again) */
 };
