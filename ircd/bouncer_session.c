@@ -14322,9 +14322,16 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   char *parv[2] = { NULL, NULL };
   int active;
   time_t prior;
+  char login_kc_id[ACCOUNT_ID_LEN + 1];
 
   assert(sptr != NULL);
   assert(session != NULL);
+
+  /* The Keycloak id this device's own login proved, before Step 2 gives it
+   * the primary's face (and with it the primary's id, "" for a session
+   * that began with an X3 login).  The session adopts it below. */
+  ircd_strncpy(login_kc_id, cli_user(sptr) ? cli_user(sptr)->kc_id : "",
+               sizeof(login_kc_id));
 
   /* A device that declared itself away before registration is no activity
    * (bounce_connect_is_activity()): its clock -- register_user() set it to
@@ -14626,6 +14633,18 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
       bounce_emit_last_active(alias_full, cli_user(sptr)->last);
     }
   } /* end YYXXX numeric scope */
+
+  /* A session without a Keycloak id adopts the one this login proved, as a
+   * revive does (bounce_revive) and a SASL re-login does (sasl_auth.c):
+   * the record, its members here, and the peers (BX U kcid=, after the
+   * BX C above so they know the alias).  Without it, two copies of an
+   * id-less session that two Keycloak users joined while split stay
+   * id-less, so a relink merges them and nothing can tell their BS O
+   * apart (#309).  A different id never attaches (bounce_auto_resume's
+   * gate); a member already tied to another id keeps the session as it
+   * is (bounce_session_adopt_kc_id). */
+  if (account_id_valid(login_kc_id))
+    bounce_session_adopt_kc_id(session, login_kc_id);
 
   /* --- Step 9: Send welcome sequence to the alias client ---
    * The client expects 001-005 + MOTD on connect (inside the
