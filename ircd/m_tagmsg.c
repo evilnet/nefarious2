@@ -364,8 +364,8 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * echo, with a msgid of its own -- so that a bare ACK does not tell
      * them they are silenced (#227).  For a remote target this is the
      * part of its list this server knows; the target's server checks the
-     * rest. */
-    if (is_silenced(sptr, acptr, 0)) {
+     * rest.  A TAGMSG to oneself is never silenced. */
+    if (acptr != sptr && is_silenced(sptr, acptr, 0)) {
       if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
         char dm_msgid[64];
 
