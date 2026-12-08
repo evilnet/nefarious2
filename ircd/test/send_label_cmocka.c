@@ -43,6 +43,14 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wformat-truncation"
 #include "../send.c"
+
+/* channel.c's find_acting_member(), which send.c asks only about a bouncer
+ * device in a line for ops, halfops or voices: none here is one. */
+struct Membership *find_acting_member(struct Channel *chptr, struct Client *cptr)
+{
+  (void)chptr; (void)cptr;
+  return NULL;
+}
 #pragma GCC diagnostic pop
 
 /* ------------------------------------------------------------------ */

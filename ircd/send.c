@@ -3583,6 +3583,32 @@ void sendcmdto_common_channels_capab_session(struct Client *from,
   va_end(ap);
 }
 
+/** Whether @a member misses a line for the channel's ops, halfops or
+ * voices (SKIP_NONOPS, SKIP_NONHOPS, SKIP_NONVOICES in @a skip).  A
+ * bouncer device by its primary's status (find_acting_member(), #305),
+ * as it acts by it: its own alias membership may lag the primary's.
+ * @param[in] member The channel member.
+ * @param[in] skip Bitmask of SKIP_* flags.
+ * @return Non-zero when the member does not get the line. */
+static int member_status_skipped(struct Membership *member, unsigned int skip)
+{
+  struct Membership *am = member;
+
+  if (!(skip & (SKIP_NONOPS | SKIP_NONHOPS | SKIP_NONVOICES)))
+    return 0;
+  if (IsUser(member->user) && IsBouncerAlias(member->user))
+    am = find_acting_member(member->channel, member->user);
+  if (!am || IsZombie(am))
+    return 1;
+  if ((skip & SKIP_NONOPS) && !IsChanOp(am))
+    return 1;
+  if ((skip & SKIP_NONHOPS) && !IsChanOp(am) && !IsHalfOp(am))
+    return 1;
+  if ((skip & SKIP_NONVOICES) && !IsChanOp(am) && !IsHalfOp(am) && !HasVoice(am))
+    return 1;
+  return 0;
+}
+
 /** The body of sendcmdto_channel_butserv_butone() and
  * sendcmdto_channel_butserv_respond(): @a from's line to the local
  * members of @a to, except @a one and those @a skip rules out.  The copy
@@ -3620,9 +3646,7 @@ channel_butserv_vsend(struct Client *from, const char *cmd, struct Channel *to,
         || member->user == one
         || IsZombie(member)
         || (skip & SKIP_DEAF && IsDeaf(member->user))
-        || (skip & SKIP_NONOPS && !IsChanOp(member))
-        || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
-        || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member))
+        || member_status_skipped(member, skip)
         || (skip & SKIP_CHGHOST && CapActive(member->user, CAP_CHGHOST))
         || (skip & SKIP_SESSION && one && IsBouncerAlias(member->user)
             && cli_alias_primary(member->user) == one)
@@ -3797,9 +3821,7 @@ void sendcmdto_channel_capab_butserv_butone(struct Client *from, const char *cmd
         || member->user == one
         || IsZombie(member)
         || (skip & SKIP_DEAF && IsDeaf(member->user))
-        || (skip & SKIP_NONOPS && !IsChanOp(member))
-        || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
-        || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member))
+        || member_status_skipped(member, skip)
         || (skip & SKIP_CHGHOST && CapActive(member->user, CAP_CHGHOST))
         || (skip & SKIP_SESSION && one && IsBouncerAlias(member->user)
             && cli_alias_primary(member->user) == one)
@@ -3880,9 +3902,7 @@ void sendcmdto_channel_client_tags(struct Client *from, const char *cmd,
         || member->user == one
         || IsZombie(member)
         || (skip & SKIP_DEAF && IsDeaf(member->user))
-        || (skip & SKIP_NONOPS && !IsChanOp(member))
-        || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
-        || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member) && !HasVoice(member))
+        || member_status_skipped(member, skip)
         || !wants_message_tags(member->user)
         || !persistence_channel_visible(member->user, to->chname))
         continue;
@@ -3993,9 +4013,7 @@ void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
         || IsZombie(member)
         || cli_fd(cli_from(member->user)) < 0
         || cli_sentalong(member->user) == sentalong_marker
-        || (skip & SKIP_NONOPS && !IsChanOp(member))
-        || (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member))
-        || (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member)&& !HasVoice(member)))
+        || member_status_skipped(member, skip))
       continue;
     cli_sentalong(member->user) = sentalong_marker;
     if (IsIRCv3Aware(cli_from(member->user))) {
@@ -4203,9 +4221,7 @@ int channel_member_skipped(struct Client *from, struct Membership *member,
 {
   return IsZombie(member) ||
          (skip & SKIP_DEAF && IsDeaf(member->user)) ||
-         (skip & SKIP_NONOPS && !IsChanOp(member)) ||
-         (skip & SKIP_NONHOPS && !IsChanOp(member) && !IsHalfOp(member)) ||
-         (skip & SKIP_NONVOICES && !IsChanOp(member) && !IsHalfOp(member) && !HasVoice(member)) ||
+         member_status_skipped(member, skip) ||
          (skip & SKIP_BURST && IsBurstOrBurstAck(cli_from(member->user))) ||
          (is_silenced(from, member->user, 1));
 }

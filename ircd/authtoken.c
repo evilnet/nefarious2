@@ -971,9 +971,13 @@ static void send_claims(struct Client *to, struct Client *user, const struct Aut
   memset(&cb, 0, sizeof(cb));
   cb.to = to; cb.key = "operator_of";
   for (m = cli_user(user)->channel; m; m = m->next_channel) {
+    struct Membership *am;
+
     if (IsZombie(m) || !claim_visible(m->channel, t->scope))
       continue;
-    if (!IsChanOp(m) && !IsHalfOp(m))
+    /* A device by its primary's status (find_acting_member(), #305). */
+    am = find_acting_member(m->channel, user);
+    if (!am || IsZombie(am) || (!IsChanOp(am) && !IsHalfOp(am)))
       continue;
     claim_add(&cb, m->channel->chname);
   }

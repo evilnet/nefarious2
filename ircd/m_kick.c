@@ -252,9 +252,13 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   /* Redirect alias KICK to primary — kicking an alias alone would desync */
   if (IsMemberAlias(member)) {
-    who = cli_alias_primary(who);
-    if (!who || !(member = find_member_link(chptr, who)) || IsZombie(member))
+    struct Client *primary = cli_alias_primary(who);
+
+    /* An orphan device (no primary): answered by the name asked for, not
+     * the missing primary's. */
+    if (!primary || !(member = find_member_link(chptr, primary)) || IsZombie(member))
       return send_reply(sptr, ERR_USERNOTINCHANNEL, cli_name(who), chptr->chname);
+    who = primary;
   }
 
   /* Prevent halfops from kicking ops */

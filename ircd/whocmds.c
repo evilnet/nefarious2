@@ -267,8 +267,12 @@ void do_who(struct Client* sptr, struct Client* acptr, struct Channel* repchan,
       else
       {
         int vis_level = MAXOPLEVEL;
+        struct Membership *am;
+
+        /* The asker by its primary's status if it is a device (#305). */
         if ((IsGlobalChannel(chan->channel->chname) ? IsOper(sptr) : IsAnOper(sptr))
-            || is_chan_op(sptr, chan->channel))
+            || ((am = find_acting_member(chan->channel, sptr)) && !IsZombie(am)
+                && IsChanOp(am)))
           vis_level = OpLevel(chan);
         p1 += ircd_snprintf(0, p1, 5, " %d", vis_level);
       }
