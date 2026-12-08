@@ -186,13 +186,12 @@ netride_exmodes(int parc, char **parv, const char *curr_key)
  * victim's own connection: its plaintext devices' alias memberships have
  * left the channel before this pass (sslonly_drop_plaintext_devices(),
  * #165), so a device no longer takes its primary out with it.
- * @param[in] chptr The channel.
  * @param[in] victim A local user, a session's primary when it is in one.
  * @param[in] check_modes netride_modes() of the BURST.
  * @param[in] check_exmodes netride_exmodes() of the BURST.
  * @return Non-zero when @a victim rides out. */
 static int
-netride_kicks(struct Channel *chptr, struct Client *victim, int check_modes,
+netride_kicks(struct Client *victim, int check_modes,
               int check_exmodes)
 {
   if (check_modes & MODE_KEY)
@@ -662,7 +661,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
           uint64_t ms = 0;
 
           if (!MyUser(victim) || IsZombie(member) || IsMemberAlias(member)
-              || !netride_kicks(chptr, victim, check_modes, check_exmodes))
+              || !netride_kicks(victim, check_modes, check_exmodes))
           {
             member = member->next_member;
             continue;

@@ -935,6 +935,14 @@ one, by any route:
    session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
    TLS_REQUIRED the same way.
 
+Upgrading: a session held when this takes effect refuses its own
+account's plaintext logins for the rest of its hold, including a session
+a plaintext login made under an older build.  So does a WEBIRC gateway
+that connects over TLS but does not pass "secure": it used to count as
+TLS by its socket, and now counts by +z.  Have such gateways pass
+"secure", and expect plaintext-only users of held sessions to be locked
+out until the hold ends.
+
 When this is FALSE, plaintext connections make and join sessions as TLS
 ones do (a +Z channel still keeps each plaintext connection out).  The
 setting is read only in a build with TLS support.

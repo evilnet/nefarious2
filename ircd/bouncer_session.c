@@ -1167,6 +1167,16 @@ static void bounce_visibility_apply_local(struct Client *alias,
   if (add) {
     if (find_member_link(chptr, alias))
       return; /* already a member */
+    /* A plaintext device stays out of a +Z channel, as the mirror keeps it
+     * out (bounce_sync_alias_join()): a BX V + that crossed a MODE +Z, or
+     * that waited for its BX C, would otherwise file it after the +Z's
+     * drop (sslonly_drop_plaintext_devices(), #165).  Its own server tells
+     * its socket. */
+    if ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(alias)) {
+      if (MyConnect(alias) && IsUser(alias))
+        send_reply(alias, ERR_SSLONLYCHAN, chptr->chname);
+      return;
+    }
     primary = cli_alias_primary(alias);
     primary_mem = primary ? find_member_link(chptr, primary) : NULL;
     {
@@ -1889,6 +1899,20 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
        * same login once it disconnected, for as long as the hold lasts:
        * it registers on its own, in no session, as an ordinary client. */
       if (tls_refused) {
+        /* The same race guard as a session's creation below: a BS C for
+         * this account may be in the unread bytes, and the drain's retry
+         * would then refuse this login (REJECT_TLS).  Registered at once
+         * it would meet the new primary as an outsider of the same nick. */
+        struct Client *link = bounce_peer_has_inbound_data();
+
+        if (link) {
+          log_write(LS_USER, L_INFO, 0,
+                    "Bouncer: deferring the plaintext registration of %s "
+                    "(%s): the link to %s has unread bytes that may carry "
+                    "its session's BS C", cli_name(cptr), account,
+                    cli_name(link));
+          return BOUNCE_RESUME_DEFER_PEER_INBOUND;
+        }
         log_write(LS_USER, L_INFO, 0,
                   "Bouncer: %s for %s registers in no session: plaintext "
                   "under BOUNCER_REQUIRE_TLS", cli_name(cptr), account);
