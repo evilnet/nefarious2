@@ -2284,6 +2284,7 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
   struct AccountSessions *from;
   struct BouncerSession *s, *next;
   const char *new_account;
+  struct BouncerSession *last = NULL;   /* the last record written */
   int moved = 0;
 
   if (!c || !cli_user(c) || !IsAccount(c) || EmptyString(old_account))
@@ -2334,8 +2335,11 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
      * reused).  Only the id gate keeps the two apart, and it cannot where
      * either id is missing: said, for the operator to end them. */
     for (same = to ? to->as_sessions : NULL; same; same = same->hs_anext)
-      if (!s->hs_kc_id[0] || !same->hs_kc_id[0]
-          || 0 != strcmp(same->hs_kc_id, s->hs_kc_id))
+      if (same->hs_client != c && !session_roster_has(same, c)
+          /* (not one of this user's own, moved just before: the AC that
+           * renamed it blanked its Keycloak id, m_account.c) */
+          && (!s->hs_kc_id[0] || !same->hs_kc_id[0]
+              || 0 != strcmp(same->hs_kc_id, s->hs_kc_id)))
         log_write(LS_USER, L_WARNING, 0, "Bouncer: services renamed %s to "
                   "%s: %s already holds session %s of %s Keycloak user; "
                   "session %s joins it, kept apart only by the id check",
@@ -2347,18 +2351,38 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
     account_remove_session(s);
     ircd_strncpy(s->hs_account, new_account, sizeof(s->hs_account));
     account_add_session(account_sessions_get(new_account, 1), s);
+    /* Its devices carry the account name too (their own copy, which
+     * bounce_sync_alias_identity() matches on): the new one. */
+    {
+      int k;
+
+      for (k = 0; k < s->hs_alias_count; k++) {
+        struct Client *a = findNUser(s->hs_aliases[k].ba_numeric);
+
+        if (a && IsBouncerAlias(a) && cli_user(a)
+            && 0 == ircd_strcmp(cli_user(a)->account, old_account))
+          ircd_strncpy(cli_user(a)->account, new_account, ACCOUNTLEN + 1);
+      }
+    }
     /* The store keys the record by its id and keeps the name inside it:
      * the record we hold is written again now, with the new one, so a
      * restart brings the session back under the new name (a failed write
      * is retried by the dirty timer; another server's copy is not ours to
-     * write).  Durable: a crash before the write lands would bring the
-     * session back under the former name, the #280 shape. */
-    bounce_session_persist_now(s, 1);
+     * write).  Made durable once, below, for every record written here. */
+    if (bounce_session_persist_now(s, 0) == 0 && s->hs_client
+        && session_has_local_holder(s))
+      last = s;
     moved++;
     log_write(LS_USER, L_INFO, 0, "Bouncer: services renamed %s to %s: "
               "session %s of %C follows", old_account, new_account,
               s->hs_sessid, c);
   }
+  /* One durable write (fsync) for all of them: the log is sequential, so
+   * syncing the last write makes the earlier ones durable too.  A crash
+   * before it lands would bring the sessions back under the former name,
+   * the #280 shape. */
+  if (last)
+    bounce_session_persist_now(last, 1);
   return moved;
 }
 
