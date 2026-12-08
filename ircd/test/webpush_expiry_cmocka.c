@@ -31,6 +31,17 @@ static void test_armed_at(void **state)
   /* A stray extra field is tolerated; the timestamp still parses. */
   assert_int_equal(webpush_armed_at("a|b|c|123|extra"), 123);
 
+  /* The key ring's record: a VAPID key id (87 base64url chars) follows
+   * the timestamp.  The timestamp is its own field, however long the
+   * key id is. */
+  assert_int_equal(webpush_armed_at("https://fcm|x|y|1800000000|"
+      "BMW2Fxg1DbCNKrulAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+      T0);
+  /* An empty key id (no key existed at REGISTER) too. */
+  assert_int_equal(webpush_armed_at("https://fcm|x|y|1800000000|"), T0);
+  /* An empty timestamp field before a key id is still absent. */
+  assert_int_equal(webpush_armed_at("https://fcm|x|y||keyid"), 0);
+
   /* A negative timestamp is garbage: treated as absent. */
   assert_int_equal(webpush_armed_at("a|b|c|-5"), 0);
 }
