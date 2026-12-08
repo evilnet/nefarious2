@@ -41,6 +41,11 @@ struct WebhookSubject {
  * identity link, a consent, a group) is nothing to do, and a credential
  * removal is a cache purge.
  * @return 1 when out->kind != WH_SUBJECT_NONE. */
+/** Whether @a u can travel on the P10 wire as one token and match a
+ * cache entry (no byte at or below space, no colon, no DEL, at most 32
+ * bytes): anything else is not a name, and is neither relayed nor
+ * matched. */
+extern int webhook_username_usable(const char *u);
 extern int webhook_subject_resolve(const struct kc_webhook_event *ev,
                                    struct WebhookSubject *out);
 

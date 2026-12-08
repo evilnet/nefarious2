@@ -451,12 +451,16 @@ static void handle_credential_event(const struct kc_webhook_event *event)
   /* The SPI names the user of a changed credential, but only gives the
    * Keycloak id of a removed one: either reaches the cached answers. */
   char kc_id[ACCOUNT_ID_LEN + 1] = "";
+  /* A name that could not be one (webhook_username_usable(), as the user
+   * events read it) is neither relayed to the peers nor matched. */
+  const char *username = webhook_username_usable(event->username)
+                         ? event->username : NULL;
 
   wh_stats.credential_events++;
 
   if (event->user_id)
     (void)account_id_from_uuid(event->user_id, kc_id);
-  if (!event->username && !kc_id[0])
+  if (!username && !kc_id[0])
     return;
 
   /* Every server receives every event: one that arrived here already,
@@ -464,7 +468,7 @@ static void handle_credential_event(const struct kc_webhook_event *event)
   if (event->id) {
     eventlog_ensure();
     if (webhook_eventlog_record(event->id, WH_RELAY_PURGE, kc_id[0] ? kc_id : NULL,
-                                event->username, CurrentTime)) {
+                                username, CurrentTime)) {
       wh_stats.already_direct++;
       log_write(LS_SYSTEM, L_DEBUG, 0, "WEBHOOK: event %s already applied: dropped", event->id);
       return;
@@ -483,9 +487,9 @@ static void handle_credential_event(const struct kc_webhook_event *event)
       event->operation_type == KC_WH_OP_DELETE) {
     log_write(LS_SYSTEM, L_INFO, 0,
               "WEBHOOK: Credentials of %s (id %s) %s: invalidating auth caches",
-              event->username ? event->username : "-", kc_id[0] ? kc_id : "-",
+              username ? username : "-", kc_id[0] ? kc_id : "-",
               event->operation_type == KC_WH_OP_DELETE ? "removed" : "changed");
-    cache_invalidate_subject(event->username, kc_id[0] ? kc_id : NULL, event->id,
+    cache_invalidate_subject(username, kc_id[0] ? kc_id : NULL, event->id,
                              WH_RELAY_PURGE, NULL, 0);
   }
 }

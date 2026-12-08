@@ -36,7 +36,7 @@ static const char *user_subpath(const struct kc_webhook_event *ev)
  * 32 is above every account length the fork carries and below any token
  * limit).  Anything else is not a name. */
 #define WH_USERNAME_MAX 32
-static int username_usable(const char *u)
+int webhook_username_usable(const char *u)
 {
   size_t i;
   if (!u || !u[0])
@@ -62,7 +62,7 @@ int webhook_subject_resolve(const struct kc_webhook_event *ev,
    * malformed one leaves kc_id empty (account_id_from_uuid writes nothing). */
   if (ev->user_id)
     (void)account_id_from_uuid(ev->user_id, out->kc_id);
-  out->username = username_usable(ev->username) ? ev->username : NULL;
+  out->username = webhook_username_usable(ev->username) ? ev->username : NULL;
 
   /* Keycloak records every operation under a user's resource as USER:
    * unlinking a federated identity is USER/DELETE on

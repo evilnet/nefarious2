@@ -581,7 +581,12 @@ conn_readable(int fd, int events, void *data)
     if (!conn->headers_complete) {
         int rc = parse_http_headers(conn);
         if (rc == -2) {
-            kc_log_warning("kc_webhook: declared request body too large");
+            unsigned long held;
+
+            stats.requests_too_large++;
+            if (warn_due(&gate_too_large, &held))
+                kc_log_warning("kc_webhook: request from %s declares a body too large "
+                               "(%lu more not logged in the last minute)", conn->peer, held);
             send_response(conn->fd, 413, "Request Too Large");
             conn_close(conn);
             return;
@@ -852,6 +857,14 @@ process_request(struct wh_conn *conn, const char **msg)
         }
     }
 
+    /* A POST that does not say its length: its body's end would be a
+     * guess, so it is no delivery (the SPI always sends one). */
+    if (!conn->content_length_seen) {
+        stats.requests_malformed++;
+        *msg = "Length Required";
+        return 411;
+    }
+
     /* The body comes first: the signature covers it. */
     body = strstr(conn->buffer, "\r\n\r\n");
     if (!body) {
@@ -1030,6 +1043,7 @@ send_response(int fd, int status, const char *message)
     case 404: status_text = "Not Found"; break;
     case 405: status_text = "Method Not Allowed"; break;
     case 408: status_text = "Request Timeout"; break;
+    case 411: status_text = "Length Required"; break;
     case 413: status_text = "Payload Too Large"; break;
     case 503: status_text = "Service Unavailable"; break;
     case 500: status_text = "Internal Server Error"; break;
@@ -1204,10 +1218,11 @@ dispatch_event(const char *payload, size_t payload_len)
                     event.user_id = user_id_buf;
                 }
             }
-        } else {
+        } else if (json_is_string(json_object_get(root, "type"))) {
             /* A user event (the SPI's credential changes and removals, its
-             * logins) has no resource path: its subject is the root
-             * "userId". */
+             * logins: the ones that carry a "type") has no resource path:
+             * its subject is the root "userId".  Nothing else is read for
+             * one: an event with neither names no user. */
             json_t *u = json_object_get(root, "userId");
             if (u && json_is_string(u)
                 && strlen(json_string_value(u)) < sizeof(user_id_buf)) {

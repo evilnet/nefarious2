@@ -444,7 +444,18 @@ static void test_content_length_must_be_a_length(void **s)
   assert_int_equal(post_raw_length("Content-Length: "), 400);
   assert_int_equal(post_raw_length("Content-Length: 99999999999999999999999"), 400);
   assert_int_equal(post_raw_length("Content-Length: 2\r\nContent-Length: 3"), 400);
-  assert_int_equal(post_raw_length("Content-Length: 10000000"), 413);
+  {
+    struct kc_webhook_stats st;
+    unsigned long before;
+
+    kc_webhook_stats_get(&st);
+    before = st.requests_too_large;
+    assert_int_equal(post_raw_length("Content-Length: 10000000"), 413);
+    kc_webhook_stats_get(&st);
+    assert_int_equal(st.requests_too_large, before + 1);
+  }
+  /* None at all: 411, not a signature failure. */
+  assert_int_equal(post_raw_length("X-No-Length: 1"), 411);
   /* A well-formed one still reaches the signature check. */
   assert_int_equal(post_raw_length("Content-Length:  2 "), 401);
 }
