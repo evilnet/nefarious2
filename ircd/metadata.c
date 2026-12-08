@@ -4357,9 +4357,10 @@ int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
   if (!cli_user(viewer))
     return 0;
   if (chptr) {
-    /* A member, not a zombie (kicked, not yet acknowledged). */
-    member = find_channel_member(viewer, chptr);
-    return member && (IsChanOp(member) || IsHalfOp(member));
+    /* A member, not a zombie (kicked, not yet acknowledged); a device by
+     * its primary's status (find_acting_member(), #305). */
+    member = find_acting_member(chptr, viewer);
+    return member && !IsZombie(member) && (IsChanOp(member) || IsHalfOp(member));
   }
   if (!owner)
     return 0;
@@ -4378,8 +4379,9 @@ int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
 
   if (!writer || !chptr || !cli_user(writer))   /* no User: see above */
     return 0;
-  member = find_channel_member(writer, chptr);   /* not a zombie */
-  if (!member)
+  /* Not a zombie; a device by its primary's status (#305). */
+  member = find_acting_member(chptr, writer);
+  if (!member || IsZombie(member))
     return 0;
   if (IsChanOp(member) || IsOper(writer))
     return 1;

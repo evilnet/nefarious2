@@ -202,7 +202,11 @@ const char *away_text_for(struct Client *viewer, const char *away) { return away
 int check_target_limit(struct Client *sptr, void *target, const char *name,
                        int created) { return 0; }
 int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg) { return 0; }
+/* (INVITE asks this one once the SILENCE answer fix (#227) is in.) */
+int is_silenced_private(struct Client *sptr, struct Client *acptr) { return 0; }
 void fwd_label_note_untracked(struct Client *cptr, unsigned int bits) {}
+/* ... and ms_mode() (an oper's privileges, never sent here). */
+void client_sendtoserv_privs(struct Client *client) { (void)client; }
 unsigned int get_client_maxchans(struct Client *acptr) { return 10; }
 struct SLink *make_link(void) { return calloc(1, sizeof(struct SLink)); }
 const struct Numeric *get_error_numeric(int err)
@@ -895,6 +899,96 @@ static void device_local_channel_primary_member_decides(void **state)
   assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
 }
 
+/** Another server's device (@a actor behind the peer) whose own alias
+ * membership still says op, its primary not: where its MODE arrives
+ * (ms_mode()) it is judged by the primary too, so the mode is bounced,
+ * not set (#305). */
+static void remote_device_mode_stale_op_bounced(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &peer, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(c, &prim, 0);
+  join(c, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  ms_mode(&peer, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_false(c->mode.mode & MODE_MODERATED);
+}
+
+/** The same remote device, its primary op: the MODE is applied. */
+static void remote_device_mode_by_primary_op(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &peer, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(c, &prim, CHFL_CHANOP);
+  join(c, &actor, CHFL_ALIAS);
+
+  ms_mode(&peer, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_true(c->mode.mode & MODE_MODERATED);
+}
+
+/** KICK of an orphan device (an alias membership with no primary): the
+ * kicker is told the name it asked for, and nothing dereferences the
+ * missing primary. */
+static void kick_orphan_device_target(void **state)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", nick[] = "victim", reason[] = "bye";
+  char *parv[] = { "", chname, nick, reason, NULL };
+
+  user_init(&watcher, &me, "watcher", "AAW");
+  join(k, &watcher, CHFL_CHANOP);
+  user_init(&victim, &me, "victim", "AAV");
+  SetFlag(&victim.cli, FLAG_BOUNCER_ALIAS);
+  victim.user.alias_primary = NULL;
+  join(k, &victim, CHFL_ALIAS);
+
+  m_kick(&watcher.cli, &watcher.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_USERNOTINCHANNEL);
+}
+
+/** A device that deops "itself" -- its session's nick, the primary's --
+ * is not refused as a deop of another member of the same level: in
+ * mode_parse() the device is its primary (#305). */
+static void device_deop_self_by_own_level(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "-o", nick[] = "user";
+  char *parv[] = { "", chname, modes, nick, NULL };
+  struct Membership *pm;
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, CHFL_CHANOP);
+  pm = c->members->next_member;          /* the primary's, joined before the device's */
+  SetOpLevel(pm, 5);
+
+  m_mode(&actor.cli, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_false(IsChanOp(pm));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -915,6 +1009,10 @@ int main(void)
     cmocka_unit_test_setup(device_local_channel_own_op, setup),
     cmocka_unit_test_setup(device_local_channel_own_nonop_refused, setup),
     cmocka_unit_test_setup(device_local_channel_primary_member_decides, setup),
+    cmocka_unit_test_setup(remote_device_mode_stale_op_bounced, setup),
+    cmocka_unit_test_setup(remote_device_mode_by_primary_op, setup),
+    cmocka_unit_test_setup(kick_orphan_device_target, setup),
+    cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

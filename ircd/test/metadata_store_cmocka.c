@@ -1168,6 +1168,13 @@ struct Membership *find_channel_member(struct Client *cptr, struct Channel *chpt
   return (m && !IsZombie(m)) ? m : NULL;
 }
 
+/* find_acting_member(): channel.c's for anyone but a bouncer device (no
+ * case here has one) -- its own membership. */
+struct Membership *find_acting_member(struct Channel *chptr, struct Client *cptr)
+{
+  return find_member_link(chptr, cptr);
+}
+
 static void member_of(struct Channel *ch, const struct Client *cli, unsigned int status)
 {
   assert_true(nlinks < (int)(sizeof(links) / sizeof(links[0])));

@@ -2246,7 +2246,9 @@ int whisper(struct Client* source, const char* nick, const char* channel,
   if (0 == membership) {
     return send_reply(source, ERR_NOTONCHANNEL, chptr->chname);
   }
-  if (!IsVoicedOrOpped(membership)) {
+  /* A device by its primary's status (find_acting_member(), #305). */
+  membership = find_acting_member(chptr, source);
+  if (!membership || IsZombie(membership) || !IsVoicedOrOpped(membership)) {
     return send_reply(source, ERR_VOICENEEDED, chptr->chname);
   }
   /*
