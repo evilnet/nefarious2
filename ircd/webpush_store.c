@@ -46,7 +46,6 @@ static int            webpush_db_available = 0;
 #define WEBPUSH_MAX_DBS     2
 #define WEBPUSH_MAP_SIZE    (10UL * 1024 * 1024)  /* 10 MB */
 #define WEBPUSH_KEY_MAX     256
-#define WEBPUSH_HASH_PREFIX 16  /* hex chars from SHA-256 of endpoint */
 
 /* ---------------------------------------------------------------------------
  * Key building helpers (unchanged from libmdbx version)
@@ -62,7 +61,7 @@ static int build_sub_key(char *key, int keysize,
     return -1;
 
   acct_len = (int)strlen(account);
-  if (acct_len + 1 + WEBPUSH_HASH_PREFIX + 1 > keysize)
+  if (acct_len + 1 + WEBPUSH_SUB_ID_LEN + 1 > keysize)
     return -1;
 
   memcpy(key, account, acct_len);
@@ -74,7 +73,7 @@ static int build_sub_key(char *key, int keysize,
    * the one function. */
   if (webpush_sub_id(endpoint, key + pos) != 0)
     return -1;
-  pos += WEBPUSH_HASH_PREFIX;
+  pos += WEBPUSH_SUB_ID_LEN;
 
   return pos;
 }

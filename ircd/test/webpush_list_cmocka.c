@@ -54,6 +54,18 @@ static void test_sub_id_syntax(void **state)
   assert_false(webpush_sub_id_syntax("https://web.push.apple.com/abc"));
 }
 
+static void test_record_field_ok(void **state)
+{
+  (void)state;
+  assert_true(webpush_record_field_ok("BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM"));
+  assert_true(webpush_record_field_ok("https://fcm.googleapis.com/fcm/send/x"));
+  /* The separator would shift the fields after it: auth=Y|<armed>. */
+  assert_false(webpush_record_field_ok("Y|9999999999"));
+  assert_false(webpush_record_field_ok("|"));
+  assert_false(webpush_record_field_ok(""));
+  assert_false(webpush_record_field_ok(NULL));
+}
+
 static void test_record_endpoint(void **state)
 {
   char out[64];
@@ -83,6 +95,7 @@ int main(void)
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_sub_id),
     cmocka_unit_test(test_sub_id_syntax),
+    cmocka_unit_test(test_record_field_ok),
     cmocka_unit_test(test_record_endpoint),
   };
 

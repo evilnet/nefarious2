@@ -66,6 +66,11 @@ int webpush_sub_id_syntax(const char *s)
   return s[WEBPUSH_SUB_ID_LEN] == '\0';
 }
 
+int webpush_record_field_ok(const char *s)
+{
+  return s && *s && !strchr(s, '|');
+}
+
 int webpush_record_endpoint(const char *stored, char *out, size_t outsz)
 {
   size_t len;
