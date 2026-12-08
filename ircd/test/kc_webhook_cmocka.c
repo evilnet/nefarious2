@@ -295,6 +295,23 @@ static void test_widened_window_does_not_reopen_replay(void **s)
   assert_int_equal(post("/", EVENT("widen-new"), sig), 200);
 }
 
+/* Review of #325: an id longer than any Keycloak id is refused, not kept
+ * in the replay store for twice the window. */
+static void test_overlong_id_is_refused(void **s)
+{
+  char id[KC_WEBHOOK_ID_MAX + 2];
+  char body[512];
+  char sig[128];
+  (void)s;
+  start(0);
+  memset(id, 'a', sizeof(id) - 1);
+  id[sizeof(id) - 1] = '\0';
+  snprintf(body, sizeof(body), "{\"id\":\"%s\",\"time\":1,\"realmName\":\"testnet\","
+           "\"type\":\"LOGIN\"}", id);
+  sign(body, (long long)time(NULL), sig, sizeof(sig));
+  assert_int_equal(post("/", body, sig), 400);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -303,6 +320,7 @@ int main(void)
     cmocka_unit_test(test_signed_event_without_an_id_is_refused),
     cmocka_unit_test(test_refusals_do_not_flood_the_log),
     cmocka_unit_test(test_widened_window_does_not_reopen_replay),
+    cmocka_unit_test(test_overlong_id_is_refused),
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }

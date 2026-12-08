@@ -273,8 +273,10 @@ kc_webhook_init(const struct kc_webhook_config *config,
      * set, the secret itself cross the wire in the clear.  Off loopback,
      * that wire has to be one nobody else can read, or a TLS proxy has to
      * end the connection in front of this port. */
-    if (((const struct sockaddr_in *)ai->ai_addr)->sin_family != AF_INET
-        || (ntohl(((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr) >> 24) != 127)
+    if (!(ai->ai_family == AF_INET
+          && (ntohl(((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr) >> 24) == 127)
+        && !(ai->ai_family == AF_INET6
+             && IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)ai->ai_addr)->sin6_addr)))
         kc_log_warning("kc_webhook: listening on %s:%d, not a loopback address: deliveries "
                        "arrive as plain HTTP (signed, but readable%s); bind to 127.0.0.1 "
                        "behind a TLS proxy, or keep the path between Keycloak and this "
@@ -826,6 +828,15 @@ process_request(struct wh_conn *conn, const char **msg)
                 *msg = "Bad Request";
                 return 400;
             }
+            /* An id is remembered for twice the window: one longer than
+             * any Keycloak id would only cost the store memory. */
+            if (sig == KC_SIG_OK && strlen(id) > KC_WEBHOOK_ID_MAX) {
+                stats.events_id_too_long++;
+                reject(conn, "id too long");
+                json_decref(root);
+                *msg = "Bad Request";
+                return 400;
+            }
 
             /* The ring holds the ids we accepted with their newest signature
              * time, for as long as a copy could still pass the signature
@@ -860,14 +871,23 @@ process_request(struct wh_conn *conn, const char **msg)
                 /* So many ids are still fresh that a new one cannot be
                  * remembered; taking the event anyway would leave it open
                  * to replay.  The sender retries. */
-                stats.events_dropped++;
+                stats.events_store_full++;
                 reject(conn, "replay store full");
                 json_decref(root);
                 *msg = "Service Unavailable";
                 return 503;
             case KC_RING_NEW:
-                if (id && id[0])
-                    event_id = strdup(id);
+                if (id && id[0] && !(event_id = strdup(id))) {
+                    /* Without the copy a full queue could not let the id
+                     * go, and the sender's retry would be taken for a
+                     * duplicate and lost: let it go now, and ask for the
+                     * retry. */
+                    kc_replay_ring_forget(&replay_ring, id);
+                    stats.events_dropped++;
+                    json_decref(root);
+                    *msg = "Service Unavailable";
+                    return 503;
+                }
                 break;
             }
             json_decref(root);
