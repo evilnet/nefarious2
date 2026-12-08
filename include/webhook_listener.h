@@ -132,6 +132,9 @@ struct kc_webhook_config {
     void       *reject_data;
 };
 
+/* The longest event id the replay store keeps (Keycloak's are UUIDs). */
+#define KC_WEBHOOK_ID_MAX 128
+
 /* Webhook statistics */
 struct kc_webhook_stats {
     unsigned long events_received;
@@ -152,6 +155,8 @@ struct kc_webhook_stats {
     unsigned long events_duplicate;       /* the sender's re-signed retries of accepted events: answered 200, not queued */
     unsigned long events_no_id;           /* signed, but no event id to guard against replay: refused */
     unsigned long replay_ids;             /* event ids remembered against replay now */
+    unsigned long events_store_full;      /* refused 503: the replay store could remember no more ids */
+    unsigned long events_id_too_long;     /* signed, with an id longer than KC_WEBHOOK_ID_MAX: refused */
     time_t        last_reject_time;
     char          last_reject_cause[32];
 };
