@@ -313,7 +313,7 @@ int relay_private_refused(struct Client *sptr, struct Client *acptr,
   /* SILENCE last: a sender +R, +D or +q would refuse gets that refusal
    * whether or not it is also silenced, so the answer never tells it
    * apart (#227).  A message to oneself is never silenced. */
-  if (acptr != sptr && is_silenced(sptr, acptr, 0))
+  if (is_silenced_private(sptr, acptr))
     return RELAY_PRIVATE_SILENCED;
   return 0;
 }
@@ -2000,7 +2000,7 @@ void relay_directed_message(struct Client* sptr, char* name, char* server, const
     return;
   }
 
-  if (!(is_silenced(sptr, acptr, 0))) {
+  if (!(is_silenced_private(sptr, acptr))) {
     /* Alias source rewrite — same pattern as relay_private_message.
      * acptr is asserted MyUser above, so the !MyConnect guard never
      * fires; from always resolves to the primary, giving the local
@@ -2110,7 +2110,7 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
       return;
   }
 
-  if (!(is_silenced(sptr, acptr, 0))) {
+  if (!(is_silenced_private(sptr, acptr))) {
     /* Alias source rewrite — see relay_directed_message IsMe branch. */
     struct Client *from = sptr;
     if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
@@ -2158,7 +2158,10 @@ static void relay_private_silenced(struct Client *sptr, struct Client *acptr,
   relay_answer_begin(sptr, is_notice ? "NOTICE" : "PRIVMSG", utf8,
                      !is_notice && cli_user(acptr) && cli_user(acptr)->away,
                      echo);
-  relay_private_accepted(sptr, acptr, is_notice);
+  /* Not add_target(): the target never saw the message, so it gets no
+   * free reply to the sender either (nothing the sender can see). */
+  if (!is_notice && cli_user(acptr) && cli_user(acptr)->away)
+    send_reply(sptr, RPL_AWAY, cli_name(acptr), away_text_for(sptr, cli_user(acptr)->away));
 
   pm_msgid[0] = '\0';
   pm_timestamp[0] = '\0';
@@ -2561,7 +2564,7 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
                text);
     return;
   }
-  if (is_silenced(from, acptr, 0))
+  if (is_silenced_private(from, acptr))
     return;
 
   if (MyUser(acptr))
@@ -2696,7 +2699,7 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
   if (0 == (acptr = findNUser(name)) || !IsUser(acptr))
     return;
 
-  if (is_silenced(from, acptr, 0))
+  if (is_silenced_private(from, acptr))
     return;
 
   if (MyUser(acptr))

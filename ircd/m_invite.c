@@ -181,11 +181,6 @@ int m_invite(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     return 0;
   }
 
-  if (is_silenced(sptr, acptr, 0)) {
-    if (lb) labeled_batch_end(sptr);
-    return 0;
-  }
-
   if (!IsChannelName(parv[2])
       || !strIsIrcCh(parv[2])
       || !(chptr = FindChannel(parv[2]))) {
@@ -241,6 +236,15 @@ int m_invite(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
   if (cli_user(acptr)->away)
     send_reply(sptr, RPL_AWAY, cli_name(acptr), away_text_for(sptr, cli_user(acptr)->away));
+
+  /* SILENCE last, answered as an invite that went out (#227): a silenced
+   * INVITE that got no answer, or got one before the +R/+D/+q refusals,
+   * would tell the sender.  Nothing reaches the target, its devices or
+   * the channel (no invite-notify, no announce). */
+  if (is_silenced_private(sptr, acptr)) {
+    if (lb) labeled_batch_end(sptr);
+    return 0;
+  }
 
   if (!IsLocalChannel(chptr->chname) || MyConnect(acptr)) {
     char inv_msgid[64];
@@ -398,7 +402,7 @@ int ms_invite(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     return 0;
   }
 
-  if (is_silenced(sptr, acptr, 0))
+  if (is_silenced_private(sptr, acptr))
     return 0;
 
   {

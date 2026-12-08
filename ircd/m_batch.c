@@ -2097,7 +2097,9 @@ process_multiline_batch(struct Client *sptr)
     /* Silenced too (#227): RPL_AWAY as for any batch -- the target's away
      * state is public, so a missing 301 would tell the sender. */
     away_reply = !is_notice && cli_user(acptr) && cli_user(acptr)->away;
-    if (MyUser(acptr))
+    /* Not silenced: the target never sees a silenced batch, so it gets
+     * no free reply to the sender either. */
+    if (MyUser(acptr) && !silenced)
       add_target(acptr, sptr);
   }
 
@@ -2282,8 +2284,8 @@ process_multiline_batch(struct Client *sptr)
              : (!IsServiceClient(acptr)
                 && !ml_route_carries_multiline(cli_user(acptr)->server)))
       /* Silenced: the fallback WARN the target would have caused, so its
-       * absence does not tell the sender (#227).  The target's own client
-       * only: its devices are not counted. */
+       * absence does not tell the sender (#227); its devices are counted
+       * below. */
       fallback_count++;
 
     /* Forward to acptr's session aliases: the target's other devices.
@@ -2314,7 +2316,10 @@ process_multiline_batch(struct Client *sptr)
      *     fallback: the ML start line names its target by nick, and a
      *     numeric there would be dropped by every server built before
      *     this change. */
-    if (!silenced && IsAccount(acptr) && !IsBouncerAlias(acptr)) {
+    /* Silenced (#227): nothing goes to the devices, but each one counts
+     * toward the fallback WARN as it would have, so the WARN's absence
+     * does not tell the sender. */
+    if (IsAccount(acptr) && !IsBouncerAlias(acptr)) {
       struct BouncerSession *acptr_sess = bounce_get_session(acptr);
       if (acptr_sess && acptr_sess->hs_alias_count > 0) {
         struct Client *fwd_source =
@@ -2327,6 +2332,14 @@ process_multiline_batch(struct Client *sptr)
 
           if (!alias || alias == acptr || alias == sptr || !IsBouncerAlias(alias))
             continue;
+          if (silenced) {
+            if (MyConnect(alias) ? !MultilineInUse(alias)
+                : !(acptr_sess->hs_aliases[i].ba_caps_known
+                    && (caps & BX_CAP_DRAFT_MULTILINE) && (caps & BX_CAP_BATCH)
+                    && (caps & BX_CAP_ECHO_MESSAGE)))
+              fallback_count++;
+            continue;
+          }
           if (MyConnect(alias)) {
             fallback_count += deliver_multiline_dm_to_one(sptr, alias, alias,
                                         batch_base_msgid, batch_timebuf,
@@ -3814,7 +3827,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
      * Silenced, the batch is dropped silently, as the single line is,
      * and is_silenced() sends the mask back toward the sender's server so
      * that the next message is refused at the origin. */
-    if (is_silenced(face, acptr, 0))
+    if (is_silenced_private(face, acptr))
       return;
     /* The target may answer without spending a target, as for a single
      * line (server_relay_private_message). */
