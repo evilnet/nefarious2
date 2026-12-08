@@ -2264,8 +2264,6 @@ int whisper(struct Client* source, const char* nick, const char* channel,
   if (0 == membership || IsZombie(membership)) {
     return send_reply(source, ERR_USERNOTINCHANNEL, cli_name(dest), chptr->chname);
   }
-  if (is_silenced(source, dest, 0))
-    return 0;
 
   if (IsAccountOnly(dest) && !IsAccount(source) && !IsOper(source) && (dest != source)) {
     send_reply(source, ERR_ACCOUNTONLY, cli_name(dest), (is_notice) ? "CNOTICE" : "CPRIVMSG", cli_name(dest));
@@ -2274,6 +2272,15 @@ int whisper(struct Client* source, const char* nick, const char* channel,
 
   if (IsPrivDeaf(dest) && !IsOper(source) && (dest != source)) {
     send_reply(source, ERR_PRIVDEAF, cli_name(dest), (is_notice) ? "CNOTICE" : "CPRIVMSG", cli_name(dest));
+    return 0;
+  }
+
+  /* SILENCE after +R and +D, and answered as a delivered one is (RPL_AWAY
+   * to a CPRIVMSG to an away target), so the answer never tells a
+   * silenced sender apart (#227). */
+  if (is_silenced_private(source, dest)) {
+    if (!is_notice && cli_user(dest)->away)
+      send_reply(source, RPL_AWAY, cli_name(dest), away_text_for(source, cli_user(dest)->away));
     return 0;
   }
 
