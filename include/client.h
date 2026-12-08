@@ -560,6 +560,9 @@ struct Connection
   struct Timer        con_proc;      /**< process latent messages from
                                       client */
   struct Timer        con_sasltimeout; /**< timeout timer for SASL */
+  char con_saslkcidgone[ACCOUNT_ID_LEN + 1]; /**< A Keycloak id this login found on a
+                                   *   bouncer session of its account and that Keycloak, asked during
+                                   *   the login, said no user has any more; "" = none (sasl_auth.c) */
   struct SLink*       con_saslheld;  /**< AUTHENTICATE lines held while a
                                           WEBIRC check is out (value.cp,
                                           in arrival order;
@@ -794,9 +797,6 @@ struct Client {
   unsigned char cli_saslkcidlive; /**< 1 when Keycloak itself confirmed that id during this login
                                    *   (a grant, a user lookup, introspection) -- not a cached answer
                                    *   or a token checked locally, which a deleted user can still hold */
-  char cli_saslkcidgone[ACCOUNT_ID_LEN + 1]; /**< A Keycloak id this login found on a bouncer
-                                   *   session of its account and that Keycloak, asked during the login,
-                                   *   said no user has any more; "" = none (sasl_auth.c) */
   char cli_saslnamed[ACCOUNTLEN + 1]; /**< The account the services' or IAuth's L named for the
                                    *   exchange in flight, applied at its success; kept apart from
                                    *   the login identity, which a REGISTER login may write meanwhile */
@@ -1063,7 +1063,7 @@ struct Client {
 /** Get SASL authenticated Keycloak user id (compact). */
 #define cli_saslkcid(cli)       ((cli)->cli_saslkcid)
 #define cli_saslkcidlive(cli)   ((cli)->cli_saslkcidlive)
-#define cli_saslkcidgone(cli)   ((cli)->cli_saslkcidgone)
+#define cli_saslkcidgone(cli)   con_saslkcidgone(cli_connect(cli))
 #define cli_saslnamed(cli)      ((cli)->cli_saslnamed)
 #define cli_saslnamedts(cli)    ((cli)->cli_saslnamedts)
 /** Get SASL session cookie. */
@@ -1283,6 +1283,7 @@ struct Client {
 #define con_proc(con)		((con)->con_proc)
 /** Get the SASL timeout timer for the connection. */
 #define con_sasltimeout(con)	((con)->con_sasltimeout)
+#define con_saslkcidgone(con)	((con)->con_saslkcidgone)
 /** Get the AUTHENTICATE lines held for a WEBIRC check. */
 #define con_saslheld(con)	((con)->con_saslheld)
 /** Get the peer's capabilities for the connection. */

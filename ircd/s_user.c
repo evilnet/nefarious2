@@ -1020,7 +1020,7 @@ int register_user(struct Client *cptr, struct Client *sptr)
                          "being ended; reconnect in a moment");
     }
 
-        if (auto_resumed == BOUNCE_RESUME_REJECT_DUPLICATE) {
+    if (auto_resumed == BOUNCE_RESUME_REJECT_DUPLICATE) {
       ++ServerStats->is_ref;
       /* See note above: no numeric, no prior introduction → no QUIT. */
       SetFlag(sptr, FLAG_KILLED);

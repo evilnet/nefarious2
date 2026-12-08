@@ -92,7 +92,12 @@ static void invalid_compact_id_is_refused(void **state)
   assert_int_equal(account_id_to_uuid("RENAME", uuid), 0);
   assert_int_equal(account_id_to_uuid("", uuid), 0);
   assert_int_equal(account_id_to_uuid(NULL, uuid), 0);
+  /* the last character's 4 padding bits are not zero: a second spelling
+   * of the zero UUID */
+  assert_int_equal(account_id_to_uuid("AAAAAAAAAAAAAAAAAAAAAB", uuid), 0);
   assert_string_equal(uuid, "untouched");
+  assert_int_equal(account_id_to_uuid("AAAAAAAAAAAAAAAAAAAAAA", uuid), 1);
+  assert_string_equal(uuid, "00000000-0000-0000-0000-000000000000");
 }
 
 int main(void)

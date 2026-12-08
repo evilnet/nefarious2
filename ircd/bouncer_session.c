@@ -1528,15 +1528,21 @@ const char *bounce_account_other_kc_id(const char *account, const char *kc_id)
  * cli_saslkcidgone)?  Only for a registration (@a may_end) whose login
  * Keycloak itself confirmed: the account was deleted and its name given to
  * the login's user, and the previous user's session ends even while in use
- * -- what an oper's BOUNCER ORESET did until now (#309). */
+ * -- what an oper's BOUNCER ORESET did until now (#309).  Not when the end
+ * could not reach the session's holder (BOUNCE_ROUTE_OWN_COPY): the login
+ * is then refused while the session is in use, as before. */
 static int bounce_kc_user_gone(struct Client *cptr, struct BouncerSession *s,
                                int may_end)
 {
   const char *id = bounce_session_kc_id(s);
 
-  return may_end && cli_saslkcidlive(cptr) && id[0]
+  return may_end && MyConnect(cptr) && cli_saslkcidlive(cptr) && id[0]
          && account_id_valid(cli_saslkcidgone(cptr))
-         && 0 == strcmp(id, cli_saslkcidgone(cptr));
+         && 0 == strcmp(id, cli_saslkcidgone(cptr))
+         /* the end must reach the session's holder: a copy whose end would
+          * only be ours (a hop, a holder without flag H) is refused as
+          * before, touching nothing (bounce_member_end_route()) */
+         && bounce_member_end_route(s) != BOUNCE_ROUTE_OWN_COPY;
 }
 
 /** Read every session of @a account as the chooser reads it
@@ -3359,8 +3365,11 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   session->hs_attach_time = CurrentTime;
   /* The session's Keycloak id: adopted from this login when it had none
    * (the transition), else given to this connection when it carries none.
-   * A different one never attaches (bounce_auto_resume's gate). */
-  if (cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id))
+   * A different one never attaches (bounce_auto_resume's gate).  Adopted
+   * only from a login Keycloak itself confirmed (cli_saslkcidlive), as an
+   * alias attach does. */
+  if (cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id)
+      && MyConnect(cptr) && cli_saslkcidlive(cptr))
     bounce_session_adopt_kc_id(session, cli_user(cptr)->kc_id);
   bounce_session_fill_member_ids(session);
 
@@ -10427,8 +10436,10 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * from before the id was kept, an X3 login) adopts it (user decision
    * 2026-10-21) -- the ghost, its aliases here, the network.  A session
    * with a different id never gets here -- register_user refuses that
-   * revive. */
-  if (cli_user(temp) && account_id_valid(cli_user(temp)->kc_id))
+   * revive.  Only an id Keycloak itself confirmed at this login
+   * (cli_saslkcidlive), as an alias attach does. */
+  if (cli_user(temp) && account_id_valid(cli_user(temp)->kc_id)
+      && cli_saslkcidlive(temp))
     bounce_session_adopt_kc_id(session, cli_user(temp)->kc_id);
   bounce_session_fill_member_ids(session);
 
@@ -14702,8 +14713,12 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
    * id-less, so a relink merges them and nothing can tell their BS O
    * apart (#309).  A different id never attaches (bounce_auto_resume's
    * gate); a member already tied to another id keeps the session as it
-   * is (bounce_session_adopt_kc_id). */
-  if (account_id_valid(login_kc_id))
+   * is (bounce_session_adopt_kc_id).  Only an id Keycloak itself confirmed
+   * at this login (cli_saslkcidlive): a cached login of a deleted user
+   * would otherwise give its id to the new owner's session, and the new
+   * owner's next confirmed login would end that session as the deleted
+   * user's (#330 review). */
+  if (account_id_valid(login_kc_id) && cli_saslkcidlive(sptr))
     bounce_session_adopt_kc_id(session, login_kc_id);
 
   /* --- Step 9: Send welcome sequence to the alias client ---

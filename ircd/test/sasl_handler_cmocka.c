@@ -1144,8 +1144,17 @@ int kc_user_get(const char *username, kc_user_cb cb, void *data)
   ircd_strncpy(next_user, username, sizeof(next_user));
   return kc_request(P_USER, (void *)cb, data);
 }
+/* kc_user_get_by_id(): the UUIDs asked, in order (by_id_asked[0..n-1]). */
+static char by_id_asked[4][40];
+static int by_id_n;
 int kc_user_get_by_id(const char *uuid, kc_user_cb cb, void *data)
-{ return kc_request(P_USER, (void *)cb, data); }
+{
+  if (by_id_n < 4)
+    ircd_strncpy(by_id_asked[by_id_n], uuid, sizeof(by_id_asked[0]));
+  by_id_n++;
+  ircd_strncpy(next_user, "by-id", sizeof(next_user));
+  return kc_request(P_USER, (void *)cb, data);
+}
 int kc_user_search(const char *query, bool exact, kc_users_cb cb, void *data)
 { return kc_request(P_USERS, (void *)cb, data); }
 int kc_token_introspect(const char *token, kc_introspect_cb cb, void *data)
@@ -1401,6 +1410,7 @@ static int setup(void **state)
 #endif
   memset(&fx, 0, sizeof(fx));
   other_session_id[0] = '\0';
+  by_id_n = 0;
   memset(timers, 0, sizeof(timers));
   memset(&fsess, 0, sizeof(fsess));
   return 0;
@@ -2332,14 +2342,22 @@ static void second_exchange_keeps_the_login(void **state)
 
 /** A PLAIN login of liz while a bouncer session of liz carries another
  * Keycloak id (ann's: the account was deleted and its name given to liz):
- * before the login completes, Keycloak is asked whether that user still
- * exists.  \a answer is Keycloak's answer to that question. */
-static struct Client *login_beside_other_id(int fd, int answer)
+ * before the login completes, Keycloak is asked first about liz (by liz's
+ * id, which must come back as liz's), then about ann.  \a own is
+ * Keycloak's answer about liz, \a own_id the id that answer carries
+ * (NULL: liz's own), \a old its answer about ann (asked only after a good
+ * answer about liz). */
+static struct Client *login_beside_other_id(int fd, int own,
+                                            const char *own_id, int old)
 {
   struct Client *c = new_client(fd, "nina", 0, REG_KEEPS);
-  char data[300], pw[16];
+  char data[300], pw[16], id[ACCOUNT_ID_LEN + 1];
+  char liz_uuid[ACCOUNT_ID_UUID_LEN + 1], ann_uuid[ACCOUNT_ID_UUID_LEN + 1];
 
+  by_id_n = 0;
   user_id("ann", other_session_id);
+  assert_true(account_id_to_uuid(other_session_id, ann_uuid));
+  assert_true(account_id_to_uuid(user_id("liz", id), liz_uuid));
   snprintf(pw, sizeof(pw), "lizgone%d", fd);   /* uncached */
   plain_b64("liz", pw, data);
   kc_mode = KC_LATER;
@@ -2347,40 +2365,114 @@ static struct Client *login_beside_other_id(int fd, int answer)
   assert_int_equal(authenticate(c, data), 0);
   pend_deliver_kind(P_TOKEN, KC_SUCCESS);
   run_event_loop();
-  assert_false(IsSASLComplete(c));       /* waits for the answer */
-  pend_deliver_kind(P_USER, answer);
+  assert_false(IsSASLComplete(c));       /* waits for the answers */
+  assert_int_equal(by_id_n, 1);
+  assert_string_equal(by_id_asked[0], liz_uuid);
+  lookup_id = own_id ? own_id : liz_uuid;
+  pend_deliver_kind(P_USER, own);
   run_event_loop();
+  if (own == KC_SUCCESS && !own_id) {
+    assert_false(IsSASLComplete(c));
+    assert_int_equal(by_id_n, 2);
+    assert_string_equal(by_id_asked[1], ann_uuid);
+    lookup_id = ann_uuid;
+    pend_deliver_kind(P_USER, old);
+    run_event_loop();
+  } else
+    assert_int_equal(by_id_n, 1);        /* ann is not asked about */
+  lookup_id = NULL;
   assert_true(IsSASLComplete(c));
   assert_string_equal(cli_saslaccount(c), "liz");
   return c;
 }
 
-/** Keycloak has no such user: the session's id is marked gone, for the
- * chooser to end that session (#309). */
+/** Keycloak finds liz and has no ann: the session's id is marked gone, for
+ * the chooser to end that session (#309). */
 static void login_marks_a_deleted_users_session_gone(void **state)
 {
   struct Client *c;
   char id[ACCOUNT_ID_LEN + 1];
 
   sasl_init_once();
-  c = login_beside_other_id(57, KC_NOT_FOUND);
+  c = login_beside_other_id(57, KC_SUCCESS, NULL, KC_NOT_FOUND);
   assert_string_equal(cli_saslkcidgone(c), user_id("ann", id));
   assert_string_equal(cli_saslkcid(c), user_id("liz", id));
   assert_int_equal(cli_saslkcidlive(c), 1);
 }
 
-/** The user exists, or Keycloak could not answer: nothing is marked, and
- * the login completes as before (the chooser refuses it while the session
- * is in use). */
+/** ann exists, or Keycloak could not answer about her: nothing is marked,
+ * and the login completes as before (the chooser refuses it while the
+ * session is in use). */
 static void login_leaves_an_existing_users_session(void **state)
 {
   struct Client *c;
 
   sasl_init_once();
-  c = login_beside_other_id(58, KC_SUCCESS);
+  c = login_beside_other_id(58, KC_SUCCESS, NULL, KC_SUCCESS);
   assert_string_equal(cli_saslkcidgone(c), "");
-  c = login_beside_other_id(59, KC_UNAVAILABLE);
+  c = login_beside_other_id(59, KC_SUCCESS, NULL, KC_UNAVAILABLE);
   assert_string_equal(cli_saslkcidgone(c), "");
+}
+
+/** The lookup of liz's own id does not find liz -- the admin path answers
+ * 404 for everything (a proxy), or Keycloak names its users otherwise
+ * (another id, upper case) -- so a 404 about ann would mean nothing: ann
+ * is not asked about, nothing is marked, and the login completes. */
+static void login_asks_nothing_when_its_own_user_is_not_found(void **state)
+{
+  struct Client *c;
+
+  sasl_init_once();
+  c = login_beside_other_id(60, KC_NOT_FOUND, NULL, 0);
+  assert_string_equal(cli_saslkcidgone(c), "");
+  c = login_beside_other_id(61, KC_SUCCESS, TEST_SUB, 0);
+  assert_string_equal(cli_saslkcidgone(c), "");
+  c = login_beside_other_id(62, KC_UNAVAILABLE, NULL, 0);
+  assert_string_equal(cli_saslkcidgone(c), "");
+}
+
+/** The answer about ann comes inside a later labeled line of the client:
+ * 900/903 take none of its label and open no batch under it
+ * (sasl_kc_answer_begin()), as every other Keycloak answer. */
+static void gone_answer_inside_a_later_line_takes_none_of_its_label(void **state)
+{
+  struct Client *c;
+  char data[300], id[ACCOUNT_ID_LEN + 1];
+  char liz_uuid[ACCOUNT_ID_UUID_LEN + 1], ann_uuid[ACCOUNT_ID_UUID_LEN + 1];
+  int i;
+
+  sasl_init_once();
+  kc_mode = KC_LATER;
+  user_id("ann", other_session_id);
+  assert_true(account_id_to_uuid(other_session_id, ann_uuid));
+  assert_true(account_id_to_uuid(user_id("liz", id), liz_uuid));
+  c = new_client(63, "nina", 1, REG_KEEPS);
+  plain_b64("liz", "lizgone63b", data);
+  cli_line_seq(c)++;
+  next_line(c, "");
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  cli_line_seq(c)++;
+  next_line(c, "A1");
+  assert_int_equal(authenticate(c, data), 0);
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);   /* inside the asking line */
+  lookup_id = liz_uuid;
+  pend_deliver_kind(P_USER, KC_SUCCESS);
+  cli_line_seq(c)++;
+  next_line(c, "P9");
+  ntlog = 0;
+  lookup_id = ann_uuid;
+  pend_deliver_kind(P_USER, KC_NOT_FOUND);
+  lookup_id = NULL;
+  assert_true(ntlog >= 2);
+  for (i = 0; i < ntlog; i++) {
+    assert_null(strstr(tlog[i], "[label="));
+    assert_null(strstr(tlog[i], "BATCH +"));
+  }
+  assert_true(tlog_has("903 nina"));
+  assert_string_equal(cli_label(c), "P9");
+  assert_int_equal(cli_label_responded(c), 0);
+  assert_int_equal(cli_labeled_batch(c), 0);
+  assert_string_equal(cli_saslkcidgone(c), user_id("ann", id));
 }
 
 /** The review's sequence: login, a second exchange abandoned (here
@@ -6744,6 +6836,8 @@ int main(void)
     cmocka_unit_test_setup(second_exchange_keeps_the_login, setup),
     cmocka_unit_test_setup(login_marks_a_deleted_users_session_gone, setup),
     cmocka_unit_test_setup(login_leaves_an_existing_users_session, setup),
+    cmocka_unit_test_setup(login_asks_nothing_when_its_own_user_is_not_found, setup),
+    cmocka_unit_test_setup(gone_answer_inside_a_later_line_takes_none_of_its_label, setup),
     cmocka_unit_test_setup(register_after_abandoned_exchange_is_refused, setup),
     cmocka_unit_test_setup(flow_register_logs_in, setup),
     cmocka_unit_test_setup(flow_verify_then_sasl, setup),

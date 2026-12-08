@@ -63,7 +63,11 @@ int account_id_to_uuid(const char *id, char out[ACCOUNT_ID_UUID_LEN + 1])
   size_t n = 0;
   int i, o = 0;
 
-  if (!account_id_valid(id)
+  /* 22 characters carry 132 bits: the last one's low 4 are padding and
+   * must be zero (it is one of A, Q, g, w), or two spellings would name one
+   * UUID */
+  if (!account_id_valid(id) || strlen(id) != ACCOUNT_ID_LEN
+      || !strchr("AQgw", id[ACCOUNT_ID_LEN - 1])
       || webpush_b64url_decode(id, ACCOUNT_ID_LEN, raw, sizeof(raw), &n) != 0
       || n != 16)
     return 0;
