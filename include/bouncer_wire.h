@@ -1360,8 +1360,12 @@ struct bounce_swap_facts {
  * Unless the survivor may not be in the channel by the channel's
  * admission modes -- +Z while the survivor is plaintext, +O for a
  * non-oper, +a for a non-admin, m_join's rules -- or the face may not stay
- * in it as a device (+Z while the face is plaintext: nothing would drop
- * that device's membership later).  The session's other devices do not
+ * in it as a device (+Z while the face is plaintext).  Taking it and
+ * dropping only the face's alias membership (as a +Z going on does,
+ * sslonly_drop_plaintext_devices()) would need every fork server to make
+ * that choice at the swap, where a KICK is one event every server sees
+ * alike; so a plaintext face still takes its TLS survivor out of a +Z
+ * channel here (#165).  The session's other devices do not
  * count: a plaintext one is kept out of a +Z channel by the mirror
  * (bouncer invariant #17; per connection, #165).  Then
  * the face leaves the channel (KICK), on its server and on the legacy
