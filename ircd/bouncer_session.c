@@ -2314,17 +2314,35 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
 
     /* A record of the new name with this id already: none comes from a
      * rename (ids are not shared between accounts), so this is a copy of
-     * the same session a peer announced under the new name first.  Both
-     * are kept, as two copies of one id after a split are (no merge is
-     * attempted here); it is logged, as it should not happen. */
+     * the same session a peer announced under the new name first.  This
+     * copy stays where it is: two records of one (account, id) would
+     * leave every first-match lookup (BS A, BS O, ...) on either of them.
+     * It is logged, as it should not happen. */
     to = bounce_find_by_account(new_account);
     for (same = to ? to->as_sessions : NULL; same; same = same->hs_anext)
       if (0 == strcmp(same->hs_sessid, s->hs_sessid))
         break;
-    if (same)
+    if (same) {
       log_write(LS_USER, L_WARNING, 0, "Bouncer: services renamed %s to %s: "
-                "session %s is already filed under %s here; both copies kept",
-                old_account, new_account, s->hs_sessid, new_account);
+                "session %s is already filed under %s here; this copy stays "
+                "under %s", old_account, new_account, s->hs_sessid,
+                new_account, old_account);
+      continue;
+    }
+    /* Sessions already under the new name are another user's when their
+     * Keycloak id differs (a deleted account's held sessions, the name
+     * reused).  Only the id gate keeps the two apart, and it cannot where
+     * either id is missing: said, for the operator to end them. */
+    for (same = to ? to->as_sessions : NULL; same; same = same->hs_anext)
+      if (!s->hs_kc_id[0] || !same->hs_kc_id[0]
+          || 0 != strcmp(same->hs_kc_id, s->hs_kc_id))
+        log_write(LS_USER, L_WARNING, 0, "Bouncer: services renamed %s to "
+                  "%s: %s already holds session %s of %s Keycloak user; "
+                  "session %s joins it, kept apart only by the id check",
+                  old_account, new_account, new_account, same->hs_sessid,
+                  same->hs_kc_id[0] && s->hs_kc_id[0] ? "another"
+                                                     : "a possibly different",
+                  s->hs_sessid);
 
     account_remove_session(s);
     ircd_strncpy(s->hs_account, new_account, sizeof(s->hs_account));
@@ -2333,8 +2351,9 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
      * the record we hold is written again now, with the new one, so a
      * restart brings the session back under the new name (a failed write
      * is retried by the dirty timer; another server's copy is not ours to
-     * write). */
-    bounce_session_persist_now(s, 0);
+     * write).  Durable: a crash before the write lands would bring the
+     * session back under the former name, the #280 shape. */
+    bounce_session_persist_now(s, 1);
     moved++;
     log_write(LS_USER, L_INFO, 0, "Bouncer: services renamed %s to %s: "
               "session %s of %C follows", old_account, new_account,
