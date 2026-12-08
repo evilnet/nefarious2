@@ -235,6 +235,7 @@ IRCD_SRC = \
 	webpush_mute.c \
 	webpush_endpoint.c \
 	webpush_expiry.c \
+	webpush_list.c \
 	webpush_keyring.c \
 	account_id.c \
 	webhook_eventlog.c \
