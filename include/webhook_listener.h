@@ -156,7 +156,11 @@ struct kc_webhook_stats {
     unsigned long events_no_id;           /* signed, but no event id to guard against replay: refused */
     unsigned long replay_ids;             /* event ids remembered against replay now */
     unsigned long events_store_full;      /* refused 503: the replay store could remember no more ids */
-    unsigned long events_id_too_long;     /* signed, with an id longer than KC_WEBHOOK_ID_MAX: refused */
+    unsigned long events_id_too_long;     /* an id longer than KC_WEBHOOK_ID_MAX: refused */
+    unsigned long requests_not_delivery;  /* not a POST to the webhook path: 405 or 404 */
+    unsigned long requests_too_large;     /* over max_request_size: 413 */
+    unsigned long requests_malformed;     /* unparsable request: 400 before any check */
+    unsigned long connections_timed_out;  /* no whole request in time: 408 */
     time_t        last_reject_time;
     char          last_reject_cause[32];
 };

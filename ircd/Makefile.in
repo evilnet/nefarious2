@@ -91,11 +91,12 @@ UMKPASSWD_SRC = ${CRYPTO_SRC} \
 # webhook listener (webhook_listener.c, webhook_sig.c: the ircd's own
 # files, which need the client's event interface and jansson) and
 # webhook_subject.c (its header includes webhook_listener.h, so jansson).
-# configure substitutes them only under --enable-keycloak, and nothing
-# otherwise: unlike every other optional consumer (sasl_auth.c,
-# ircd_kc_adapter.c, ...) the kc/ sources are verbatim from evilnet/libkc
-# and carry no #ifdef USE_LIBKC (nor do the webhook files), so they must
-# be gated at the source-list level or a default (keycloak-disabled) build
+# configure substitutes them whenever Keycloak support is on -- by default
+# when libcurl and libjansson are found, always under --enable-keycloak --
+# and nothing under --disable-keycloak or without them: unlike every other
+# optional consumer (sasl_auth.c, ircd_kc_adapter.c, ...) the kc/ sources
+# are kept verbatim and carry no #ifdef USE_LIBKC (nor do the webhook
+# files), so they must be gated at the source-list level or such a build
 # fails to link against libcurl and libjansson.  See configure.in's
 # Keycloak block.
 IRCD_SRC = \
