@@ -747,7 +747,7 @@ static void webhook_reject_notice(const char *peer, const char *cause, void *dat
   static const char *const causes[] = { "missing", "malformed", "stale", "mismatch",
                                         "replay", "realm", "no secret configured",
                                         "no id", "replay store full", "id too long",
-                                        "signed before a widened window" };
+                                        "signed before the replay store" };
 #define N_CAUSES (sizeof(causes) / sizeof(causes[0]))
   static time_t last_notice[N_CAUSES + 1];   /* the last slot: any other cause */
   unsigned int i;
@@ -849,9 +849,14 @@ void sasl_webhook_report_stats(struct Client *to, const struct StatDesc *sd, cha
              "W :  Duplicates: %lu (the SPI's re-signed retries of accepted events: answered 200, not acted on)",
              t.events_duplicate);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
-             "W :  Replay guard: %lu event ids remembered; signed events refused: %lu naming no id, "
+             "W :  Replay guard: %lu event ids remembered; events refused: %lu signed naming no id, "
              "%lu with an id too long, %lu with the store full",
              t.replay_ids, t.events_no_id, t.events_id_too_long, t.events_store_full);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "W :  Not deliveries: %lu not a POST to the webhook path, %lu malformed, "
+             "%lu too large, %lu timed out",
+             t.requests_not_delivery, t.requests_malformed, t.requests_too_large,
+             t.connections_timed_out);
   if (t.last_reject_time)
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "W :  Last refusal: %s, %lld s ago",
                t.last_reject_cause, (long long)(CurrentTime - t.last_reject_time));

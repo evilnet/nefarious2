@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <cmocka.h>
 
 #include <openssl/evp.h>
@@ -111,6 +112,9 @@ static int free_port(void)
 
 /* Start (or restart, as a rehash does) the listener on loopback.  batch
  * stands for any setting other than the secret. */
+static int legacy_on;          /* the next start takes the plain secret header */
+static size_t max_size;        /* the next start's max_request_size (0: default) */
+
 static void start_window(int batch, int window)
 {
   struct kc_webhook_config cfg;
@@ -118,6 +122,8 @@ static void start_window(int batch, int window)
 
   memset(&cfg, 0, sizeof(cfg));
   cfg.port = port;
+  cfg.legacy_secret = legacy_on;
+  cfg.max_request_size = max_size;
   cfg.bind_address = "127.0.0.1";
   cfg.secret = SECRET;
   cfg.batch_size = batch;
@@ -159,6 +165,11 @@ static int request(const char *raw, char *resp, size_t resplen)
   int c, fd, guard, code = -1;
 
   c = socket(AF_INET, SOCK_STREAM, 0);
+  {
+    /* A listener that never answers fails the test, not hangs it. */
+    struct timeval tv = { 5, 0 };
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  }
   memset(&a, 0, sizeof(a));
   a.sin_family = AF_INET;
   a.sin_port = htons((unsigned short)port);
@@ -290,8 +301,8 @@ static void test_widened_window_does_not_reopen_replay(void **s)
   sign(EVENT("widen-old"), now - 900, sig, sizeof(sig));
   assert_int_equal(post("/", EVENT("widen-old"), sig), 401);
   kc_webhook_stats_get(&st);
-  assert_string_equal(st.last_reject_cause, "signed before a widened window");
-  sign(EVENT("widen-new"), now - 500, sig, sizeof(sig));
+  assert_string_equal(st.last_reject_cause, "signed before the replay store");
+  sign(EVENT("widen-new"), now, sig, sizeof(sig));
   assert_int_equal(post("/", EVENT("widen-new"), sig), 200);
 }
 
@@ -312,6 +323,91 @@ static void test_overlong_id_is_refused(void **s)
   assert_int_equal(post("/", body, sig), 400);
 }
 
+/* Review of #325: the replay store starts empty, so a delivery signed
+ * before the listener first started could be one it took before a
+ * restart: refused.  The SPI signs every attempt afresh, so its retries
+ * pass. */
+static void test_signed_before_start_is_refused(void **s)
+{
+  long long now = (long long)time(NULL);
+  struct kc_webhook_stats st;
+  char sig[128];
+  (void)s;
+  start(0);
+  sign(EVENT("before-start"), now - 5, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("before-start"), sig), 401);
+  kc_webhook_stats_get(&st);
+  assert_string_equal(st.last_reject_cause, "signed before the replay store");
+  sign(EVENT("before-start"), now, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("before-start"), sig), 200);
+}
+
+/* Review of #325: a first read that fills the 4096-byte buffer exactly
+ * is parsed (it was answered 400). */
+static void test_exactly_full_first_read_is_parsed(void **s)
+{
+  char raw[8192];
+  char pad[4096];
+  int head, n;
+  (void)s;
+  start(0);
+  head = snprintf(raw, sizeof(raw), "POST / HTTP/1.1\r\nHost: x\r\nX-Pad: \r\n"
+                  "Content-Length: 2\r\n\r\n{}");
+  n = 4096 - head;
+  memset(pad, 'p', (size_t)n);
+  pad[n] = '\0';
+  snprintf(raw, sizeof(raw), "POST / HTTP/1.1\r\nHost: x\r\nX-Pad: %s\r\n"
+           "Content-Length: 2\r\n\r\n{}", pad);
+  assert_int_equal((int)strlen(raw), 4096);
+  assert_int_equal(request(raw, NULL, 0), 401);       /* no signature */
+}
+
+/* Review of #325: a request over max_request_size is refused 413 and
+ * counted. */
+static void test_too_large_is_refused(void **s)
+{
+  static char raw[4097];
+  struct kc_webhook_stats st;
+  unsigned long before;
+  int head;
+  (void)s;
+  max_size = 2048;
+  start(0);
+  max_size = 0;
+  /* 4096 bytes: one read takes them all, so the answer is not lost to a
+   * reset over unread bytes. */
+  head = snprintf(raw, sizeof(raw), "POST / HTTP/1.1\r\nHost: x\r\n"
+                  "Content-Length: 4000\r\n\r\n");
+  memset(raw + head, 'x', (size_t)(4096 - head));
+  raw[4096] = '\0';
+  kc_webhook_stats_get(&st);
+  before = st.requests_too_large;
+  assert_int_equal(request(raw, NULL, 0), 413);
+  kc_webhook_stats_get(&st);
+  assert_int_equal(st.requests_too_large, before + 1);
+}
+
+/* Review of #325: the plain secret header (legacy_secret) is held to the
+ * same id cap as a signed delivery. */
+static void test_overlong_id_is_refused_on_the_legacy_path(void **s)
+{
+  char id[KC_WEBHOOK_ID_MAX + 2];
+  char body[512];
+  char raw[1024];
+  (void)s;
+  legacy_on = 1;
+  start(0);
+  legacy_on = 0;
+  memset(id, 'b', sizeof(id) - 1);
+  id[sizeof(id) - 1] = '\0';
+  snprintf(body, sizeof(body), "{\"id\":\"%s\",\"time\":1,\"realmName\":\"testnet\","
+           "\"type\":\"LOGIN\"}", id);
+  snprintf(raw, sizeof(raw), "POST / HTTP/1.1\r\nHost: x\r\nX-Webhook-Secret: %s\r\n"
+           "Content-Length: %zu\r\n\r\n%s", SECRET, strlen(body), body);
+  assert_int_equal(request(raw, NULL, 0), 400);
+  start(0);                                          /* legacy off again */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -321,6 +417,10 @@ int main(void)
     cmocka_unit_test(test_refusals_do_not_flood_the_log),
     cmocka_unit_test(test_widened_window_does_not_reopen_replay),
     cmocka_unit_test(test_overlong_id_is_refused),
+    cmocka_unit_test(test_signed_before_start_is_refused),
+    cmocka_unit_test(test_exactly_full_first_read_is_parsed),
+    cmocka_unit_test(test_too_large_is_refused),
+    cmocka_unit_test(test_overlong_id_is_refused_on_the_legacy_path),
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }
