@@ -164,7 +164,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     lb = labeled_batch_start(sptr);
     *modebuf = *parabuf = '\0';
     modebuf[1] = '\0';
-    channel_modes(sptr, modebuf, parabuf, sizeof(parabuf), chptr, member);
+    channel_modes(sptr, modebuf, parabuf, sizeof(parabuf), chptr, own_member);
     send_reply(sptr, RPL_CHANNELMODEIS, chptr->chname, modebuf, parabuf);
     send_reply(sptr, RPL_CREATIONTIME, chptr->chname, chptr->creationtime);
     if (lb) labeled_batch_end(sptr);
@@ -371,7 +371,8 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                   MODE_PARSE_STRICT | /* Interpret it strictly */
                   MODE_PARSE_FORCE),  /* And force it to be accepted */
                   NULL);
-    } else if (!(member = find_member_link(chptr, sptr)) || (!IsChanOp(member) && !IsHalfOp(member))) {
+    } else if (!(member = find_acting_member(chptr, sptr))   /* a device by its primary's status (#305) */
+               || (!IsChanOp(member) && !IsHalfOp(member))) {
       modebuf_init(&mbuf, sptr, cptr, chptr,
 		   (MODEBUF_DEST_SERVER |  /* Send mode to server */
 		    MODEBUF_DEST_HACK2  |  /* Send a HACK(2) message */

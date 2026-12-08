@@ -4503,8 +4503,12 @@ int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
   if (IsServer(sptr) || IsMe(sptr))
     return 0;
 
+  /* The session's own traffic -- from its primary or another of its
+   * devices -- is not judged by the primary's list: a broad mask there
+   * (*!*@*, or the user's own host) never refused it on the device. */
   if (!ischanmsg && IsBouncerAlias(acptr)
       && (primary = cli_alias_primary(acptr)) && primary != acptr
+      && sptr != primary && cli_alias_primary(sptr) != primary
       && silenced_by(sptr, primary, 0, cli_from(primary) != cli_from(sptr)))
     return 1;
 

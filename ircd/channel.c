@@ -1242,8 +1242,8 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
 /** The membership whose status says what @a cptr may do in @a chptr as
  * a channel operator (TOPIC under +t, KICK, MODE, INVITE, REDACT of
  * another's message, HISTORY SET, RENAME, the chathistory ops override).
- * A bouncer device of ours acts by its primary's status (#305), as it
- * speaks by it (device_can_send_to_channel()): everyone else sees only
+ * A bouncer device acts by its primary's status (#305), as it speaks by
+ * it (device_can_send_to_channel()): everyone else sees only
  * the primary's face, the device's MODE and KICK reach the other servers
  * as the primary's, and a device's own alias membership is not kept in
  * step with the primary's status everywhere (a status the primary lost
@@ -1255,7 +1255,9 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
  * client, or its primary parted) is judged as the member it is; else
  * NULL, no status (an orphan, or a primary not in a global channel).  A
  * device's zombie membership is returned as is.  Anyone else: its own
- * membership (find_member_link()).
+ * membership (find_member_link()).  Another server's device is judged
+ * the same way where its MODE or KICK arrives (ms_mode(), ms_kick()), so
+ * the servers that relay it agree with the one that accepted it.
  * @param chptr The channel.
  * @param cptr The client acting.
  * @returns The membership to judge by, or NULL. */
@@ -1266,7 +1268,7 @@ struct Membership *find_acting_member(struct Channel *chptr,
   struct Membership *pm;
   struct Client *primary;
 
-  if (!own || IsZombie(own) || !MyUser(cptr) || !IsBouncerAlias(cptr))
+  if (!own || IsZombie(own) || !IsUser(cptr) || !IsBouncerAlias(cptr))
     return own;
   if (!(primary = cli_alias_primary(cptr)))
     return NULL;
