@@ -364,8 +364,9 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * echo, with a msgid of its own -- so that a bare ACK does not tell
      * them they are silenced (#227).  For a remote target this is the
      * part of its list this server knows; the target's server checks the
-     * rest.  A TAGMSG to oneself is never silenced. */
-    if (acptr != sptr && is_silenced(sptr, acptr, 0)) {
+     * rest.  A TAGMSG to oneself, or between a bouncer session's own
+     * connections, is never silenced (is_silenced_private()). */
+    if (is_silenced_private(sptr, acptr)) {
       if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
         char dm_msgid[64];
 
@@ -586,9 +587,11 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return 0;
 
     /* The recipient's SILENCE list, as server_relay_private_message()
-     * applies it: a device speaks as its session's primary. */
-    if (is_silenced((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
-                    ? cli_user(sptr)->alias_primary : sptr, acptr, 0))
+     * applies it: a device speaks as its session's primary, whose face it
+     * wears at its own server too, so both servers judge one identity.
+     * A session's own traffic is never judged (is_silenced_private()). */
+    if (is_silenced_private((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+                            ? cli_user(sptr)->alias_primary : sptr, acptr))
       return 0;
 
     /* Unified msgid (see the channel arm above): reuse or mint into

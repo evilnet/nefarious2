@@ -5034,5 +5034,19 @@ send_isupport_update(void)
   }
 }
 
+/** See include/s_user.h. */
+int is_silenced_private(struct Client *sptr, struct Client *acptr)
+{
+  struct Client *ps, *pa;
+
+  if (sptr == acptr)
+    return 0;
+  ps = (IsBouncerAlias(sptr) && cli_alias_primary(sptr)) ? cli_alias_primary(sptr) : sptr;
+  pa = (IsBouncerAlias(acptr) && cli_alias_primary(acptr)) ? cli_alias_primary(acptr) : acptr;
+  if (ps == pa)
+    return 0;
+  return is_silenced(sptr, acptr, 0);
+}
+
 /* vim: shiftwidth=2
  */
