@@ -177,6 +177,17 @@ extern void away_notify_common(struct Client *sptr, struct Client *one,
 extern void away_notify_channel(struct Client *sptr, struct Channel *chptr,
                                 const char *text);
 extern int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg);
+/** Whether a private message (PRIVMSG, NOTICE, TAGMSG, INVITE, CPRIVMSG)
+ * from @a sptr to @a acptr is refused by @a acptr's SILENCE list.  One
+ * user never silences itself: a message to oneself, or between a bouncer
+ * session's own connections (its primary and its devices, by either one's
+ * face), is never judged, whatever mask the list holds (*!*@*, or the
+ * user's own host).  Every local and remote handler of a private message
+ * asks this, so all of them judge the same two clients.
+ * @param[in] sptr The sender.
+ * @param[in] acptr The target user.
+ * @return Non-zero when the message is silenced. */
+extern int is_silenced_private(struct Client *sptr, struct Client *acptr);
 /** Whether @a cptr's SILENCE list holds a positive (non-~) mask: channel
  * messages from a matching sender skip it (FEAT_SILENCE_CHANMSGS, applied
  * on the sender's server), so the receive windows never count it. */
