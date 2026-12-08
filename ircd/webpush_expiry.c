@@ -31,7 +31,11 @@ long long webpush_armed_at(const char *stored)
   if (!p3)
     return 0;  /* old-format record: no arming timestamp */
 
-  len = strlen(p3 + 1);
+  /* The field ends at the next '|': records since the key ring carry the
+   * VAPID key id after it ("endpoint|p256dh|auth|armed|keyid"), and an
+   * 87-character key id made the whole tail too long to parse, so every
+   * such record read as timestamp-less and was never swept. */
+  len = strcspn(p3 + 1, "|");
   if (len == 0 || len >= sizeof(buf))
     return 0;
 
