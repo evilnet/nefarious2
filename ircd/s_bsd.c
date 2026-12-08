@@ -743,10 +743,9 @@ static int completed_connection(struct Client* cptr)
    * stamped and relayed (only while P10_MESSAGE_TAGS is on: the mark
    * rides the compact tags), N=the one writer of its session users' nicks
    * (BX W; always, so both ends of a route agree), S=status messages
-   * relayed as PRIVMSG/NOTICE marked ,P<status> (always), K=a BS O clear
-   * that names its Keycloak user (kcid=) is read (always; #309).
+   * relayed as PRIVMSG/NOTICE marked ,P<status> (always).
    * Legacy peers ignore unknown flag chars. */
-  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNSK :%s",
+  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
                 cli_name(&me), cli_serv(&me)->timestamp, newts,
 		MAJOR_PROTOCOL, NumServCap(&me),
 		feature_bool(FEAT_HUB) ? "h" : "",
