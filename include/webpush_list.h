@@ -31,6 +31,12 @@ int webpush_sub_id(const char *endpoint, char *out);
  * never has this shape, so UNREGISTER can tell the two apart. */
 int webpush_sub_id_syntax(const char *s);
 
+/** 1 when `s` may be stored as one field of a subscription record:
+ * nonempty and free of the record's '|' separator, else 0.  A '|' in a
+ * client's keys (or a peer's) would shift the fields after it -- the
+ * arming time included, which decides when the record expires. */
+int webpush_record_field_ok(const char *s);
+
 /** Copy a stored record's endpoint (its first `|`-separated field) into
  * `out`.  Returns 0, or -1 when the record is NULL, the field is empty
  * or it does not fit in `outsz` (out left empty). */

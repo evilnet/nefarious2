@@ -5,6 +5,7 @@
  *
  * Kept free of ircd dependencies so ircd/test can link it directly.
  */
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,7 +16,6 @@ long long webpush_armed_at(const char *stored)
   const char *p1, *p2, *p3;
   char buf[24];
   size_t len;
-  char *endp;
   unsigned long long val;
 
   if (!stored)
@@ -42,11 +42,14 @@ long long webpush_armed_at(const char *stored)
   memcpy(buf, p3 + 1, len);
   buf[len] = '\0';
 
-  if (buf[0] == '-')
-    return 0;  /* negative timestamps are malformed, not ancient */
-
-  val = strtoull(buf, &endp, 10);
-  if (endp == buf)
+  /* Digits only, the whole field: a sign, a prefix ("123abc") or a
+   * value past what a time_t comparison can take is garbage, not a time
+   * (and an absent time is never swept). */
+  if (strspn(buf, "0123456789") != len)
+    return 0;
+  errno = 0;
+  val = strtoull(buf, NULL, 10);
+  if (errno != 0 || val > WEBPUSH_ARMED_MAX)
     return 0;
 
   return (long long)val;
@@ -57,5 +60,6 @@ int webpush_expired(long long armed, time_t now, long long max_age)
   if (armed <= 0 || max_age <= 0)
     return 0;
 
-  return armed + max_age <= (long long)now;
+  /* now - max_age cannot overflow (max_age > 0); armed + max_age can. */
+  return armed <= (long long)now - max_age;
 }

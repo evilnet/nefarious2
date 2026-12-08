@@ -21,6 +21,10 @@
  * its next REGISTER — and for malformed timestamp fields. */
 long long webpush_armed_at(const char *stored);
 
+/** The largest arming time webpush_armed_at() accepts (the end of the
+ * year 9999); anything larger reads as absent. */
+#define WEBPUSH_ARMED_MAX 253402300799ULL
+
 /** 1 when a record armed at `armed` was not re-armed within `max_age`
  * seconds by `now` and should be removed.  Timestamp-less records
  * (armed <= 0) and disabled windows (max_age <= 0) never expire. */

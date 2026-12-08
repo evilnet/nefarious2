@@ -42,6 +42,15 @@ static void test_armed_at(void **state)
   /* An empty timestamp field before a key id is still absent. */
   assert_int_equal(webpush_armed_at("https://fcm|x|y||keyid"), 0);
 
+  /* Digits only, the whole field, at most WEBPUSH_ARMED_MAX. */
+  assert_int_equal(webpush_armed_at("a|b|c|123abc"), 0);
+  assert_int_equal(webpush_armed_at("a|b|c|+123"), 0);
+  assert_int_equal(webpush_armed_at("a|b|c| 123"), 0);
+  assert_int_equal(webpush_armed_at("a|b|c|253402300799"), 253402300799LL);
+  assert_int_equal(webpush_armed_at("a|b|c|253402300800"), 0);
+  assert_int_equal(webpush_armed_at("a|b|c|9223372036854775807"), 0);
+  assert_int_equal(webpush_armed_at("a|b|c|99999999999999999999"), 0);
+
   /* A negative timestamp is garbage: treated as absent. */
   assert_int_equal(webpush_armed_at("a|b|c|-5"), 0);
 }
@@ -58,6 +67,12 @@ static void test_expired(void **state)
 
   /* Timestamp-less (old-format) records are never swept. */
   assert_int_equal(webpush_expired(0, T0, 180 * DAY), 0);
+
+  /* The largest arming time and the largest window do not overflow
+   * (run under -fsanitize=undefined to see it). */
+  assert_int_equal(webpush_expired(253402300799LL, T0, 9223372036854775807LL), 0);
+  assert_int_equal(webpush_expired(1, T0, 9223372036854775807LL), 0);
+  assert_int_equal(webpush_expired(9223372036854775807LL, T0, 180 * DAY), 0);
 
   /* max_age <= 0 disables the sweep entirely. */
   assert_int_equal(webpush_expired(1, T0, 0), 0);

@@ -144,7 +144,7 @@ int metadata_account_write(struct Client *src, const char *account,
   snprintf(written_value, sizeof(written_value), "%s", value ? value : "");
   return 0;
 }
-void webpush_forget_account(const char *account) { (void)account; }
+int webpush_forget_account(const char *account) { (void)account; return 0; }
 
 int persistence_profile_name_valid(const char *name)
 { (void)name; return 1; }

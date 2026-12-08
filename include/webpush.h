@@ -287,8 +287,10 @@ void webpush_notify_read(const char *account, const char *target,
                          const char *timestamp);
 
 /** Drop every subscription of @a account here and on every peer (a
- * `WP U` per endpoint).  PERSISTENCE DETACH uses it. */
-void webpush_forget_account(const char *account);
+ * `WP U` per endpoint).  PERSISTENCE DETACH and WEBPUSH UNREGISTER *
+ * use it.  Returns 0, or -1 when the store is unavailable or could not
+ * be read or cleared. */
+int webpush_forget_account(const char *account);
 
 void webpush_notify_account(const char *account, const char *message,
                             size_t message_len);
