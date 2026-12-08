@@ -2527,7 +2527,7 @@ static void choose_require_tls_refuses_every_attach(void **s)
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
   r[0] = held_remote(5);
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
@@ -2536,7 +2536,7 @@ static void choose_require_tls_refuses_every_attach(void **s)
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
   r[0] = live_ours();
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
@@ -3088,7 +3088,7 @@ static void registration_routes(void **s)
   c.kind = BOUNCE_CHOOSE_FULL;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
   c.kind = BOUNCE_CHOOSE_TLS;
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
   c.kind = BOUNCE_CHOOSE_UNREACHABLE;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
   /* Never an alias of (or a revive into) another identity (W3-T12c-2b-f1b). */
@@ -3181,7 +3181,10 @@ static void registration_and_hold_on_agree(void **s)
           break;
         case BOUNCE_ROUTE_REJECT_DUPLICATE:
           assert_true(plan == BOUNCE_HOLD_REFUSE_FULL
-                      || plan == BOUNCE_HOLD_REFUSE_TLS
+                      || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
+          break;
+        case BOUNCE_ROUTE_REJECT_TLS:
+          assert_true(plan == BOUNCE_HOLD_REFUSE_TLS
                       || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
           break;
         case BOUNCE_ROUTE_DEFER:

@@ -184,3 +184,10 @@ void chathistory_ephemeral_purge(struct Client *cli)
 {
   (void)cli;
 }
+
+/* A device that attaches leaves the +Z channels it may not be in (a
+ * plaintext one): no case files a device into a +Z channel. */
+void sslonly_drop_device_memberships(struct Client *device)
+{
+  (void)device;
+}
