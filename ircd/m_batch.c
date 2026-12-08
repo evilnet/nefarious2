@@ -1711,8 +1711,9 @@ ml_check_channel_text(const char *text, void *v)
  *     limit; +N), then relay_channel_text() line by line (+C, +c; +S
  *     strips the line, and a line +S leaves empty refuses the batch).
  *     A blank line is no message of its own and is not tested.
- *     A user: relay_private_refused() (target limit, SILENCE, +R, +D,
- *     +q), about the target user; its devices are served after.
+ *     A user: relay_private_refused() (target limit, +R, +D, +q, then
+ *     SILENCE, which answers the batch as accepted), about the target
+ *     user; its devices are served after.
  * One refused line refuses the whole batch: nothing of it goes anywhere.
  * The refusal is the numeric (or FAIL) the single-line path sends, once
  * for the batch, carrying the batch's label (the caller arms it,
@@ -2093,10 +2094,10 @@ process_multiline_batch(struct Client *sptr)
     if (member && IsDelayedJoin(member))
       RevealDelayedJoin(member, batch_base_msgid);
   } else {
-    /* Silenced: no RPL_AWAY (the target's away state is not the silenced
-     * sender's to see) and no free reply for a target that never saw it. */
-    away_reply = !silenced && !is_notice && cli_user(acptr) && cli_user(acptr)->away;
-    if (!silenced && MyUser(acptr))
+    /* Silenced too (#227): RPL_AWAY as for any batch -- the target's away
+     * state is public, so a missing 301 would tell the sender. */
+    away_reply = !is_notice && cli_user(acptr) && cli_user(acptr)->away;
+    if (MyUser(acptr))
       add_target(acptr, sptr);
   }
 
@@ -2119,8 +2120,12 @@ process_multiline_batch(struct Client *sptr)
   const char *batch_paste_url = NULL;
   static char batch_paste_url_buf[256];
   {
-    const char *url = generate_paste_url(batch_base_msgid,
-                                         batch_paste_secret, sizeof(batch_paste_secret));
+    /* Silenced: no URL.  Its content is stored with the history row,
+     * which a silenced batch does not have, so a URL given to the
+     * sender's own legacy devices would be a dead link. */
+    const char *url = silenced ? NULL
+        : generate_paste_url(batch_base_msgid,
+                             batch_paste_secret, sizeof(batch_paste_secret));
     if (url) {
       ircd_strncpy(batch_paste_url_buf, url, sizeof(batch_paste_url_buf) - 1);
       batch_paste_url = batch_paste_url_buf;
@@ -2273,6 +2278,13 @@ process_multiline_batch(struct Client *sptr)
                                 batch_base_msgid, batch_timebuf,
                                 batch_paste_url, is_notice, cmd_str,
                                 0 /* no label preservation for delivery */);
+    else if (MyConnect(acptr) ? !MultilineInUse(acptr)
+             : (!IsServiceClient(acptr)
+                && !ml_route_carries_multiline(cli_user(acptr)->server)))
+      /* Silenced: the fallback WARN the target would have caused, so its
+       * absence does not tell the sender (#227).  The target's own client
+       * only: its devices are not counted. */
+      fallback_count++;
 
     /* Forward to acptr's session aliases: the target's other devices.
      * Skip sptr itself: when sender and recipient are aliases of the same

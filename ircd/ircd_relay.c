@@ -264,11 +264,12 @@ const char *relay_channel_text(struct Client *sptr, struct Channel *chptr,
  * (its devices are served after, not checked again).
  *
  * Refused by the target limit (ERR_TARGETTOOFAST, from
- * check_target_limit) or SILENCE (nothing said here: the caller answers
- * the sender as if the message had gone, see relay_private_silenced())
- * alike for both commands; by +R, +D or +q, answered ERR_ACCOUNTONLY,
- * ERR_PRIVDEAF or ERR_COMMONCHANSONLY naming @a is_notice's command, as
- * before.
+ * check_target_limit) alike for both commands; by +R, +D or +q, answered
+ * ERR_ACCOUNTONLY, ERR_PRIVDEAF or ERR_COMMONCHANSONLY naming @a
+ * is_notice's command, as before; then by SILENCE (nothing said here: the
+ * caller answers the sender as if the message had gone, see
+ * relay_private_silenced()), checked last so a sender that another rule
+ * refuses is told that rule's refusal either way.
  *
  * @param[in] sptr The local sender.
  * @param[in] acptr The target user.
@@ -284,8 +285,6 @@ int relay_private_refused(struct Client *sptr, struct Client *acptr,
   if (!IsChannelService(acptr) &&
       check_target_limit(sptr, acptr, cli_name(acptr), 0))
     return 1;
-  if (is_silenced(sptr, acptr, 0))
-    return RELAY_PRIVATE_SILENCED;
 
   /*
    * +R check, if target is +R and we're not +r (or opered) then
@@ -310,6 +309,12 @@ int relay_private_refused(struct Client *sptr, struct Client *acptr,
     send_reply(sptr, ERR_COMMONCHANSONLY, cli_name(acptr), cmd);
     return 1;
   }
+
+  /* SILENCE last: a sender +R, +D or +q would refuse gets that refusal
+   * whether or not it is also silenced, so the answer never tells it
+   * apart (#227).  A message to oneself is never silenced. */
+  if (acptr != sptr && is_silenced(sptr, acptr, 0))
+    return RELAY_PRIVATE_SILENCED;
   return 0;
 }
 
@@ -2123,10 +2128,14 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
  * echo-message echo with a msgid and time of its own, and the copy to
  * the sender's other devices -- what an accepted message gets, so that
  * neither the echo's absence nor a bare ACK tells the sender they are
- * silenced.  Nothing reaches the target or its devices, nothing is
- * stored (the history row is the conversation both sides read back), and
- * RPL_AWAY is not sent: the target's away state is not the silenced
- * sender's to see.
+ * silenced, and RPL_AWAY to a PRIVMSG to an away target, as for any
+ * other.  Nothing reaches the target or its devices, and nothing is
+ * stored here: the history row is the conversation both sides read back.
+ * So the sender's own CHATHISTORY does not hold the message (a choice:
+ * a row only the sender could read is not something the store has).
+ * Only the sender's server answers this way: a target on another server
+ * whose mask this server does not know yet is sent the message, and its
+ * server drops it there (server_relay_private_message()).
  * @param[in] sptr The local sender.
  * @param[in] acptr The target user, who silences @a sptr.
  * @param[in] is_notice Non-zero for a NOTICE.
@@ -2143,7 +2152,13 @@ static void relay_private_silenced(struct Client *sptr, struct Client *acptr,
   char pm_timestamp[32];
   const char *client_tags = cli_client_tags(sptr);
 
-  relay_answer_begin(sptr, is_notice ? "NOTICE" : "PRIVMSG", utf8, 0, echo);
+  /* Answered as an accepted message is: RPL_AWAY to a PRIVMSG to an
+   * away target too -- its away state is public (WHOIS, away-notify), so
+   * a missing 301 would tell the sender it is silenced. */
+  relay_answer_begin(sptr, is_notice ? "NOTICE" : "PRIVMSG", utf8,
+                     !is_notice && cli_user(acptr) && cli_user(acptr)->away,
+                     echo);
+  relay_private_accepted(sptr, acptr, is_notice);
 
   pm_msgid[0] = '\0';
   pm_timestamp[0] = '\0';
