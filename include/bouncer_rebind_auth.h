@@ -58,7 +58,8 @@ extern int bounce_side_kc_conflict(const char *session_id,
 enum BounceKcJoin {
   BKJ_JOIN,       /**< Same id, or one side has none (the transition). */
   BKJ_END_STALE,  /**< Different ids, and the session is the previous user's
-                   *   leftover with nothing connected: end it. */
+                   *   leftover with nothing connected, or Keycloak has
+                   *   no such user any more: end it. */
   BKJ_REFUSE      /**< Different ids, and the session is in use: refuse the
                    *   login (registering beside it collides). */
 };
@@ -69,10 +70,15 @@ enum BounceKcJoin {
  *            here with nothing connected anywhere (no aliases), and the
  *            login's id confirmed by Keycloak itself during this login
  *            (user, 2026-10-23).
+ * @param[in] user_gone Non-zero when Keycloak, asked during this login,
+ *            answered that the session's user does not exist (deleted, the
+ *            name since given to the login's user): the session ends even
+ *            while in use, as an oper's BOUNCER ORESET would end it.  A
+ *            lookup that failed or found the user never sets it.
  */
 extern enum BounceKcJoin bounce_kc_join(const char *session_id,
                                         const char *login_id,
-                                        int session_unused);
+                                        int session_unused, int user_gone);
 
 /** Stable name for logging. Never NULL. */
 extern const char *bounce_rebind_auth_name(enum BounceRebindAuth auth);

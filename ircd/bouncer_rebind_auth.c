@@ -54,9 +54,10 @@ bounce_side_kc_conflict(const char *session_id, const char *client_id,
 }
 
 enum BounceKcJoin
-bounce_kc_join(const char *session_id, const char *login_id, int session_unused)
+bounce_kc_join(const char *session_id, const char *login_id, int session_unused,
+               int user_gone)
 {
   if (!bounce_rebind_kc_conflict(session_id, login_id))
     return BKJ_JOIN;
-  return session_unused ? BKJ_END_STALE : BKJ_REFUSE;
+  return (session_unused || user_gone) ? BKJ_END_STALE : BKJ_REFUSE;
 }

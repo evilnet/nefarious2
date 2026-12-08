@@ -1009,7 +1009,18 @@ int register_user(struct Client *cptr, struct Client *sptr)
                          "Keycloak user; ask an operator");
     }
 
-    if (auto_resumed == BOUNCE_RESUME_REJECT_DUPLICATE) {
+    /* The previous Keycloak user of this account no longer exists and
+     * its session's end went to the server holding it: reconnecting
+     * finds it gone.  Nothing was introduced, so no QUIT. */
+    if (auto_resumed == BOUNCE_RESUME_REJECT_KC_ENDING) {
+      ++ServerStats->is_ref;
+      SetFlag(sptr, FLAG_KILLED);
+      return exit_client(cptr, sptr, &me,
+                         "The previous owner's session of this account is "
+                         "being ended; reconnect in a moment");
+    }
+
+        if (auto_resumed == BOUNCE_RESUME_REJECT_DUPLICATE) {
       ++ServerStats->is_ref;
       /* See note above: no numeric, no prior introduction → no QUIT. */
       SetFlag(sptr, FLAG_KILLED);

@@ -55,6 +55,29 @@ int account_id_from_uuid(const char *uuid, char out[ACCOUNT_ID_LEN + 1])
   return 1;
 }
 
+int account_id_to_uuid(const char *id, char out[ACCOUNT_ID_UUID_LEN + 1])
+{
+  static const char hex[] = "0123456789abcdef";
+  unsigned char raw[18];   /* the decoder may want a little slack */
+  char buf[ACCOUNT_ID_UUID_LEN + 1];
+  size_t n = 0;
+  int i, o = 0;
+
+  if (!account_id_valid(id)
+      || webpush_b64url_decode(id, ACCOUNT_ID_LEN, raw, sizeof(raw), &n) != 0
+      || n != 16)
+    return 0;
+  for (i = 0; i < 16; i++) {
+    if (i == 4 || i == 6 || i == 8 || i == 10)
+      buf[o++] = '-';
+    buf[o++] = hex[raw[i] >> 4];
+    buf[o++] = hex[raw[i] & 0x0f];
+  }
+  buf[o] = '\0';
+  memcpy(out, buf, sizeof(buf));
+  return 1;
+}
+
 int account_id_valid(const char *id)
 {
   int i;

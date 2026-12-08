@@ -794,6 +794,9 @@ struct Client {
   unsigned char cli_saslkcidlive; /**< 1 when Keycloak itself confirmed that id during this login
                                    *   (a grant, a user lookup, introspection) -- not a cached answer
                                    *   or a token checked locally, which a deleted user can still hold */
+  char cli_saslkcidgone[ACCOUNT_ID_LEN + 1]; /**< A Keycloak id this login found on a bouncer
+                                   *   session of its account and that Keycloak, asked during the login,
+                                   *   said no user has any more; "" = none (sasl_auth.c) */
   char cli_saslnamed[ACCOUNTLEN + 1]; /**< The account the services' or IAuth's L named for the
                                    *   exchange in flight, applied at its success; kept apart from
                                    *   the login identity, which a REGISTER login may write meanwhile */
@@ -1060,6 +1063,7 @@ struct Client {
 /** Get SASL authenticated Keycloak user id (compact). */
 #define cli_saslkcid(cli)       ((cli)->cli_saslkcid)
 #define cli_saslkcidlive(cli)   ((cli)->cli_saslkcidlive)
+#define cli_saslkcidgone(cli)   ((cli)->cli_saslkcidgone)
 #define cli_saslnamed(cli)      ((cli)->cli_saslnamed)
 #define cli_saslnamedts(cli)    ((cli)->cli_saslnamedts)
 /** Get SASL session cookie. */

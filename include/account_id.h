@@ -21,6 +21,18 @@
  */
 int account_id_from_uuid(const char *uuid, char out[ACCOUNT_ID_LEN + 1]);
 
+/** Length of a UUID in its canonical 8-4-4-4-12 form. */
+#define ACCOUNT_ID_UUID_LEN 36
+
+/** Decode a compact id back into the canonical, lower-case UUID that
+ * Keycloak's admin API names the user by.
+ * @param id   The compact id.
+ * @param out  Receives ACCOUNT_ID_UUID_LEN characters plus a terminating NUL.
+ * @return 1 on success, 0 when id is not a valid compact id (out is left
+ *         untouched).
+ */
+int account_id_to_uuid(const char *id, char out[ACCOUNT_ID_UUID_LEN + 1]);
+
 /** Is id a well-formed compact id: exactly ACCOUNT_ID_LEN characters,
  * all from the base64url alphabet (letters, digits, '-', '_')?
  * @return 1 when it is, 0 otherwise (including NULL).

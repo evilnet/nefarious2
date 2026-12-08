@@ -1508,6 +1508,37 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
  * bounds a BS A that never comes (W3 12c-2b fix round 3, I-1). */
 #define BOUNCE_ANNOUNCED_WAIT 5
 
+const char *bounce_account_other_kc_id(const char *account, const char *kc_id)
+{
+  struct AccountSessions *as = account ? bounce_find_by_account(account) : NULL;
+  struct BouncerSession *s;
+
+  if (!account_id_valid(kc_id))
+    return NULL;
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    const char *id = bounce_session_kc_id(s);
+    if (account_id_valid(id) && strcmp(id, kc_id))
+      return id;
+  }
+  return NULL;
+}
+
+/** Did Keycloak, asked during @a cptr's registering login, answer that
+ * the user @a s belongs to no longer exists (sasl_auth.c's lookup,
+ * cli_saslkcidgone)?  Only for a registration (@a may_end) whose login
+ * Keycloak itself confirmed: the account was deleted and its name given to
+ * the login's user, and the previous user's session ends even while in use
+ * -- what an oper's BOUNCER ORESET did until now (#309). */
+static int bounce_kc_user_gone(struct Client *cptr, struct BouncerSession *s,
+                               int may_end)
+{
+  const char *id = bounce_session_kc_id(s);
+
+  return may_end && cli_saslkcidlive(cptr) && id[0]
+         && account_id_valid(cli_saslkcidgone(cptr))
+         && 0 == strcmp(id, cli_saslkcidgone(cptr));
+}
+
 /** Read every session of @a account as the chooser reads it
  * (bounce_choose(), bouncer_wire.h) for a login of @a cptr, in the
  * account's list order.  The primary of a session whose slot is not ours
@@ -1554,7 +1585,8 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
     r = &rows[n];
     memset(r, 0, sizeof(*r));
     r->kc = bounce_kc_join(bounce_session_kc_id(s),
-                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL, unused);
+                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL, unused,
+                           bounce_kc_user_gone(cptr, s, may_end));
     r->held = s->hs_state == BOUNCE_HOLDING;
     r->primary = p != NULL;
     r->primary_ours = p && MyUser(p);
@@ -1704,6 +1736,34 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
 
       if (!(ch.end_stale & (1UL << i)))
         continue;
+      /* Keycloak has no such user any more (bounce_kc_user_gone()): the
+       * session may be in use, here or elsewhere, so it ends the way an
+       * oper's BOUNCER ORESET ends one -- every connection of it, by its
+       * holder (bounce_member_end()).  When that holder is another server
+       * the end is carried there and the record stays until it answers:
+       * this login is refused for now and its reconnect finds it gone. */
+      if (bounce_kc_user_gone(cptr, s, 1)) {
+        char sessid[sizeof(s->hs_sessid)];
+        enum bounce_end_route route;
+
+        ircd_strncpy(sessid, s->hs_sessid, sizeof(sessid));
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: ending %s's session %s: its Keycloak user %s no "
+                  "longer exists, the login is %s", account, sessid,
+                  bounce_session_kc_id(s), cli_user(cptr)->kc_id);
+        sendto_opmask_butone_global(&me, SNO_OLDSNO,
+                                    "Ending session %s of %s: its Keycloak "
+                                    "user no longer exists (login of %s)",
+                                    sessid, account, cli_name(cptr));
+        route = bounce_member_end(s, NULL, NULL, BOUNCE_MEMBER_END_RESET,
+                                  "Session ended: its Keycloak account was "
+                                  "deleted");
+        if (route != BOUNCE_ROUTE_HERE) {
+          *out_session = NULL;
+          return BOUNCE_RESUME_REJECT_KC_ENDING;
+        }
+        goto rechoose;   /* the session list changed */
+      }
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: ending %s's session %s: it carries Keycloak id %s, "
                 "the login %s", account, s->hs_sessid, bounce_session_kc_id(s),

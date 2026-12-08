@@ -2579,6 +2579,18 @@ extern struct BouncerSession *bounce_find_best_held(const char *account);
  * wait for a new NICK, before the route changes anything (W3 12c-2b
  * carry, Minor 1). */
 #define BOUNCE_RESUME_NICK_HELD 9
+/** A session of this account belongs to a Keycloak user that no longer
+ * exists, and its end was carried to the server holding it: the login is
+ * refused for now (caller register_user exits the client), and its
+ * reconnect finds the session gone. */
+#define BOUNCE_RESUME_REJECT_KC_ENDING 10
+/** The Keycloak id of a bouncer session of @a account that is not
+ * @a kc_id (the first one in the account's list), or NULL when every
+ * session of it carries @a kc_id or none.  A login's check before it
+ * registers (sasl_auth.c): Keycloak is asked whether that user still
+ * exists, and the chooser ends the session when it does not. */
+extern const char *bounce_account_other_kc_id(const char *account,
+                                              const char *kc_id);
 /** Is @a cptr's nick another client's in the nick hash (it holds it
  * unhashed)?  A registration's route other than the alias attach must not
  * go on under it (W3 12c-2b carry, Minor 1). */

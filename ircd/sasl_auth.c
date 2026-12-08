@@ -31,6 +31,7 @@
 #include "random.h"
 #include "send.h"
 #include "history.h"
+#include "account_id.h"
 #include "bouncer_session.h"
 #include "bouncer_rebind_auth.h"
 #include "s_auth.h"
@@ -1495,15 +1496,94 @@ int sasl_complete_login(struct Client *sptr, const char *account,
 /** sasl_complete_login() for a Keycloak answer: the same login, and the
  * registration check left to the event loop (sasl_hold_release_from_kc()).
  */
-static void sasl_complete_login_from_kc(struct Client *acptr,
-                                        const char *account,
-                                        time_t acc_create, const char *kc_id,
-                                        int id_live)
+static void sasl_complete_login_now(struct Client *acptr,
+                                    const char *account,
+                                    time_t acc_create, const char *kc_id,
+                                    int id_live)
 {
   if (sasl_login_apply(acptr, account, acc_create, kc_id, id_live,
                        LOGIN_BY_SASL) == CPTR_KILLED)
     return;
   sasl_hold_release_from_kc(acptr);
+}
+
+/** A registering login's question to Keycloak about the user of a bouncer
+ * session of its account that is not the login's user. */
+struct sasl_gone_ctx {
+  int fd;
+  unsigned int cookie;
+  char account[ACCOUNTLEN + 1];
+  time_t acc_create;
+  char kc_id[ACCOUNT_ID_LEN + 1];
+  int id_live;
+  char old_id[ACCOUNT_ID_LEN + 1];
+};
+
+/** Keycloak's answer about the session's user: "no such user" marks it gone
+ * for the chooser (cli_saslkcidgone, bounce_kc_user_gone()); any other
+ * answer, a failure included, leaves the session as it is (the chooser then
+ * refuses the login while the session is in use, as before).  The login
+ * completes either way. */
+static void sasl_gone_cb(int result, const struct kc_user *user, void *data)
+{
+  struct sasl_gone_ctx *ctx = (struct sasl_gone_ctx *)data;
+  struct Client *acptr = LocalClientArray[ctx->fd];
+
+  (void)user;
+  if (!acptr || cli_saslcookie(acptr) != ctx->cookie) {
+    MyFree(ctx);
+    return;   /* the client left, or the exchange ended meanwhile */
+  }
+  if (result == KC_NOT_FOUND) {
+    ircd_strncpy(cli_saslkcidgone(acptr), ctx->old_id,
+                 sizeof(cli_saslkcidgone(acptr)));
+    log_write(LS_USER, L_INFO, 0, "SASL: %s's bouncer session belongs to "
+              "Keycloak user %s, which no longer exists (login of %s)",
+              ctx->account, ctx->old_id, ctx->kc_id);
+  } else if (result != KC_SUCCESS)
+    log_write(LS_SYSTEM, L_WARNING, 0, "SASL: could not ask Keycloak whether "
+              "user %s of %s's bouncer session still exists (result %d)",
+              ctx->old_id, ctx->account, result);
+  sasl_complete_login_now(acptr, ctx->account, ctx->acc_create,
+                          ctx->kc_id, ctx->id_live);
+  MyFree(ctx);
+}
+
+/** A login Keycloak confirmed, before registration: when a bouncer session
+ * of the account belongs to another Keycloak user (the account was deleted
+ * and its name given to this user), ask Keycloak first whether that user
+ * still exists, so the chooser can end a session whose user is gone even
+ * while it is in use (#309; an oper's BOUNCER ORESET did that until now).
+ * Otherwise, or when the question cannot be asked, the login completes
+ * now. */
+static void sasl_complete_login_from_kc(struct Client *acptr,
+                                        const char *account,
+                                        time_t acc_create, const char *kc_id,
+                                        int id_live)
+{
+  const char *old_id;
+  char uuid[ACCOUNT_ID_UUID_LEN + 1];
+  struct sasl_gone_ctx *ctx;
+
+  cli_saslkcidgone(acptr)[0] = '\0';
+  if (!id_live || IsRegistered(acptr) || !kc_id || !account_id_valid(kc_id)
+      || !(old_id = bounce_account_other_kc_id(account, kc_id))
+      || !account_id_to_uuid(old_id, uuid)) {
+    sasl_complete_login_now(acptr, account, acc_create, kc_id, id_live);
+    return;
+  }
+  ctx = (struct sasl_gone_ctx *)MyCalloc(1, sizeof(*ctx));
+  ctx->fd = cli_fd(acptr);
+  ctx->cookie = cli_saslcookie(acptr);
+  ircd_strncpy(ctx->account, account, sizeof(ctx->account));
+  ctx->acc_create = acc_create;
+  ircd_strncpy(ctx->kc_id, kc_id, sizeof(ctx->kc_id));
+  ctx->id_live = id_live;
+  ircd_strncpy(ctx->old_id, old_id, sizeof(ctx->old_id));
+  if (kc_user_get_by_id(uuid, sasl_gone_cb, ctx) != 0) {
+    MyFree(ctx);
+    sasl_complete_login_now(acptr, account, acc_create, kc_id, id_live);
+  }
 }
 #endif
 

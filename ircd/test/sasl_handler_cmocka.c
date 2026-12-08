@@ -897,6 +897,14 @@ const char *bounce_session_kc_id(struct BouncerSession *s)
 { return s ? ((struct fake_session *)s)->kc_id : ""; }
 void bounce_session_adopt_kc_id(struct BouncerSession *s, const char *id) { fx.adopts++; }
 int bounce_account_kc_conflict(const char *account, const char *kc_id) { return 0; }
+/* bounce_account_other_kc_id(): the id a session of the account carries
+ * that is not the login's (other_session_id; none when empty). */
+static char other_session_id[ACCOUNT_ID_LEN + 1];
+const char *bounce_account_other_kc_id(const char *account, const char *kc_id)
+{
+  return other_session_id[0] && strcmp(other_session_id, kc_id)
+         ? other_session_id : NULL;
+}
 void bounce_emit_alias_update(struct Client *primary, const char *field,
                               const char *value)
 { touch(primary); fx.alias_updates++; tlog_add("alias update %s %s %s", tname(primary), field, value); }
@@ -1136,6 +1144,8 @@ int kc_user_get(const char *username, kc_user_cb cb, void *data)
   ircd_strncpy(next_user, username, sizeof(next_user));
   return kc_request(P_USER, (void *)cb, data);
 }
+int kc_user_get_by_id(const char *uuid, kc_user_cb cb, void *data)
+{ return kc_request(P_USER, (void *)cb, data); }
 int kc_user_search(const char *query, bool exact, kc_users_cb cb, void *data)
 { return kc_request(P_USERS, (void *)cb, data); }
 int kc_token_introspect(const char *token, kc_introspect_cb cb, void *data)
@@ -1390,6 +1400,7 @@ static int setup(void **state)
   intro_sub = (char *)TEST_SUB;
 #endif
   memset(&fx, 0, sizeof(fx));
+  other_session_id[0] = '\0';
   memset(timers, 0, sizeof(timers));
   memset(&fsess, 0, sizeof(fsess));
   return 0;
@@ -2317,6 +2328,59 @@ static void second_exchange_keeps_the_login(void **state)
   assert_string_equal(cli_saslkcid(c), user_id("liz", id));
   assert_int_equal(cli_saslkcidlive(c), 1);
   assert_int_equal(cli_saslacccreate(c), 0);
+}
+
+/** A PLAIN login of liz while a bouncer session of liz carries another
+ * Keycloak id (ann's: the account was deleted and its name given to liz):
+ * before the login completes, Keycloak is asked whether that user still
+ * exists.  \a answer is Keycloak's answer to that question. */
+static struct Client *login_beside_other_id(int fd, int answer)
+{
+  struct Client *c = new_client(fd, "nina", 0, REG_KEEPS);
+  char data[300], pw[16];
+
+  user_id("ann", other_session_id);
+  snprintf(pw, sizeof(pw), "lizgone%d", fd);   /* uncached */
+  plain_b64("liz", pw, data);
+  kc_mode = KC_LATER;
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  assert_int_equal(authenticate(c, data), 0);
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+  run_event_loop();
+  assert_false(IsSASLComplete(c));       /* waits for the answer */
+  pend_deliver_kind(P_USER, answer);
+  run_event_loop();
+  assert_true(IsSASLComplete(c));
+  assert_string_equal(cli_saslaccount(c), "liz");
+  return c;
+}
+
+/** Keycloak has no such user: the session's id is marked gone, for the
+ * chooser to end that session (#309). */
+static void login_marks_a_deleted_users_session_gone(void **state)
+{
+  struct Client *c;
+  char id[ACCOUNT_ID_LEN + 1];
+
+  sasl_init_once();
+  c = login_beside_other_id(57, KC_NOT_FOUND);
+  assert_string_equal(cli_saslkcidgone(c), user_id("ann", id));
+  assert_string_equal(cli_saslkcid(c), user_id("liz", id));
+  assert_int_equal(cli_saslkcidlive(c), 1);
+}
+
+/** The user exists, or Keycloak could not answer: nothing is marked, and
+ * the login completes as before (the chooser refuses it while the session
+ * is in use). */
+static void login_leaves_an_existing_users_session(void **state)
+{
+  struct Client *c;
+
+  sasl_init_once();
+  c = login_beside_other_id(58, KC_SUCCESS);
+  assert_string_equal(cli_saslkcidgone(c), "");
+  c = login_beside_other_id(59, KC_UNAVAILABLE);
+  assert_string_equal(cli_saslkcidgone(c), "");
 }
 
 /** The review's sequence: login, a second exchange abandoned (here
@@ -6678,6 +6742,8 @@ int main(void)
     cmocka_unit_test_setup(refused_request_fails_at_once, setup),
     cmocka_unit_test_setup(register_after_completed_login_is_refused, setup),
     cmocka_unit_test_setup(second_exchange_keeps_the_login, setup),
+    cmocka_unit_test_setup(login_marks_a_deleted_users_session_gone, setup),
+    cmocka_unit_test_setup(login_leaves_an_existing_users_session, setup),
     cmocka_unit_test_setup(register_after_abandoned_exchange_is_refused, setup),
     cmocka_unit_test_setup(flow_register_logs_in, setup),
     cmocka_unit_test_setup(flow_verify_then_sasl, setup),

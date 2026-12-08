@@ -74,6 +74,27 @@ static void only_22_base64url_chars_are_valid(void **state)
   assert_false(account_id_valid(NULL));
 }
 
+static void compact_id_decodes_to_the_uuid(void **state)
+{
+  char id[ACCOUNT_ID_LEN + 1], uuid[ACCOUNT_ID_UUID_LEN + 1];
+  (void)state;
+  assert_true(account_id_from_uuid("6BA7B810-9DAD-11D1-80B4-00C04FD430C8", id));
+  assert_int_equal(account_id_to_uuid(id, uuid), 1);
+  assert_string_equal(uuid, "6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+  assert_int_equal(account_id_to_uuid("AAAAAAAAAAAAAAAAAAAAAA", uuid), 1);
+  assert_string_equal(uuid, "00000000-0000-0000-0000-000000000000");
+}
+
+static void invalid_compact_id_is_refused(void **state)
+{
+  char uuid[ACCOUNT_ID_UUID_LEN + 1] = "untouched";
+  (void)state;
+  assert_int_equal(account_id_to_uuid("RENAME", uuid), 0);
+  assert_int_equal(account_id_to_uuid("", uuid), 0);
+  assert_int_equal(account_id_to_uuid(NULL, uuid), 0);
+  assert_string_equal(uuid, "untouched");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -82,6 +103,8 @@ int main(void)
     cmocka_unit_test(hex_case_and_hyphens_do_not_matter),
     cmocka_unit_test(malformed_uuid_is_refused),
     cmocka_unit_test(only_22_base64url_chars_are_valid),
+    cmocka_unit_test(compact_id_decodes_to_the_uuid),
+    cmocka_unit_test(invalid_compact_id_is_refused),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
