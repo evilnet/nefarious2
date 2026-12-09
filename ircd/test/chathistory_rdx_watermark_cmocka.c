@@ -1,0 +1,447 @@
+/*
+ * chathistory_rdx_watermark_cmocka.c - whose REDACT watermark a catch-up
+ * reads and moves (H4)
+ *
+ * Every store keeps its own REDACT catch-up watermark (history.c, under
+ * the store's name; history_view_cmocka holds the storage to its rules).
+ * These cases hold m_chathistory.c's call sites to it, on the REAL code,
+ * with two stores linked here, B and C:
+ *
+ *  - a kick (ad_store_back, or the retry) asks a store with CH Q * D from
+ *    that store's own watermark less 60 s, or from 0 when it has none;
+ *  - a round that completes sets the watermark of the store it asked, and
+ *    a continuing round asks the same store from its newest row;
+ *  - a store that leaves after it came back on this link has its mark
+ *    restamped (touch), judged as of when it came back; one that leaves
+ *    before its burst ended is not touched, on any link;
+ *  - so C, split before B's round completes, is asked on its return from
+ *    C's mark, not from where B's round left B's.
+ *
+ * m_chathistory.c is included, compiled with -ffunction-sections and
+ * linked with --gc-sections (as chathistory_absence_cmocka does), so the
+ * program keeps only what the catch-up reaches; the watermark store, the
+ * wire and the rest of the ircd are the test's, below.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "../m_chathistory.c"
+
+#include "stale.h"
+
+#define T0    ((time_t)1700000000)
+#define MS(t) ((uint64_t)(t) * 1000ULL)
+
+/* ------------------------------------------------------------------ */
+/* The ircd around the catch-up                                        */
+/* ------------------------------------------------------------------ */
+
+time_t CurrentTime;
+int log_inassert;
+struct Client me;
+
+static struct Client store_b;     /**< numeric BB */
+static struct Client store_c;     /**< numeric CC */
+static struct Connection conn_b, conn_c;
+static int c_linked;              /**< FindNServer("CC") finds it */
+
+struct Client *FindNServer(const char *numeric)
+{
+  if (!strcmp(numeric, "AA"))
+    return &me;
+  if (!strcmp(numeric, "BB"))
+    return &store_b;
+  if (!strcmp(numeric, "CC"))
+    return c_linked ? &store_c : NULL;
+  return NULL;
+}
+
+/* P10 numerics: two base64 characters are all these cases use. */
+static const char b64[] =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]";
+
+unsigned int base64toint(const char *s)
+{
+  unsigned int n = 0;
+
+  for (; *s; s++)
+    n = (n << 6) | (unsigned int)(strchr(b64, *s) - b64);
+  return n;
+}
+
+const char *inttobase64(char *buf, unsigned int v, unsigned int count)
+{
+  buf[count] = '\0';
+  while (count > 0) {
+    buf[--count] = b64[v & 63];
+    v >>= 6;
+  }
+  return buf;
+}
+
+time_t stale_limit(void) { return stale_limit_clamp(14 * 86400); }
+int feature_bool(enum Feature feat) { return feat == FEAT_CHATHISTORY_FEDERATION; }
+int feature_int(enum Feature feat) { (void)feat; return 30; }
+int history_is_available(void) { return 1; }
+void debug(int level, const char *form, ...) { (void)level; (void)form; }
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{
+  (void)subsys; (void)severity; (void)flags; (void)fmt;
+}
+
+/* The timers are never run: a case drives the round it wants by hand. */
+struct Timer *timer_init(struct Timer *t) { return t; }
+void timer_add(struct Timer *t, EventCallBack cb, void *data, enum TimerType type,
+               time_t value)
+{
+  (void)t; (void)cb; (void)data; (void)type; (void)value;
+}
+void timer_del(struct Timer *t) { (void)t; }
+
+/* What the receive windows and ISUPPORT are told is not these cases'. */
+void history_recv_link_up(void) { }
+void history_recv_peers_linked(int n) { (void)n; }
+void add_isupport_i(const char *name, int value) { (void)name; (void)value; }
+void del_isupport(const char *name) { (void)name; }
+void send_isupport_update(void) { }
+uint64_t history_recv_now_ms(void) { return MS(CurrentTime); }
+
+/* No row in these rounds reaches a channel. */
+struct Channel *hSeekChannel(const char *name) { (void)name; return NULL; }
+
+/* Not a U-line. */
+struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
+{
+  (void)lp; (void)host; (void)statmask;
+  return NULL;
+}
+
+/* No row in these rounds holds a message list. */
+void history_free_messages(struct HistoryMessage *list) { assert_null(list); }
+
+/* The rest of the ircd that the federation code around the catch-up names:
+ * a case that gets here has left the path under test. */
+static void never(const char *what) __attribute__((noreturn));
+static void never(const char *what)
+{
+  print_error("%s() reached: not the REDACT catch-up's path\n", what);
+  abort();
+}
+struct Client *findNUser(const char *p0) { never("findNUser"); }
+struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
+int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }
+uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
+int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
+void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
+struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
+int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { never("presence_filter_messages"); }
+int redact_apply_row(struct Client *p0, struct Channel *p1, const char *p2, const char *p3, uint64_t p4, const char *p5, const char *p6, const char *p7, int p8) { never("redact_apply_row"); }
+void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
+
+/* ---- the wire: every CH Q * D asked ------------------------------- */
+
+#define MAX_ASKS 16
+static struct { struct Client *to; uint64_t since; char reqid[32]; } asks[MAX_ASKS];
+static int nasks;
+
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  char line[512];
+  unsigned long long since;
+  int limit;
+  va_list vl;
+
+  (void)from; (void)cmd; (void)tok;
+  va_start(vl, pattern);
+  vsnprintf(line, sizeof line, pattern, vl);
+  va_end(vl);
+  assert_true(nasks < MAX_ASKS);
+  assert_int_equal(sscanf(line, "Q * D %llu %d %31s", &since, &limit,
+                          asks[nasks].reqid), 3);
+  asks[nasks].to = to;
+  asks[nasks].since = since;
+  nasks++;
+}
+
+/* ---- the watermark store: a table, and every set and touch -------- */
+
+#define MAX_MARKS 8
+static struct { char name[HOSTLEN + 1]; uint64_t wm; } marks[MAX_MARKS];
+static int nmarks;
+static char sets[MAX_MARKS][HOSTLEN + 1];
+static uint64_t set_wm[MAX_MARKS];
+static int nsets;
+static char touches[MAX_MARKS][HOSTLEN + 1];
+static time_t touch_back[MAX_MARKS];
+static int ntouches;
+
+uint64_t history_redact_watermark_get(const char *store)
+{
+  int i;
+
+  for (i = 0; i < nmarks; i++)
+    if (!strcmp(marks[i].name, store))
+      return marks[i].wm;
+  return 0;
+}
+
+int history_redact_watermark_set(const char *store, uint64_t ms)
+{
+  int i;
+
+  assert_true(nsets < MAX_MARKS);
+  strcpy(sets[nsets], store);
+  set_wm[nsets++] = ms;
+  for (i = 0; i < nmarks; i++)
+    if (!strcmp(marks[i].name, store))
+      break;
+  if (i == nmarks) {
+    assert_true(nmarks < MAX_MARKS);
+    strcpy(marks[nmarks++].name, store);
+  }
+  marks[i].wm = ms;
+  return 0;
+}
+
+void history_redact_watermark_touch(const char *store, time_t back)
+{
+  assert_true(ntouches < MAX_MARKS);
+  strcpy(touches[ntouches], store);
+  touch_back[ntouches++] = back;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+/** @a server advertises storage here (CH A S); its burst has ended when
+ * @a back, and it is back (ad_store_back), else its EB is still pending. */
+static void advertise(struct Client *server, int back)
+{
+  struct ChathistoryAd *ad = get_server_ad(server);
+
+  assert_non_null(ad);
+  ad->has_advertisement = 1;
+  ad->is_storage_server = 1;
+  ad->eob_pending = !back;
+  if (back)
+    ad_store_back(server_ad_index(server));
+}
+
+/** The outstanding catch-up asked by ask @a n. */
+static struct FedRequest *request_of(int n)
+{
+  struct FedRequest *req = find_fed_request(asks[n].reqid);
+
+  assert_non_null(req);
+  return req;
+}
+
+/** Its store answers ask @a n with no row: complete (E <reqid> 0), or with
+ * more to come (truncated, its newest row at @a last_ms). */
+static void answer(int n, int truncated, uint64_t last_ms)
+{
+  struct FedRequest *req = request_of(n);
+
+  req->fed_truncated = truncated;
+  if (truncated)
+    ((struct RdxCatchup *)req->cb_data)->last_ms = last_ms;
+  complete_redact_catchup(req);
+  req->timer_active = 0;
+  free_fed_request(req);
+}
+
+static int setup(void **state)
+{
+  int i;
+
+  (void)state;
+  CurrentTime = T0;
+  cli_status(&me) = STAT_ME;
+  strcpy(cli_yxx(&me), "AA");
+  strcpy(cli_name(&me), "a.test");
+  cli_status(&store_b) = STAT_SERVER;
+  strcpy(cli_yxx(&store_b), "BB");
+  strcpy(cli_name(&store_b), "b.test");
+  cli_connect(&store_b) = &conn_b;
+  cli_status(&store_c) = STAT_SERVER;
+  strcpy(cli_yxx(&store_c), "CC");
+  strcpy(cli_name(&store_c), "C.Test");   /* a name in any case: passed on as it is */
+  cli_connect(&store_c) = &conn_c;
+  c_linked = 1;
+  nasks = nmarks = nsets = ntouches = 0;
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    assert_null(fed_requests[i]);
+  return 0;
+}
+
+static int teardown(void **state)
+{
+  int i;
+
+  (void)state;
+  c_linked = 1;
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i]) {
+      fed_requests[i]->timer_active = 0;
+      free_fed_request(fed_requests[i]);
+    }
+  clear_server_ad(&store_b);
+  clear_server_ad(&store_c);
+  for (i = 0; i < MAX_AD_SERVERS; i++)
+    if (absences[i]) {
+      MyFree(absences[i]);
+      absences[i] = NULL;
+    }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+/** H4: B's round completes after C has split, and moves B's mark only; C,
+ * back later, is asked from C's own mark (less the 60 s slack), not from
+ * B's. */
+static void each_store_is_asked_from_its_own_mark(void **state)
+{
+  (void)state;
+  history_redact_watermark_set("C.Test", MS(T0 - 3600));
+  nsets = 0;
+
+  advertise(&store_b, 1);                       /* none yet: from 0 */
+  advertise(&store_c, 1);
+  assert_int_equal(nasks, 2);
+  assert_ptr_equal(asks[0].to, &store_b);
+  assert_int_equal(asks[0].since, 0);
+  assert_ptr_equal(asks[1].to, &store_c);
+  assert_int_equal(asks[1].since, MS(T0 - 3600) - 60000);
+
+  /* C splits at T0 + 10, before either round has answered: its mark is
+   * restamped as judged when it came back, at T0, and its round times out
+   * (a cut) without moving any mark. */
+  CurrentTime = T0 + 10;
+  clear_server_ad(&store_c);
+  c_linked = 0;
+  assert_int_equal(ntouches, 1);
+  assert_string_equal(touches[0], "C.Test");
+  assert_int_equal(touch_back[0], T0);
+  CurrentTime = T0 + 40;
+  request_of(1)->cut = 1;
+  answer(1, 0, 0);
+  assert_int_equal(nsets, 0);
+
+  /* B's round completes: B's mark is set, to when B's round was asked. */
+  CurrentTime = T0 + 20;
+  answer(0, 0, 0);
+  assert_int_equal(nsets, 1);
+  assert_string_equal(sets[0], "b.test");
+  assert_int_equal(set_wm[0], MS(T0));
+
+  /* C is back: asked from its own mark, which B's round did not move. */
+  CurrentTime = T0 + 3600;
+  c_linked = 1;
+  advertise(&store_c, 1);
+  assert_int_equal(nasks, 3);
+  assert_ptr_equal(asks[2].to, &store_c);
+  assert_int_equal(asks[2].since, MS(T0 - 3600) - 60000);
+
+  /* ... and its round, complete, sets C's mark, not B's. */
+  CurrentTime = T0 + 3605;
+  answer(2, 0, 0);
+  assert_int_equal(nsets, 2);
+  assert_string_equal(sets[1], "C.Test");
+  assert_int_equal(set_wm[1], MS(T0 + 3600));
+  assert_int_equal(history_redact_watermark_get("b.test"), MS(T0));
+}
+
+/** A truncated round sets the mark of the store it asked at its newest row
+ * and asks the same store on from there; the retry asks from that store's
+ * mark too. */
+static void a_continuing_round_and_the_retry_stay_with_their_store(void **state)
+{
+  (void)state;
+  history_redact_watermark_set("b.test", MS(T0 - 600));
+  history_redact_watermark_set("C.Test", MS(T0 - 7200));
+  nsets = 0;
+
+  advertise(&store_b, 1);
+  advertise(&store_c, 1);
+  assert_int_equal(nasks, 2);
+
+  answer(1, 1, MS(T0 - 5000));                  /* C: more after T0 - 5000 */
+  assert_int_equal(nsets, 1);
+  assert_string_equal(sets[0], "C.Test");
+  assert_int_equal(set_wm[0], MS(T0 - 5000));
+  assert_int_equal(nasks, 3);
+  assert_ptr_equal(asks[2].to, &store_c);
+  assert_int_equal(asks[2].since, MS(T0 - 5000));
+
+  /* B's retry (its timer came round): asked from B's own mark. */
+  redact_catchup_kick((unsigned int)base64toint("BB"));
+  assert_int_equal(nasks, 4);
+  assert_ptr_equal(asks[3].to, &store_b);
+  assert_int_equal(asks[3].since, MS(T0 - 600) - 60000);
+}
+
+/** A store that leaves before its burst ended on this link is not touched,
+ * even when it had come back on an earlier link: back_at goes with that
+ * link's entry.  Its absence, and its mark's age, go on. */
+static void a_store_that_left_before_its_burst_ended_is_not_touched(void **state)
+{
+  (void)state;
+
+  advertise(&store_c, 0);                       /* EB pending: not back */
+  assert_int_equal(nasks, 0);                   /* its catch-up waits */
+  clear_server_ad(&store_c);
+  assert_int_equal(ntouches, 0);
+
+  /* Back on a link, then left: touched, as of when it came back. */
+  CurrentTime = T0 + 100;
+  advertise(&store_c, 1);
+  CurrentTime = T0 + 200;
+  clear_server_ad(&store_c);
+  assert_int_equal(ntouches, 1);
+  assert_string_equal(touches[0], "C.Test");
+  assert_int_equal(touch_back[0], T0 + 100);
+
+  /* Relinked, and left again before its burst ended: no touch. */
+  CurrentTime = T0 + 300;
+  advertise(&store_c, 0);
+  clear_server_ad(&store_c);
+  assert_int_equal(ntouches, 1);
+
+  /* back_at is the first time on a link: a second CH A S on the same link
+   * does not move it. */
+  CurrentTime = T0 + 400;
+  advertise(&store_c, 1);
+  CurrentTime = T0 + 500;
+  advertise(&store_c, 1);
+  clear_server_ad(&store_c);
+  assert_int_equal(ntouches, 2);
+  assert_int_equal(touch_back[1], T0 + 400);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(each_store_is_asked_from_its_own_mark,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_continuing_round_and_the_retry_stay_with_their_store,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_that_left_before_its_burst_ended_is_not_touched,
+                                    setup, teardown),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

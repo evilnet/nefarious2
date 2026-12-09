@@ -63,6 +63,7 @@
 #include "ircd_log.h"
 #include "ircd_reply.h"
 #include "ircd_string.h"
+#include "redact_index.h"
 #include "send.h"
 #include "stale.h"
 #include "store_job.h"
@@ -763,6 +764,123 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H4: the REDACT catch-up watermark is one per store.  One store's
+ * catch-up does not move another's; each is kept across a restart, under
+ * the store's name in any case; a store with none starts from 0 (a full
+ * catch-up), as does one away for longer than the stale-data limit;
+ * and the index scan returns the rows written before them, from 0 or
+ * from a time between rows, and never a mark. */
+#define RDX_SEEN_MAX 8
+static int rdx_rows_seen;
+static uint64_t rdx_seen_ms[RDX_SEEN_MAX];
+static char rdx_seen_parent[RDX_SEEN_MAX][RDX_MSGID_MAX];
+static void count_rdx_row(uint64_t t, const char *m, const struct rdx_val *v, void *c)
+{
+  (void)m; (void)c;
+  assert_true(rdx_rows_seen < RDX_SEEN_MAX);
+  rdx_seen_ms[rdx_rows_seen] = t;
+  snprintf(rdx_seen_parent[rdx_rows_seen], sizeof rdx_seen_parent[0], "%s",
+           v->parent_msgid);
+  rdx_rows_seen++;
+}
+
+/** Scan the redact index from @a since_ms, at most @a limit rows (0: no
+ * limit): the rows' count; *truncated as the scan set it. */
+static int rdx_scan(uint64_t since_ms, int limit, int *truncated)
+{
+  int n;
+
+  rdx_rows_seen = 0;
+  n = history_redact_index_scan(since_ms, limit, count_rdx_row, NULL, truncated);
+  assert_int_equal(n, rdx_rows_seen);
+  return n;
+}
+
+/** The index holds the three REDACTs redact_row(0..2) wrote, at rows 3, 4
+ * and 5's times: a scan from 0 returns all three, one from row 4's time
+ * the last two, one past row 5's none, a limit of 2 two and truncated --
+ * with the per-store marks after them in the same CF. */
+static void the_rows_before_the_marks_are_scanned(void)
+{
+  const uint64_t row4 = BASE_SEC * 1000ULL + 4;
+  int truncated = -1;
+
+  assert_int_equal(rdx_scan(0, 0, &truncated), 3);
+  assert_int_equal(truncated, 0);
+  assert_int_equal(rdx_seen_ms[0], row4 - 1);
+  assert_string_equal(rdx_seen_parent[0], "row0000000");
+  assert_int_equal(rdx_seen_ms[2], row4 + 1);
+  assert_string_equal(rdx_seen_parent[2], "row0000002");
+
+  assert_int_equal(rdx_scan(row4, 0, &truncated), 2);
+  assert_int_equal(truncated, 0);
+  assert_int_equal(rdx_seen_ms[0], row4);
+  assert_string_equal(rdx_seen_parent[0], "row0000001");
+  assert_string_equal(rdx_seen_parent[1], "row0000002");
+
+  assert_int_equal(rdx_scan(row4 + 2, 0, &truncated), 0);
+  assert_int_equal(truncated, 0);
+
+  assert_int_equal(rdx_scan(0, 3, &truncated), 3);   /* the marks are no more */
+  assert_int_equal(truncated, 0);
+  assert_int_equal(rdx_scan(0, 2, &truncated), 2);
+  assert_int_equal(truncated, 1);
+}
+
+static void each_store_has_its_own_redact_watermark(void **state)
+{
+  (void)state;
+  CurrentTime = 1700000000;
+  store_rows(3);                 /* rows 0..2 */
+  redact_row(0);                 /* at rows 3..5's times */
+  redact_row(1);
+  redact_row(2);
+  assert_int_equal(history_redact_watermark_get("b.net"), 0);
+  assert_int_equal(history_redact_watermark_set("B.net", 9000), 0);
+  assert_int_equal(history_redact_watermark_get("b.net"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 0);      /* not moved */
+  assert_int_equal(history_redact_watermark_set("c.net", 7000), 0);
+
+  history_shutdown();
+  assert_int_equal(history_init(store_dir), 0);
+  assert_int_equal(history_redact_watermark_get("B.NET"), 9000);
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+
+  the_rows_before_the_marks_are_scanned();
+
+  /* A name away past the stale-data limit may be another store's now:
+   * its mark is not trusted, and a catch-up that completes sets it anew.
+   * The age runs from when the store left, not from its last catch-up,
+   * judged as of when it came back: c.net, back just after its mark was
+   * set and linked three limits long, keeps its mark as it leaves; a store
+   * with no mark gets none from leaving. */
+  CurrentTime = 1700000000 + 3 * stale_after;
+  history_redact_watermark_touch("C.net", 1700000000 + 10);
+  history_redact_watermark_touch("d.net", 1700000000 + 10);
+  assert_int_equal(history_redact_watermark_get("b.net"), 0);
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  CurrentTime += stale_after;
+  assert_int_equal(history_redact_watermark_get("c.net"), 7000);
+  CurrentTime++;
+  assert_int_equal(history_redact_watermark_get("c.net"), 0);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+  assert_int_equal(history_redact_watermark_set("b.net", 9500), 0);
+  assert_int_equal(history_redact_watermark_get("b.net"), 9500);
+
+  /* One already past the limit when the store came back is not made fresh
+   * by leaving: d.net's mark aged out, it relinked and left before a
+   * catch-up set it anew. */
+  CurrentTime = 1700000000;
+  assert_int_equal(history_redact_watermark_set("d.net", 6000), 0);
+  CurrentTime = 1700000000 + stale_after + 1;
+  history_redact_watermark_touch("d.net", CurrentTime);
+  assert_int_equal(history_redact_watermark_get("d.net"), 0);
+  CurrentTime = 1700000000 + stale_after;
+  history_redact_watermark_touch("d.net", CurrentTime);   /* on the limit: still its own */
+  assert_int_equal(history_redact_watermark_get("d.net"), 6000);
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -922,6 +1040,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_store_has_its_own_redact_watermark,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),

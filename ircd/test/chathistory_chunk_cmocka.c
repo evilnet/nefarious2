@@ -907,7 +907,8 @@ int history_query_latest(const char *p0, enum HistoryRefType p1, const char *p2,
 int history_redact_index_scan(uint64_t p0, int p1, history_rdx_cb p2, void *p3, int *p4) { never("history_redact_index_scan"); }
 int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
 int history_redact_message(const char *p0, const char *p1) { never("history_redact_message"); }
-int history_redact_watermark_set(uint64_t p0) { never("history_redact_watermark_set"); }
+int history_redact_watermark_set(const char *p, uint64_t p0) { never("history_redact_watermark_set"); }
+void history_redact_watermark_touch(const char *p, time_t b) { (void)b; never("history_redact_watermark_touch"); }
 int history_ref_to_unix(const char *p0, char *p1, size_t p2) { never("history_ref_to_unix"); }
 /* The store, for the forwarded rows: what was stored, in order. */
 #define STORED_MAX 8
@@ -956,7 +957,7 @@ uint64_t history_parse_ms(const char *p0)
 
   return *dot == '.' ? ms + strtoull(dot + 1, NULL, 10) : ms;
 }
-uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
+uint64_t history_redact_watermark_get(const char *p0) { never("history_redact_watermark_get"); }
 /* The stores' table indexes (server_ad_index): any distinct numbers. */
 unsigned int base64toint(const char *p0)
 {
