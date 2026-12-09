@@ -107,43 +107,130 @@ const char *kc_sig_result_name(enum kc_sig_result r)
     }
 }
 
+struct kc_replay_entry {
+    struct kc_replay_entry *next;
+    long long t;               /* newest signature time accepted for the id */
+    char      id[];            /* the whole id: a cut one could match another event's */
+};
+
+static unsigned int replay_hash(const char *id)
+{
+    unsigned int h = 2166136261u;      /* FNV-1a */
+    while (*id) {
+        h ^= (unsigned char)*id++;
+        h *= 16777619u;
+    }
+    return h % KC_REPLAY_BUCKETS;
+}
+
+/* An entry may go once no copy of its delivery can pass the signature
+ * check: a copy carries a signature time no newer than e->t, and that is
+ * refused as stale after e->t + window_s.  Kept a second window longer for
+ * the sender's late retries. */
+static int replay_expired(const struct kc_replay_entry *e, long long now, int window_s)
+{
+    return window_s > 0 && now - e->t > 2LL * window_s;
+}
+
+static void replay_sweep(struct kc_replay_ring *r, long long now, int window_s)
+{
+    struct kc_replay_entry **pp, *e;
+    int b;
+
+    if (window_s <= 0 || now == r->swept)
+        return;                         /* at most once a second */
+    r->swept = now;
+    for (b = 0; b < KC_REPLAY_BUCKETS; b++) {
+        pp = &r->bucket[b];
+        while ((e = *pp) != NULL) {
+            if (replay_expired(e, now, window_s)) {
+                *pp = e->next;
+                free(e);
+                r->count--;
+            } else {
+                pp = &e->next;
+            }
+        }
+    }
+}
+
 void kc_replay_ring_init(struct kc_replay_ring *r)
 {
     memset(r, 0, sizeof(*r));
 }
 
-enum kc_ring_verdict kc_replay_ring_check(struct kc_replay_ring *r, const char *id, long long t)
+void kc_replay_ring_clear(struct kc_replay_ring *r)
 {
-    int i;
+    struct kc_replay_entry *e, *next;
+    int b;
+
+    if (!r)
+        return;
+    for (b = 0; b < KC_REPLAY_BUCKETS; b++)
+        for (e = r->bucket[b]; e; e = next) {
+            next = e->next;
+            free(e);
+        }
+    kc_replay_ring_init(r);
+}
+
+enum kc_ring_verdict kc_replay_ring_check(struct kc_replay_ring *r, const char *id, long long t,
+                                          long long now, int window_s)
+{
+    struct kc_replay_entry *e;
+    unsigned int h;
+    size_t len;
 
     if (!r || !id || !id[0])
         return KC_RING_NEW;
-    for (i = 0; i < KC_REPLAY_RING; i++) {
-        if (r->id[i][0] && strcmp(r->id[i], id) == 0) {
-            if (t > r->t[i]) {
-                r->t[i] = t;            /* the sender signed it again: its retry */
-                return KC_RING_DUPLICATE;
-            }
-            return KC_RING_REPLAY;      /* no newer than the last accepted copy */
+    replay_sweep(r, now, window_s);
+    h = replay_hash(id);
+    for (e = r->bucket[h]; e; e = e->next) {
+        if (strcmp(e->id, id) != 0)
+            continue;
+        if (replay_expired(e, now, window_s))
+            break;                      /* not swept yet this second: as good as gone */
+        if (t > e->t) {
+            e->t = t;                   /* the sender signed it again: its retry */
+            return KC_RING_DUPLICATE;
         }
+        return KC_RING_REPLAY;          /* no newer than the last accepted copy */
     }
-    snprintf(r->id[r->next], sizeof(r->id[r->next]), "%s", id);
-    r->t[r->next] = t;
-    r->next = (r->next + 1) % KC_REPLAY_RING;
+    if (e) {                            /* an expired entry for this id: reuse it */
+        e->t = t;
+        return KC_RING_NEW;
+    }
+    if (r->count >= KC_REPLAY_MAX)
+        return KC_RING_FULL;
+    len = strlen(id);
+    e = malloc(sizeof(*e) + len + 1);
+    if (!e)
+        return KC_RING_FULL;
+    memcpy(e->id, id, len + 1);
+    e->t = t;
+    e->next = r->bucket[h];
+    r->bucket[h] = e;
+    r->count++;
     return KC_RING_NEW;
 }
 
 void kc_replay_ring_forget(struct kc_replay_ring *r, const char *id)
 {
-    int i;
+    struct kc_replay_entry **pp, *e;
 
     if (!r || !id || !id[0])
         return;
-    for (i = 0; i < KC_REPLAY_RING; i++) {
-        if (r->id[i][0] && strcmp(r->id[i], id) == 0) {
-            r->id[i][0] = '\0';
-            r->t[i] = 0;
+    for (pp = &r->bucket[replay_hash(id)]; (e = *pp) != NULL; pp = &e->next) {
+        if (strcmp(e->id, id) == 0) {
+            *pp = e->next;
+            free(e);
+            r->count--;
             return;
         }
     }
+}
+
+size_t kc_replay_ring_count(const struct kc_replay_ring *r)
+{
+    return r ? r->count : 0;
 }

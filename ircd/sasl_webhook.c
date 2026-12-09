@@ -745,15 +745,18 @@ static void nef_webhook_handle_event(const struct kc_webhook_event *event,
 static void webhook_reject_notice(const char *peer, const char *cause, void *data)
 {
   static const char *const causes[] = { "missing", "malformed", "stale", "mismatch",
-                                        "replay", "realm", "no secret configured" };
-  static time_t last_notice[8];
+                                        "replay", "realm", "no secret configured",
+                                        "no id", "replay store full", "id too long",
+                                        "signed before the replay store" };
+#define N_CAUSES (sizeof(causes) / sizeof(causes[0]))
+  static time_t last_notice[N_CAUSES + 1];   /* the last slot: any other cause */
   unsigned int i;
 
   (void)data;
   wh_stats.rejections++;
   wh_stats.last_rejection = CurrentTime;
   ircd_strncpy(wh_stats.last_reject_cause, cause, sizeof(wh_stats.last_reject_cause));
-  for (i = 0; i < 7; i++)
+  for (i = 0; i < N_CAUSES; i++)
     if (0 == strcmp(cause, causes[i]))
       break;
   if (CurrentTime - last_notice[i] < 60)
@@ -763,6 +766,7 @@ static void webhook_reject_notice(const char *peer, const char *cause, void *dat
                        "WEBHOOK: request from %s rejected: %s (%lu rejections since boot)",
                        peer, cause, wh_stats.rejections);
 }
+#undef N_CAUSES
 
 int sasl_webhook_init(const struct kc_webhook_config *cfg_in)
 {
@@ -844,6 +848,15 @@ void sasl_webhook_report_stats(struct Client *to, const struct StatDesc *sd, cha
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "W :  Duplicates: %lu (the SPI's re-signed retries of accepted events: answered 200, not acted on)",
              t.events_duplicate);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "W :  Replay guard: %lu event ids remembered; events refused: %lu signed naming no id, "
+             "%lu with an id too long, %lu with the store full",
+             t.replay_ids, t.events_no_id, t.events_id_too_long, t.events_store_full);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "W :  Not deliveries: %lu not a POST to the webhook path, %lu malformed, "
+             "%lu too large, %lu timed out",
+             t.requests_not_delivery, t.requests_malformed, t.requests_too_large,
+             t.connections_timed_out);
   if (t.last_reject_time)
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "W :  Last refusal: %s, %lld s ago",
                t.last_reject_cause, (long long)(CurrentTime - t.last_reject_time));

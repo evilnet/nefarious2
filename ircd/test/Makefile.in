@@ -262,6 +262,7 @@ DEP_SRC = \
 	services_reply_cmocka.c \
 	webhook_subject_cmocka.c \
 	kc_webhook_sig_cmocka.c \
+	kc_webhook_cmocka.c \
 	ircd_events_cmocka.c \
 	paste_listener_cmocka.c \
 	close_connection_cmocka.c \
@@ -961,6 +962,13 @@ webhook_subject_cmocka: $(WEBHOOK_SUBJECT_CMOCKA_OBJS)
 KC_WEBHOOK_SIG_CMOCKA_OBJS = kc_webhook_sig_cmocka.o ../kc/kc_webhook_sig.o
 kc_webhook_sig_cmocka: $(KC_WEBHOOK_SIG_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(KC_WEBHOOK_SIG_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# kc_webhook tests - the listener over a loopback socket: status codes,
+# the replay ring across a re-init, refusals without an id, the refusal
+# log's limit.  The event loop is a fake in the test.
+KC_WEBHOOK_CMOCKA_OBJS = kc_webhook_cmocka.o ../kc/kc_webhook.o ../kc/kc_webhook_sig.o ../kc/kc.o ../kc/kc_http.o ../kc/kc_url.o
+kc_webhook_cmocka: $(KC_WEBHOOK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(KC_WEBHOOK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
 
 # ircd_events tests - an engine error never runs a socket's callback
 # inside the socket_add/socket_events/socket_state call that caused it.
