@@ -50,6 +50,7 @@ struct fake {
   struct acct_row rows[ACCT_MAX];
   int store_fails;                    /* row() and store() fail */
   int store_keeps;                    /* store() keeps its own row (0) */
+  int store_supersedes;               /* store() says a later row is held (2) */
   struct md_stamp floor_st;           /* the stamp clear_keys() was given */
   const char *mode_key;               /* the one key whose no-row is a state */
   int napplied, nsent, nrefused;
@@ -131,6 +132,8 @@ static int f_store(void *ctx, const char *key, const struct md_version *w)
     return -1;
   if (f->store_keeps)
     return 0;
+  if (f->store_supersedes)
+    return 2;
   return lww_merge(f, key, w);
 }
 
@@ -562,6 +565,23 @@ static void test_store_keeps_its_row(void **state)
   assert_int_equal(f.napplied + f.nsent, 0);
 }
 
+/* No store, a later row of the key already taken here (the stamp table,
+ * M8): the write is superseded -- nothing applied, sent or refused. */
+static void test_superseded_by_a_row_taken_here(void **state)
+{
+  struct fake f;
+  struct notes ns;
+
+  (void)state;
+  memset(&f, 0, sizeof(f));
+  memset(&ns, 0, sizeof(ns));
+  f.store_supersedes = 1;
+  note(&ns, "k", "v", 200);
+  note(&ns, "gone", NULL, 201);
+  assert_int_equal(merge(&f, &ns, 20), 0);
+  assert_int_equal(f.nrefused + f.napplied + f.nsent, 0);
+}
+
 /* No store: every key reads as no row -- a set is applied and sent, a
  * delete sent only. */
 static void test_no_store(void **state)
@@ -887,6 +907,7 @@ int main(void)
     cmocka_unit_test(test_store_error),
     cmocka_unit_test(test_value_limit_before_identical),
     cmocka_unit_test(test_store_keeps_its_row),
+    cmocka_unit_test(test_superseded_by_a_row_taken_here),
     cmocka_unit_test(test_no_store),
     cmocka_unit_test(test_delete_told_as_the_row_was),
     cmocka_unit_test(test_note_bound),

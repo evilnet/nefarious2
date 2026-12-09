@@ -153,6 +153,8 @@ static void merge_one(struct merge_state *m, const char *key,
      * -- reported like a store error, as a SET's failed write is. */
     int src = ops->store(m->ctx, key, w);
 
+    if (src == 2)
+      return;           /* no store: a later row is held here, it stands */
     if (src != 1) {
       ops->refuse(m->ctx, key, MD_PREREG_ERROR);
       return;

@@ -132,7 +132,10 @@ struct md_prereg_ops {
   int (*row)(void *ctx, const char *key, struct md_version *out,
              char *valbuf, size_t vlen);
   /** Store @a w under its own stamp by the LWW rule: 1 written, 0 the
-   * stored row kept, -1 error.  NULL: no store. */
+   * stored row kept, -1 error; with no store, 2 when a row it does not
+   * replace by the LWW rule was taken here already (the stamp table, M8):
+   * superseded, nothing sent.
+   * NULL: nothing to store. */
   int (*store)(void *ctx, const char *key, const struct md_version *w);
   /** The account's connections here and the subscribers who may see the
    * key: it changed (APPLY only). */
