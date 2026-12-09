@@ -1211,8 +1211,9 @@ int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const 
 void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
 struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
 int history_redact_message(const char *p0, const char *p1) { never("history_redact_message"); }
-uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
-int history_redact_watermark_set(uint64_t p0) { never("history_redact_watermark_set"); }
+uint64_t history_redact_watermark_get(const char *p0) { never("history_redact_watermark_get"); }
+int history_redact_watermark_set(const char *p, uint64_t p0) { never("history_redact_watermark_set"); }
+void history_redact_watermark_touch(const char *p, time_t b) { (void)b; never("history_redact_watermark_touch"); }
 int history_store_message(const char *p0, const char *p1, const char *p2, const char *p3, const char *p4, const char *p5, enum HistoryMessageType p6, const char *p7, const char *p8, const char *p9) { never("history_store_message"); }
 int history_target_latest(const char *p0, char *p1, size_t p2) { never("history_target_latest"); }
 int history_unix_to_iso(const char *p0, char *p1, size_t p2) { never("history_unix_to_iso"); }
