@@ -4055,6 +4055,56 @@ static void bxm_body_ctags_only_whole(void **s)
   assert_false(bounce_bxm_body_ctags_sendable(10, 0));
 }
 
+/* bounce_account_change_refiles(from_services, from_users_server,
+ * had_account), bounce_rename_moves_session(primary_is_client, on_roster,
+ * primary_follows) -- #280: a services rename (X3 RENAME, AC M from its
+ * own server) re-files the user's session under the new name. */
+
+static void a_services_rename_refiles_the_session(void **s)
+{
+  (void)s;
+  /* X3 sends AC M from its own server, never the user's: the same owner
+   * under a new name, and every server re-files its copy. */
+  assert_int_equal(bounce_account_change_refiles(1, 0, 1), 1);
+}
+
+static void an_account_change_from_elsewhere_refiles_nothing(void **s)
+{
+  (void)s;
+  /* The user's own server announcing a switch (refused for a member, a
+   * warning when it arrives all the same): the session keeps its name. */
+  assert_int_equal(bounce_account_change_refiles(0, 1, 1), 0);
+  /* A services server that is the user's own (a service's own client). */
+  assert_int_equal(bounce_account_change_refiles(1, 1, 1), 0);
+  /* Some other server that is not services. */
+  assert_int_equal(bounce_account_change_refiles(0, 0, 1), 0);
+  /* A first login: there is no former name to file under. */
+  assert_int_equal(bounce_account_change_refiles(1, 0, 0), 0);
+}
+
+static void a_rename_moves_the_session_of_its_primary(void **s)
+{
+  (void)s;
+  /* X3 renames the face: the session's primary, live or held. */
+  assert_int_equal(bounce_rename_moves_session(1, 0, 0), 1);
+  assert_int_equal(bounce_rename_moves_session(1, 1, 0), 1);
+}
+
+static void a_rename_of_a_device_moves_only_a_session_whose_primary_follows(void **s)
+{
+  (void)s;
+  /* A device whose primary is already on the new name (its own rename
+   * came first), or a session with no primary: the device's rename
+   * carries it. */
+  assert_int_equal(bounce_rename_moves_session(0, 1, 1), 1);
+  /* A primary still on the former name: its own rename moves the
+   * session; a device alone never splits it from its primary. */
+  assert_int_equal(bounce_rename_moves_session(0, 1, 0), 0);
+  /* Not a connection of the session at all. */
+  assert_int_equal(bounce_rename_moves_session(0, 0, 1), 0);
+  assert_int_equal(bounce_rename_moves_session(0, 0, 0), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -4322,6 +4372,10 @@ int main(void)
     cmocka_unit_test(merge_loser_swaps_only_when_its_demote_can_run),
     cmocka_unit_test(merge_of_another_keycloak_user_is_classic_on_both_sides),
     cmocka_unit_test(merge_loser_with_a_dying_primary_is_classic),
+    cmocka_unit_test(a_services_rename_refiles_the_session),
+    cmocka_unit_test(an_account_change_from_elsewhere_refiles_nothing),
+    cmocka_unit_test(a_rename_moves_the_session_of_its_primary),
+    cmocka_unit_test(a_rename_of_a_device_moves_only_a_session_whose_primary_follows),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

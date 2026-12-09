@@ -82,6 +82,7 @@
 
 #include "account_id.h"
 #include "bouncer_session.h"
+#include "bouncer_wire.h"
 #include "client.h"
 #include "history.h"
 #include "ircd.h"
@@ -306,6 +307,18 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
             presence_anchor_move(acptr, presence_old_acct, 0,
                                  cli_user(acptr)->account, 0,
                                  sptr != cli_user(acptr)->server);
+
+          /* A services rename moves the user's bouncer session with it:
+           * the session stays the same owner's, under the new name, so the
+           * aliases below find it, a promotion here keeps the new name and
+           * the next burst sends BS C/BS A under it.  Left under the old
+           * name, the two halves of a split burst different accounts at
+           * the heal and the nick collision killed both (#280).  Services
+           * send the rename to every server; each moves its own copy. */
+          if (bounce_account_change_refiles(IsService(sptr),
+                                            sptr == cli_user(acptr)->server,
+                                            was_account))
+            bounce_account_renamed(acptr, presence_old_acct);
 
           /* A switch announced for a client this server holds as a
            * connection of a bouncer session: the user's own server refuses

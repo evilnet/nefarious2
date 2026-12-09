@@ -781,6 +781,7 @@ static enum bounce_demote_bar demote_eligibility_for(enum bounce_demote_stage st
 static void bounce_announce_alias(struct BouncerSession *session,
                                   struct Client *alias, struct Client *primary);
 static void unmirrored_clear(const char *account, const char *sessid);
+static void unmirrored_rename(const char *from, const char *to);
 static void bounce_send_bsc(struct BouncerSession *s, struct Client *link);
 static void bounce_send_primary_bsa(struct BouncerSession *s, struct Client *link);
 static int session_own_alias_count(struct BouncerSession *s);
@@ -2275,6 +2276,114 @@ int bounce_client_in_session(struct Client *c)
       if (s->hs_client == c || session_roster_has(s, c))
         return 1;
   return 0;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_account_renamed(struct Client *c, const char *old_account)
+{
+  struct AccountSessions *from;
+  struct BouncerSession *s, *next;
+  const char *new_account;
+  struct BouncerSession *last = NULL;   /* the last record written */
+  int moved = 0;
+
+  if (!c || !cli_user(c) || !IsAccount(c) || EmptyString(old_account))
+    return 0;
+  new_account = cli_user(c)->account;
+  if (0 == ircd_strcmp(old_account, new_account))
+    return 0;
+
+  /* The account is renamed, not only this client: another server's
+   * session BS C left apart under the former name is that account's too. */
+  unmirrored_rename(old_account, new_account);
+
+  from = bounce_find_by_account(old_account);
+  /* The next record is read before this one moves; the former name's list
+   * is freed with its last record, and is not read again. */
+  for (s = from ? from->as_sessions : NULL; s; s = next) {
+    struct BouncerSession *same;
+    struct AccountSessions *to;
+    int follows;
+
+    next = s->hs_anext;
+    follows = !s->hs_client
+              || (IsAccount(s->hs_client)
+                  && 0 == ircd_strcmp(cli_account(s->hs_client), new_account));
+    if (!bounce_rename_moves_session(s->hs_client == c,
+                                     session_roster_has(s, c), follows))
+      continue;
+
+    /* A record of the new name with this id already: none comes from a
+     * rename (ids are not shared between accounts), so this is a copy of
+     * the same session a peer announced under the new name first.  This
+     * copy stays where it is: two records of one (account, id) would
+     * leave every first-match lookup (BS A, BS O, ...) on either of them.
+     * It is logged, as it should not happen. */
+    to = bounce_find_by_account(new_account);
+    for (same = to ? to->as_sessions : NULL; same; same = same->hs_anext)
+      if (0 == strcmp(same->hs_sessid, s->hs_sessid))
+        break;
+    if (same) {
+      log_write(LS_USER, L_WARNING, 0, "Bouncer: services renamed %s to %s: "
+                "session %s is already filed under %s here; this copy stays "
+                "under %s", old_account, new_account, s->hs_sessid,
+                new_account, old_account);
+      continue;
+    }
+    /* Sessions already under the new name are another user's when their
+     * Keycloak id differs (a deleted account's held sessions, the name
+     * reused).  Only the id gate keeps the two apart, and it cannot where
+     * either id is missing: said, for the operator to end them. */
+    for (same = to ? to->as_sessions : NULL; same; same = same->hs_anext)
+      if (same->hs_client != c && !session_roster_has(same, c)
+          /* (not one of this user's own, moved just before: the AC that
+           * renamed it blanked its Keycloak id, m_account.c) */
+          && (!s->hs_kc_id[0] || !same->hs_kc_id[0]
+              || 0 != strcmp(same->hs_kc_id, s->hs_kc_id)))
+        log_write(LS_USER, L_WARNING, 0, "Bouncer: services renamed %s to "
+                  "%s: %s already holds session %s of %s Keycloak user; "
+                  "session %s joins it, kept apart only by the id check",
+                  old_account, new_account, new_account, same->hs_sessid,
+                  same->hs_kc_id[0] && s->hs_kc_id[0] ? "another"
+                                                     : "a possibly different",
+                  s->hs_sessid);
+
+    account_remove_session(s);
+    ircd_strncpy(s->hs_account, new_account, sizeof(s->hs_account));
+    account_add_session(account_sessions_get(new_account, 1), s);
+    /* Its devices carry the account name too (their own copy, which
+     * bounce_sync_alias_identity() matches on): the new one. */
+    {
+      int k;
+
+      for (k = 0; k < s->hs_alias_count; k++) {
+        struct Client *a = findNUser(s->hs_aliases[k].ba_numeric);
+
+        if (a && IsBouncerAlias(a) && cli_user(a)
+            && 0 == ircd_strcmp(cli_user(a)->account, old_account))
+          ircd_strncpy(cli_user(a)->account, new_account, ACCOUNTLEN + 1);
+      }
+    }
+    /* The store keys the record by its id and keeps the name inside it:
+     * the record we hold is written again now, with the new one, so a
+     * restart brings the session back under the new name (a failed write
+     * is retried by the dirty timer; another server's copy is not ours to
+     * write).  Made durable once, below, for every record written here. */
+    if (bounce_session_persist_now(s, 0) == 0 && s->hs_client
+        && session_has_local_holder(s))
+      last = s;
+    moved++;
+    log_write(LS_USER, L_INFO, 0, "Bouncer: services renamed %s to %s: "
+              "session %s of %C follows", old_account, new_account,
+              s->hs_sessid, c);
+  }
+  /* One durable write (fsync) for all of them: the log is sequential, so
+   * syncing the last write makes the earlier ones durable too.  A crash
+   * before it lands would bring the sessions back under the former name,
+   * the #280 shape. */
+  if (last)
+    bounce_session_persist_now(last, 1);
+  return moved;
 }
 
 /** Drop every entry of @a s's alias roster that names @a c.
@@ -4319,6 +4428,17 @@ static void unmirrored_clear(const char *account, const char *sessid)
 static int unmirrored_marked(const char *account, const char *sessid)
 {
   return unmirrored_find(account, sessid) != NULL;
+}
+
+/** Services renamed account @a from to @a to: every mark under the
+ * former name is the renamed account's. */
+static void unmirrored_rename(const char *from, const char *to)
+{
+  struct BounceUnmirrored *bu;
+
+  for (bu = unmirrored_list; bu; bu = bu->bu_next)
+    if (0 == ircd_strcmp(bu->bu_account, from))
+      ircd_strncpy(bu->bu_account, to, sizeof(bu->bu_account));
 }
 
 /** See include/bouncer_session.h. */
