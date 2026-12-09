@@ -90,6 +90,7 @@ CMOCKA_TESTPROGS = \
 	metadata_store_cmocka \
 	stale_cmocka \
 	chathistory_absence_cmocka \
+	md_nostore_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -221,6 +222,7 @@ DEP_SRC = \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
 	chathistory_absence_cmocka.c \
+	md_nostore_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -1323,6 +1325,19 @@ md_batch_fail_cmocka.o: ${srcdir}/md_batch_fail_cmocka.c ../m_metadata.c
 MD_BATCH_FAIL_CMOCKA_OBJS = md_batch_fail_cmocka.o metadata_batch_test.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 md_batch_fail_cmocka: $(MD_BATCH_FAIL_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_BATCH_FAIL_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_nostore tests - a stamped account row on a server with no metadata
+# store is applied to memory and relayed (M8).  Built as md_batch_fail
+# is: the real m_metadata.c, included and garbage-collected, with the
+# real metadata_lww.o; what the handler reaches of the rest of the ircd
+# is the test's.
+md_nostore_cmocka.o: ${srcdir}/md_nostore_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_nostore_cmocka.c
+
+MD_NOSTORE_CMOCKA_OBJS = md_nostore_cmocka.o ../metadata_lww.o ../ircd_string.o ../ircd_snprintf.o \
+	../ircd_alloc.o
+md_nostore_cmocka: $(MD_NOSTORE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_NOSTORE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor

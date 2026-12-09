@@ -38,6 +38,7 @@
 #include "class.h"
 #include "client.h"
 #include "crdt_hlc.h"
+#include "db_casefold.h"
 #include "fakelag.h"
 #include "hash.h"
 #include "ircd.h"
@@ -909,6 +910,15 @@ static int metadata_check_received(struct Client *target_client,
   } else if (target_client) {
     if (!metadata_get_client(target_client, key)
         && metadata_count_client(target_client) >= ceiling)
+      return METADATA_CEILING_KEYS;
+  } else if (account_name && !metadata_lmdb_is_available()) {
+    /* No store (M8 fix round): the account's keys are what memory holds
+     * of it here, and so is the ceiling's count; a key held already is an
+     * update. */
+    int held;
+
+    if (metadata_account_memory_keys(account_name, key, &held) >= ceiling
+        && !held)
       return METADATA_CEILING_KEYS;
   } else if (account_name) {
     char scratch[METADATA_VALUE_LEN];
@@ -3032,6 +3042,256 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/* With no store, the stamp of the last row taken or written of each
+ * account key (metadata_memory_stamp_take): per account (folded, a chained
+ * hash), its keys (folded) in a list, deletes included (a delete must
+ * beat an older row of the key, held here or not).  Both halves fold
+ * with db_casefold_bytes, as the store's keys do (build_lmdb_key): "Avatar"
+ * and "avatar" are one row.  Each entry keeps whether the row was a
+ * delete and its value's length and first MD_MEM_HEAD bytes, so an equal
+ * stamp is settled by md_lww_take's tie rules as a store settles it.
+ * Bounded: an account keeps at most MD_MEM_BY_N keys, a new one past them
+ * taking the place of its own oldest-stamped; past MD_MEM_STAMPS_MAX keys
+ * in all a new key takes the place of the oldest-stamped key of the
+ * account holding the most (logged once), so a new key is always judged,
+ * and no crowd of accounts or keys pushes out a small account's entries
+ * before its own.  The accounts are listed by how many keys they hold
+ * (md_mem_by_n), each list in the order they came to hold that many: of
+ * several holding the most, the one there longest loses a key first. */
+#define MD_MEM_STAMPS_BUCKETS 1024
+#define MD_MEM_STAMPS_MAX     65536
+#define MD_MEM_BY_N           1024   /* also the most one account keeps */
+#define MD_MEM_HEAD           32     /* value bytes kept for a tie */
+struct md_mem_key {
+  struct md_mem_key *next;
+  struct md_stamp st;
+  size_t vlen;                   /* the row's value length; 0: a delete */
+  int tombstone;                 /* the row was a delete */
+  char key[METADATA_KEY_LEN];    /* folded */
+  char head[MD_MEM_HEAD];        /* its value's first bytes */
+};
+struct md_mem_acct {
+  struct md_mem_acct *next;      /* its hash chain */
+  struct md_mem_acct *nnext, *nprev;   /* its md_mem_by_n list */
+  struct md_mem_key *keys;
+  unsigned int n;
+  char name[ACCOUNTLEN + 1];     /* folded */
+};
+static struct md_mem_acct *md_mem_stamps[MD_MEM_STAMPS_BUCKETS];
+static struct md_mem_acct *md_mem_by_n[MD_MEM_BY_N + 1];   /* [n]: holding n */
+static struct md_mem_acct *md_mem_by_n_tail[MD_MEM_BY_N + 1];
+static unsigned int md_mem_by_n_top;   /* no list above it is non-empty */
+static unsigned int md_mem_stamps_n;   /* keys, all accounts */
+
+static unsigned int md_mem_chain(const char *name)
+{
+  unsigned int h = 2166136261u;
+
+  for (; *name; name++)
+    h = (h ^ (unsigned char)*name) * 16777619u;
+  return h % MD_MEM_STAMPS_BUCKETS;
+}
+
+/** Take @a a out of its md_mem_by_n list (one holding no key is in none). */
+static void md_mem_by_n_out(struct md_mem_acct *a)
+{
+  unsigned int i = a->n;
+
+  if (!a->n)
+    return;
+  if (a->nprev)
+    a->nprev->nnext = a->nnext;
+  else
+    md_mem_by_n[i] = a->nnext;
+  if (a->nnext)
+    a->nnext->nprev = a->nprev;
+  else
+    md_mem_by_n_tail[i] = a->nprev;
+  a->nnext = a->nprev = NULL;
+}
+
+/** Put @a a at the tail of its md_mem_by_n list: the head has held that
+ * many longest. */
+static void md_mem_by_n_in(struct md_mem_acct *a)
+{
+  unsigned int i = a->n;
+
+  if (!a->n)
+    return;
+  a->nnext = NULL;
+  a->nprev = md_mem_by_n_tail[i];
+  if (a->nprev)
+    a->nprev->nnext = a;
+  else
+    md_mem_by_n[i] = a;
+  md_mem_by_n_tail[i] = a;
+  if (i > md_mem_by_n_top)
+    md_mem_by_n_top = i;
+}
+
+/** Note row @a v in entry @a k. */
+static void md_mem_key_note(struct md_mem_key *k, const struct md_version *v)
+{
+  size_t n;
+
+  k->st = v->st;
+  k->tombstone = v->tombstone ? 1 : 0;
+  k->vlen = (v->tombstone || !v->value) ? 0 : v->vlen;
+  n = k->vlen < sizeof(k->head) ? k->vlen : sizeof(k->head);
+  if (n)
+    memcpy(k->head, v->value, n);
+}
+
+/** Does @a in, stamped as @a k's row, replace it?  md_lww_take's tie
+ * rules: two deletes keep, a live row beats a delete, of two live rows
+ * the larger value wins.  Only the first MD_MEM_HEAD bytes of the noted
+ * value are kept: when the noted value is longer and @a in agrees with
+ * them as far as both go, the noted row is kept, as an identical row
+ * would be (a longer row that agrees past them is not told apart). */
+static int md_mem_tie_take(const struct md_mem_key *k,
+                           const struct md_version *in)
+{
+  struct md_version local;
+  size_t n;
+  int c;
+
+  local.st = k->st;
+  local.tombstone = k->tombstone;
+  local.vis = 0;
+  local.value = k->head;
+  local.vlen = k->vlen;
+  if (k->tombstone || in->tombstone || k->vlen <= sizeof(k->head))
+    return md_lww_take(&local, in);
+  n = in->vlen < sizeof(k->head) ? in->vlen : sizeof(k->head);
+  c = n ? memcmp(in->value, k->head, n) : 0;
+  return c > 0;
+}
+
+/** The table is full: drop the oldest-stamped key of the account holding
+ * the most (of several, the one holding that many longest), and that
+ * account if it holds no more (not @a keep, the account about to take a
+ * key). */
+static void md_mem_evict(struct md_mem_acct *keep)
+{
+  struct md_mem_acct *v, **ap;
+  struct md_mem_key **kp, **oldp;
+  static int told;
+
+  while (md_mem_by_n_top > 0 && !md_mem_by_n[md_mem_by_n_top])
+    md_mem_by_n_top--;
+  v = md_mem_by_n[md_mem_by_n_top];
+  if (!v)
+    return;
+  if (!told) {
+    told = 1;
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: no store, and the stamp table is full (%d keys): "
+              "the account holding the most loses its oldest", MD_MEM_STAMPS_MAX);
+  }
+  for (oldp = kp = &v->keys; *kp; kp = &(*kp)->next)
+    if (md_stamp_cmp(&(*kp)->st, &(*oldp)->st) < 0)
+      oldp = kp;
+  {
+    struct md_mem_key *k = *oldp;
+
+    *oldp = k->next;
+    MyFree(k);
+  }
+  md_mem_by_n_out(v);
+  v->n--;
+  md_mem_stamps_n--;
+  md_mem_by_n_in(v);
+  if (!v->n && v != keep) {
+    for (ap = &md_mem_stamps[md_mem_chain(v->name)]; *ap != v; ap = &(*ap)->next)
+      ;
+    *ap = v->next;
+    MyFree(v);
+  }
+}
+
+int metadata_memory_stamp_take(const char *account, const char *key,
+                               const struct md_version *v)
+{
+  struct md_mem_acct *a;
+  struct md_mem_key *k, *old;
+  char name[ACCOUNTLEN + 1];
+  char fkey[METADATA_KEY_LEN];
+  size_t al, kl;
+  unsigned int h;
+  int cmp;
+
+  if (!account || !key || !v)
+    return 1;
+  al = strlen(account);
+  kl = strlen(key);
+  if (al > ACCOUNTLEN || kl >= METADATA_KEY_LEN)
+    return 1;
+  /* Both halves as the store folds them (build_lmdb_key). */
+  db_casefold_bytes(name, account, al);
+  name[al] = '\0';
+  db_casefold_bytes(fkey, key, kl);
+  fkey[kl] = '\0';
+  h = md_mem_chain(name);
+  for (a = md_mem_stamps[h]; a; a = a->next)
+    if (!strcmp(a->name, name))
+      break;
+  if (a)
+    for (k = a->keys; k; k = k->next)
+      if (!strcmp(k->key, fkey)) {
+        cmp = md_stamp_cmp(&v->st, &k->st);
+        if (cmp < 0 || (cmp == 0 && !md_mem_tie_take(k, v)))
+          return 0;
+        md_mem_key_note(k, v);
+        return 1;
+      }
+  if (a && a->n >= MD_MEM_BY_N) {
+    /* Its own oldest goes: one account's list stays short. */
+    for (old = k = a->keys; k; k = k->next)
+      if (md_stamp_cmp(&k->st, &old->st) < 0)
+        old = k;
+    memcpy(old->key, fkey, kl + 1);
+    md_mem_key_note(old, v);
+    return 1;
+  }
+  if (!a) {
+    a = (struct md_mem_acct *)MyCalloc(1, sizeof(*a));
+    memcpy(a->name, name, al + 1);
+    a->next = md_mem_stamps[h];
+    md_mem_stamps[h] = a;
+  }
+  if (md_mem_stamps_n >= MD_MEM_STAMPS_MAX)
+    md_mem_evict(a);
+  k = (struct md_mem_key *)MyCalloc(1, sizeof(*k));
+  memcpy(k->key, fkey, kl + 1);
+  md_mem_key_note(k, v);
+  k->next = a->keys;
+  a->keys = k;
+  md_mem_by_n_out(a);
+  a->n++;
+  md_mem_by_n_in(a);
+  md_mem_stamps_n++;
+  return 1;
+}
+
+/** With no store, an unstamped write of @a account's @a key (NULL @a value:
+ * a delete) taken here is noted under a stamp of now, as a store stamps
+ * it at receipt (metadata_account_put_versioned, metadata_set_client): an
+ * older stamped row of the key that arrives later does not undo it. */
+static void md_mem_note_now(const char *account, const char *key,
+                            const char *value, int vis)
+{
+  struct md_version w;
+
+  if (metadata_lmdb_is_available() || !account || !account[0])
+    return;
+  w.st = metadata_stamp_now();
+  w.tombstone = !value;
+  w.vis = vis;
+  w.value = value;
+  w.vlen = value ? strlen(value) : 0;
+  (void)metadata_memory_stamp_take(account, key, &w);
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3213,9 +3473,51 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
       vis = md_notify_vis(&old, &in, vis);
   }
 
-  merge_rc = metadata_account_merge(account_name, wire_key, &in);
+  /* No store here (M8): the servers behind this one still need the row,
+   * so it is taken -- applied to memory and relayed unchanged, as the
+   * unstamped form does: a hub whose store did not open must not cut
+   * account metadata off for everything behind it.  It is judged against
+   * the last row of the key taken or written here, by the LWW rule
+   * (metadata_memory_stamp_take): one that would not replace it is
+   * dropped, as a merge drops it -- a side relinking after missing a
+   * later write sends its older row, and taking that would undo the
+   * write here, and with a mode key flip the user's live mode
+   * network-wide.  The receive ceiling counts memory
+   * (metadata_check_received).  What memory holds of the key stands for
+   * the stored row (metadata_account_memory_row): a delete is told as
+   * the entry it removes was visible, and to nobody when this server
+   * held none; a live row of the value and visibility held already is
+   * relayed and told to nobody, as a merge's 2 is. */
+  if (!metadata_lmdb_is_available()) {
+    struct md_version held;
+    int is_held;
+
+    if (!metadata_memory_stamp_take(account_name, wire_key, &in))
+      return 0;   /* does not replace what is held here: kept, no relay */
+    is_held = metadata_account_memory_row(account_name, wire_key, &held);
+    merge_rc = md_row_unchanged(is_held ? &held : NULL, &in) ? 2 : 1;
+    if (tombstone && is_held)
+      vis = held.vis;
+    /* Its stamp is seen, as a merge sees it (M8 fix round): a write made
+     * here after this row, by a client that saw it, must not get an
+     * earlier stamp from a clock behind the writer's. */
+    metadata_stamp_seen(&in.st);
+  } else {
+    merge_rc = metadata_account_merge(account_name, wire_key, &in);
+    if (merge_rc < 0) {
+      /* The store opened and now fails (a clock read or a write): this
+       * server cannot take the row, but the servers behind it can, and
+       * judge it by their own stores.  Relayed unchanged, not applied
+       * here, and told once per link per interval -- as a row past this
+       * server's limits is (mdsync_limit_notice), and as ms_markread
+       * relays a marker its store refused. */
+      mdsync_store_error_notice(cptr, target, wire_key);
+      metadata_emit_versioned(sptr, NULL, cptr, account_name, wire_key, &in);
+      return 0;
+    }
+  }
   if (merge_rc != 1 && merge_rc != 2)
-    return 0;   /* kept the local version (0), or a store error (-1): no relay */
+    return 0;   /* kept the local version (0): no relay */
 
   /* Taken.  A row that changes nothing a subscriber has seen (2: the same
    * value and visibility, tombstone over tombstone -- a SET of an
@@ -3474,7 +3776,8 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
         st = metadata_stamp_now();
         rc = metadata_account_put_versioned(account_name, key, value, visibility, &st);
         (void)rc;
-      }
+      } else
+        md_mem_note_now(account_name, key, value, visibility);
       metadata_account_apply_memory_ex(account_name, key, value, nvis,
                                        NULL, NULL, tell);
     }
@@ -3608,8 +3911,13 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
       /* Apply the change with visibility (a user target: a channel's
        * row returned above).  metadata_set_client() persists
        * PERMANENTLY for authed users (metadata_account_set_permanent). */
-      if (target_client)
+      if (target_client) {
         metadata_set_client(target_client, key, value, visibility);
+        /* Logged in, with no store: noted as the store would stamp it. */
+        if (cli_user(target_client))
+          md_mem_note_now(cli_user(target_client)->account, key, value,
+                          visibility);
+      }
 
       /* Notify local subscribers (vis-aware -- see
        * metadata_notify_subscribers). */

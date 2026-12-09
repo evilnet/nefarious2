@@ -910,7 +910,6 @@ int metadata_account_merge(const char *account, const char *key,
   struct md_version local;
   char valbuf[METADATA_VALUE_LEN];
   int local_rc;
-  struct HLC remote_hlc;
   int put_rc;
   int same;
 
@@ -925,10 +924,7 @@ int metadata_account_merge(const char *account, const char *key,
     return 0;
   same = md_row_unchanged(local_rc == 1 ? NULL : &local, in);
 
-  remote_hlc.physical_ms = in->st.ms;
-  remote_hlc.logical = in->st.logical;
-  remote_hlc.node_id = in->st.node;
-  hlc_global_receive(&remote_hlc, hlc_max_forward_ms(), NULL);
+  metadata_stamp_seen(&in->st);
 
   put_rc = metadata_account_put_versioned(account, key,
                                           in->tombstone ? NULL : in->value,
@@ -1820,6 +1816,17 @@ int metadata_readmarker_foreach(const char *account, int (*cb)(const char *targe
 int metadata_sync(void) { return -1; }
 
 #endif /* USE_ROCKSDB */
+
+/** See metadata_sync.h: both builds take a peer's row without a store. */
+void metadata_stamp_seen(const struct md_stamp *st)
+{
+  struct HLC remote;
+
+  remote.physical_ms = st->ms;
+  remote.logical = st->logical;
+  remote.node_id = st->node;
+  hlc_global_receive(&remote, hlc_max_forward_ms(), NULL);
+}
 
 /** Shutdown the metadata subsystem. */
 void metadata_shutdown(void)
@@ -3091,9 +3098,9 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
 /** No store (b2): the session's keys are what its OTHER connections hold
  * in memory -- a revived ghost's (its memory is the session's), a device's
  * primary.  Never the registering client's own memory (review a2): with no
- * store metadata_load_account() does not replace it, so it holds the
- * client's own before-connect values, and every note would compare equal
- * to itself.  A fresh registration has no other holder: every key reads
+ * store metadata_load_account() empties it (M8) and the notes put the
+ * client's own before-connect values back, so every note would compare
+ * equal to itself.  A fresh registration has no other holder: every key reads
  * as no row. */
 static struct Client *nostore_holder(struct prereg_merge_ctx *c)
 {
@@ -3114,6 +3121,17 @@ static int nostore_row(void *arg, const char *key, struct md_version *out,
   return h ? memory_row(h, key, out, valbuf, vlen) : 1;
 }
 
+/** md_prereg_ops.store with no store: the write's stamp goes in the
+ * stamp table, as a write after registration's does
+ * (metadata_memory_stamp_take): 1 taken, 2 superseded by a row taken
+ * here already. */
+static int nostore_store(void *arg, const char *key, const struct md_version *w)
+{
+  struct prereg_merge_ctx *c = arg;
+
+  return metadata_memory_stamp_take(c->account, key, w) ? 1 : 2;
+}
+
 static void nostore_clear_keys(void *arg, const struct md_stamp *st,
                                void (*each)(void *each_arg, const char *key,
                                             int vis),
@@ -3123,8 +3141,9 @@ static void nostore_clear_keys(void *arg, const struct md_stamp *st,
   struct Client *h = nostore_holder(c);
 
   (void)st;   /* no store: no floor */
-  /* The other holder's memory only: the registering client's own holds
-   * what it set after the CLEAR, which the notes after it apply. */
+  /* The other holder's memory only: the registering client's own was
+   * emptied at login, and the notes after the CLEAR put back what it set
+   * after it. */
   if (h)
     prereg_clear_memory(h, NULL, each, each_arg);
 }
@@ -3179,11 +3198,12 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
     prereg_row, prereg_store, prereg_apply, prereg_send, prereg_refuse,
     prereg_no_row_is_state, prereg_clear_keys, prereg_counts
   };
-  /* No store (b2): rows read from the session's memory, nothing stored,
-   * a CLEAR deletes what that memory holds -- as a CLEAR after
+  /* No store (b2): rows read from the session's memory, each write's
+   * stamp judged and noted in the stamp table (M8), a CLEAR deletes what
+   * that memory holds -- as a CLEAR after
    * registration deletes the requester's memory's keys there. */
   static const struct md_prereg_ops nostore_ops = {
-    nostore_row, NULL, prereg_apply, prereg_send, prereg_refuse,
+    nostore_row, nostore_store, prereg_apply, prereg_send, prereg_refuse,
     prereg_no_row_is_state, nostore_clear_keys, prereg_counts
   };
   struct MetadataPrereg *list = cli_metadata_prereg(cptr);
@@ -3211,9 +3231,10 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
 
   /* The account's key budget as a SET after login would meet it: the
    * client's list is the account's rows here, the cap the one of what it
-   * registered as (logged in: an account's).  With no store the list
-   * still holds what the client set (metadata_load_account() loads
-   * nothing), already within the cap: no cap to apply again. */
+   * registered as (logged in: an account's).  With no store the client's
+   * own list was emptied at login (metadata_load_account(), M8) and the
+   * notes put back what it set, already within the cap when it set it: no
+   * cap to apply again. */
   md_prereg_merge(list, metadata_count_client(cptr),
                   store ? metadata_key_cap(metadata_holder_of(cptr)) : INT_MAX,
                   (size_t)max_value, store ? &store_ops : &nostore_ops, &c);
@@ -3388,6 +3409,12 @@ int metadata_count_client(struct Client *cptr)
  */
 void metadata_load_account(struct Client *cptr, const char *account)
 {
+  metadata_load_account_ex(cptr, account, 1);
+}
+
+void metadata_load_account_ex(struct Client *cptr, const char *account,
+                              int scrub)
+{
   struct MetadataEntry *list, *entry;
 
   if (!cptr || !account) {
@@ -3396,16 +3423,26 @@ void metadata_load_account(struct Client *cptr, const char *account)
               (void *)cptr, account ? account : "(null)");
     return;
   }
+
+  /* With no store, memory is all there is of the account here (M8):
+   * emptied for @a scrub -- whatever changes the client's account, a
+   * client of ours or a remote one (a login, a switch): the keys it held
+   * before are not the new account's, and a private one of the old
+   * account's would be shown to the new one's sessions.  Kept only for
+   * a remote client's introduction (its memory holds what its N gave it:
+   * its umode keys) and a services rename (the same account under a new
+   * name). */
+  if (scrub || metadata_lmdb_is_available()) {
+    free_entry_list(cli_metadata(cptr));
+    cli_metadata(cptr) = NULL;
+  }
+
   if (!metadata_lmdb_is_available()) {
     log_write(LS_DEBUG, L_DEBUG, 0,
               "metadata_load_account: LMDB not available for account '%s' (%C)",
               account, cptr);
     return;
   }
-
-  /* Clear any existing in-memory metadata */
-  free_entry_list(cli_metadata(cptr));
-  cli_metadata(cptr) = NULL;
 
   /* Load from LMDB */
   list = metadata_account_list(account);

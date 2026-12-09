@@ -485,6 +485,13 @@ void metadata_load_account(struct Client *cptr, const char *account)
   (void)cptr; (void)account;
 }
 
+static int load_scrub = -1;       /**< the last metadata_load_account_ex() */
+void metadata_load_account_ex(struct Client *cptr, const char *account, int scrub)
+{
+  (void)cptr; (void)account;
+  load_scrub = scrub;
+}
+
 void metadata_mode_sync_restore(struct Client *cptr, int live)
 {
   (void)cptr; (void)live;
@@ -1339,11 +1346,13 @@ static void test_account_r_tells_the_user(void **state)
   svs = services_link();
   c = registered_user("uuu", 9);
 
+  load_scrub = -1;
   deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
 
   assert_true(IsAccount(c));
   assert_string_equal(cli_user(c)->account, "zed");
   assert_self_notified_once(c);
+  assert_int_equal(load_scrub, 1);   /* ours, logging in: its keys go */
 }
 
 /* An account change: the same. */
@@ -1357,10 +1366,14 @@ static void test_account_m_tells_the_user(void **state)
   deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
   nnotified = 0;
 
+  load_scrub = -1;
   deliver(ms_account, svs, svs, "%s%s M zed2 1700000000", NumNick(c));
 
   assert_string_equal(cli_user(c)->account, "zed2");
   assert_self_notified_once(c);
+  /* services renaming the account: the same account, its keys kept by a
+   * server with no store (M8 fix round) */
+  assert_int_equal(load_scrub, 0);
 }
 
 /* N067: an account change that arrives tagged is the origin's event:
@@ -1502,6 +1515,33 @@ static void test_account_m_rename_carries_presence(void **state)
   deliver(ms_account, svs, svs, "ACAAB M zed3");
   assert_int_equal(nmoved, 2);
   assert_int_equal(moved_carry[1], 1);
+}
+
+/* With no store, a remote user's memory is all this server holds of it
+ * (M8 fix round): its login (R) and its own server's switch
+ * (M) empty it -- a key set before login, or the private keys of the
+ * account it left, are not the new account's -- and a services rename
+ * keeps it. */
+static void test_account_change_of_a_remote_user_scrubs(void **state)
+{
+  struct Client *svs, *leaf, *c;
+  (void)state;
+
+  svs = services_link();
+  leaf = leaf_link("leaf.test", "AC]]]");
+  load_scrub = -1;
+  c = remote_user("rs", leaf, "ACAAG", "xavier");          /* R */
+  assert_int_equal(load_scrub, 1);
+
+  load_scrub = -1;
+  deliver(ms_account, leaf, leaf, "ACAAG M yvonne 0");     /* a switch */
+  assert_string_equal(cli_user(c)->account, "yvonne");
+  assert_int_equal(load_scrub, 1);
+
+  load_scrub = -1;
+  deliver(ms_account, leaf, svs, "ACAAG M yvonne2");       /* a rename */
+  assert_string_equal(cli_user(c)->account, "yvonne2");
+  assert_int_equal(load_scrub, 0);
 }
 
 static void test_account_m_switch_carries_no_presence(void **state)
@@ -1831,6 +1871,7 @@ int main(void)
     T(test_account_r_same_tells_nobody),
     T(test_account_m_rename_carries_presence),
     T(test_account_m_switch_carries_no_presence),
+    T(test_account_change_of_a_remote_user_scrubs),
     T(test_account_r_carries_presence),
     T(test_account_m_switch_of_a_member_is_told),
     T(test_account_change_forgets_cached_bans),
