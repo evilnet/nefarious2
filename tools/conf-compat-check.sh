@@ -57,11 +57,12 @@ refuse_path() {
 }
 
 # abspath PATH: PATH made absolute, since the include is read from the
-# temporary directory.
+# temporary directory.  CDPATH is emptied for the cd: with it set, cd may
+# pick a directory of the same name elsewhere and print its path.
 abspath() {
   case $1 in
     /*) printf '%s\n' "$1" ;;
-    *) printf '%s/%s\n' "$(cd "$(dirname "$1")" && pwd)" "$(basename "$1")" ;;
+    *) printf '%s/%s\n' "$(CDPATH= cd "$(dirname "$1")" && pwd)" "$(basename "$1")" ;;
   esac
 }
 

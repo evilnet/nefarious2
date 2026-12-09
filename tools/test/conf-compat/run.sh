@@ -16,7 +16,7 @@ fi
 fork=$1
 legacy=$2
 
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(CDPATH= cd "$(dirname "$0")" && pwd)
 check=$here/../../conf-compat-check.sh
 rc=0
 
@@ -158,5 +158,27 @@ badpath() {
 
 badpath fork   "$fork"
 badpath legacy "$legacy"
+
+# A relative FILE is found from the current directory, even when CDPATH
+# names a directory that holds one of the same name.
+# cdpath BUILD IRCD
+cdpath() {
+  [ "$2" = "-" ] && return 0
+  d=$(mktemp -d) || { echo "FAIL relative FILE under CDPATH $1: mktemp"; rc=1; return 0; }
+  name=$(basename "$here")
+  mkdir "$d/$name"
+  out=$(cd "$here/.." && CDPATH=$d sh "$check" "$name/legacy-ok.conf" "$2" 2>&1)
+  got=$?
+  rm -rf "$d"
+  if [ "$got" -eq 0 ]; then
+    echo "PASS $name/legacy-ok.conf under CDPATH $1: exit 0"
+  else
+    echo "FAIL $name/legacy-ok.conf under CDPATH $1: exit $got, expected 0: $out"
+    rc=1
+  fi
+}
+
+cdpath fork   "$fork"
+cdpath legacy "$legacy"
 
 exit $rc
