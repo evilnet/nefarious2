@@ -42,6 +42,56 @@
 #include <string.h>
 #include <time.h>
 
+/** The reply tag in @a tags ("+reply=..." or "+draft/reply=...", at the
+ * start of the list or after a ';'), its length in *@a len; NULL for none. */
+static const char *reply_tag_of(const char *tags, size_t *len)
+{
+  static const char *const needles[] = { "+reply=", "+draft/reply=" };
+  const char *p, *end;
+  size_t i;
+
+  for (i = 0; i < sizeof(needles) / sizeof(needles[0]); i++)
+    for (p = tags; (p = strstr(p, needles[i])) != NULL; p++)
+      if (p == tags || p[-1] == ';') {
+        end = strchr(p, ';');
+        *len = end ? (size_t)(end - p) : strlen(p);
+        return p;
+      }
+  return NULL;
+}
+
+void hm_lend_tags(struct HistoryMessage *kept, const char *tags)
+{
+  const char *r;
+  size_t have, rlen;
+
+  if (!tags || !tags[0])
+    return;
+  if (!kept->client_tags[0]) {
+    ircd_strncpy(kept->client_tags, tags, sizeof(kept->client_tags));
+    return;
+  }
+  /* Its own tags stay; only the reply a partial list lost (a CH C that
+   * trimmed it off the end) is added, when it fits whole. */
+  if (reply_tag_of(kept->client_tags, &have) || !(r = reply_tag_of(tags, &rlen)))
+    return;
+  have = strlen(kept->client_tags);
+  if (have + 1 + rlen >= sizeof(kept->client_tags))
+    return;
+  kept->client_tags[have] = ';';
+  memcpy(kept->client_tags + have + 1, r, rlen);
+  kept->client_tags[have + 1 + rlen] = '\0';
+}
+
+void hm_lend_copy_tags(struct HistoryMessage *kept, const struct HistoryMessage *copy)
+{
+  if (kept->type == copy->type && strcmp(kept->msgid, copy->msgid) == 0
+      && strcmp(kept->timestamp, copy->timestamp) == 0)
+    hm_lend_tags(kept, copy->client_tags);
+  else if (!kept->client_tags[0])
+    ircd_strncpy(kept->client_tags, copy->client_tags, sizeof(kept->client_tags));
+}
+
 struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
                                    const struct HistoryMessage *check)
 {
@@ -64,6 +114,33 @@ struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
     }
   }
   return NULL;
+}
+
+int hm_same_copy(const struct HistoryMessage *a, const struct HistoryMessage *b)
+{
+  char pa[HISTORY_MSGID_LEN], pb[HISTORY_MSGID_LEN];
+  const char *ra, *rb;
+
+  if (!a->is_context != !b->is_context || a->type != b->type
+      || strcmp(a->msgid, b->msgid) != 0 || strcmp(a->timestamp, b->timestamp) != 0)
+    return 0;
+  if (a->is_context && strcmp(a->ctx_parent, b->ctx_parent) != 0)
+    return 0;
+  ra = hm_context_parent(a, pa, sizeof(pa));
+  rb = hm_context_parent(b, pb, sizeof(pb));
+  if (ra && rb)
+    return strcmp(ra, rb) == 0;
+  /* One names no parent of its own (a store that sent it without its
+   * +reply): the same copy when neither does; for two rows, whose place
+   * is their time, also when the other does -- the held one takes the
+   * +reply with its tags; for context, declared under one parent, when
+   * the other's names that parent.  Never for a REDACT: its target is its
+   * content, and a copy without one would lose the row it hides. */
+  if (!ra && !rb)
+    return 1;
+  if (a->type == HISTORY_REDACT)
+    return 0;
+  return !a->is_context || strcmp(ra ? ra : rb, a->ctx_parent) == 0;
 }
 
 struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
@@ -101,15 +178,12 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
       }
     }
 
-    /* Deduplicate.  The dropped copy may be the only one that kept the
-     * message's client-only tags: a local row stored before relays kept
-     * them (W5 Task 1), or one a peer sent back with ,C while the kept
-     * copy came from an older peer that sends none.  The kept row takes
-     * them then, and never loses tags of its own. */
+    /* Deduplicate; the kept row takes the dropped one's tags when it has
+     * none (W5 Task 1), and its reply tag only from a copy of the same
+     * message (hm_lend_copy_tags). */
     kept = hm_find_dup(result, pick);
     if (kept) {
-      if (!kept->client_tags[0] && pick->client_tags[0])
-        ircd_strncpy(kept->client_tags, pick->client_tags, sizeof(kept->client_tags));
+      hm_lend_copy_tags(kept, pick);
       continue;
     }
 
@@ -460,11 +534,23 @@ void hm_splice_context(struct HistoryMessage *merged,
 
   while (ctx) {
     struct HistoryMessage *next_ctx = ctx->next;
-    struct HistoryMessage *parent = NULL, *m;
+    struct HistoryMessage *parent = NULL, *m, *dup;
 
     ctx->next = NULL;
 
-    if (!hm_find_dup(merged, ctx)) {
+    /* The row under its own msgid first: an earlier semantic match (the
+     * same sender, time, type and content under another msgid) must not
+     * hide the row that needs the tags. */
+    for (dup = merged; dup && strcmp(dup->msgid, ctx->msgid) != 0; dup = dup->next)
+      ;
+    if (dup || (dup = hm_find_dup(merged, ctx)) != NULL) {
+      /* A copy of a row the page holds: it goes, and lends that row the
+       * tags a bare copy of it lacks (a reaction a store sent as a page row
+       * without its +draft/reply, another as a context child with it). */
+      if (dup->type == ctx->type && strcmp(dup->msgid, ctx->msgid) == 0
+          && strcmp(dup->timestamp, ctx->timestamp) == 0)
+        hm_lend_tags(dup, ctx->client_tags);
+    } else {
       for (m = merged; m; m = m->next) {
         if (!m->is_context && strcmp(m->msgid, ctx->ctx_parent) == 0) {
           parent = m;
@@ -890,26 +976,53 @@ enum hm_admit hm_fed_admit(int is_context, int *rows, int *ctx,
   return HM_ADMIT_ROW;
 }
 
-/** The declaration naming @a child, taken out of @a leg's table
- * (remove-on-match).  @return 1 found (parent/tags copied), else 0. */
-static int hm_leg_take_decl(struct hm_page_leg *leg, const char *child,
-                            char *parent, size_t plen, char *tags, size_t tlen)
+int hm_decl_put(struct hm_decl *tab, int *n, int max, const char *parent,
+                const char *child, const char *tags, const char *from)
+{
+  struct hm_decl *d;
+
+  if (*n >= max)
+    return 0;
+  d = &tab[(*n)++];
+  ircd_strncpy(d->child, child, sizeof(d->child));
+  ircd_strncpy(d->parent, parent, sizeof(d->parent));
+  ircd_strncpy(d->tags, tags ? tags : "", sizeof(d->tags));
+  ircd_strncpy(d->from, from, sizeof(d->from));
+  return 1;
+}
+
+int hm_decl_take(struct hm_decl *tab, int *n, const char *child, const char *from,
+                 char *parent, size_t plen, char *tags, size_t tlen)
 {
   int i;
 
-  for (i = 0; i < leg->ndecl; i++) {
-    if (strcmp(leg->decl[i].child, child) == 0) {
-      ircd_strncpy(parent, leg->decl[i].parent, plen);
-      ircd_strncpy(tags, leg->decl[i].tags, tlen);
-      leg->decl[i] = leg->decl[--leg->ndecl];
+  for (i = 0; i < *n; i++) {
+    if (strcmp(tab[i].child, child) == 0 && strcmp(tab[i].from, from) == 0) {
+      if (parent && plen)
+        ircd_strncpy(parent, tab[i].parent, plen);
+      if (tags && tlen)
+        ircd_strncpy(tags, tab[i].tags, tlen);
+      tab[i] = tab[--(*n)];
       return 1;
     }
   }
   return 0;
 }
 
+void hm_decl_drop_from(struct hm_decl *tab, int *n, const char *from)
+{
+  int i = 0;
+
+  while (i < *n) {
+    if (strcmp(tab[i].from, from) == 0)
+      tab[i] = tab[--(*n)];
+    else
+      i++;
+  }
+}
+
 enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
-                         const struct HistoryMessage *local,
+                         const char *from, const struct HistoryMessage *local,
                          int row_max, int ctx_max)
 {
   char parent[HISTORY_MSGID_LEN], tags[sizeof(leg->decl[0].tags)];
@@ -919,21 +1032,33 @@ enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
   /* A type out of range (a peer's) is never taken: nothing downstream
    * filters, shifts or indexes by it. */
   if (!history_type_valid(msg->type)) {
+    /* Its declaration goes with it: nothing else would take it out. */
+    (void)hm_decl_take(leg->decl, &leg->ndecl, msg->msgid, from, NULL, 0, NULL, 0);
     history_free_messages(msg);
     return HM_DROP_INVALID;
   }
 
-  if (hm_leg_take_decl(leg, msg->msgid, parent, sizeof(parent), tags, sizeof(tags))) {
+  if (hm_decl_take(leg->decl, &leg->ndecl, msg->msgid, from, parent, sizeof(parent),
+                   tags, sizeof(tags))) {
     msg->is_context = 1;
     ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
-    if (tags[0] && !msg->client_tags[0])
-      ircd_strncpy(msg->client_tags, tags, sizeof(msg->client_tags));
+    hm_lend_tags(msg, tags);
   } else if (leg->derive && leg->decl_lost
              && hm_page_parent(msg, local, leg->msgs, parent, sizeof(parent))) {
     /* F-3's fallback: its declaration may be the one the full table lost */
     msg->is_context = 1;
     ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
   }
+
+  /* Another responder's copy, already held (every store asked may hold
+   * the row; H5): not counted, so copies never fill the caps and push out
+   * a row or child held only once.  The held one takes its tags. */
+  for (tp = &leg->msgs; *tp; tp = &(*tp)->next)
+    if (hm_same_copy(*tp, msg)) {
+      hm_lend_tags(*tp, msg->client_tags);
+      history_free_messages(msg);
+      return HM_DROP_COPY;
+    }
 
   a = hm_fed_admit(msg->is_context, &leg->rows, &leg->ctx, row_max, ctx_max);
   if (a == HM_DROP_ROW || a == HM_DROP_CONTEXT) {
@@ -943,60 +1068,64 @@ enum hm_admit hm_leg_add(struct hm_page_leg *leg, struct HistoryMessage *msg,
     return a;
   }
   msg->next = NULL;
-  for (tp = &leg->msgs; *tp; tp = &(*tp)->next)
-    ;
   *tp = msg;
   return a;
 }
 
 void hm_leg_declare(struct hm_page_leg *leg, const char *parent,
-                    const char *child, const char *tags, int ctx_max)
+                    const char *child, const char *tags, const char *from)
 {
-  struct HistoryMessage **pp, *m;
-
-  /* The row came first: it is the child.  A row counted as one moves to the
-   * context budget, and is dropped when that is full (never partial). */
-  for (pp = &leg->msgs; (m = *pp); pp = &m->next) {
-    /* A row already context is another responder's copy: this
-     * declaration waits for its own row. */
-    if (strcmp(m->msgid, child) != 0 || m->is_context)
-      continue;
-    leg->rows--;
-    if (hm_fed_admit(1, &leg->rows, &leg->ctx, 0, ctx_max) == HM_DROP_CONTEXT) {
-      *pp = m->next;
-      m->next = NULL;
-      hm_idset_note_redact(&leg->side, m->type,
-                           m->dyn_content ? m->dyn_content : m->content);
-      history_free_messages(m);
-      return;
-    }
-    m->is_context = 1;
-    ircd_strncpy(m->ctx_parent, parent, sizeof(m->ctx_parent));
-    if (tags && tags[0] && !m->client_tags[0])
-      ircd_strncpy(m->client_tags, tags, sizeof(m->client_tags));
-    return;
-  }
-
-  if (leg->ndecl >= HM_DECL_MAX) {
+  if (!hm_decl_put(leg->decl, &leg->ndecl, HM_DECL_MAX, parent, child, tags, from))
     leg->decl_lost = 1;   /* its row will come undeclared: F-3's fallback */
-    return;
-  }
-  ircd_strncpy(leg->decl[leg->ndecl].child, child, sizeof(leg->decl[0].child));
-  ircd_strncpy(leg->decl[leg->ndecl].parent, parent, sizeof(leg->decl[0].parent));
-  ircd_strncpy(leg->decl[leg->ndecl].tags, tags ? tags : "", sizeof(leg->decl[0].tags));
-  leg->ndecl++;
 }
 
-int hm_leg_forget_decl(struct hm_page_leg *leg, const char *child,
-                       char *parent, size_t plen)
+void hm_leg_redact_lost(struct hm_page_leg *leg, const char *msgid)
 {
-  char p[HISTORY_MSGID_LEN], tags[sizeof(leg->decl[0].tags)];
+  if (!msgid || !msgid[0] || !hm_idset_add(&leg->lost_rdx, msgid))
+    leg->side.lost = 1;
+}
 
-  if (!hm_leg_take_decl(leg, child, p, sizeof(p), tags, sizeof(tags)))
-    return 0;
-  if (parent && plen)
-    ircd_strncpy(parent, p, plen);
-  return 1;
+void hm_leg_settle_lost(struct hm_page_leg *leg,
+                        const struct HistoryMessage *const *lists, int nlists)
+{
+  int i, l;
+
+  for (i = 0; i < leg->lost_rdx.n && !leg->side.lost; i++) {
+    const struct HistoryMessage *m = NULL;
+
+    for (l = 0; l < nlists && !m; l++)
+      for (m = lists[l]; m; m = m->next)
+        if (m->type == HISTORY_REDACT && !strcmp(m->msgid, leg->lost_rdx.ids[i]))
+          break;
+    if (!m)
+      leg->side.lost = 1;   /* no copy of it came intact */
+  }
+  hm_idset_free(&leg->lost_rdx);
+}
+
+int hm_leg_row_lost(struct hm_page_leg *leg, const char *msgid)
+{
+  return msgid && msgid[0] && hm_idset_add(&leg->lost_rows, msgid);
+}
+
+int hm_leg_settle_rows(struct hm_page_leg *leg, const struct HistoryMessage *local)
+{
+  const struct HistoryMessage *m;
+  int i, missing = 0;
+
+  for (i = 0; i < leg->lost_rows.n; i++) {
+    for (m = leg->msgs; m; m = m->next)
+      if (!m->is_context && !strcmp(m->msgid, leg->lost_rows.ids[i]))
+        break;
+    if (!m)
+      for (m = local; m; m = m->next)
+        if (!m->is_context && !strcmp(m->msgid, leg->lost_rows.ids[i]))
+          break;
+    if (!m)
+      missing++;
+  }
+  hm_idset_free(&leg->lost_rows);
+  return missing;
 }
 
 int hm_leg_close_page(const struct hm_page_leg *leg, struct HistoryMessage **page)
@@ -1093,6 +1222,8 @@ void hm_leg_free(struct hm_page_leg *leg)
   leg->ndecl = 0;
   leg->decl_lost = 0;
   hm_idset_free(&leg->side);
+  hm_idset_free(&leg->lost_rdx);
+  hm_idset_free(&leg->lost_rows);
 }
 
 /* ------------------------------------------------------------------ */
