@@ -133,6 +133,8 @@ static struct Client *reflood_to;
 /* The link bounce_release_idle_gates() releases, if any (its gate is
  * cleared, as server_release_burst_gate() does). */
 static struct Client *gate_released_at_eb;
+static int nlegacy_notices;              /* mdsync_legacy_path_notice */
+static struct Client *legacy_notice_for;
 
 static struct Client *fake_client(const char *name, int status)
 {
@@ -411,6 +413,8 @@ static int world_setup(void **state)
   fake_modes = "";
   feat_excepts = 0;
   nsasl_linked = 0;
+  nlegacy_notices = 0;
+  legacy_notice_for = NULL;
   sasl_linked_by = NULL;
   nreflood = 0;
   reflood_to = NULL;
@@ -1241,6 +1245,13 @@ void presence_burst_sync(struct Client *cptr)
 void mdsync_link_eob(struct Client *link)
 {
   (void)link;
+}
+
+/** The M9 notice is asked at every end of burst, relayed ones too. */
+void mdsync_legacy_path_notice(struct Client *link)
+{
+  legacy_notice_for = link;
+  nlegacy_notices++;
 }
 
 void sasl_webhook_link_catchup(struct Client *cptr)
@@ -2421,6 +2432,8 @@ static void test_end_of_burst_from_a_server(void **state)
   /* what clients are told of sasl: asked once, about the sender */
   assert_int_equal(nsasl_linked, 1);
   assert_ptr_equal(sasl_linked_by, ac);
+  assert_int_equal(nlegacy_notices, 1);    /* M9: asked about the link */
+  assert_ptr_equal(legacy_notice_for, ac);
 }
 
 /* "ACAAA EB" was relayed and announced as "Completed net.burst from
@@ -2465,6 +2478,8 @@ static void test_end_of_burst_relayed(void **state)
   assert_int_equal(nviolations, 0);
   assert_int_equal(nsasl_linked, 1);
   assert_ptr_equal(sasl_linked_by, ad);
+  assert_int_equal(nlegacy_notices, 1);    /* M9: relayed ones too */
+  assert_ptr_equal(legacy_notice_for, ad);
 }
 
 /* A link ends its burst: the storage ads known here go to it once, at its
