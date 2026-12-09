@@ -1502,7 +1502,18 @@ static void never(const char *what)
 }
 
 void add_isupport_i(const char *p0, int p1) { never("add_isupport_i"); }
-unsigned int base64toint(const char *p0) { never("base64toint"); }
+/* A store asked owes its E under its own index (fed_note_asked): the
+ * inverse of inttobase64, below. */
+unsigned int base64toint(const char *s)
+{
+  static const char b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]";
+  unsigned int n = 0;
+
+  for (; *s; s++)
+    n = (n << 6) | (unsigned int)(strchr(b64, *s) - b64);
+  return n;
+}
 unsigned int ch_ad_features(const char *p0) { never("ch_ad_features"); }
 size_t ch_ad_letters(const char *p0, char *p1, size_t p2) { never("ch_ad_letters"); }
 unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }

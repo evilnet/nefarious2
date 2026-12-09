@@ -106,6 +106,11 @@ void timer_add(struct Timer *t, EventCallBack cb, void *data, enum TimerType typ
   (void)t; (void)cb; (void)data; (void)type; (void)value;
 }
 void timer_del(struct Timer *t) { (void)t; }
+/* A round whose store left is ended from its timer, moved to now. */
+void timer_chg(struct Timer *t, enum TimerType type, time_t value)
+{
+  (void)t; (void)type; (void)value;
+}
 
 /* What the receive windows and ISUPPORT are told is not these cases'. */
 void history_recv_link_up(void) { }
@@ -245,11 +250,19 @@ static void advertise(struct Client *server, int back)
     ad_store_back(server);
 }
 
-/** The outstanding catch-up asked by ask @a n. */
+/** The outstanding catch-up asked by ask @a n: the id on the wire is the
+ * request's and, after a '.', the numeric of the store asked (fed_wire_id). */
 static struct FedRequest *request_of(int n)
 {
-  struct FedRequest *req = find_fed_request(asks[n].reqid);
+  struct FedRequest *req;
+  char reqid[32], *dot;
 
+  strcpy(reqid, asks[n].reqid);
+  dot = strrchr(reqid, '.');
+  assert_non_null(dot);
+  assert_string_equal(dot + 1, cli_yxx(asks[n].to));
+  *dot = '\0';
+  req = find_fed_request(reqid);
   assert_non_null(req);
   return req;
 }
@@ -336,8 +349,8 @@ static void each_store_is_asked_from_its_own_mark(void **state)
   assert_int_equal(asks[1].since, MS(T0 - 3600) - 60000);
 
   /* C splits at T0 + 10, before either round has answered: its mark is
-   * restamped as judged when it came back, at T0, and its round times out
-   * (a cut) without moving any mark. */
+   * restamped as judged when it came back, at T0, and its round ends (a
+   * cut: C is counted off as it leaves) without moving any mark. */
   CurrentTime = T0 + 10;
   clear_server_ad(&store_c);
   c_linked = 0;

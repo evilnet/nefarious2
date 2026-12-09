@@ -1175,6 +1175,10 @@ int hm_chunk_of_request(const char *key, const char *reqid)
     return 0;
   if (key[n] == 'K')
     n++;
+  /* The id it went out under to one store (H6: fed_wire_id), '.' and
+   * that store's numeric. */
+  if (key[n] == '.' && key[n + 1] && key[n + 2])
+    n += 3;
   return key[n] == ':';
 }
 

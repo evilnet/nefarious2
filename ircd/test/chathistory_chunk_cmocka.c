@@ -7,10 +7,11 @@
  * puts the pieces together in pending_chunks (m_chathistory.c) and, at
  * the last one, decodes the row into the request.
  *
- * Every store asked gets the same reqid, and the stores hold the same
- * rows, so with two or more responders the same row can come in pieces
- * from two of them at once -- over two links, or interleaved by a hub on
- * one.  Each responder's pieces belong to its own row: a continuation is
+ * The stores asked hold the same rows (each answers under its own id,
+ * the request's and its numeric, but an older origin sends them all the
+ * same one), so with two or more responders the same row can come in
+ * pieces from two of them at once -- over two links, or interleaved by a
+ * hub on one.  Each responder's pieces belong to its own row: a continuation is
  * matched to the first line of the server that sent it, never to
  * another's, whatever the order they arrive in.  These cases hold the
  * real CH B path to that, on both legs (the page's, and the children's
@@ -21,11 +22,22 @@
  * (CH W, or CH WB in pieces), and two of them can forward the same row
  * to one store at once: the same rule holds there, per forwarder.
  *
+ * The request ends when every store it asked has sent its last line (CH
+ * E) or left (H6).  Each store owes one E per leg it was asked on: an E
+ * from a store not asked there, a second one, or one after the store was
+ * counted off as it left changes nothing, flags included; a departure
+ * that leaves nothing to wait for moves the request's timer to now.  A
+ * hop that gets a query addressed to a store it no longer knows answers
+ * E <id> 0 U for it, neither forwarding it nor answering it from its own
+ * store, and an origin that sent per-store ids takes that E from no one
+ * but the store the id names.  A store asked twice on one leg still owes
+ * one E, and a SEARCH line is measured with the id it goes out under.
+ *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
  * the program keeps ms_chathistory() and what it reaches.  Only the CH B
- * path may run: the rest of the ircd is named at the end of this file so
- * the program links, and fails the case if it is reached.
+ * and CH E paths may run: the rest of the ircd is named at the end of this
+ * file so the program links, and fails the case if it is reached.
  */
 #include "config.h"
 
@@ -69,6 +81,10 @@ struct Client *FindNServer(const char *numeric)
 }
 
 static int rows_lost;             /**< "lost a peer's row" notices */
+/* A request's timer: deleted when it completes early, moved to expire now
+ * when a departure leaves it nothing to wait for. */
+static int timer_dels, timer_chgs;
+static time_t timer_chg_to;
 static int nstored;               /**< rows the store took (CH W/WB) */
 static char stored[8][HISTORY_CONTENT_LEN];
 
@@ -109,7 +125,6 @@ static struct FedRequest *request_starts(void)
   req = MyCalloc(1, sizeof(*req));
   strcpy(req->reqid, REQID);
   strcpy(req->target, "#chan");
-  req->servers_pending = 2;
   fed_requests[0] = req;
   return req;
 }
@@ -126,6 +141,16 @@ static void server_is(struct Client *c, const char *name, const char *yxx,
 }
 
 static struct Connection me_con;
+
+/** Set while a case's stores are taken as asked whenever they answer (the
+ * cases before H6's owed check); the H6 cases ask their stores themselves
+ * (asked_x_and_y) and clear it. */
+static int auto_owe;
+
+/* What the handler sent (sendcmdto_one, below). */
+static int nsends, sends_expected;
+static char last_send[512];
+static struct Client *last_send_to;
 
 static int setup(void **state)
 {
@@ -146,6 +171,7 @@ static int setup(void **state)
     assert_null(pending_chunks[i]);
   rows_lost = 0;
   nstored = 0;
+  auto_owe = 1;
   row_type = "0";
   same_time = 0;
   request_starts();
@@ -154,6 +180,8 @@ static int setup(void **state)
 
 static int teardown(void **state)
 {
+  assert_int_equal(nsends, sends_expected);
+  nsends = sends_expected = 0;
   if (req)
     free_fed_request(req);
   req = NULL;
@@ -178,17 +206,35 @@ static int b64_pieces(const char *text, size_t piece, char out[][600], int max)
   return n;
 }
 
+/** The id @a reqid (REQID, or REQID "K" for the children leg) went out
+ * under to @a store (fed_wire_id), into @a buf; one with a '.' already is
+ * the id as given (a reply under another store's id). */
+static const char *wire_id(char *buf, size_t len, struct Client *store, const char *reqid)
+{
+  if (strchr(reqid, '.'))
+    snprintf(buf, len, "%s", reqid);
+  else
+    snprintf(buf, len, "%s.%s", reqid, cli_yxx(store));
+  if (auto_owe) {
+    int k = reqid[strlen(REQID)] == 'K';
+    int si = base64toint(cli_yxx(store));
+
+    FlagSet(k ? &req->k_owed : &req->owed, si);
+  }
+  return buf;
+}
+
 /** One CH B line from @a store over @a link: the first (@a first) or a
  * continuation, with "+" when @a more. */
 static void b_line(struct Client *link, struct Client *store, const char *reqid,
                    const char *msgid, int first, int more, const char *b64)
 {
-  char *parv[12];
+  char *parv[12], wid[48];
   int parc = 0;
 
   parv[parc++] = cli_name(store);
   parv[parc++] = "B";
-  parv[parc++] = (char *)reqid;
+  parv[parc++] = (char *)wire_id(wid, sizeof(wid), store, reqid);
   parv[parc++] = (char *)msgid;
   if (first) {
     /* each store's copy at its own millisecond (as a store that re-stamped
@@ -350,8 +396,9 @@ static void pieces_cut_at_different_places_stay_apart(void **state)
   assert_int_equal(chunks_held(), 0);
 }
 
-/** The children leg asks the children of AB-0, and each of @a n stores
- * declares AB-1 under it (CH C <reqid>K), a TAGMSG. */
+/** The children leg asks each of @a n stores the children of AB-0
+ * (fed_note_asked: each owes the leg its E), and each declares AB-1 under
+ * it (CH C <reqid>K), a TAGMSG. */
 static void k_leg_declared(struct Client **stores, int n)
 {
   int i;
@@ -359,8 +406,8 @@ static void k_leg_declared(struct Client **stores, int n)
   req->k_ids = MyCalloc(1, sizeof(*req->k_ids));
   strcpy(req->k_ids[0], "AB-0");
   req->k_id_count = 1;
-  req->k_pending = n;
   for (i = 0; i < n; i++) {
+    fed_note_asked(req, stores[i], 1);
     strcpy(req->k_decl[i].child, "AB-1");
     strcpy(req->k_decl[i].parent, "AB-0");
     strcpy(req->k_decl[i].from, cli_yxx(stores[i]));
@@ -579,6 +626,7 @@ static void the_request_s_end_takes_its_pieces(void **state)
   strcpy(later->reqid, "ABq10");
   strcpy(later->target, "#chan");
   fed_requests[1] = later;
+  FlagSet(&later->owed, base64toint(cli_yxx(&store_x)));   /* it asked X */
   b_line(&hub, &store_x, "ABq10", "AB-1", 1, 1, p[0]);
   assert_int_equal(chunks_held(), 4);
   free_fed_request(req);
@@ -592,39 +640,39 @@ static void the_request_s_end_takes_its_pieces(void **state)
 /* Declarations end with their responder's answer (H5 round 2)         */
 /* ------------------------------------------------------------------ */
 
-/** One CH C line from @a store: @a child is declared under @a parent. */
+/** One CH C line from @a store, under the id @a reqid went out to it
+ * with (wire_id): @a child is declared under @a parent. */
 static void c_line(struct Client *store, const char *reqid, const char *parent,
                    const char *child)
 {
-  char *parv[] = { cli_name(store), "C", (char *)reqid, (char *)parent,
-                   (char *)child, NULL };
+  char wid[48];
+  char *parv[] = { cli_name(store), "C",
+                   (char *)wire_id(wid, sizeof(wid), store, reqid),
+                   (char *)parent, (char *)child, NULL };
 
   ms_chathistory(&hub, store, 5, parv);
 }
 
-/** One bare CH E line from @a store for @a reqid. */
-static void e_line(struct Client *store, const char *reqid)
-{
-  char *parv[] = { cli_name(store), "E", (char *)reqid, "0", NULL };
-
-  ms_chathistory(&hub, store, 4, parv);
-}
+static void e_line(struct Client *link, struct Client *store, const char *reqid,
+                   const char *flags);
 
 /** A responder's E ends its answer: what it declared and never sent goes,
  * on each leg, and another responder's declarations stay. */
 static void a_responder_s_e_drops_what_it_declared(void **state)
 {
-  req->servers_pending = 2;
-  req->k_pending = 1;
+  auto_owe = 0;
+  fed_note_asked(req, &store_x, 0);
+  fed_note_asked(req, &store_y, 0);
+  fed_note_asked(req, &store_x, 1);
   c_line(&store_x, REQID, "P", "C1");
   c_line(&store_y, REQID, "P", "C2");
   c_line(&store_x, REQID "K", "P", "C3");
   assert_int_equal(req->leg.ndecl, 2);
   assert_int_equal(req->k_decl_count, 1);
-  e_line(&store_x, REQID);
+  e_line(&hub, &store_x, REQID, NULL);
   assert_int_equal(req->leg.ndecl, 1);
   assert_string_equal(req->leg.decl[0].child, "C2");
-  e_line(&store_x, REQID "K");
+  e_line(&hub, &store_x, REQID "K", NULL);
   assert_int_equal(req->k_decl_count, 0);
 }
 
@@ -675,6 +723,7 @@ static struct FedRequest *the_table_is_full(const char *b64)
   strcpy(other->reqid, "ABq10");
   strcpy(other->target, "#chan");
   fed_requests[1] = other;
+  fed_note_asked(other, &store_y, 0);   /* it asked Y */
   for (i = 0; i < MAX_PENDING_CHUNKS; i++) {
     snprintf(id, sizeof(id), "AB-F%d", i);
     b_line(&hub, &store_y, "ABq10", id, 1, 1, b64);
@@ -838,6 +887,276 @@ static void a_context_only_page_lends_no_reply_across_msgids(void **state)
   history_free_messages(local);
 }
 
+/* ------------------------------------------------------------------ */
+/* Who still owes the request its CH E (H6)                            */
+/* ------------------------------------------------------------------ */
+
+static int completions;          /**< the request's completion ran */
+
+static void completed(struct FedRequest *r)
+{
+  completions++;
+}
+
+/** The request asked X and Y for their page, and X for the children of a
+ * row, its timer running. */
+static void asked_x_and_y(void)
+{
+  auto_owe = 0;
+  fed_note_asked(req, &store_x, 0);
+  fed_note_asked(req, &store_y, 0);
+  fed_note_asked(req, &store_x, 1);
+  assert_int_equal(req->servers_pending, 2);   /* counted as asked */
+  assert_int_equal(req->k_pending, 1);
+  req->completion_cb = completed;
+  req->timer_active = 1;
+  completions = timer_dels = timer_chgs = 0;
+}
+
+/** One CH E line from @a store over @a link: its last line for @a reqid,
+ * with @a flags (NULL: none). */
+static void e_line(struct Client *link, struct Client *store, const char *reqid,
+                   const char *flags)
+{
+  char *parv[6], wid[48];
+  int parc = 0;
+
+  parv[parc++] = cli_name(store);
+  parv[parc++] = "E";
+  parv[parc++] = (char *)wire_id(wid, sizeof(wid), store, reqid);
+  parv[parc++] = "0";
+  if (flags)
+    parv[parc++] = (char *)flags;
+  parv[parc] = NULL;
+  ms_chathistory(link, store, parc, parv);
+}
+
+/** A hop that lost X while X's query was on its way answered for itself,
+ * under its own numeric (it was never asked), and X then left: the hop's
+ * E counts for nobody, X is counted off, and the request still waits for
+ * Y, whose rows are not lost. */
+static void an_e_from_a_store_not_asked_changes_nothing(void **state)
+{
+  unsigned long off = fed_stores_counted_off;
+
+  asked_x_and_y();
+  e_line(&hub, &hub, REQID, "U");
+  assert_int_equal(req->servers_pending, 2);
+  assert_false(req->cut);
+  clear_server_ad(&store_x);
+  assert_int_equal(req->servers_pending, 1);
+  assert_true(req->cut);
+  assert_int_equal(fed_stores_counted_off, off + 1);   /* STATS shows it */
+  e_line(&hub, &store_x, REQID, NULL);           /* late: counted off */
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(completions, 0);
+  e_line(&hub, &store_y, REQID, NULL);
+  assert_int_equal(req->servers_pending, 0);
+  assert_int_equal(req->k_pending, 0);            /* X's children: gone too */
+  assert_int_equal(completions, 1);
+}
+
+/** An older hub, asked itself, answers X's query under its own prefix
+ * after losing X (H6): the id names X, so it settles neither X nor the
+ * hub, whose own E still counts. */
+static void a_hub_answering_another_store_s_id_settles_nothing(void **state)
+{
+  unsigned long refused = fed_replies_refused;
+
+  asked_x_and_y();
+  fed_note_asked(req, &hub, 0);
+  e_line(&hub, &hub, REQID "." "CD", "U");          /* X's id, from the hub */
+  assert_int_equal(req->servers_pending, 3);
+  assert_int_equal(fed_replies_refused, refused + 1);   /* STATS shows it */
+  assert_false(req->cut);
+  e_line(&hub, &hub, REQID, NULL);                  /* its own */
+  assert_int_equal(req->servers_pending, 2);
+}
+
+/** A store counted off adds no more rows: a body under its id that comes
+ * after its departure (a relay that learned a new server on its numeric)
+ * is dropped. */
+static void a_row_after_a_store_is_counted_off_is_dropped(void **state)
+{
+  char p[8][600];
+
+  (void)b64_pieces("short", 120, p, 8);
+  asked_x_and_y();
+  clear_server_ad(&store_x);
+  b_line(&hub, &store_x, REQID, "AB-1", 1, 0, p[0]);
+  assert_int_equal(copies(req->leg.msgs, "AB-1"), 0);
+  b_line(&hub, &store_y, REQID, "AB-1", 1, 0, p[0]);
+  assert_int_equal(copies(req->leg.msgs, "AB-1"), 1);
+}
+
+/** A second E from a store changes nothing: not its count, nor its
+ * flags (an unanswered or truncated mark it did not send the first time). */
+static void a_second_e_changes_nothing(void **state)
+{
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID, "TU");
+  assert_int_equal(req->servers_pending, 1);
+  assert_false(req->cut);
+  assert_false(req->fed_truncated);
+  /* On the children leg: Y was not asked there, X answers once. */
+  e_line(&hub, &store_y, REQID "K", NULL);
+  assert_int_equal(req->k_pending, 1);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(completions, 0);
+}
+
+/** X answers its page, then leaves before its children E: context only,
+ * counted unanswered, the page not cut for it; Y still owes its page. */
+static void a_children_leg_store_leaving_costs_context_only(void **state)
+{
+  unsigned long unanswered = fed_children_unanswered;
+
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  clear_server_ad(&store_x);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(fed_children_unanswered, unanswered + 1);
+  assert_false(req->cut);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(timer_chgs, 0);
+}
+
+/** A store not asked changes nothing at its departure; nor does any store
+ * for a request already answered. */
+static void a_store_not_waited_for_changes_nothing(void **state)
+{
+  asked_x_and_y();
+  clear_server_ad(&hub);
+  e_line(&hub, &store_y, REQID, NULL);
+  clear_server_ad(&store_y);
+  assert_int_equal(req->servers_pending, 1);
+  assert_false(req->cut);
+  req->response_sent = 1;
+  clear_server_ad(&store_x);
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 1);
+  assert_int_equal(timer_chgs, 0);
+}
+
+/** X answers both legs, then Y leaves: nothing is left to wait for, so the
+ * request's timer is moved to expire now -- completion sends to clients,
+ * and this runs inside Y's exit -- and when it does, the page is cut but
+ * not timed out (nobody waited for Y). */
+static void the_last_asked_store_leaving_completes_the_page(void **state)
+{
+  struct Event ev;
+
+  asked_x_and_y();
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  clear_server_ad(&store_y);
+  assert_int_equal(completions, 0);
+  assert_int_equal(timer_chgs, 1);
+  assert_int_equal(timer_chg_to, CurrentTime);
+
+  memset(&ev, 0, sizeof(ev));
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &req->timer;
+  t_data(&req->timer) = req;
+  fed_timeout_callback(&ev);
+  assert_int_equal(completions, 1);
+  assert_true(req->cut);
+  assert_false(req->timed_out);
+}
+
+/** A hop gets a query addressed to a store it no longer knows (it left
+ * while the query was on its way): neither forwarded nor answered from
+ * this server's own store as if it were that store's answer, but told
+ * unanswered, E <id> 0 U, once per query. */
+static void a_query_for_a_store_gone_from_here_is_answered_unanswered(void **state)
+{
+  char *parv[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9.IJ", "IJ", NULL };
+  char *kmore[] = { "a.test", "Q", "#chan", "K", "+", "500", "ABq9K.IJ", "IJ", "*",
+                    "Pa", "0", "AB-1", NULL };
+
+  /* Answered unanswered (U) for an older origin, which would else wait out
+   * its deadline: an origin that sends per-store ids takes it from no one
+   * but that store (fed_reply_request). */
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, parv), 0);
+  assert_int_equal(nsends, 1);
+  assert_ptr_equal(last_send_to, &hub);
+  assert_string_equal(last_send, "E ABq9.IJ 0 U");
+  /* A children request's '+' line is not its last: no E for it. */
+  assert_int_equal(ms_chathistory(&hub, &hub, 12, kmore), 0);
+  sends_expected = 1;
+}
+
+/** A send site that asks the same store twice on one leg (a loop that
+ * visits it again) leaves it owing one E: its E brings the leg to zero,
+ * rather than leaving a count the timeout ends as timed_out. */
+static void a_store_asked_twice_still_owes_one_e(void **state)
+{
+  asked_x_and_y();
+  fed_note_asked(req, &store_x, 0);
+  fed_note_asked(req, &store_x, 1);
+  assert_int_equal(req->servers_pending, 2);
+  assert_int_equal(req->k_pending, 1);
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_y, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  assert_int_equal(req->servers_pending, 0);
+  assert_int_equal(req->k_pending, 0);
+  assert_int_equal(completions, 1);
+}
+
+/** The SEARCH line is measured as it goes out, under the id of the store
+ * it is sent to (fed_wire_id: three bytes past the request's own): a
+ * selector that brings the line as sent exactly to the limit fits, one
+ * byte more does not -- else msgq would cut its "text=". */
+static void a_search_line_is_measured_with_its_wire_id(void **state)
+{
+  static struct Client user;
+  static struct User u;
+  static struct Connection ucon;
+  struct SearchMatch sm;
+  char text[BUFSIZE], line[BUFSIZE * 2];
+  const unsigned long reqno = 7;
+  size_t fixed, n;
+  int len;
+
+  memset(&user, 0, sizeof(user));
+  memset(&u, 0, sizeof(u));
+  memset(&ucon, 0, sizeof(ucon));
+  cli_connect(&user) = &ucon;
+  con_client(&ucon) = &user;
+  cli_status(&user) = STAT_USER;
+  strcpy(cli_yxx(&user), "AAA");
+  cli_user(&user) = &u;
+  u.server = &me;
+  memset(&sm, 0, sizeof(sm));
+  sm.text = text;
+
+  /* The line start_fed_search sends store X for request ABq<reqno>, with
+   * an empty text: the selector's bytes come on top. */
+  text[0] = '\0';
+  fixed = (size_t)snprintf(line, sizeof(line),
+                           "Q %s S %s %d %s%lu.%s %s %s P%s%s %x :text=",
+                           "#chan", "1700000000.000", 50, "AB", reqno, "CD",
+                           "CD", "*", "AB", "AAA", requester_type_mask(&user));
+  /* "<YY> CH " + line + margin 4 < 510: at most 499 bytes of line. */
+  n = 499 - fixed;
+  memset(text, 'a', n);
+  text[n] = '\0';
+  len = snprintf(line, sizeof(line), "Q %s S %s %d %s %s %s P%s%s %x :text=%s",
+                 "#chan", "1700000000.000", 50, fed_wire_id("AB7", "CD"), "CD",
+                 "*", "AB", "AAA", requester_type_mask(&user), text);
+  assert_int_equal(len, 499);       /* the line as sent, at the limit */
+  assert_true(search_fed_line_fits(&user, "#chan", "1700000000.000", NULL, 50,
+                                   &sm, reqno));
+  text[n] = 'a';
+  text[n + 1] = '\0';
+  assert_false(search_fed_line_fits(&user, "#chan", "1700000000.000", NULL, 50,
+                                    &sm, reqno));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -863,6 +1182,16 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_lost_row_with_no_copy_is_partial, setup, teardown),
     cmocka_unit_test_setup_teardown(a_lost_copy_of_a_local_row_is_not_partial, setup, teardown),
     cmocka_unit_test_setup_teardown(a_context_only_page_lends_no_reply_across_msgids, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_e_from_a_store_not_asked_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_hub_answering_another_store_s_id_settles_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_after_a_store_is_counted_off_is_dropped, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_second_e_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_children_leg_store_leaving_costs_context_only, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_answered_unanswered, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_asked_twice_still_owes_one_e, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_line_is_measured_with_its_wire_id, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -880,14 +1209,26 @@ static void never(const char *what)
 }
 
 char *history_forward_split(char *p0, char **p1) { *p1 = NULL; return p0; }
-const char *inttobase64(char *p0, unsigned int p1, unsigned int p2) { never("inttobase64"); }
+/* base64toint's inverse (below): a leaving store's numeric, for the REDACT
+ * catch-up that may be out to it (clear_server_ad). */
+const char *inttobase64(char *p0, unsigned int p1, unsigned int p2)
+{
+  static const char *const known[] = { "AB", "CD", "EF", "GH", "IJ" };
+
+  if (p2 != 2 || p1 < 1 || p1 > sizeof(known) / sizeof(known[0]))
+    never("inttobase64");
+  return strcpy(p0, known[p1 - 1]);
+}
 const char *presence_anchor_for(const struct Client *p0, int *p1) { never("presence_anchor_for"); }
 enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decide"); }
 enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, uint64_t p5, uint64_t *p6) { never("rdx_watermark_decide"); }
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }
+/* Called by m_chathistory.c once the bounded attach (H10) and the catch-up
+ * slot wake (H7) are in; unused until then (the link drops them). */
 int history_attach_context_max(const char *p0, struct HistoryMessage *p1, int p2, int p3) { never("history_attach_context_max"); }
+void replay_fed_slot_freed(void) { }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
 int history_deserialize_record(const void *p0, size_t p1, struct HistoryMessage *p2) { never("history_deserialize_record"); }
 int history_has_channel(const char *p0) { return 1; }
@@ -971,25 +1312,49 @@ unsigned int base64toint(const char *p0)
   never("base64toint");
 }
 unsigned int ch_ad_features(const char *p0) { never("ch_ad_features"); }
-unsigned int ch_e_flags(const char *p0) { return 0; }
-void add_isupport_i(const char *p0, int p1) { never("add_isupport_i"); }
-void del_isupport(const char *p0) { never("del_isupport"); }
+unsigned int ch_e_flags(const char *p0)
+{
+  return !p0 ? 0 : (strchr(p0, 'T') ? CH_E_TRUNCATED : 0)
+                   | (strchr(p0, 'U') ? CH_E_UNANSWERED : 0);
+}
+/* A store leaving (clear_server_ad) re-reads the retention ISUPPORT. */
+void add_isupport_i(const char *p0, int p1) { }
+void del_isupport(const char *p0) { }
 void history_format_ms(char *p0, size_t p1, uint64_t p2) { never("history_format_ms"); }
 void history_free_targets(struct HistoryTarget *p0) { never("history_free_targets"); }
 void history_pm_identity(struct Client *p0, char *p1, size_t p2) { never("history_pm_identity"); }
 void history_recv_link_up(void) { never("history_recv_link_up"); }
-void history_recv_peers_linked(int p0) { never("history_recv_peers_linked"); }
-int history_recv_absences_put(const char *p0, time_t p1, const int64_t *p2, int p3) { never("history_recv_absences_put"); }
+void history_recv_peers_linked(int p0) { }
+/* A store leaving writes its absence (clear_server_ad): taken, not kept. */
+int history_recv_absences_put(const char *p0, time_t p1, const int64_t *p2, int p3) { return 0; }
 void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
 void history_view_close(struct HistoryView *p0) { never("history_view_close"); }
 void presence_query_filter_close(struct PresenceQueryFilter *p0) { never("presence_query_filter_close"); }
 void replay_pm_nick_map_free(struct PmNickMap *p0) { never("replay_pm_nick_map_free"); }
 void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
-void send_isupport_update(void) { never("send_isupport_update"); }
-void sendcmdto_one(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...) { never("sendcmdto_one"); }
+void send_isupport_update(void) { }
+/* What the handler sent (sendcmdto_one): every case sends nothing unless
+ * it says how much (sends_expected), checked at teardown. */
+void sendcmdto_one(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...)
+{
+  va_list ap;
+
+  (void)p0; (void)p1; (void)p2;
+  va_start(ap, p4);
+  vsnprintf(last_send, sizeof(last_send), p4, ap);
+  va_end(ap);
+  last_send_to = p3;
+  nsends++;
+}
 void sendcmdto_one_ctags(struct Client *p0, const char *p1, const char *p2, struct Client *p3, uint64_t p4, const char *p5, const char *p6, const char *p7, ...) { never("sendcmdto_one_ctags"); }
 void sendcmdto_serv_butone_v3(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...) { never("sendcmdto_serv_butone_v3"); }
 void sendrawto_one(struct Client *p0, const char *p1, ...) { never("sendrawto_one"); }
 void store_job_start(struct StoreJob *p0) { never("store_job_start"); }
 void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) { never("timer_add"); }
-void timer_del(struct Timer *p0) { never("timer_del"); }
+void timer_del(struct Timer *p0) { timer_dels++; }
+void timer_chg(struct Timer *p0, enum TimerType type, time_t value)
+{
+  assert_int_equal(type, TT_ABSOLUTE);
+  timer_chgs++;
+  timer_chg_to = value;
+}
