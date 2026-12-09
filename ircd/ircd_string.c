@@ -2290,31 +2290,32 @@ uint64_t msgid_decode_time_ms(const char *msgid)
  *    do.
  * @return 1 with @a out filled; 0 when @a event is not a minted id or an
  * argument is missing (@a out is then ""). */
-int msgid_derive_join(char *out, size_t outlen, const char *event,
-                      const char *chname, const char *server_yxx,
-                      const char *user_yxx)
+/** msgid_derive_join()'s and msgid_derive_chunk()'s shared part: an id
+ * in the minted layout, from the hash of @a n @a parts (part @a fold_part
+ * hashed in one case; -1: none), at the event's time less @a back_ms. */
+static int msgid_derive(char *out, size_t outlen, const char *event,
+                        const char *const *part, int n, int fold_part,
+                        uint64_t back_ms)
 {
   uint64_t ms = msgid_decode_time_ms(event);
   uint64_t h = 14695981039346656037ULL;
-  const char *part[4];
   const char *p;
   unsigned int logical;
   int i;
 
   if (outlen)
     out[0] = '\0';
-  if (!ms || outlen <= MSGID_HLC_LEN || !chname || !server_yxx || !user_yxx)
+  if (!ms || outlen <= MSGID_HLC_LEN)
     return 0;
+  for (i = 0; i < n; i++)
+    if (!part[i])
+      return 0;
 
-  part[0] = event;
-  part[1] = server_yxx;
-  part[2] = user_yxx;
-  part[3] = chname;
-  for (i = 0; i < 4; i++) {
+  for (i = 0; i < n; i++) {
     /* Each part and its end: ("AB", "C") is not ("A", "BC").  The
      * channel's name in one case: servers may hold it in two. */
     for (p = part[i]; ; p++) {
-      h = (h ^ (unsigned char)(i == 3 ? ToLower(*p) : *p)) * 1099511628211ULL;
+      h = (h ^ (unsigned char)(i == fold_part ? ToLower(*p) : *p)) * 1099511628211ULL;
       if (!*p)
         break;
     }
@@ -2325,7 +2326,7 @@ int msgid_derive_join(char *out, size_t outlen, const char *event,
 
   logical = 0x8000 | (unsigned int)(h & 0x7FFF);
   h >>= 15;
-  ms--;
+  ms -= back_ms;
 
   for (i = 1; i >= 0; i--, h >>= 6)
     out[i] = msgid_b64_alphabet[h & 63];
@@ -2337,6 +2338,41 @@ int msgid_derive_join(char *out, size_t outlen, const char *event,
     out[i] = msgid_b64_alphabet[h & 63];
   out[MSGID_HLC_LEN] = '\0';
   return 1;
+}
+
+int msgid_derive_join(char *out, size_t outlen, const char *event,
+                      const char *chname, const char *server_yxx,
+                      const char *user_yxx)
+{
+  const char *part[4];
+
+  part[0] = event;
+  part[1] = server_yxx;
+  part[2] = user_yxx;
+  part[3] = chname;
+  return msgid_derive(out, outlen, event, part, 4, 3, 1);
+}
+
+/** The msgid of one MODE line that event @a event (a CLEARMODE's msgid)
+ * shows in channel @a chname, by what it shows (@a text: the modes and
+ * their parameters): every server that shows that line for that event
+ * shows and stores it under one msgid, and two servers that cut the
+ * event into different lines (their bans or members in another order)
+ * give each line an id of its own -- one id never names two payloads
+ * (H9 fix round).  The layout and the odds of a clash are
+ * msgid_derive_join()'s; the time is the event's own.  A MODE line and a
+ * reveal JOIN never share an id: the JOIN's is a millisecond earlier,
+ * and its hash covers four parts to this one's three.
+ * @return 1 with @a out filled; 0 when @a event is not a minted id. */
+int msgid_derive_chunk(char *out, size_t outlen, const char *event,
+                       const char *chname, const char *text)
+{
+  const char *part[3];
+
+  part[0] = event;
+  part[1] = chname;
+  part[2] = text;
+  return msgid_derive(out, outlen, event, part, 3, 1, 0);
 }
 
 /** msgid_decode_time_ms() for an id a client hands back as a CHATHISTORY

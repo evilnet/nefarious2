@@ -1620,6 +1620,12 @@ struct Client {
 #define ClearBouncerHold(x)     ClrFlag(x, FLAG_BOUNCER_HOLD)
 /** Return non-zero if client is an alias numeric for multi-server bouncer presence. */
 #define IsBouncerAlias(x)       HasFlag(x, FLAG_BOUNCER_ALIAS)
+/** Is @a to one of @a who's own local connections -- the user, or a
+ * device of its session here (an alias whose primary it is)?  Who a
+ * hidden (+D) member's JOIN, PART or KICK is shown to. */
+#define IsOwnLocalConn(to, who) \
+  (MyUser(to) && ((to) == (who) \
+                  || (IsBouncerAlias(to) && cli_alias_primary(to) == (who))))
 #define SetBouncerAlias(x)      SetFlag(x, FLAG_BOUNCER_ALIAS)
 #define ClearBouncerAlias(x)    ClrFlag(x, FLAG_BOUNCER_ALIAS)
 /** Return non-zero if local_clients should NOT be decremented when this

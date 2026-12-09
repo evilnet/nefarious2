@@ -383,9 +383,15 @@ static int deliver(int (*handler)(struct Client *, struct Client *, int, char *[
 
 /* --- setup / teardown --- */
 
+static int store_wanted;          /**< channel_store_wanted() */
+static char kick_rows[MAXREC][NICKLEN + 1];   /**< KICK rows stored */
+static int nkick_rows;
+
 static int world_setup(void **state)
 {
   (void)state;
+  store_wanted = 0;
+  nkick_rows = 0;
 
   forget();
   nmade = nchannels = nexited = 0;
@@ -767,18 +773,20 @@ void presence_set_event_time(int64_t t)
   (void)t;
 }
 
+
 int channel_store_wanted(const struct Channel *chptr, int ours)
 {
   (void)chptr; (void)ours;
-  return 0;
+  return store_wanted;
 }
 
 void channel_store_kick(struct Client *src, struct Channel *chptr,
                         const char *victim, const char *comment,
                         const char *msgid, uint64_t event_ms, int wanted)
 {
-  (void)src; (void)chptr; (void)victim; (void)comment; (void)msgid;
-  (void)event_ms; (void)wanted;
+  (void)src; (void)chptr; (void)comment; (void)msgid; (void)event_ms;
+  if (wanted && nkick_rows < MAXREC)
+    ircd_strncpy(kick_rows[nkick_rows++], victim, sizeof(kick_rows[0]));
 }
 
 void relocate_channel_restamped(struct Channel *chptr, time_t old_ts)
@@ -1747,6 +1755,46 @@ static int burst_kicks(const char *modes_and_params)
   return kicked(dave);
 }
 
+/* H9: a member still hidden (+D) is kicked as a Net Rider where only it
+ * sees it, and no row is stored (its JOIN never was); a member the
+ * channel saw is kicked before everyone, and stored.  The hidden member's
+ * device here sees its KICK (channel_kick_hidden).  Erin joins first so
+ * dave, at the list's head, is kicked while erin is still a member: one
+ * that saw dave's KICK would see it then. */
+static void test_burst_netride_hidden_member_kicked_quietly(void **state)
+{
+  struct Client *ac, *dave, *erin, *phone;
+  struct Channel *ch;
+  (void)state;
+
+  ac = linked("leafa.test", "AC", 1);
+  remote_user(ac, "alice", "ACAAA");
+  dave = local_user("dave", "AAB");
+  erin = local_user("erin", "AAC");
+  phone = local_user("dave", "AAD");             /* a device of dave's session */
+  SetBouncerAlias(phone);
+  cli_user(phone)->alias_primary = dave;
+  ch = fake_channel("#nr");
+  ch->creationtime = 2000000;
+  ircd_strncpy(ch->mode.key, "key", sizeof(ch->mode.key));
+  add_member(ch, erin, CHFL_CHANOP, MAXOPLEVEL);
+  add_member(ch, phone, CHFL_DELAYED | CHFL_ALIAS, 0);
+  add_member(ch, dave, CHFL_DELAYED, 0);
+  store_wanted = 1;
+
+  deliver(ms_burst, ac, ac, "#nr 999000 +k other ACAAA:o");
+  assert_int_equal(sent_count_to(dave), 1);      /* its own; gone after */
+  assert_non_null(strstr(sent_to(dave, 0), "KICK #nr dave :Net Rider"));
+  /* The device sees dave's KICK too (then, a member, erin's and alice's
+   * JOIN, as the channel does). */
+  assert_non_null(strstr(sent_to(phone, 0), "KICK #nr dave :Net Rider"));
+  assert_null(strstr(sent_to(phone, 1), "KICK #nr dave"));
+  assert_int_equal(sent_count_to(erin), 1);      /* its own; never dave's */
+  assert_non_null(strstr(sent_to(erin, 0), "KICK #nr erin :Net Rider"));
+  assert_int_equal(nkick_rows, 1);
+  assert_string_equal(kick_rows[0], "erin");
+}
+
 /* The control: a key that matches ours keeps our members; one that does
  * not kicks them. */
 static void test_burst_netride_key_alone(void **state)
@@ -2476,6 +2524,7 @@ int main(void)
     T(test_burst_members_growing_past_a_line_all_relayed),
     T(test_burst_that_fits_relayed_as_one_line),
     T(test_burst_netride_key_alone),
+    T(test_burst_netride_hidden_member_kicked_quietly),
     T(test_burst_netride_other_key_kicks),
     T(test_burst_netride_redirect_before_key),
     T(test_burst_netride_limit_redirect_key),

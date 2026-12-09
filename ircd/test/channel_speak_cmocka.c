@@ -84,6 +84,9 @@ const char *feature_str(enum Feature feat)
  * the reveal cases at the end count its sends and read the msgid and time
  * it arms for them. */
 static int reveals;
+static char reveal_join_id[64];     /**< the id armed for the last JOIN */
+static unsigned int reveal_skip;    /**< and its skip flags */
+static char reveal_id[64];
 void sendcmdto_channel_capab_butserv_butone(struct Client *from, const char *cmd,
                                             const char *tok, struct Channel *to,
                                             struct Client *one, unsigned int skip,
@@ -91,6 +94,8 @@ void sendcmdto_channel_capab_butserv_butone(struct Client *from, const char *cmd
                                             const char *pattern, ...)
 {
   reveals++;
+  reveal_skip = skip;
+  strcpy(reveal_join_id, reveal_id);
 }
 void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
                                       const char *tok, struct Channel *to,
@@ -99,7 +104,6 @@ void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
 {
   reveals++;
 }
-static char reveal_id[64];
 static uint64_t reveal_ms;
 void sendcmdto_set_client_event(const char *msgid, uint64_t event_ms)
 {
@@ -118,18 +122,14 @@ void sendcmdto_channel_butserv_respond(struct Client *from, const char *cmd,
                                        const char *pattern, ...)
 {
   va_list ap;
-  int i;
 
   if (mode_lines >= 4)
     return;
   strcpy(mode_line_id[mode_lines], reveal_id);
   va_start(ap, pattern);
-  (void)va_arg(ap, struct Channel *);           /* "%H %s%s%s%s%s%s%s%s" */
-  for (i = 0; i < 8; i++) {
-    const char *arg = va_arg(ap, const char *);
-    if (i >= 6)
-      strcat(mode_line_args[mode_lines], arg);
-  }
+  (void)va_arg(ap, struct Channel *);           /* "%H %s": the line's text */
+  ircd_strncpy(mode_line_args[mode_lines], va_arg(ap, const char *),
+               sizeof(mode_line_args[0]));
   va_end(ap);
   mode_lines++;
 }
@@ -253,6 +253,7 @@ void sendcmdto_common_channels_capab_butone(struct Client *from,
                                             ...) {}
 void bounce_emit_alias_update(struct Client *primary, const char *field,
                               const char *value) {}
+void bounce_mark_dirty(struct Client *cptr) {}   /* a reveal's restamp */
 struct SLink *make_link(void) { return calloc(1, sizeof(struct SLink)); }
 
 /* ------------------------------------------------------------------ */
@@ -1202,6 +1203,68 @@ static void reveal_named_after_the_mode_that_carries_it(void **state)
   reveal_reset(NULL, NULL);
 }
 
+/** H9: a CLEARMODE that flushes in two chunks.  Each MODE line's id is
+ * made from the event's (modebuf_event) and what the line shows, so every
+ * server that shows that line agrees on it and a line that shows other
+ * modes (cut in another order there) has another; the JOIN its -D reveals
+ * is made from the event's id.  A line relayed with a msgid and no event
+ * (a plain MODE) names its first chunk alone -- never two MODE lines
+ * under one msgid. */
+static void a_mode_event_names_each_chunk_by_what_it_shows(void **state)
+{
+  static const char *event = "AEAAAZp6]R57AB";
+  static const char *line = "ADAABZp6]R57Bq";
+  struct fake_client op, u, v[7];
+  struct Channel *ch = chan_new("#cm");
+  struct Membership *mu;
+  struct ModeBuf mbuf;
+  char want[16], nick[8];
+  int i, pass;
+
+  fake_init(&op, "op", "op.host", NULL, 1, 0);
+  join(ch, &op, CHFL_CHANOP);
+  for (i = 0; i < 7; i++) {
+    snprintf(nick, sizeof(nick), "v%d", i);
+    fake_init(&v[i], nick, "v.host", NULL, 0, 0);
+    join(ch, &v[i], CHFL_VOICE);
+  }
+  for (pass = 0; pass < 2; pass++) {
+    mu = hidden(ch, &u, "hid", "AAB");
+    ch->mode.mode &= ~(MODE_DELJOINS | MODE_WASDELJOINS);   /* cleared */
+    reveal_reset(pass ? &uplink : NULL, pass ? line : NULL);
+    mode_lines = 0;
+    memset(mode_line_args, 0, sizeof(mode_line_args));
+    reveal_join_id[0] = '\0';
+
+    modebuf_init(&mbuf, &op.cli, pass ? &uplink : &op.cli, ch,
+                 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_OPMODE);
+    if (!pass)
+      modebuf_event(&mbuf, event, MINT_MS);
+    modebuf_mode(&mbuf, MODE_DEL | MODE_DELJOINS);
+    for (i = 0; i < 7; i++)
+      modebuf_mode_client(&mbuf, MODE_DEL | MODE_VOICE, &v[i].cli, 0);
+    modebuf_flush(&mbuf);
+
+    assert_int_equal(mode_lines, 2);
+    if (!pass) {
+      for (i = 0; i < 2; i++) {
+        assert_true(msgid_derive_chunk(want, sizeof(want), event, "#cm",
+                                       mode_line_args[i]));
+        assert_string_equal(mode_line_id[i], want);
+      }
+    } else
+      assert_string_equal(mode_line_id[0], line);
+    assert_string_not_equal(mode_line_id[1], mode_line_id[0]);
+    assert_true(msgid_derive_join(want, sizeof(want), pass ? line : event,
+                                  "#cm", "AC", "AAB"));
+    assert_string_equal(reveal_join_id, want);
+    /* not to the member's own devices: they had its hidden JOIN */
+    assert_true(reveal_skip & SKIP_SESSION);
+    (void)mu;
+  }
+  reveal_reset(NULL, NULL);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1229,6 +1292,7 @@ int main(void)
     cmocka_unit_test(reveal_named_after_a_given_event),
     cmocka_unit_test(reveal_before_a_line_whose_time_was_replaced),
     cmocka_unit_test(reveal_named_after_the_mode_that_carries_it),
+    cmocka_unit_test(a_mode_event_names_each_chunk_by_what_it_shows),
     cmocka_unit_test(reveal_before_a_line_with_a_foreign_msgid),
     cmocka_unit_test(reveal_before_an_event_at_the_epoch_bound),
   };

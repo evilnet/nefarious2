@@ -10855,6 +10855,7 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
 {
   char msgid[64] = "";
   uint64_t ms = 0;
+  int shown;
   /* Inside the line that introduced the survivor: none of these lines is
    * its relay (as bounce_swap_announce_channels()). */
   struct Client *inbound = sendcmdto_inbound_link();
@@ -10870,8 +10871,7 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
                         "%H %C :Net Rider", chptr, survivor);
   if (msgid[0])
     sendcmdto_set_client_event(msgid, ms);
-  sendcmdto_channel_butserv_butone(&his, CMD_KICK, chptr, NULL, 0,
-                                   "%H %C :Net Rider", chptr, face);
+  shown = channel_show_netrider_kick(chptr, find_member_link(chptr, face), face);
   sendcmdto_set_client_msgid(NULL);
   log_write(LS_USER, L_INFO, 0, "Bouncer swap: %s may not be in %s (its "
             "admission modes): %s leaves it (Net Rider)", cli_name(survivor),
@@ -10881,7 +10881,7 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
    * time.  Before the removal: it can destroy chptr, and the row takes the
    * live incarnation.  With msgids off there is no row (m_kick would mint
    * one; recorded, W5 Task 3). */
-  if (msgid[0])
+  if (msgid[0] && shown)
     channel_store_kick(&his, chptr, cli_name(face), "Net Rider", msgid, ms,
                        channel_store_wanted(chptr, 1));   /* ours (W5 Task 13) */
 #endif

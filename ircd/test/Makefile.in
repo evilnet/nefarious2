@@ -888,16 +888,19 @@ burst_modes_cmocka: $(BURST_MODES_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BURST_MODES_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # reveal_handlers tests - the JOIN that shows a hidden (+D) member, as a
-# TOPIC and a MODE send it and relay their line: the REAL
+# TOPIC, a MODE and a CLEARMODE send it and relay their line, and the
+# rows a hidden member's JOIN stores (none): the REAL
 # handlers with the real channel.c and send.c (each compiled here with
 # -ffunction-sections, the program linked with --gc-sections) and the
 # real HLC; the lines are formatted and kept, the rest is stubbed in the
 # test.
-REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o
+REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o \
+	rv_m_clearmode.o
 rv_channel.o: ../channel.c
 rv_send.o: ../send.c
 rv_m_topic.o: ../m_topic.c
 rv_m_mode.o: ../m_mode.c
+rv_m_clearmode.o: ../m_clearmode.c
 ${REVEAL_HANDLERS_REAL}:
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused-function -Wno-format-truncation -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
 
