@@ -2121,10 +2121,13 @@ void send_channel_modes(struct Client *cptr, struct Channel *chptr)
    * (metadata audit 2026-11-23 item 1). */
   if (feature_bool(FEAT_METADATA_BURST) && IsIRCv3Aware(cptr)) {
     struct burst_md_ctx ctx;
+    struct md_stamp floor;
 
     ctx.link = cptr;
     ctx.chname = chptr->chname;
     metadata_channel_foreach_version(chptr, burst_md_row, &ctx);
+    if (metadata_channel_floor_get(chptr, &floor))
+      mdsync_floor_send(cptr, '%', chptr->chname, &floor);   /* M4 */
   }
 }
 

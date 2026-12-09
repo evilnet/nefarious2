@@ -1414,6 +1414,8 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
 {
   struct md_clear_key *keys = NULL, *k;
   struct MetadataEntry *entry;
+  struct md_stamp tc;
+  int floor_up = 0;
 
   /* Copied out first: every delete below edits this list.  For an
    * account, not an internal key: last_present sits in the list
@@ -1457,11 +1459,15 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
   /* The account's CLEAR floor, stamped before the deletes below (owner,
    * 2026-11-13): a value written before this CLEAR that reaches this server
    * later -- a pull answer, a burst, a relay from a server the deletes did
-   * not reach -- is taken as a tombstone at it (ms_metadata_stamped()). */
-  if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()) {
-    struct md_stamp tc = metadata_stamp_now();
-
-    metadata_account_floor_raise(cli_user(target_client)->account, &tc);
+   * not reach -- is taken as a tombstone at it (ms_metadata_stamped()).
+   * Sent after them (M4): a peer's sweep then finds only what the deletes
+   * did not reach.  A server with no store keeps no floor, but its CLEAR
+   * still has one to send: a stamp is all a floor is. */
+  if (cli_user(target_client)->account[0]) {
+    tc = metadata_stamp_now();
+    floor_up = !metadata_lmdb_is_available()
+               || metadata_account_floor_raise(cli_user(target_client)->account,
+                                               &tc) == 1;
   }
 
   for (k = keys; k; k = k->next)
@@ -1478,6 +1484,8 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
     r.account = cli_user(target_client)->account;
     metadata_account_clear_keys(r.account, md_clear_residue_one, &r);
   }
+  if (floor_up)
+    mdsync_floor_send(NULL, '=', cli_user(target_client)->account, &tc);
 }
 
 /** Handle CLEAR subcommand.
@@ -1578,8 +1586,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
       metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
                                       keys[i].key, &t);
     }
-    if (whole)
-      metadata_channel_floor_raise(target_channel, &st);
+    if (whole && metadata_channel_floor_raise(target_channel, &st))
+      mdsync_floor_send(NULL, '%', target_channel->chname, &st);
     if (keys)
       MyFree(keys);
   }
@@ -3032,6 +3040,64 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/** Whether a peer's stamped row reads too far ahead of our clock to take:
+ * logged, and the caller drops it without relaying.  The one check of
+ * the stamped receivers and the CLEAR floor. */
+static int md_row_too_far(const struct md_stamp *st, struct Client *sptr,
+                          const char *target, const char *key)
+{
+  if (!md_stamp_ahead(st, hlc_wall_clock_ms(), hlc_max_forward_ms()))
+    return 0;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "ms_metadata: stamped row for %s/%s from %C reads too far "
+            "ahead of our clock — dropped, not relayed", target, key, sptr);
+  return 1;
+}
+
+/** A CLEAR floor row (M4): "=<acct> <stamp> $cleared D", or
+ * "%<#chan> <stamp> $cleared D :<creation TS>" for a channel's.
+ * Raised and relayed by mdsync_floor_receive(), never merged as a key.
+ * @return 1 when @a wire_key names the floor (the line is done with),
+ * 0 for any other key. */
+static int md_floor_line(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const char *stamp_text, const char *wire_key,
+                         const char *flags_tok, const char *ts_tok)
+{
+  struct md_stamp st;
+  unsigned long ts = 0;
+  char *end;
+
+  if (strcmp(wire_key, MD_KEY_CLEAR_FLOOR) != 0)
+    return 0;
+  if (!flags_tok || strcmp(flags_tok, "D") != 0
+      || md_stamp_parse(stamp_text, &st) < 0)
+    return 1;   /* a floor is a tombstone, nothing else */
+  /* A channel's name is not an account's: its floor comes as '%' only,
+   * with the incarnation it was raised in. */
+  if (sigil == '=' && IsChannelName(target))
+    return 1;
+  if (sigil == '%') {
+    if (!ts_tok || !IsDigit(*ts_tok))
+      return 1;
+    ts = strtoul(ts_tok, &end, 10);
+    if (*end)
+      return 1;
+  }
+  if (md_row_too_far(&st, sptr, target, wire_key))
+    return 1;
+  /* A channel's floor in the burst of a channel that lost on TS goes
+   * with its rows (metadata_burst_lost()). */
+  if (sigil == '%') {
+    struct Channel *chptr = FindChannel(target);
+
+    if (chptr && metadata_burst_lost(cptr, chptr))
+      return 1;
+  }
+  mdsync_floor_receive(cptr, sptr, sigil, target, &st, (time_t)ts);
+  return 1;
+}
+
 /** MD =account: the W4 stamped account-metadata row (classify,
  * md_wire_key_valid, md_stamp_parse, the forward-clock-skew refusal,
  * chunk reassembly on the LINK's state, the limits rule every other
@@ -3088,6 +3154,10 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   if (!account_name[0] || strlen(account_name) > ACCOUNTLEN)
     return 0;
 
+  if (md_floor_line(cptr, sptr, '=', account_name, stamp_text, wire_key,
+                    flags_tok, NULL))
+    return 0;
+
   if (!md_wire_key_valid(wire_key))
     return 0;
 
@@ -3122,13 +3192,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
-              "ahead of our clock — dropped, not relayed",
-              account_name, wire_key, sptr);
+  if (md_row_too_far(&st, sptr, account_name, wire_key))
     return 0;
-  }
 
   in.st = st;
   in.tombstone = tombstone;
@@ -3268,6 +3333,9 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
    * must fit METADATA_KEY_LEN. */
   if (strlen(chname) > CHANNELLEN)
     return 0;
+  if (md_floor_line(cptr, sptr, '%', chname, stamp_text, wire_key, flags_tok,
+                    (parc >= 6) ? parv[5] : NULL))
+    return 0;
   if (!md_wire_key_valid(wire_key) || strlen(wire_key) >= METADATA_KEY_LEN)
     return 0;
   if (md_stamp_parse(stamp_text, &st) < 0)
@@ -3287,13 +3355,8 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
-              "ahead of our clock — dropped, not relayed",
-              chname, wire_key, sptr);
+  if (md_row_too_far(&st, sptr, chname, wire_key))
     return 0;
-  }
 
   /* Every server holds every channel that has members; one this server
    * does not have is gone here, and the row with it. */

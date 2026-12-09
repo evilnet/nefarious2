@@ -3237,6 +3237,26 @@ already held stay, the caps gate only new SETs and SUBs, and a row from
 another server that would take its target past this server's ceiling is
 refused here and logged.
 
+METADATA_SEND_CLEAR_FLOOR
+ * Type: boolean
+ * Default: FALSE
+
+Whether this server sends the record of a METADATA CLEAR to the other
+servers.  A CLEAR deletes every key the clearing server knows of; the
+record is what turns a key it did not know of, written elsewhere before
+the CLEAR (during a split), into a deletion when it turns up later.
+Without this the record stays on the clearing server, and a server that
+takes such a key before it reaches the clearing server keeps it.  Every
+server of this release receives the record, keeps it and passes it on
+whatever this says; an older server drops it without passing it on, so
+it is off by default: turn it on only once every server runs a release
+that receives it (receivers first).  It is meant to go away once that
+is so.  A server that receives a record moves its clock up to it (a
+write made there afterwards is newer than the CLEAR), turns the older
+keys it holds into deletions and sends those deletions on; a record
+older than METADATA_TOMBSTONE_TTL (at least STALE_AFTER) is neither
+sent nor taken.
+
 METADATA_TOMBSTONE_TTL
  * Type: integer
  * Default: 2592000

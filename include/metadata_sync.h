@@ -202,6 +202,49 @@ extern int metadata_session_addressable(struct Client *target);
 extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
+/** Send a CLEAR's floor (M4): "=<acct> <stamp> $cleared D" for an account,
+ * "%<#chan> <stamp> $cleared D :<creation TS>" for a channel (only while
+ * it exists here), to @a one alone or (NULL)
+ * to every IRCv3-aware link.  Only with METADATA_SEND_CLEAR_FLOOR: a
+ * release that receives it comes first, as an older receiver drops the
+ * row (md_wire_key_valid() refuses '$') without relaying it.  Never one
+ * past its life here (metadata_floor_alive()).
+ * @param[in] sigil '=' for an account, '%' for a channel.
+ */
+extern void mdsync_floor_send(struct Client *one, char sigil,
+                              const char *target, const struct md_stamp *st);
+
+/** A CLEAR floor row from @a cptr, attributed to @a sptr (M4): one past
+ * its life here (metadata_floor_alive()) is dropped, and a channel's
+ * (@a ts, its creation TS) when the channel here has another TS, for it
+ * belongs to another incarnation; otherwise raise this server's floor
+ * for @a target to @a st, fold @a st into this server's clock
+ * (hlc_global_receive(), so a write made here after it is stamped past
+ * it), and relay it to every other IRCv3-aware link when it raised (or
+ * when this server keeps no floor for it: no store, no such channel, the
+ * store refused it), whatever METADATA_SEND_CLEAR_FLOOR says; then, only
+ * when it was raised and kept here, sweep the rows it converts
+ * (mdsync_floor_sweep()).  A floor already there or higher stops here.
+ * @return 1 relayed, 0 stopped here.
+ */
+extern int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                                char sigil, const char *target,
+                                const struct md_stamp *st, time_t ts);
+
+/** A floor raised from the wire (M4): the rows of @a target this server
+ * already holds that it converts (live clearable keys written before the
+ * CLEAR, md_floor_converts()) become tombstones at it, as such a row
+ * arriving later would; this server's clients are told, and each
+ * tombstone is sent to every IRCv3-aware link but @a from (the floor's),
+ * so a server that held no version of the key, or a write inside the
+ * margin, agrees with this one without waiting for a pull.  An equal
+ * tombstone stops where it is already held, so this does not cascade.
+ * @param[in] from The link the floor came from (NULL: every link).
+ * @param[in] sigil '=' for an account, '%' for a channel.
+ */
+extern void mdsync_floor_sweep(struct Client *from, char sigil,
+                               const char *target);
+
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
  * @a n account names in @a accounts, send every stored version (live row
  * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,

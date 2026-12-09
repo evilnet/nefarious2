@@ -1633,6 +1633,7 @@ static struct FeatureDesc {
   F_I(HLC_MAX_FORWARD_MS, 0, 60000, 0),
   F_I(AWAY_THROTTLE, 0, 0, 0),
   F_B(METADATA_BURST, 0, 1, 0),
+  F_B(METADATA_SEND_CLEAR_FLOOR, 0, 0, 0),
   F_S(METADATA_DB, 0, "metadata", 0),
   F_B(METADATA_DB_AUTOGROW, 0, 1, 0),
   F_B(METADATA_DB_NORDAHEAD, 0, 1, 0),

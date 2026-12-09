@@ -90,6 +90,8 @@ CMOCKA_TESTPROGS = \
 	metadata_store_cmocka \
 	stale_cmocka \
 	chathistory_absence_cmocka \
+	mdsync_floor_cmocka \
+	md_floor_line_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -221,6 +223,8 @@ DEP_SRC = \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
 	chathistory_absence_cmocka.c \
+	mdsync_floor_cmocka.c \
+	md_floor_line_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -1051,6 +1055,31 @@ chathistory_absence_cmocka.o: ${srcdir}/chathistory_absence_cmocka.c ../m_chathi
 
 chathistory_absence_cmocka: $(CHATHISTORY_ABSENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_ABSENCE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# mdsync_floor tests - a CLEAR's floor travels (M4): received, raised and
+# relayed; sent only with METADATA_SEND_CLEAR_FLOOR.  Built as
+# chathistory_absence is: the real metadata_sync.c, included and
+# garbage-collected; the floors it raises are the test's.
+MDSYNC_FLOOR_CMOCKA_OBJS = mdsync_floor_cmocka.o \
+	../ircd_string.o ../ircd_alloc.o ../metadata_lww.o
+mdsync_floor_cmocka.o: ${srcdir}/mdsync_floor_cmocka.c ../metadata_sync.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/mdsync_floor_cmocka.c
+
+mdsync_floor_cmocka: $(MDSYNC_FLOOR_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MDSYNC_FLOOR_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_floor_line tests - a CLEAR floor row as a peer sends it (M4): what
+# the stamped receivers hand to mdsync_floor_receive() and what they drop.
+# Includes ../m_metadata.c, compiled with -ffunction-sections and linked
+# with --gc-sections (as md_batch_fail_cmocka does), with the real
+# metadata_lww.o (the stamp parser, the clock check, the key check).
+md_floor_line_cmocka.o: ${srcdir}/md_floor_line_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_floor_line_cmocka.c
+
+MD_FLOOR_LINE_CMOCKA_OBJS = md_floor_line_cmocka.o ../metadata_lww.o \
+	../ircd_string.o ../ircd_snprintf.o
+md_floor_line_cmocka: $(MD_FLOOR_LINE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_FLOOR_LINE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # alloc_nomem tests - an allocation that fails off the main thread never
 # runs the out-of-memory handler (the restart): the other handler says

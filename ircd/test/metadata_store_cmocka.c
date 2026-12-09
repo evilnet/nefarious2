@@ -491,6 +491,99 @@ static void the_clear_floor_lives_at_least_the_limit(void **state)
   assert_true(metadata_account_floor_in_force("pat"));
 }
 
+/** A stamped row of @a account through the store's own write. */
+static void put_row(const char *account, const char *key, uint64_t ms,
+                    const char *value)
+{
+  struct md_stamp st;
+
+  memset(&st, 0, sizeof(st));
+  st.ms = ms;
+  st.node = 1;
+  assert_int_equal(metadata_account_put_versioned(account, key, value,
+                                                  METADATA_VIS_PUBLIC, &st), 0);
+}
+
+struct sweep_walk {
+  int live, tombstones, live_after_tombstone;
+  char seen[8][40];
+};
+
+static int sweep_walk_cb(const char *key, const struct md_version *v,
+                         void *arg)
+{
+  struct sweep_walk *w = arg;
+
+  if (v->tombstone) {
+    w->tombstones++;
+    return 0;
+  }
+  if (w->tombstones)
+    w->live_after_tombstone++;
+  if (w->live < 8)
+    snprintf(w->seen[w->live], sizeof(w->seen[0]), "%s", key);
+  w->live++;
+  return 0;
+}
+
+/** M4 review: what the floor's sweep (mdsync_floor_sweep()) reads from the
+ * real store.  The walk gives every live row before any tombstone, keys
+ * interleaved or not, so stopping at the first tombstone misses no live
+ * row; of the live rows, one older than the floor by more than the margin
+ * is converted, one inside the margin is kept, and a server-managed key
+ * is kept whatever its age. */
+static void the_sweep_reads_every_live_row_first(void **state)
+{
+  struct sweep_walk w;
+  struct md_version in;
+  struct md_stamp floor, fl;
+  uint64_t now = (uint64_t)CurrentTime * 1000;
+
+  put_row("sw", "a", now - 120000, "old");
+  put_row("sw", "b", now - 200000, NULL);                /* a tombstone */
+  put_row("sw", "c", now - 10000, "recent");
+  put_row("sw", "d", now - 300000, NULL);
+  put_row("sw", "draft/persistence/x", now - 600000, "on");
+  memset(&fl, 0, sizeof(fl));
+  fl.ms = now;
+  fl.node = 2;
+  assert_int_equal(metadata_account_floor_raise("sw", &fl), 1);
+
+  memset(&w, 0, sizeof(w));
+  assert_true(metadata_account_foreach_version("sw", sweep_walk_cb, &w) > 0);
+  assert_int_equal(w.live, 3);
+  assert_int_equal(w.live_after_tombstone, 0);
+  assert_true(w.tombstones >= 2);                       /* b, d, the floor */
+
+  memset(&in, 0, sizeof(in));
+  in.st.node = 1;
+  in.st.ms = now - 120000;
+  assert_true(metadata_floor_converts("sw", "a", &in, &floor));
+  assert_true(floor.ms == now);
+  in.st.ms = now - 10000;                               /* inside the margin */
+  assert_false(metadata_floor_converts("sw", "c", &in, &floor));
+  in.st.ms = now - 600000;
+  assert_false(metadata_floor_converts("sw", "draft/persistence/x", &in,
+                                       &floor));
+}
+
+/** M4 review: a floor past its life here is neither sent nor taken
+ * (metadata_floor_alive(), the tombstones' life, at least STALE_AFTER). */
+static void a_floor_is_alive_while_its_tombstone_lives(void **state)
+{
+  struct md_stamp st;
+
+  memset(&st, 0, sizeof(st));
+  tombstone_ttl = 3600;
+  stale_after = 14 * DAY;
+  st.ms = (uint64_t)(CurrentTime - 13 * DAY) * 1000;
+  assert_true(metadata_floor_alive(&st));
+  st.ms = (uint64_t)(CurrentTime - 15 * DAY) * 1000;
+  assert_false(metadata_floor_alive(&st));
+  tombstone_ttl = 0;                                    /* for ever */
+  assert_true(metadata_floor_alive(&st));
+}
+
 /* ------------------------------------------------------------------ */
 /* metadata_clock_seed: the clock starts past what the store holds      */
 /* ------------------------------------------------------------------ */
@@ -854,6 +947,26 @@ static void a_newer_channel_row_wins(void **state)
   assert_string_equal(chan_value(c, "k"), "c");
   v = live_at(ago(40), "c");                   /* newer, same value */
   assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 2);
+  drop_chan(c);
+}
+
+/* M4: a channel's floor goes up, never down, and says whether it rose
+ * (the relay is decided by it). */
+static void a_channel_floor_says_when_it_rose(void **state)
+{
+  struct Channel *c = new_chan("#floor", 0);
+  struct md_stamp a = { ago(100), 0, 7 }, b = { ago(50), 0, 7 }, got;
+
+  (void)state;
+  assert_int_equal(metadata_channel_floor_get(c, &got), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, &b), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);   /* never down */
+  assert_int_equal(metadata_channel_floor_get(c, &got), 1);
+  assert_int_equal(md_stamp_cmp(&got, &b), 0);
+  assert_int_equal(metadata_account_floor_raise("ivy", &a), 1);
+  assert_int_equal(metadata_account_floor_raise("ivy", &a), 0);
   drop_chan(c);
 }
 
@@ -1738,6 +1851,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them_past_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(a_limit_below_a_minute_is_a_minute, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_sweep_reads_every_live_row_first, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_floor_is_alive_while_its_tombstone_lives, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clock_starts_past_every_stored_stamp, setup, teardown),
     cmocka_unit_test_setup_teardown(the_seed_is_bounded_like_a_peer, setup, teardown),
     cmocka_unit_test_setup_teardown(bad_rows_are_passed_over, setup, teardown),
@@ -1752,6 +1867,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(each_holders_ceiling_is_four_times_its_cap_never_under_80, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_channel_floor_says_when_it_rose, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),
     cmocka_unit_test_setup_teardown(a_registered_channel_stores_the_rows_stamp, setup, teardown),
@@ -1802,6 +1918,7 @@ int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
+void mdsync_floor_send(struct Client *one, char sigil, const char *target, const struct md_stamp *st) { (void)one; (void)sigil; (void)target; (void)st; }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
 void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }

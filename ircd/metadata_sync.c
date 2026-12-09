@@ -12,6 +12,7 @@
 
 #include "channel.h"
 #include "client.h"
+#include "crdt_hlc.h"
 #include "db_casefold.h"
 #include "hash.h"
 #include "ircd.h"
@@ -797,7 +798,13 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
      * marker's fixed-width timestamp. */
     struct mdsync_row_select *rows =
       (struct mdsync_row_select *)MyMalloc(sizeof(struct mdsync_row_select));
+    struct md_stamp floor;
     int j;
+
+    /* The CLEAR floor first, outside the row cap (M4): the rows after it
+     * that it converts are converted as they arrive. */
+    if (metadata_account_floor_get(accounts[i], &floor))
+      mdsync_floor_send(link, '=', accounts[i], &floor);
 
     if (rows) {
       rows->link = link;
@@ -1365,4 +1372,248 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M4: a CLEAR's floor travels                                         */
+/* ------------------------------------------------------------------ */
+
+/** The targets whose last sweep failed, a ring (M4 fix round): the next
+ * copy of the floor that reaches this server (a relay, a pull answer's)
+ * sweeps them again, though it raises nothing.  "<sigil><target>",
+ * casefolded; "" = free. */
+#define MDSYNC_SWEEP_RETRY_RING 64
+static char mdsync_sweep_failed[MDSYNC_SWEEP_RETRY_RING][CHANNELLEN + 2];
+static unsigned int mdsync_sweep_failed_next;
+
+/** Note (@a fail 1) that @a target's sweep failed, or ask (@a fail 0)
+ * whether it did, taking it off the ring: 1 when it was on it. */
+static int mdsync_sweep_retry(char sigil, const char *target, int fail)
+{
+  char key[CHANNELLEN + 2];
+  size_t len = strlen(target);
+  unsigned int i;
+
+  if (len > CHANNELLEN)
+    len = CHANNELLEN;
+  key[0] = sigil;
+  db_casefold_bytes(key + 1, target, len);
+  key[len + 1] = '\0';
+  for (i = 0; i < MDSYNC_SWEEP_RETRY_RING; i++)
+    if (!strcmp(mdsync_sweep_failed[i], key)) {
+      if (!fail)
+        mdsync_sweep_failed[i][0] = '\0';
+      return 1;
+    }
+  if (fail) {
+    ircd_strncpy(mdsync_sweep_failed[mdsync_sweep_failed_next++
+                                     % MDSYNC_SWEEP_RETRY_RING],
+                 key, sizeof(key));
+  }
+  return 0;
+}
+
+/** The floor row: a tombstone of MD_KEY_CLEAR_FLOOR at @a st. */
+static struct md_version mdsync_floor_row(const struct md_stamp *st)
+{
+  struct md_version t;
+
+  memset(&t, 0, sizeof(t));
+  t.st = *st;
+  t.tombstone = 1;
+  return t;
+}
+
+/** A floor row on the wire.  A channel's carries the creation TS of the
+ * incarnation it was raised in, after the flags: a server whose channel
+ * of that name has another TS drops it (mdsync_floor_receive()). */
+static void mdsync_floor_emit(struct Client *src, struct Client *one,
+                              struct Client *butone, char sigil,
+                              const char *target, const struct md_stamp *st,
+                              time_t ts)
+{
+  char stamp_text[MD_STAMP_BUFSIZE];
+  char ts_text[24];
+
+  if (one && !IsIRCv3Aware(one))
+    return;
+  if (md_stamp_format(stamp_text, sizeof(stamp_text), st) < 0)
+    return;
+  snprintf(ts_text, sizeof(ts_text), "%lu", (unsigned long)ts);
+  mdsync_send_line(src, one, butone, sigil, target, stamp_text,
+                   MD_KEY_CLEAR_FLOOR, "D", sigil == '%' ? ts_text : NULL);
+}
+
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  struct Channel *chptr = NULL;
+
+  if (!target || !st || !feature_bool(FEAT_METADATA_SEND_CLEAR_FLOOR))
+    return;
+  if (!metadata_floor_alive(st))
+    return;   /* past its life here: it would only be purged again */
+  if (sigil == '%' && (target[0] == '&' || !(chptr = FindChannel(target))))
+    return;   /* a local channel's: its namesakes elsewhere are others */
+  mdsync_floor_emit(&me, one, NULL, sigil, target, st,
+                    chptr ? chptr->creationtime : 0);
+}
+
+/** Fold a floor taken from the wire into this server's clock, as a taken
+ * row's stamp is (metadata_account_merge()): every write made here after
+ * it arrived is stamped past it, so the tombstones the floor makes on
+ * other servers never beat it.  Bounded as every row is (the receiver
+ * has already refused one too far ahead, md_row_too_far()). */
+static void mdsync_floor_clock(const struct md_stamp *st)
+{
+  struct HLC remote;
+
+  remote.physical_ms = st->ms;
+  remote.logical = st->logical;
+  remote.node_id = st->node;
+  hlc_global_receive(&remote, hlc_max_forward_ms(), NULL);
+}
+
+int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const struct md_stamp *st, time_t ts)
+{
+  struct Channel *chptr = NULL;
+  struct md_stamp ours;
+  int raised, have;
+
+  if (!cptr || !sptr || !target || !st)
+    return 0;
+  if (sigil == '%' && target[0] == '&')
+    return 0;   /* a local channel's never crosses a link: not ours */
+  if (!metadata_floor_alive(st))
+    return 0;   /* past its life here: neither kept nor sent on */
+  /* raised: 1 raised here, 0 one as high already here, -1 not kept here
+   * (no store, no such channel, the store refused it): relayed all the
+   * same, and nothing swept, for nothing here was judged by it. */
+  if (sigil == '=') {
+    raised = metadata_lmdb_is_available()
+             ? metadata_account_floor_raise(target, st) : -1;
+  } else {
+    chptr = FindChannel(target);
+    if (chptr && chptr->creationtime != ts)
+      return 0;   /* another incarnation's: it covers nothing here */
+    raised = chptr ? metadata_channel_floor_raise(chptr, st) : -1;
+  }
+  if (!raised) {
+    /* Already here: a floor at least as high, so this one was relayed --
+     * unless ours is higher and was never sent (a CLEAR made here before
+     * METADATA_SEND_CLEAR_FLOOR was on): ours goes on instead, to every
+     * link, the sender's included, for it covers this one (M4 fix
+     * round).  A channel's goes with this incarnation's TS, which the
+     * one that came in carried too.  An equal one stops.  A sweep that
+     * failed is tried again (mdsync_sweep_retry()). */
+    have = chptr ? metadata_channel_floor_get(chptr, &ours)
+                 : metadata_account_floor_get(target, &ours);
+    if (have && md_stamp_cmp(&ours, st) > 0 && metadata_floor_alive(&ours))
+      mdsync_floor_emit(&me, NULL, NULL, sigil, target, &ours, ts);
+    if (mdsync_sweep_retry(sigil, target, 0))
+      mdsync_floor_sweep(cptr, sigil, target);
+    return 0;
+  }
+  mdsync_floor_clock(st);
+  mdsync_floor_emit(sptr, NULL, cptr, sigil, target, st, ts);
+  if (raised == 1)
+    mdsync_floor_sweep(cptr, sigil, target);
+  return 1;
+}
+
+/** A live clearable key the floor converts, collected before any of them
+ * is converted (a conversion changes what is walked). */
+struct mdsync_sweep_key {
+  struct mdsync_sweep_key *next;
+  int vis;
+  char key[1];   /* allocated to fit */
+};
+
+struct mdsync_sweep_ctx {
+  const char *account;
+  struct Channel *chptr;
+  struct mdsync_sweep_key *keys;
+  int failed;   /**< a key was not collected or not converted */
+};
+
+static int mdsync_sweep_cb(const char *key, const struct md_version *v,
+                           void *arg)
+{
+  struct mdsync_sweep_ctx *c = arg;
+  struct mdsync_sweep_key *k;
+  struct md_stamp floor;
+
+  /* The live rows come first (metadata_account_foreach_version's first
+   * pass); its tombstones, any number of them, convert nothing: the walk
+   * stops at the first (M4 fix round). */
+  if (v->tombstone)
+    return 1;
+  if (c->chptr ? !metadata_channel_floor_converts(c->chptr, key, v, &floor)
+               : !metadata_floor_converts(c->account, key, v, &floor))
+    return 0;
+  k = (struct mdsync_sweep_key *)MyMalloc(sizeof(*k) + strlen(key));
+  if (!k) {
+    c->failed = 1;
+    return 0;
+  }
+  strcpy(k->key, key);
+  k->vis = v->vis;
+  k->next = c->keys;
+  c->keys = k;
+  return 0;
+}
+
+void mdsync_floor_sweep(struct Client *from, char sigil, const char *target)
+{
+  struct mdsync_sweep_ctx c;
+  struct mdsync_sweep_key *k, *next;
+  struct md_stamp floor;
+
+  memset(&c, 0, sizeof(c));
+  c.account = target;
+  if (sigil == '%') {
+    if (!(c.chptr = FindChannel(target)))
+      return;
+    metadata_channel_foreach_version(c.chptr, mdsync_sweep_cb, &c);
+  } else if (metadata_account_foreach_version(target, mdsync_sweep_cb, &c) < 0)
+    c.failed = 1;
+
+  for (k = c.keys; k; k = next) {
+    struct md_version t;
+    int rc, old_vis = k->vis;
+
+    next = k->next;
+    if (c.chptr ? metadata_channel_floor_get(c.chptr, &floor)
+                  || metadata_account_floor_get(target, &floor)
+                : metadata_account_floor_get(target, &floor)) {
+      t = mdsync_floor_row(&floor);
+      t.vis = k->vis;
+      if (c.chptr) {
+        rc = metadata_channel_merge(c.chptr, k->key, &t, &old_vis);
+        if (rc == 1) {
+          metadata_notify_subscribers(c.chptr->chname, k->key, NULL, old_vis);
+          metadata_emit_channel_versioned(&me, NULL, from, target, k->key,
+                                          &t);
+        }
+      } else {
+        rc = metadata_account_merge(target, k->key, &t);
+        if (rc == 1 || rc == 2)
+          metadata_account_apply_memory_ex(target, k->key, NULL, k->vis,
+                                           NULL, NULL, rc == 1);
+        if (rc == 1)
+          metadata_emit_versioned(&me, NULL, from, target, k->key, &t);
+      }
+      if (rc < 0)
+        c.failed = 1;
+    }
+    MyFree(k);
+  }
+  if (c.failed) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the CLEAR floor's sweep of %c%s did not finish; "
+              "tried again when the floor next arrives", sigil, target);
+    (void)mdsync_sweep_retry(sigil, target, 1);
+  }
 }

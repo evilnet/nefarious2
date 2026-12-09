@@ -392,10 +392,21 @@ extern int metadata_key_clearable(const char *key);
  * @return 1 and @a out set when there is one. */
 extern int metadata_account_floor_get(const char *account, struct md_stamp *out);
 
+/** The CLEAR floor's key: an internal tombstone row, on the wire only as
+ * "=<acct> <stamp> $cleared D" / "%<#chan> <stamp> $cleared D" (M4). */
+#define MD_KEY_CLEAR_FLOOR "$cleared"
+
 /** Record a CLEAR of @a account at @a tc: the floor goes up to @a tc, never
- * down (md_floor_raises()). */
-extern void metadata_account_floor_raise(const char *account,
-                                         const struct md_stamp *tc);
+ * down (md_floor_raises()).
+ * @return 1 raised, 0 already there or higher (or no store), -1 when the
+ * store refused it. */
+extern int metadata_account_floor_raise(const char *account,
+                                        const struct md_stamp *tc);
+
+/** Whether a CLEAR floor stamped @a st is still in force here
+ * (md_floor_in_force() with the tombstones' lifetime, 0 for ever): one
+ * past it is neither sent nor taken (M4). */
+extern int metadata_floor_alive(const struct md_stamp *st);
 
 /** Whether @a account has a CLEAR floor in force (md_floor_in_force()). */
 extern int metadata_account_floor_in_force(const char *account);
@@ -583,9 +594,15 @@ extern struct MetadataEntry *metadata_channel_memory_drop(struct Channel *chptr)
 /** Free a list of metadata entries (NULL-safe). */
 extern void metadata_free_entry_list(struct MetadataEntry *head);
 
-/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too). */
-extern void metadata_channel_floor_raise(struct Channel *chptr,
-                                         const struct md_stamp *st);
+/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too).
+ * @return 1 raised, 0 already there or higher. */
+extern int metadata_channel_floor_raise(struct Channel *chptr,
+                                        const struct md_stamp *st);
+
+/** @a chptr's CLEAR floor, when it has one in memory.
+ * @return 1 and @a out set when there is one. */
+extern int metadata_channel_floor_get(struct Channel *chptr,
+                                      struct md_stamp *out);
 
 /** Whether the live row @a in of @a key, written before @a chptr's CLEAR
  * floor (md_floor_converts()), becomes a tombstone at the floor's stamp
