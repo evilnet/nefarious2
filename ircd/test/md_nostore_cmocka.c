@@ -169,6 +169,7 @@ struct Client *hSeekClient(const char *name, int mask) { never("hSeekClient"); r
 void mdsync_answer_pull(struct Client *l, unsigned long s, char sc, char *a[], int n) { never("mdsync_answer_pull"); }
 void mdsync_answer_pull_items(struct Client *l, unsigned long s, char sc, const struct md_pull_item it[], int n) { never("mdsync_answer_pull_items"); }
 void mdsync_refused_pull_notice(struct Client *l) { never("mdsync_refused_pull_notice"); }
+int mdsync_floor_receive(struct Client *c, struct Client *s, char sigil, const char *t, const struct md_stamp *st, time_t ts) { never("mdsync_floor_receive"); return 0; }
 static int limit_notices;
 void mdsync_limit_notice(struct Client *l, const char *t, const char *k, const char *w) { limit_notices++; }
 void mdsync_on_pull_end(struct Client *l, unsigned long s) { never("mdsync_on_pull_end"); }

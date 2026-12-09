@@ -168,6 +168,16 @@ int metadata_account_floor_in_force(const char *account)
   return 0;
 }
 
+/* The CLEAR floor an answer sends after its rows (M4): none here, and
+ * the switch that sends one is off. */
+int metadata_account_floor_get(const char *account, struct md_stamp *out)
+{
+  (void)account; (void)out;
+  return 0;
+}
+int metadata_floor_alive(const struct md_stamp *st) { (void)st; return 0; }
+int feature_bool(enum Feature feat) { (void)feat; return 0; }
+
 struct Channel *hSeekChannel(const char *name)
 {
   (void)name;

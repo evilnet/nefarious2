@@ -184,6 +184,15 @@ int metadata_burst_lost(struct Client *cptr, struct Channel *chptr)
   (void)cptr; (void)chptr;
   return 0;
 }
+/* A CLEAR floor row is not a key's row: none is sent here. */
+int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
+                         char sigil, const char *target,
+                         const struct md_stamp *st, time_t ts)
+{
+  (void)cptr; (void)sptr; (void)sigil; (void)target; (void)st; (void)ts;
+  fail_msg("a floor row was received");
+  return 0;
+}
 int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
                                     const struct md_version *in,
                                     struct md_stamp *floor)

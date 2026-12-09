@@ -1,0 +1,567 @@
+/*
+ * mdsync_floor_cmocka.c - a CLEAR's floor travels (M4)
+ *
+ * A CLEAR's floor ("$cleared", a stamped tombstone row) now goes on the
+ * wire: "=<acct> <stamp> $cleared D", and "%<#chan> ..." for a channel.
+ * These cases hold the REAL mdsync_floor_receive / mdsync_floor_send and
+ * the pull answer to that:
+ *
+ *  - a floor that raises ours is relayed to every other link, attributed
+ *    to its origin; one already here or higher stops here;
+ *  - a server that keeps no floor for it (no store; no such channel)
+ *    relays it all the same, as does one whose store refused it;
+ *  - a CLEAR's own floor is sent only with METADATA_SEND_CLEAR_FLOOR
+ *    (receiving and relaying do not wait for it); then to every link, or
+ *    to the one given;
+ *  - a pull answer carries the floor row only with the feature on, ahead
+ *    of the rows and outside their cap;
+ *  - a floor raised from the wire converts the rows held here that are
+ *    older than it, told here and sent to every link but the floor's;
+ *  - a floor taken from the wire moves this server's clock (as a taken
+ *    row does); one not taken does not;
+ *  - a server with no store relays a floor without sweeping (or warning);
+ *  - a floor past its life is neither sent, taken nor relayed.
+ *
+ * metadata_sync.c is included, compiled with -ffunction-sections and
+ * linked with --gc-sections, so the program keeps only what these reach.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "crdt_hlc.h"
+#include "../metadata_sync.c"
+
+time_t CurrentTime;
+int log_inassert;
+struct Client me;
+
+static struct md_stamp st_floor(void)
+{
+  struct md_stamp f = { 1700000000000ULL, 2, 9 };
+  return f;
+}
+
+void debug(int level, const char *form, ...) { (void)level; (void)form; }
+static int n_warned;
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{
+  (void)subsys; (void)flags; (void)fmt;
+  n_warned += severity == L_WARNING;
+}
+
+/* The clock: what a floor folded into it, and how often. */
+static struct HLC hlc_seen;
+static int n_hlc;
+int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms,
+                       uint64_t *out)
+{
+  (void)max_forward_ms; (void)out;
+  hlc_seen = *remote;
+  n_hlc++;
+  return 0;
+}
+uint64_t hlc_max_forward_ms(void) { return 60000; }
+
+/* Whether a floor is still in force here (its life). */
+static int floor_alive;
+int metadata_floor_alive(const struct md_stamp *st)
+{
+  (void)st;
+  return floor_alive;
+}
+void db_casefold_bytes(char *out, const char *in, size_t len)
+{
+  memcpy(out, in, len);
+}
+
+static int send_floor;
+int feature_bool(enum Feature feat)
+{
+  return feat == FEAT_METADATA_SEND_CLEAR_FLOOR ? send_floor : 0;
+}
+
+static int have_store;
+int metadata_lmdb_is_available(void) { return have_store; }
+
+/** What the floors answer: 1 raised, 0 not, -1 refused. */
+static int account_raise_rc, channel_raise_rc;
+static int n_account_raises, n_channel_raises;
+int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+{
+  (void)account; (void)tc;
+  n_account_raises++;
+  return account_raise_rc;
+}
+int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+{
+  (void)chptr; (void)st;
+  n_channel_raises++;
+  return channel_raise_rc;
+}
+#define CHAN_TS 1234
+static struct Channel chan_;
+static struct Channel *the_channel;
+struct Channel *hSeekChannel(const char *name)
+{
+  (void)name;
+  return the_channel;
+}
+
+/* The pull answer's reads: one live key and the floor. */
+int metadata_account_foreach_version(const char *account,
+                       int (*cb)(const char *, const struct md_version *, void *),
+                       void *arg)
+{
+  struct md_version v;
+
+  if (account && !have_store)
+    return -1;   /* as the store's walk answers without a store */
+  memset(&v, 0, sizeof(v));
+  v.st.ms = 1000;
+  v.value = "x";
+  v.vlen = 1;
+  cb("bio", &v, arg);
+  memset(&v, 0, sizeof(v));
+  v.st.ms = 2000;
+  v.tombstone = 1;
+  cb(MD_KEY_CLEAR_FLOOR, &v, arg);
+  return 2;
+}
+int metadata_readmarker_foreach(const char *account,
+                                int (*cb)(const char *, const char *, void *),
+                                void *arg)
+{
+  (void)account; (void)cb; (void)arg;
+  return 0;
+}
+int metadata_account_floor_in_force(const char *account)
+{
+  (void)account;
+  return 0;
+}
+
+/* The floor held here, and what the sweep converts: "bio" (stamp 1000)
+ * is older than it, anything else is not. */
+static int have_floor;
+int metadata_account_floor_get(const char *account, struct md_stamp *out)
+{
+  (void)account;
+  if (have_floor)
+    *out = st_floor();
+  return have_floor;
+}
+int metadata_channel_floor_get(struct Channel *chptr, struct md_stamp *out)
+{
+  (void)chptr;
+  if (have_floor)
+    *out = st_floor();
+  return have_floor;
+}
+int metadata_floor_converts(const char *account, const char *key,
+                            const struct md_version *in, struct md_stamp *floor)
+{
+  (void)account;
+  if (in->tombstone || strcmp(key, "bio"))
+    return 0;
+  *floor = st_floor();
+  return 1;
+}
+int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
+                                    const struct md_version *in,
+                                    struct md_stamp *floor)
+{
+  return metadata_floor_converts(NULL, key, in, floor);
+}
+void metadata_channel_foreach_version(struct Channel *chptr,
+                       int (*cb)(const char *, const struct md_version *, void *),
+                       void *arg)
+{
+  (void)chptr;
+  metadata_account_foreach_version(NULL, cb, arg);
+}
+static char merged[64];
+static int n_merged, n_told, merge_rc;
+int metadata_account_merge(const char *account, const char *key,
+                           const struct md_version *in)
+{
+  (void)account;
+  assert_true(in->tombstone);
+  assert_true(in->st.ms == st_floor().ms);
+  snprintf(merged, sizeof(merged), "%s", key);
+  n_merged++;
+  return merge_rc;
+}
+int metadata_channel_merge(struct Channel *chptr, const char *key,
+                           const struct md_version *in, int *old_vis)
+{
+  (void)chptr; (void)old_vis;
+  return metadata_account_merge(NULL, key, in);
+}
+void metadata_account_apply_memory_ex(const char *account, const char *key,
+                                      const char *value, int vis,
+                                      struct Client *one, struct Client *butone,
+                                      int tell)
+{
+  (void)account; (void)key; (void)value; (void)vis; (void)one; (void)butone;
+  n_told += tell;
+}
+void metadata_notify_subscribers(const char *target, const char *key,
+                                 const char *value, int vis)
+{
+  (void)target; (void)key; (void)value; (void)vis;
+  n_told++;
+}
+
+/** Lines sent: to whom (NULL: every link but butone), and the line. */
+#define MAX_SENT 8
+static struct { struct Client *to, *butone, *from; char line[256]; } sent[MAX_SENT];
+static int n_sent;
+
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  va_list ap;
+  (void)cmd; (void)tok;
+  assert_true(n_sent < MAX_SENT);
+  va_start(ap, pattern);
+  vsnprintf(sent[n_sent].line, sizeof(sent[0].line), pattern, ap);
+  va_end(ap);
+  sent[n_sent].from = from;
+  sent[n_sent].butone = NULL;
+  sent[n_sent++].to = to;
+}
+
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  va_list ap;
+  (void)cmd; (void)tok;
+  assert_true(n_sent < MAX_SENT);
+  va_start(ap, pattern);
+  vsnprintf(sent[n_sent].line, sizeof(sent[0].line), pattern, ap);
+  va_end(ap);
+  sent[n_sent].from = from;
+  sent[n_sent].butone = one;
+  sent[n_sent++].to = NULL;
+}
+
+static struct Client link_, origin;
+static const struct md_stamp st = { 1700000000000ULL, 2, 9 };
+static char stamp_text[MD_STAMP_BUFSIZE];
+
+static int setup(void **state)
+{
+  (void)state;
+  memset(&link_, 0, sizeof(link_));
+  SetIRCv3Aware(&link_);
+  send_floor = 0;
+  have_store = 1;
+  account_raise_rc = channel_raise_rc = 1;
+  n_account_raises = n_channel_raises = 0;
+  the_channel = NULL;
+  memset(&chan_, 0, sizeof(chan_));
+  chan_.creationtime = CHAN_TS;
+  have_floor = 0;
+  n_merged = n_told = 0;
+  merge_rc = 1;
+  merged[0] = '\0';
+  n_sent = 0;
+  n_warned = 0;
+  n_hlc = 0;
+  memset(&hlc_seen, 0, sizeof(hlc_seen));
+  floor_alive = 1;
+  assert_true(md_stamp_format(stamp_text, sizeof(stamp_text), &st) > 0);
+  return 0;
+}
+
+/** sent[i] is "<sigil><target> <stamp> $cleared D", and a channel's
+ * ends " :<creation TS>". */
+static void is_floor_line(int i, const char *target)
+{
+  char want[256];
+
+  snprintf(want, sizeof(want), "%s %s $cleared D", target, stamp_text);
+  if (target[0] == '%')
+    snprintf(want + strlen(want), sizeof(want) - strlen(want), " :%d",
+             CHAN_TS);
+  assert_string_equal(sent[i].line, want);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+static void a_floor_that_raises_is_relayed_on(void **state)
+{
+  (void)state;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_account_raises, 1);
+  assert_int_equal(n_sent, 1);
+  assert_null(sent[0].to);
+  assert_ptr_equal(sent[0].butone, &link_);     /* not back where it came */
+  assert_ptr_equal(sent[0].from, &origin);
+  is_floor_line(0, "=ann");
+}
+
+static void a_floor_already_here_stops(void **state)
+{
+  (void)state;
+  account_raise_rc = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(n_sent, 0);
+  the_channel = &chan_;
+  channel_raise_rc = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 0);
+  assert_int_equal(n_sent, 0);
+}
+
+static void without_a_floor_kept_here_it_is_relayed(void **state)
+{
+  (void)state;
+  have_floor = 1;
+  have_store = 0;                                 /* no store */
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_account_raises, 0);
+  /* Nothing kept here, so nothing swept: no failed walk, no warning, no
+   * retry (review finding 2). */
+  assert_int_equal(n_merged, 0);
+  assert_int_equal(n_warned, 0);
+  assert_int_equal(mdsync_sweep_retry('=', "ann", 0), 0);
+  assert_int_equal(n_sent, 1);
+  have_store = 1;
+  account_raise_rc = -1;                          /* the store refused */
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 1);
+  assert_int_equal(n_channel_raises, 0);          /* no such channel */
+  assert_int_equal(n_sent, 3);
+  is_floor_line(2, "%#c");
+  assert_int_equal(n_merged, 0);
+  assert_int_equal(n_warned, 0);
+}
+
+static void sending_waits_for_the_feature(void **state)
+{
+  (void)state;
+  mdsync_floor_send(NULL, '=', "ann", &st);
+  assert_int_equal(n_sent, 0);
+  send_floor = 1;
+  mdsync_floor_send(NULL, '=', "ann", &st);
+  mdsync_floor_send(&link_, '%', "#c", &st);      /* no such channel here */
+  assert_int_equal(n_sent, 1);
+  the_channel = &chan_;
+  mdsync_floor_send(&link_, '%', "#c", &st);
+  assert_int_equal(n_sent, 2);
+  assert_null(sent[0].to);
+  assert_null(sent[0].butone);
+  assert_ptr_equal(sent[0].from, &me);
+  is_floor_line(0, "=ann");
+  assert_ptr_equal(sent[1].to, &link_);
+  is_floor_line(1, "%#c");
+}
+
+static void a_pull_answer_carries_the_floor_first(void **state)
+{
+  char *accounts[1] = { "ann" };
+  (void)state;
+  have_floor = 1;
+  mdsync_answer_pull(&link_, 3, 'R', accounts, 1);
+  assert_int_equal(n_sent, 2);                    /* bio, MD . */
+  assert_null(strstr(sent[0].line, "$cleared"));
+  n_sent = 0;
+  send_floor = 1;
+  mdsync_answer_pull(&link_, 3, 'R', accounts, 1);
+  assert_int_equal(n_sent, 3);
+  is_floor_line(0, "=ann");                       /* before the rows */
+  assert_ptr_equal(sent[0].to, &link_);
+}
+
+/* A floor raised from the wire converts the rows held here that are older
+ * than it; they are told here, and each tombstone goes to every link but
+ * the one the floor came from (review finding 1's second face). */
+static void a_raised_floor_sweeps_the_rows_held(void **state)
+{
+  char want[256];
+  (void)state;
+  have_floor = 1;
+  snprintf(want, sizeof(want), "=ann %s bio D", stamp_text);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_merged, 1);
+  assert_string_equal(merged, "bio");
+  assert_int_equal(n_told, 1);
+  assert_int_equal(n_sent, 2);                    /* the floor, the tombstone */
+  is_floor_line(0, "=ann");
+  assert_string_equal(sent[1].line, want);
+  assert_null(sent[1].to);
+  assert_ptr_equal(sent[1].butone, &link_);       /* not the floor's link */
+  assert_ptr_equal(sent[1].from, &me);
+  the_channel = &chan_;
+  n_merged = n_told = n_sent = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 1);
+  assert_int_equal(n_merged, 1);
+  assert_int_equal(n_told, 1);
+  assert_int_equal(n_sent, 2);
+  snprintf(want, sizeof(want), "%%#c %s bio D", stamp_text);
+  assert_string_equal(sent[1].line, want);
+  assert_ptr_equal(sent[1].butone, &link_);
+  account_raise_rc = 0;                           /* not raised: no sweep */
+  channel_raise_rc = 0;
+  n_merged = 0;
+  mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0);
+  assert_int_equal(n_merged, 0);
+}
+
+/* Review finding 1: a floor taken from the wire moves this server's clock,
+ * as a taken row does, so a write made here after it is stamped past it.
+ * One that stops here, or belongs to another incarnation, does not. */
+static void a_taken_floor_moves_the_clock(void **state)
+{
+  (void)state;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_hlc, 1);
+  assert_true(hlc_seen.physical_ms == st.ms);
+  assert_int_equal(hlc_seen.logical, st.logical);
+  assert_int_equal(hlc_seen.node_id, st.node);
+  have_store = 0;                                 /* relayed, not kept */
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_hlc, 2);
+  the_channel = &chan_;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+                                        CHAN_TS + 1), 0);
+  assert_int_equal(n_hlc, 2);
+  have_store = 1;
+  account_raise_rc = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(n_hlc, 2);
+}
+
+/* Review minor: a floor past its life (this server's tombstone lifetime)
+ * is neither sent, taken nor relayed, nor carried by a pull answer. */
+static void a_dead_floor_goes_nowhere(void **state)
+{
+  char *accounts[1] = { "ann" };
+  (void)state;
+  floor_alive = 0;
+  send_floor = 1;
+  have_floor = 1;
+  mdsync_floor_send(NULL, '=', "ann", &st);
+  assert_int_equal(n_sent, 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(n_account_raises, 0);
+  assert_int_equal(n_sent, 0);
+  assert_int_equal(n_hlc, 0);
+  mdsync_answer_pull(&link_, 3, 'R', accounts, 1);
+  assert_int_equal(n_sent, 2);                    /* bio, MD . */
+  assert_null(strstr(sent[0].line, "$cleared"));
+}
+
+/* M4 fix round: a local channel's floor never crosses a link, either way. */
+static void a_local_channels_floor_stays_here(void **state)
+{
+  (void)state;
+  send_floor = 1;
+  the_channel = &chan_;
+  mdsync_floor_send(NULL, '%', "&c", &st);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "&c", &st, CHAN_TS), 0);
+  assert_int_equal(n_sent, 0);
+  assert_int_equal(n_channel_raises, 0);
+}
+
+/* M4 fix round: a lower floor that meets a higher one here sends ours on,
+ * to every link; an equal one stops. */
+static void a_higher_floor_here_goes_on_instead(void **state)
+{
+  struct md_stamp lower = st_floor(), same = st_floor();
+  char want[256], text[MD_STAMP_BUFSIZE];
+  (void)state;
+  lower.ms -= 1000;
+  have_floor = 1;
+  account_raise_rc = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &lower, 0), 0);
+  assert_int_equal(n_sent, 1);
+  assert_null(sent[0].to);
+  assert_null(sent[0].butone);                    /* the sender's too */
+  assert_ptr_equal(sent[0].from, &me);
+  same = st_floor();
+  assert_true(md_stamp_format(text, sizeof(text), &same) > 0);
+  snprintf(want, sizeof(want), "=ann %s $cleared D", text);
+  assert_string_equal(sent[0].line, want);
+  n_sent = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0), 0);
+  assert_int_equal(n_sent, 0);
+  /* A channel's too, with this incarnation's TS (round 3). */
+  n_sent = 0;
+  the_channel = &chan_;
+  channel_raise_rc = 0;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &lower,
+                                        CHAN_TS), 0);
+  assert_int_equal(n_sent, 1);
+  assert_null(sent[0].butone);
+  snprintf(want, sizeof(want), "%%#c %s $cleared D :%d", text, CHAN_TS);
+  assert_string_equal(sent[0].line, want);
+}
+
+/* M4 fix round 3: a channel's floor names the incarnation it was raised
+ * in; where the channel has another TS (the other side of a TS burst) it
+ * is dropped -- not raised, swept or relayed. */
+static void another_incarnations_floor_is_dropped(void **state)
+{
+  (void)state;
+  have_floor = 1;
+  the_channel = &chan_;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+                                        CHAN_TS + 1), 0);
+  assert_int_equal(n_channel_raises, 0);
+  assert_int_equal(n_merged, 0);
+  assert_int_equal(n_sent, 0);
+  channel_raise_rc = 0;                           /* nor sent on unasked */
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+                                        CHAN_TS - 1), 0);
+  assert_int_equal(n_sent, 0);
+}
+
+/* M4 fix round: a sweep that failed is tried again by the next copy of
+ * the floor, once. */
+static void a_failed_sweep_is_tried_again(void **state)
+{
+  struct md_stamp same = st_floor();
+  (void)state;
+  have_floor = 1;
+  merge_rc = -1;
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_merged, 1);
+  merge_rc = 1;
+  account_raise_rc = 0;
+  mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0);
+  assert_int_equal(n_merged, 2);                  /* swept again */
+  mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0);
+  assert_int_equal(n_merged, 2);                  /* done: not again */
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup(a_floor_that_raises_is_relayed_on, setup),
+    cmocka_unit_test_setup(a_floor_already_here_stops, setup),
+    cmocka_unit_test_setup(without_a_floor_kept_here_it_is_relayed, setup),
+    cmocka_unit_test_setup(sending_waits_for_the_feature, setup),
+    cmocka_unit_test_setup(a_pull_answer_carries_the_floor_first, setup),
+    cmocka_unit_test_setup(a_raised_floor_sweeps_the_rows_held, setup),
+    cmocka_unit_test_setup(a_local_channels_floor_stays_here, setup),
+    cmocka_unit_test_setup(a_higher_floor_here_goes_on_instead, setup),
+    cmocka_unit_test_setup(a_failed_sweep_is_tried_again, setup),
+    cmocka_unit_test_setup(another_incarnations_floor_is_dropped, setup),
+    cmocka_unit_test_setup(a_taken_floor_moves_the_clock, setup),
+    cmocka_unit_test_setup(a_dead_floor_goes_nowhere, setup),
+  };
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

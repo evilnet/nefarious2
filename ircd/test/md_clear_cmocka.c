@@ -110,16 +110,24 @@ static const struct event *event_of(enum what what, const char *key)
 static int have_store = 1;
 int metadata_lmdb_is_available(void) { return have_store; }
 
-void metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
 {
   (void)account;
   note(W_FLOOR, NULL, tc);
+  return 1;
 }
 
-void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
 {
   (void)chptr;
   note(W_FLOOR, NULL, st);
+  return 1;
+}
+
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  (void)one; (void)sigil; (void)target; (void)st;
 }
 
 int metadata_account_stamp_past(const char *account, const char *key,
