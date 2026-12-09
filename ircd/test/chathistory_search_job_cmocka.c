@@ -1121,6 +1121,41 @@ static void an_around_page_limit_past_the_bound_is_cut(void **state)
   assert_lines(1, "E CD7 0 T");
 }
 
+
+/** H8: one REDACT catch-up per store at a time, but a store that left is
+ * not the one out: the catch-up still out to it was marked as it left, so
+ * its return (a quick relink under the same numeric) starts its own. */
+static void a_store_that_left_is_not_the_catch_up_out(void **state)
+{
+  static struct FedRequest req;
+  static struct RdxCatchup rc;
+
+  (void)state;
+  memset(&req, 0, sizeof req);
+  memset(&rc, 0, sizeof rc);
+  ircd_strncpy(rc.store_yxx, "AF", sizeof rc.store_yxx);
+  req.completion_cb = complete_redact_catchup;
+  req.cb_data = &rc;
+  fed_requests[0] = &req;
+
+  assert_ptr_equal(rdx_catchup_out("AF"), &rc);   /* a second ad: no second */
+  assert_null(rdx_catchup_out("AG"));
+
+  rdx_catchup_store_left("AG");      /* another store left */
+  assert_ptr_equal(rdx_catchup_out("AF"), &rc);
+
+  rdx_catchup_store_left("AF");
+  assert_true(rc.left);
+  assert_null(rdx_catchup_out("AF"));             /* its return starts one */
+
+  /* Its answer, when it comes, may be another store's: no watermark moves
+   * (history_redact_watermark_set is never() here). */
+  rc.round = 1;
+  complete_redact_catchup(&req);
+
+  fed_requests[0] = NULL;
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1152,6 +1187,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_negative_page_limit_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_after_page_of_limit_0_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_around_page_limit_past_the_bound_is_cut, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_that_left_is_not_the_catch_up_out, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -1224,7 +1260,8 @@ int presence_was_present(const char *p0, int p1, const char *p2, int64_t p3) { n
 int rdx_reply_parse(int p0, char **p1, struct rdx_reply *p2) { never("rdx_reply_parse"); }
 enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decide"); }
 int rdx_retry_next_delay(int p0) { never("rdx_retry_next_delay"); }
-enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, uint64_t p5, uint64_t *p6) { never("rdx_watermark_decide"); }
+/* A cut round keeps the watermark; any other is not this file's path. */
+enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, uint64_t p5, uint64_t *p6) { if (p0) return RDX_WM_KEEP; never("rdx_watermark_decide past a cut"); }
 int redact_apply_row(struct Client *p0, struct Channel *p1, const char *p2, const char *p3, uint64_t p4, const char *p5, const char *p6, const char *p7, int p8) { never("redact_apply_row"); }
 int redact_row_judge(const char *p0, const char *p1) { never("redact_row_judge"); }
 int replay_pm_display_nick(struct Client *p0, const char *p1, char *p2, size_t p3) { never("replay_pm_display_nick"); }

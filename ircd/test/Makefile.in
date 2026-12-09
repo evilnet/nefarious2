@@ -118,6 +118,7 @@ CMOCKA_TESTPROGS = \
 	dbuf_find_line_cmocka \
 	input_hold_cmocka \
 	s2s_handlers_cmocka \
+	burst_gate_release_cmocka \
 	services_reply_cmocka \
 	webhook_eventlog_cmocka \
 	crdt_hlc_cmocka \
@@ -259,6 +260,7 @@ DEP_SRC = \
 	dbuf_find_line_cmocka.c \
 	input_hold_cmocka.c \
 	s2s_handlers_cmocka.c \
+	burst_gate_release_cmocka.c \
 	services_reply_cmocka.c \
 	webhook_subject_cmocka.c \
 	kc_webhook_sig_cmocka.c \
@@ -938,6 +940,15 @@ S2S_HANDLERS_CMOCKA_OBJS = s2s_handlers_cmocka.o ../m_burst.o ../m_destruct.o \
 	../match.o
 s2s_handlers_cmocka: $(S2S_HANDLERS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(S2S_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# burst_gate_release tests - what the release of a gated burst sends after
+# it (the away restate, the storage ads): the REAL ../s_serv.c, included
+# and garbage-collected; the rest of the ircd the burst reaches is stubbed.
+burst_gate_release_cmocka.o: ${srcdir}/burst_gate_release_cmocka.c ../s_serv.c
+	${CC} ${CFLAGS} -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/burst_gate_release_cmocka.c
+
+burst_gate_release_cmocka: burst_gate_release_cmocka.o
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections burst_gate_release_cmocka.o $(CMOCKA_LIBS)
 
 # services_reply tests - which local client a services reply reaches and
 # what it does to it: the REAL m_account.o and m_sasl.o, with numnicks.o

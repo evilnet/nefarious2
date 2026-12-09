@@ -127,6 +127,12 @@ static struct Server me_serv;
 /* sasl_mechanisms_server_linked() calls, and the server of the last. */
 static int nsasl_linked;
 static struct Client *sasl_linked_by;
+/* chathistory_link_ready() calls (the storage ads), and the link of the last. */
+static int nreflood;
+static struct Client *reflood_to;
+/* The link bounce_release_idle_gates() releases, if any (its gate is
+ * cleared, as server_release_burst_gate() does). */
+static struct Client *gate_released_at_eb;
 
 static struct Client *fake_client(const char *name, int status)
 {
@@ -400,6 +406,9 @@ static int world_setup(void **state)
   feat_excepts = 0;
   nsasl_linked = 0;
   sasl_linked_by = NULL;
+  nreflood = 0;
+  reflood_to = NULL;
+  gate_released_at_eb = NULL;
   flushed_exrem = flushed_exadd = flushed_dest = 0;
   nflushes = 0;
   nstore_changed = 0;
@@ -1191,24 +1200,16 @@ void chathistory_server_eob(struct Client *server)
   (void)server;
 }
 
-void chathistory_reflood_ads(struct Client *newpeer)
+void chathistory_link_ready(struct Client *newpeer)
 {
-  (void)newpeer;
-}
-
-int send_channel_advertisements(struct Client *cptr)
-{
-  (void)cptr;
-  return 0;
-}
-
-int history_coverage_days(void)
-{
-  return 0;
+  nreflood++;
+  reflood_to = newpeer;
 }
 
 void bounce_release_idle_gates(void)
 {
+  if (gate_released_at_eb)
+    ClearBurstGated(gate_released_at_eb);
 }
 
 void bounce_prune_stale_aliases(void)
@@ -2418,6 +2419,59 @@ static void test_end_of_burst_relayed(void **state)
   assert_ptr_equal(sasl_linked_by, ad);
 }
 
+/* A link ends its burst: the storage ads known here go to it once, at its
+ * EB when our burst to it is out (not gated), else at the gate's release
+ * (server_release_burst_gate), after the relays the gate dropped. */
+static void test_end_of_burst_refloods_the_storage_ads(void **state)
+{
+  struct Client *ac;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  SetFlag(ac, FLAG_IRCV3AWARE);
+  SetBurst(ac);
+
+  deliver(ms_end_of_burst, ac, ac, "");
+
+  assert_int_equal(nreflood, 1);
+  assert_ptr_equal(reflood_to, ac);
+
+  /* A repeated EB ends no burst: the ads went once. */
+  deliver(ms_end_of_burst, ac, ac, "");
+  assert_int_equal(nreflood, 1);
+}
+
+static void test_end_of_burst_of_a_gated_link_leaves_the_ads_to_the_release(void **state)
+{
+  struct Client *ac;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  SetFlag(ac, FLAG_IRCV3AWARE);
+  SetBurst(ac);
+  SetBurstGated(ac);
+
+  deliver(ms_end_of_burst, ac, ac, "");
+
+  assert_true(IsBurstGated(ac));
+  assert_int_equal(nreflood, 0);
+}
+
+/* Released by its own EB: the release sent the ads, the EB sends none. */
+static void test_end_of_burst_that_releases_the_gate_leaves_the_ads_to_it(void **state)
+{
+  struct Client *ac;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  SetFlag(ac, FLAG_IRCV3AWARE);
+  SetBurst(ac);
+  SetBurstGated(ac);
+  gate_released_at_eb = ac;
+
+  deliver(ms_end_of_burst, ac, ac, "");
+
+  assert_false(IsBurstGated(ac));
+  assert_int_equal(nreflood, 0);
+}
+
 static void test_end_of_burst_ack_from_a_user(void **state)
 {
   struct Client *ac, *alice;
@@ -2509,6 +2563,9 @@ int main(void)
     T(test_end_of_burst_from_a_server),
     T(test_end_of_burst_from_a_user),
     T(test_end_of_burst_relayed),
+    T(test_end_of_burst_refloods_the_storage_ads),
+    T(test_end_of_burst_of_a_gated_link_leaves_the_ads_to_the_release),
+    T(test_end_of_burst_that_releases_the_gate_leaves_the_ads_to_it),
     T(test_end_of_burst_ack_from_a_user),
     T(test_burst_from_a_user),
     T(test_destruct_from_a_user),
