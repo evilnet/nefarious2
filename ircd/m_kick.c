@@ -318,14 +318,14 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
     if (IsDelayedJoin(member)) {
       /* If it's a delayed join, only send the KICK to the person doing
-       * the kicking and the victim.  Tagged as the channel's copies of a
+       * the kicking and the victim's own connections here (the user and
+       * its session's devices: channel_kick_hidden).  Tagged as the channel's copies of a
        * KICK are (the kick's msgid and @time); the kicker is shown the
        * hidden member's JOIN first, under that JOIN's own msgid and
        * time, and a labeled KICK gets both lines in one batch. */
       int lb = labeled_batch_start(cptr);
 
-      if (MyUser(who))
-        sendcmdto_one_event(sptr, CMD_KICK, who, 0, "%H %C :%s", chptr, who, comment);
+      channel_kick_hidden(chptr, sptr, who, comment);
       if (member->join_msgid[0])
         sendcmdto_set_client_event(member->join_msgid,
                                    (uint64_t)member->join_tv.tv_sec * 1000
@@ -491,9 +491,11 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         sendcmdto_set_client_event(kick_msgid, kick_time_ms);
 
       if (IsDelayedJoin(member)) {
-        if (MyUser(who))
-          sendcmdto_one(IsServer(sptr) ? &his : sptr, CMD_KICK,
-                        who, "%H %C :%s", chptr, who, comment);
+        /* Only the victim's own connections here knew it was a member:
+         * the user if it is ours, its session's devices whether it is or
+         * not (H9 fix round: a device here of a remote member kept the
+         * channel). */
+        channel_kick_hidden(chptr, IsServer(sptr) ? &his : sptr, who, comment);
       } else {
         sendcmdto_channel_butserv_butone(IsServer(sptr) ? &his : sptr, CMD_KICK,
                                          chptr, NULL, 0, "%H %C :%s", chptr, who,

@@ -22,6 +22,12 @@
  *    under.
  *  - A TOPIC from another server whose time parse.c replaced: the JOIN is
  *    before the TOPIC, under the derived id, in each channel it names.
+ *  - CLEARMODE #c D, tagged, untagged and with FEAT_MSGID off (the REAL
+ *    m_clearmode.c too): the MODE's and the reveal JOIN's ids made from
+ *    the event's, the relay's tag, the rows, the membership's JOIN
+ *    restamped; and with the line's time replaced, the JOIN before it.
+ *  - A hidden member's JOIN stores no row; a QUIT's or a NICK's row is
+ *    not stored where the member is hidden or a zombie.
  */
 #include "config.h"
 
@@ -51,6 +57,7 @@
 #include "s_conf.h"
 #include "send.h"
 #include "struct.h"
+#include "querycmds.h"
 
 /* ------------------------------------------------------------------ */
 /* The lines                                                           */
@@ -139,10 +146,13 @@ unsigned long MsgIdCounter;
 int log_inassert;
 
 static int join_on_removedelay;
+static int msgid_off;
 int feature_bool(enum Feature feat)
 {
   switch (feat) {
   case FEAT_MSGID:
+    return !msgid_off;
+  case FEAT_CHATHISTORY_STORE:
   case FEAT_P10_MESSAGE_TAGS:
   case FEAT_CAP_server_time:
   case FEAT_CONFIG_OPERCMDS:
@@ -206,8 +216,13 @@ uint64_t history_event_time_ms(struct Client *link)
     return cli_s2s_time_ms(link);
   return hlc_global()->physical_ms;
 }
-/* No history store: no row is written. */
-int history_is_available(void) { return 0; }
+/* No history store, unless a case opens one (store_on): then each row
+ * written is kept, by type and msgid; else a row is a failure. */
+static int store_on;
+#define MAXROWS 8
+static struct { enum HistoryMessageType type; char msgid[32]; } rows[MAXROWS];
+static int nrows;
+int history_is_available(void) { return store_on; }
 void history_format_ms(char *buf, size_t buflen, uint64_t ms) { buf[0] = '\0'; }
 const char *history_owner_of(char *buf, size_t size, struct Client *sptr) { return NULL; }
 int history_store_message(const char *msgid, const char *timestamp,
@@ -216,9 +231,21 @@ int history_store_message(const char *msgid, const char *timestamp,
                           enum HistoryMessageType type,
                           const char *content, const char *client_tags,
                           const char *owner)
-{ fail(); return -1; }
+{
+  if (!store_on)
+    fail();
+  if (nrows < MAXROWS) {
+    rows[nrows].type = type;
+    ircd_strncpy(rows[nrows].msgid, msgid ? msgid : "", sizeof(rows[0].msgid));
+    nrows++;
+  }
+  return 0;
+}
 int rcv_store_open(int require_auth, unsigned int authusers,
-                   int public_history, int nostorage) { return 0; }
+                   int public_history, int nostorage)
+{
+  return store_on && !nostorage;
+}
 void history_recv_reset(struct Channel *chptr) {}
 int history_restamp_incarnation(const char *channel, time_t from, time_t to) { return 0; }
 void history_recv_update(struct Channel *chptr) {}
@@ -269,6 +296,26 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
                                         const char *value, int visibility,
                                         int old_visibility,
                                         struct Client *butone) {}
+
+/* What a JOIN through joinbuf_join() reaches: the membership is real,
+ * the rest (presence, the session's devices, metadata, the channel's
+ * end) does nothing here. */
+struct UserStatistics UserStats;
+int64_t presence_event_time(const char *msgid, uint64_t event_ms) { return 0; }
+void presence_set_event_time(int64_t t) {}
+void presence_on_channel_add(struct Client *who, struct Channel *chptr) {}
+void presence_on_channel_remove(struct Client *who, struct Channel *chptr) {}
+void bounce_alias_join_echo_quiet(int quiet) {}
+void bounce_sync_alias_join(struct Channel *chptr, struct Client *who) {}
+void bounce_sync_alias_part(struct Channel *chptr, struct Client *who) {}
+void bounce_send_alias_join_replies(struct Channel *chptr, struct Client *who) {}
+void metadata_send_join_notifications(struct Client *joiner,
+                                      struct Channel *chptr) {}
+void metadata_free_channel(struct Channel *chptr) {}
+void remove_destruct_event(struct Channel *chptr) {}
+void schedule_destruct_event_48h(struct Channel *chptr) {}
+void relocate_tombstone_channel_gone(struct Channel *chptr) {}
+int hRemChannel(struct Channel *chptr) { return 0; }
 
 /* ------------------------------------------------------------------ */
 /* Servers, users, channels                                            */
@@ -381,6 +428,8 @@ static int setup(void **state)
   hlc_init(1);
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
+  msgid_off = store_on = nrows = 0;
+  memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
   memset(lines, 0, sizeof(lines));
   sendcmdto_set_inbound_link(NULL);
@@ -540,12 +589,235 @@ static void replaced_time_join_before_its_topic(void **state)
   assert_string_not_equal(id_of(join_line[0]), id_of(join_line[1]));
 }
 
+/* ------------------------------------------------------------------ */
+/* CLEARMODE: one event, one id on every server (H9)                    */
+/* ------------------------------------------------------------------ */
+
+static struct fake_client dev;
+
+/** #c is +D with the watcher in it and hid1, another server's user,
+ * hidden; a device of hid1's session here is in it too, filed with a
+ * copy of hid1's hidden-time JOIN id.  JOIN_ON_REMOVEDELAY is on, so a
+ * -D reveals hid1. */
+static struct Channel *clearmode_world(struct Membership **hm,
+                                       struct Membership **dm)
+{
+  struct Channel *c = chan_new("#c", MODE_DELJOINS, 0);
+
+  user_init(&hid1, &peer, "hiddennick", "AAC");
+  user_init(&dev, &me, "devnick", "AAD");
+  SetFlag(&dev.cli, FLAG_BOUNCER_ALIAS);
+  dev.user.alias_primary = &hid1.cli;
+  join(c, &watcher, 0);
+  *hm = join(c, &hid1, CHFL_DELAYED);
+  *dm = join(c, &dev, CHFL_ALIAS);
+  strcpy((*hm)->join_msgid, "hiddentimeid01");
+  strcpy((*dm)->join_msgid, "hiddentimeid01");
+  join_on_removedelay = 1;
+  return c;
+}
+
+/** CLEARMODE #c D from another server, its line tagged @a event at
+ * @a line_ms (0: untagged). */
+static void clearmode_from_peer(const char *event, uint64_t line_ms)
+{
+  char chname[] = "#c", control[] = "D";
+  char *parv[] = { "", chname, control, NULL };
+
+  strcpy(cli_s2s_msgid(&peer), event ? event : "");
+  cli_s2s_time_ms(&peer) = line_ms;
+  sendcmdto_set_inbound_link(&peer);
+  ms_clearmode(&peer, &peer, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+  sendcmdto_set_inbound_link(NULL);
+  cli_s2s_msgid(&peer)[0] = '\0';
+  cli_s2s_time_ms(&peer) = 0;
+}
+
+/** A tagged CLEARMODE: its MODE takes the id made from the line's and
+ * the text it shows, the JOIN it reveals the one made from the line's
+ * and the member, 1 ms before it; the relay carries the line's id on;
+ * the store keeps those two rows; and the member and its device here
+ * have the reveal's JOIN as theirs from now on. */
+static void clearmode_tagged_one_event(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *hm, *dm;
+  char event[16], t7[8], want[16];
+  const char *mode_line, *join_line, *relay;
+
+  clearmode_world(&hm, &dm);
+  store_on = 1;
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  clearmode_from_peer(event, now);
+
+  mode_line = line_with(" MODE #c ", "-D", 0);
+  join_line = line_with("hiddennick!", " JOIN #c", 0);
+  assert_true(msgid_derive_chunk(want, sizeof(want), event, "#c", "-D"));
+  assert_string_equal(id_of(mode_line), want);
+  assert_true(ms_of(mode_line) == now);
+  assert_string_equal(id_of(join_line), derived(event, "#c", &hid1));
+  assert_true(ms_of(join_line) == now - 1);
+  relay = line_with("AC CM #c D", "", 0);
+  assert_non_null(relay);
+  assert_string_equal(id_of(relay), event);
+
+  assert_int_equal(nrows, 2);
+  assert_int_equal(rows[0].type, HISTORY_JOIN);
+  assert_string_equal(rows[0].msgid, derived(event, "#c", &hid1));
+  assert_int_equal(rows[1].type, HISTORY_MODE);
+  assert_string_equal(rows[1].msgid, want);
+
+  assert_false(IsDelayedJoin(hm));
+  assert_string_equal(hm->join_msgid, derived(event, "#c", &hid1));
+  assert_string_equal(dm->join_msgid, hm->join_msgid);
+  assert_true((uint64_t)hm->join_tv.tv_sec * 1000
+              + hm->join_tv.tv_usec / 1000 == now - 1);
+  assert_true(dm->join_tv.tv_sec == hm->join_tv.tv_sec
+              && dm->join_tv.tv_usec == hm->join_tv.tv_usec);
+}
+
+/** An untagged CLEARMODE (services, or a server from before H9): the
+ * event's id is minted here before anything flushes, its MODE and JOIN
+ * are made from it, and the relay carries it, so the servers past us
+ * show the same ids. */
+static void clearmode_untagged_minted_here(void **state)
+{
+  struct Membership *hm, *dm;
+  char want[16], event[16];
+  const char *mode_line, *join_line, *relay;
+
+  clearmode_world(&hm, &dm);
+  clearmode_from_peer(NULL, 0);
+
+  relay = line_with("AC CM #c D", "", 0);
+  assert_non_null(relay);
+  assert_int_equal(strncmp(relay, "@A", 2), 0);
+  ircd_strncpy(event, id_of(relay), sizeof(event));
+  mode_line = line_with(" MODE #c ", "-D", 0);
+  join_line = line_with("hiddennick!", " JOIN #c", 0);
+  assert_true(msgid_derive_chunk(want, sizeof(want), event, "#c", "-D"));
+  assert_string_equal(id_of(mode_line), want);
+  assert_string_equal(id_of(join_line), derived(event, "#c", &hid1));
+  assert_true(ms_of(join_line) + 1 == ms_of(mode_line));
+  assert_true(ms_of(mode_line) == msgid_decode_time_ms(event));
+}
+
+/** With FEAT_MSGID off nothing is named here: the lines to clients carry
+ * no msgid, and the relay is the plain line.  (Toward a tag-aware link
+ * it gets the send layer's own fresh tag, as every relay that asks for
+ * tags does with no id of its own -- KICK, TOPIC.) */
+static void clearmode_msgid_off_untagged(void **state)
+{
+  struct Membership *hm, *dm;
+  int i, relays = 0, modes = 0;
+
+  clearmode_world(&hm, &dm);
+  msgid_off = 1;
+  clearmode_from_peer(NULL, 0);
+
+  for (i = 0; i < nlines; i++) {
+    assert_null(strstr(lines[i], "msgid="));
+    if (!strcmp(lines[i], "AC CM #c D"))
+      relays++;
+    if (strstr(lines[i], " MODE #c -D"))
+      modes++;
+  }
+  assert_int_equal(relays, 1);
+  assert_true(modes > 0);
+  assert_false(IsDelayedJoin(hm));
+  /* nothing to restamp with: the member keeps its JOIN's */
+  assert_string_equal(hm->join_msgid, "hiddentimeid01");
+}
+
+/** A tagged CLEARMODE whose time parse.c replaced (its msgid 5 minutes
+ * ahead of us): the MODE is shown at the line's time, and the JOIN it
+ * reveals 1 ms before that -- not 1 ms before the msgid's time, 5
+ * minutes after its MODE. */
+static void clearmode_replaced_time_join_before_its_mode(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *hm, *dm;
+  char event[16], t7[8];
+  const char *mode_line, *join_line;
+
+  clearmode_world(&hm, &dm);
+  inttobase64_64(t7, now + 300000, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  clearmode_from_peer(event, now);
+
+  mode_line = line_with(" MODE #c ", "-D", 0);
+  join_line = line_with("hiddennick!", " JOIN #c", 0);
+  assert_true(ms_of(mode_line) == now);
+  assert_string_equal(id_of(join_line), derived(event, "#c", &hid1));
+  assert_true(ms_of(join_line) == now - 1);
+  assert_true((uint64_t)hm->join_tv.tv_sec * 1000
+              + hm->join_tv.tv_usec / 1000 == now - 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* A hidden member's rows (H9)                                         */
+/* ------------------------------------------------------------------ */
+
+/** A local user joins #h, +D, and #v, not: #v stores its JOIN, #h stores
+ * none -- the channel never saw it; the reveal's JOIN is the row. */
+static void hidden_join_stores_no_row(void **state)
+{
+  struct Channel *h = chan_new("#h", MODE_DELJOINS, 0);
+  struct Channel *v = chan_new("#v", 0, 0);
+  struct JoinBuf jbuf;
+
+  user_init(&actor, &me, "joiner", "AAB");
+  join(h, &watcher, 0);
+  join(v, &watcher, 0);
+  store_on = 1;
+
+  joinbuf_init(&jbuf, &actor.cli, &actor.cli, JOINBUF_TYPE_JOIN, 0, 0);
+  joinbuf_join(&jbuf, v, 0);
+  assert_int_equal(nrows, 1);
+  assert_int_equal(rows[0].type, HISTORY_JOIN);
+  joinbuf_join(&jbuf, h, 0);
+  assert_int_equal(nrows, 1);
+  assert_true(IsDelayedJoin(find_member_link(h, &actor.cli)));
+  sendcmdto_reset_s2s_overrides();
+}
+
+/** The gate for a QUIT's or a NICK's row in each of the member's
+ * channels: none where it is hidden or a zombie (the live lines skip
+ * both), none in a +P channel. */
+static void member_event_rows_skip_hidden_and_zombie(void **state)
+{
+  struct Channel *c = chan_new("#q", MODE_DELJOINS, 0);
+  struct Membership *m;
+
+  user_init(&actor, &me, "quitter", "AAB");
+  join(c, &watcher, 0);
+  m = join(c, &actor, 0);
+  store_on = 1;
+
+  assert_true(channel_store_member_wanted(m, 1));
+  m->status = CHFL_DELAYED;
+  assert_false(channel_store_member_wanted(m, 1));
+  m->status = CHFL_ZOMBIE;
+  assert_false(channel_store_member_wanted(m, 1));
+  m->status = 0;
+  c->mode.exmode |= EXMODE_NOSTORAGE;
+  assert_false(channel_store_member_wanted(m, 1));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(topic_two_channels_two_join_ids, setup),
     cmocka_unit_test_setup(mode_split_join_named_after_its_mode, setup),
     cmocka_unit_test_setup(replaced_time_join_before_its_topic, setup),
+    cmocka_unit_test_setup(clearmode_tagged_one_event, setup),
+    cmocka_unit_test_setup(clearmode_untagged_minted_here, setup),
+    cmocka_unit_test_setup(clearmode_msgid_off_untagged, setup),
+    cmocka_unit_test_setup(clearmode_replaced_time_join_before_its_mode, setup),
+    cmocka_unit_test_setup(hidden_join_stores_no_row, setup),
+    cmocka_unit_test_setup(member_event_rows_skip_hidden_and_zombie, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

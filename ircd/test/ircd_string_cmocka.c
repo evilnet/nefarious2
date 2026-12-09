@@ -2170,6 +2170,38 @@ static void test_msgid_decode_strict_form(void **state)
 
 /* #214: a reference id stamped further ahead of now than the HLC's own
  * forward slack was not minted by this server family. */
+/* H9 fix round: each MODE line of a CLEARMODE is named after the event
+ * and what it shows -- the same line the same id everywhere, two lines
+ * (or one event cut in another order) two ids, at the event's time and
+ * never a reveal JOIN's id. */
+static void test_msgid_derive_chunk(void **state)
+{
+  const unsigned long long now = 1794500000000ULL;
+  char ev[16], t7[8], a[16], b[16];
+  uint64_t ms = 0;
+  uint16_t logical = 0;
+  (void)state;
+
+  msgid_encode7(t7, now);
+  snprintf(ev, sizeof(ev), "AB" "AAa" "%s" "LK", t7);
+
+  assert_int_equal(msgid_derive_chunk(a, sizeof(a), ev, "#c", "-vv x y"), 1);
+  assert_int_equal(strlen(a), 14);
+  assert_int_equal(msgid_decode_hlc(a, &ms, &logical), 1);
+  assert_int_equal((unsigned long long)ms, now);      /* the event's time */
+  assert_true(logical & 0x8000);
+  assert_string_not_equal(a, ev);
+  assert_int_equal(msgid_derive_chunk(b, sizeof(b), ev, "#C", "-vv x y"), 1);
+  assert_string_equal(a, b);
+  assert_int_equal(msgid_derive_chunk(b, sizeof(b), ev, "#c", "-vv y x"), 1);
+  assert_string_not_equal(a, b);
+  assert_int_equal(msgid_derive_chunk(b, sizeof(b), ev, "#d", "-vv x y"), 1);
+  assert_string_not_equal(a, b);
+  /* Not a minted event id: none. */
+  assert_int_equal(msgid_derive_chunk(b, sizeof(b), "legacy-id", "#c", "-v x"), 0);
+  assert_string_equal(b, "");
+}
+
 /* N067: a delayed-join reveal's JOIN is named after the event that shows
  * the member and the member's numeric. */
 static void test_msgid_derive_join(void **state)
@@ -2336,6 +2368,7 @@ int main(void)
     cmocka_unit_test(test_msgid_decode_strict_form),
     cmocka_unit_test(test_msgid_decode_ref_time_bound),
     cmocka_unit_test(test_msgid_derive_join),
+    cmocka_unit_test(test_msgid_derive_chunk),
         /* ircd_strncpy */
         cmocka_unit_test(test_ircd_strncpy_normal),
         cmocka_unit_test(test_ircd_strncpy_truncation),

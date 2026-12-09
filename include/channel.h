@@ -450,6 +450,10 @@ struct ModeBuf {
   struct Channel       *mb_channel;	/**< Channel they affect */
   unsigned int		mb_dest;	/**< Destination of MODE changes */
   unsigned int		mb_count;	/**< Number of modes w/args */
+  int			mb_line_id_used; /**< A chunk took the line's msgid */
+  char			mb_event_msgid[64]; /**< The event's msgid, if the
+					 *   caller has one (modebuf_event) */
+  uint64_t		mb_event_ms;	/**< ... and its time */
   struct {
     unsigned int	mbm_type;	/**< Type of argument */
     union {
@@ -624,6 +628,11 @@ extern int channel_store_open(const struct Channel *chptr);
  * act.  Per-user exclusions (+Y) stay at their sites.  Not used by CH W's
  * receiving side (process_write_forward), REDACT rows or PM stores. */
 extern int channel_store_wanted(const struct Channel *chptr, int ours);
+/** channel_store_wanted() for the row a member's own event (QUIT, NICK)
+ * stores in @a member's channel: never while the member is hidden (+D)
+ * or a zombie, the live lines' rule, nor in a +P channel. */
+extern int channel_store_member_wanted(const struct Membership *member,
+                                       int ours);
 /** Whether a server with no store write-forwards a channel row (CH W):
  * @a ours || channel_has_local_interest() (rcv_forward_wanted) -- a row it
  * only relays toward other servers is not forwarded.  @a ours as for
@@ -692,10 +701,26 @@ extern void del_invite(struct Client *cptr, struct Channel *chptr);
 extern void list_set_default(void); /* this belongs elsewhere! */
 
 extern void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr);
+extern int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
+                                      struct Client *victim);
+/* The KICK of a hidden (+D) member @a victim, from @a source: to the
+ * victim's own local connections alone -- the user, if it is ours, and
+ * the devices of its session here (IsOwnLocalConn) -- before the
+ * membership goes.  The channel never saw the member, so nobody else is
+ * told (H9). */
+extern void channel_kick_hidden(struct Channel *chptr, struct Client *source,
+                                struct Client *victim, const char *comment);
 /* @a event_msgid: the msgid of the event that shows the member, when the
  * caller has minted it already; NULL for the line's own or the one the
  * event is about to mint (see channel.c). */
 extern void RevealDelayedJoin(struct Membership *member, const char *event_msgid);
+/* RevealDelayedJoin() with @a event_ms, the time @a event_msgid's event
+ * is shown and stored at (0: its msgid's): the JOIN stays before it when
+ * that time is not the msgid's (a line's that parse.c replaced). */
+extern void RevealDelayedJoinAt(struct Membership *member,
+                                const char *event_msgid, uint64_t event_ms);
+extern void modebuf_event(struct ModeBuf *mbuf, const char *msgid,
+                          uint64_t ms);
 extern void CheckDelayedJoins(struct Channel *chan);
 
 extern void modebuf_init(struct ModeBuf *mbuf, struct Client *source,

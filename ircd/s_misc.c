@@ -292,15 +292,14 @@ static void store_quit_events(struct Client *sptr, const char *comment,
    * Same msgid is used across all channels — it's a single event.
    * DB keys are unique because channel name is part of the key. */
   for (member = cli_user(sptr)->channel; member; member = member->next_channel) {
-    /* Skip channels with +P (no storage) mode */
-    if (member->channel->mode.exmode & EXMODE_NOSTORAGE)
-      continue;
     /* The storage gate every channel row passes (channel_store_wanted, W5
      * Task 13), per channel: our own user's QUIT is ours; a remote one is
      * stored only where a member of ours is in the channel; and the
      * CHATHISTORY_REQUIRE_AUTH rule.  The quitter is still a member here,
-     * so it still counts toward the channel's authenticated members. */
-    if (!channel_store_wanted(member->channel, MyUser(sptr)))
+     * so it still counts toward the channel's authenticated members.  No
+     * row in a +P channel, nor where the quitter is hidden (+D) or a
+     * zombie: the channel was not shown this QUIT (H9 fix round). */
+    if (!channel_store_member_wanted(member, MyUser(sptr)))
       continue;
 
     history_store_message(msgid, timestamp, member->channel->chname, NULL,

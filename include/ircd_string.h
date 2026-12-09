@@ -199,6 +199,12 @@ extern uint64_t msgid_decode_time_ms(const char *msgid);
 extern int msgid_derive_join(char *out, size_t outlen, const char *event,
                              const char *chname, const char *server_yxx,
                              const char *user_yxx);
+/** The msgid of the MODE line showing @a text that event @a event shows in
+ * channel @a chname: the same on every server that shows that line for
+ * the event, at the event's time.  0 when @a event is not a minted msgid
+ * (see ircd_string.c). */
+extern int msgid_derive_chunk(char *out, size_t outlen, const char *event,
+                              const char *chname, const char *text);
 /** msgid_decode_time_ms(), also 0 when that time is more than
  * @a max_ahead_ms past @a now_ms (0 = no such bound): for ids clients
  * hand back as CHATHISTORY selectors.  @a now_ms is the later of the
