@@ -1412,6 +1412,10 @@ static void test_chunk_of_request(void **s)
   assert_int_equal(hm_chunk_of_request("Bj12", "Bj12"), 0);
   assert_int_equal(hm_chunk_of_request(NULL, "Bj12"), 0);
   assert_int_equal(hm_chunk_of_request("Bj12:AAAA", ""), 0);
+  assert_int_equal(hm_chunk_of_request("Bj12.AC:AAAA:AC", "Bj12"), 1);   /* H6 */
+  assert_int_equal(hm_chunk_of_request("Bj12K.AC:AAAA:AC", "Bj12"), 1);
+  assert_int_equal(hm_chunk_of_request("Bj12.A:AAAA", "Bj12"), 0);
+  assert_int_equal(hm_chunk_of_request("Bj123.AC:AAAA", "Bj12"), 0);
 }
 
 /* ---- W5 Task 15 fix round 3 ---- */
