@@ -222,6 +222,7 @@ int metadata_account_memory_unchanged(const char *a, const char *k,
 }
 int metadata_account_put_versioned(const char *a, const char *k, const char *v, int vis,
                                    const struct md_stamp *st) { never("metadata_account_put_versioned"); return -1; }
+int metadata_account_stamp_past(const char *a, const char *k, struct md_stamp *st) { never("metadata_account_stamp_past"); return -1; }
 int metadata_burst_lost(struct Client *l, struct Channel *ch) { never("metadata_burst_lost"); return 0; }
 int metadata_channel_floor_converts(struct Channel *ch, const char *k, const struct md_version *in,
                                     struct md_stamp *f) { never("metadata_channel_floor_converts"); return 0; }

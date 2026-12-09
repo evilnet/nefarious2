@@ -94,6 +94,12 @@ int metadata_account_put_versioned(const char *a, const char *k, const char *v,
   never("metadata_account_put_versioned");
   return -1;
 }
+int metadata_account_stamp_past(const char *a, const char *k, struct md_stamp *st)
+{
+  (void)a; (void)k; (void)st;
+  never("metadata_account_stamp_past");
+  return -1;
+}
 
 static int noted;                     /**< metadata_memory_stamp_take() calls */
 static struct md_stamp noted_stamp;
