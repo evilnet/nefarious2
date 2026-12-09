@@ -544,6 +544,29 @@ static void test_rcv_pm_leg_may_federate(void **state)
   assert_int_equal(rcv_pm_leg_may_federate(0, 0, 0), 0);
 }
 
+/* A catch-up leg asks unless the reserve held it; a held one waits, until
+ * its one deadline; past the deadline it goes with its local rows without
+ * asking, slot or not; one that may not wait never waits. */
+static void test_rcv_catchup_leg_slot(void **state)
+{
+  const int64_t now = 1700000000;
+  (void)state;
+
+  /* Not held: ask, first try or still within the wait. */
+  assert_int_equal(rcv_catchup_leg_slot(0, 0, now), RCV_LEG_ASK);
+  assert_int_equal(rcv_catchup_leg_slot(0, now + 1, now), RCV_LEG_ASK);
+  assert_int_equal(rcv_catchup_leg_slot(0, -1, now), RCV_LEG_ASK);
+  /* Held: wait, the first time and before the deadline. */
+  assert_int_equal(rcv_catchup_leg_slot(1, 0, now), RCV_LEG_WAIT);
+  assert_int_equal(rcv_catchup_leg_slot(1, now + 1, now), RCV_LEG_WAIT);
+  /* The deadline reached or passed: the local rows, slot free or not. */
+  assert_int_equal(rcv_catchup_leg_slot(1, now, now), RCV_LEG_LOCAL);
+  assert_int_equal(rcv_catchup_leg_slot(0, now, now), RCV_LEG_LOCAL);
+  assert_int_equal(rcv_catchup_leg_slot(0, now - 60, now), RCV_LEG_LOCAL);
+  /* May not wait (a wait already ran out, or no timeout): held is local. */
+  assert_int_equal(rcv_catchup_leg_slot(1, -1, now), RCV_LEG_LOCAL);
+}
+
 /* A window may start at the channel's creation only when this very join
  * created it (created this second), its one member's session is all that is
  * there, and the storage rule has held since the creation (R43): a channel
@@ -590,6 +613,7 @@ int main(void)
     cmocka_unit_test(test_rcv_store_open),
     cmocka_unit_test(test_rcv_forward_wanted),
     cmocka_unit_test(test_rcv_pm_leg_may_federate),
+    cmocka_unit_test(test_rcv_catchup_leg_slot),
     cmocka_unit_test(test_rcv_creation_start_ok),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -9435,6 +9435,10 @@ static int bounce_hold_session(struct Client *cptr,
    * discard. */
   metadata_sub_free(cptr);
   metadata_batch_discard(cptr);
+  /* A catch-up in progress goes with the socket: no leg of it may go on
+   * into a ghost with none (a slot wait's timer would), and a revive
+   * starts its own. */
+  replay_forget(cptr);
 
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.
@@ -15834,8 +15838,12 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
     Count_remoteclientquits(UserStats, target);
   }
   userstats_count_clear(target);
-  if (MyUser(target))
+  if (MyUser(target)) {
     del_list_watch(target);
+    /* Its catch-up goes with it, as on exit_client's path (s_misc.c),
+     * which this one does not take. */
+    replay_forget(target);
+  }
   if (MyConnect(target)) {
     /* A device of ours whose session ended elsewhere: its socket is told
      * why before it closes, as exit_client() tells every local client.

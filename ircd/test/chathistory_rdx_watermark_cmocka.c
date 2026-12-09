@@ -177,6 +177,8 @@ void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("histor
 struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
 int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { never("presence_filter_messages"); }
 int redact_apply_row(struct Client *p0, struct Channel *p1, const char *p2, const char *p3, uint64_t p4, const char *p5, const char *p6, const char *p7, int p8) { never("redact_apply_row"); }
+/* A request freed: no catch-up waits for a slot here. */
+void replay_fed_slot_freed(void) {}
 void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
 
 /* ---- the wire: every CH Q * D asked ------------------------------- */

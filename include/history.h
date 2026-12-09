@@ -533,7 +533,11 @@ extern void history_recv_alive_hold(int held);
  * presence with a requester that has no account; stores counted off:
  * stores asked for a page that left before their last line; replies
  * refused: reply lines for a request of ours from a server other than the
- * store the id names, or from one that no longer owed them). */
+ * store the id names, or from one that no longer owed them);
+ * then "Federation catch-up legs: waited for a slot N, unasked for want
+ * of one N" (bouncer catch-up legs the reserve held out, each once; and
+ * legs sent as their local rows, partial, because their wait ran out or
+ * they could not wait). */
 extern void chathistory_fed_report(struct Client *to);
 
 #ifdef USE_ROCKSDB
@@ -1094,16 +1098,26 @@ extern void history_report_store_info(struct Client *to);
  * page that wants the eligible stores asks them (unless @a may_federate
  * is 0) and arrives later through replay_leg_done(@a sptr, @a seq, ...);
  * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL
- * while a storage peer that may hold the rest is linked or away.
+ * while a storage peer that may hold the rest is linked or away.  One that
+ * would take a request slot from the reserve waits for a slot
+ * (REPLAY_LEG_DEFERRED, nothing kept): the caller asks again when one
+ * frees (replay_fed_slot_freed) or at @a slot_deadline, the leg's one
+ * absolute end of waiting (0: it has not waited yet; < 0: it may not
+ * wait), past which the leg is its local rows, partial, unasked
+ * (rcv_catchup_leg_slot).
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
- * @return Row count (0 = nothing to replay), -1 on error, or
- *   REPLAY_LEG_PENDING. */
+ * @return Row count (0 = nothing to replay), -1 on error,
+ *   REPLAY_LEG_PENDING or REPLAY_LEG_DEFERRED. */
 extern int chathistory_replay_leg(struct Client *sptr, const char *target,
                                   int limit, const char *since_timestamp,
                                   const char *since_msgid, unsigned long seq,
-                                  int may_federate,
+                                  int may_federate, time_t slot_deadline,
                                   struct HistoryMessage **out, int *flags);
+
+/** A request slot past the reserve on-demand pages keep is free: a
+ * catch-up leg waiting for one may go on. */
+extern int chathistory_catchup_slot_open(void);
 
 /** Free partial federation chunk reassembly buffers (CH B read responses and
  *  CH WB writes) that arrived from a server link that is now exiting, so they

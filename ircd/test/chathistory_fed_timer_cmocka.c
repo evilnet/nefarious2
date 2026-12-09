@@ -493,6 +493,8 @@ time_t stale_limit(void) { return 14 * 86400; }
 void add_isupport_i(const char *p0, int p1) { }
 void del_isupport(const char *p0) { }
 void history_recv_peers_linked(int p0) { }
+/* A request freed: no catch-up waits for a slot here. */
+void replay_fed_slot_freed(void) { }
 /* A store leaving writes its absence (clear_server_ad): taken, not kept;
  * nothing was trimmed. */
 int history_recv_absences_put(const char *p0, time_t p1, const int64_t *p2, int p3) { return 0; }
