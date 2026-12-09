@@ -100,7 +100,7 @@ int feature_bool(enum Feature feat) { return 0; }
 
 /* ---- what the server sends ---- */
 
-#define LINES_MAX 600
+#define LINES_MAX 1100
 static char *lines[LINES_MAX];
 static int nlines;
 static int misdirected;           /**< a line from or to the wrong party */
@@ -460,6 +460,10 @@ static void assert_all_given_back(void)
   assert_int_equal(pf_closes, pf_opens);
 }
 
+/** The children request's attach and lookups (the K cases at the end). */
+static int k_per_parent, k_budget, k_reactions;
+static int k_lookups_on, k_lookups;
+
 static int setup(void **state)
 {
   memset(&me, 0, sizeof(me));
@@ -498,6 +502,8 @@ static int setup(void **state)
   warnings = 0;
   last_warning[0] = '\0';
   nlines = misdirected = 0;
+  k_per_parent = k_budget = k_reactions = 0;
+  k_lookups_on = k_lookups = 0;
   return 0;
 }
 
@@ -1003,6 +1009,105 @@ int history_query_around(const char *p0, enum HistoryRefType p1, const char *p2,
 
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { return 0; }
 
+/** The attach: the bounds it was given, and for a children request
+ * (CH Q K, k_lookups_on) on each stub row k_reactions reactions then one
+ * REDACT. */
+
+int history_attach_context_max(const char *target, struct HistoryMessage *list,
+                               int per_parent, int budget)
+{
+  struct HistoryMessage *m, *at, *c;
+  int i, added = 0;
+
+  k_per_parent = per_parent;
+  k_budget = budget;
+  if (!k_lookups_on)
+    return 0;   /* a page's attach: nothing in this store */
+  for (m = list; m; m = at->next) {
+    at = m;
+    if (m->is_context)
+      continue;
+    for (i = 0; i <= k_reactions; i++) {
+      c = (struct HistoryMessage *)calloc(1, sizeof(*c));
+      c->is_context = 1;
+      strcpy(c->timestamp, "1700000001.000");
+      strcpy(c->sender, "ann!a@h");
+      if (i < k_reactions) {
+        c->type = HISTORY_TAGMSG;
+        snprintf(c->msgid, sizeof(c->msgid), "%.40s-r%d", m->msgid, i);
+        snprintf(c->client_tags, sizeof(c->client_tags),
+                 "+reply=%s;+draft/react=x", m->msgid);
+      } else {
+        c->type = HISTORY_REDACT;
+        snprintf(c->msgid, sizeof(c->msgid), "%.40s-x", m->msgid);
+        snprintf(c->content, sizeof(c->content), "%s :gone", m->msgid);
+      }
+      c->next = at->next;
+      at->next = c;
+      at = c;
+      added++;
+    }
+  }
+  return added;
+}
+
+/** The redaction lookup a children answer makes of each reaction: none
+ * is redacted.  Any other path that reaches it fails the case. */
+static struct HistoryRedactLookup *const k_lookup =
+  (struct HistoryRedactLookup *)&k_lookups;
+
+/** Lines of the answer that begin with @a head. */
+static int lines_starting(const char *head)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (!strncmp(lines[i], head, strlen(head)))
+      n++;
+  return n;
+}
+
+/** A children request is read under the page's bounds, not its cap, and
+ * sends no more than its cap of children other than REDACTs, every
+ * REDACT besides (H10). */
+static void a_children_answer_reads_under_the_page_bounds(void **state)
+{
+  char list[] = "AB-1 AB-2";
+  int n;
+
+  k_lookups_on = 1;
+  k_reactions = 4;
+  n = fed_children_answer(&origin, "#c", "k1", list, 0, 3);
+  assert_int_equal(k_per_parent, HISTORY_CTX_PER_PARENT);
+  assert_int_equal(k_budget, HISTORY_CTX_BUDGET);
+  /* Three reactions, all AB-1's, and both REDACTs. */
+  assert_int_equal(n, 5);
+  assert_int_equal(lines_starting("C k1 AB-1 AB-1-r"), 3);
+  assert_int_equal(lines_starting("C k1 AB-1 AB-1-x"), 1);
+  assert_int_equal(lines_starting("C k1 AB-2 AB-2-r"), 0);
+  assert_int_equal(lines_starting("C k1 AB-2 AB-2-x"), 1);
+  assert_int_equal(lines_starting("R k1 "), 5);
+  assert_int_equal(lines_starting("R k1 AB-1 "), 0);   /* no stub is sent */
+  assert_int_equal(k_lookups, 2 * 4);                  /* each reaction */
+  assert_int_equal(misdirected, 0);
+  k_lookups_on = 0;
+}
+
+/** Its cap past FED_CHILDREN_MAX, or none, is FED_CHILDREN_MAX; the
+ * bounds of the read stay the page's. */
+static void a_children_answer_cap_is_bounded(void **state)
+{
+  char list[] = "AB-1";
+  int n;
+
+  k_lookups_on = 1;
+  k_reactions = FED_CHILDREN_MAX + 1;
+  n = fed_children_answer(&origin, "#c", "k1", list, 0, 0);
+  assert_int_equal(n, FED_CHILDREN_MAX + 1);           /* and the REDACT */
+  assert_int_equal(k_budget, HISTORY_CTX_BUDGET);
+  k_lookups_on = 0;
+}
+
 /** CH Q <target> <sub> <ref> <limit> <reqid> <dest> * * 0, as
  * start_fed_query() sends a page query, addressed to this server. */
 static void q_page(const char *sub, const char *limit)
@@ -1152,6 +1257,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_negative_page_limit_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_after_page_of_limit_0_sends_no_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_around_page_limit_past_the_bound_is_cut, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_children_answer_reads_under_the_page_bounds, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_children_answer_cap_is_bounded, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -1207,9 +1314,26 @@ int history_query_between(const char *p0, enum HistoryRefType p1, const char *p2
 void history_recv_link_up(void) { never("history_recv_link_up"); }
 void history_recv_peers_linked(int p0) { never("history_recv_peers_linked"); }
 int history_redact_index_scan(uint64_t p0, int p1, history_rdx_cb p2, void *p3, int *p4) { never("history_redact_index_scan"); }
-int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
-void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
-struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
+int history_redact_lookup(struct HistoryRedactLookup *h, const char *p1, const char *p2, int p3)
+{
+  if (!k_lookups_on)
+    never("history_redact_lookup");
+  assert_ptr_equal(h, k_lookup);
+  k_lookups++;
+  return 0;
+}
+void history_redact_lookup_close(struct HistoryRedactLookup *h)
+{
+  if (!k_lookups_on)
+    never("history_redact_lookup_close");
+  assert_ptr_equal(h, k_lookup);
+}
+struct HistoryRedactLookup *history_redact_lookup_open(void)
+{
+  if (!k_lookups_on)
+    never("history_redact_lookup_open");
+  return k_lookup;
+}
 int history_redact_message(const char *p0, const char *p1) { never("history_redact_message"); }
 uint64_t history_redact_watermark_get(void) { never("history_redact_watermark_get"); }
 int history_redact_watermark_set(uint64_t p0) { never("history_redact_watermark_set"); }

@@ -793,10 +793,56 @@ extern int history_redact_watermark_set(uint64_t ms);
  * @param[in] target Channel or nick to scope the query.
  * @param[in,out] messages Message list to augment with context.
  *                Context messages are spliced in with is_context=1.
+ * Bounded (H10): HISTORY_CTX_BUDGET fetches in all of children other
+ * than REDACTs, and a row's children are read until HISTORY_CTX_PER_PARENT
+ * of them are attached or HISTORY_CTX_ROW_READ_FACTOR times that many are
+ * fetched (a row's reactions past them, its newest, are not shown; the
+ * cuts are counted, history_ctx_cuts).  A reply and a redacted reaction
+ * are never fetched: the index marks them (RI_LINK_UNSHOWN).  A reply
+ * indexed before that mark is fetched: it spends the budget and the row's
+ * read bound, not its attach bound.  Every REDACT is fetched, and so is
+ * every child an older build indexed untyped, for a REDACT alone past
+ * any bound.  The reply index is still walked whole for each row: a
+ * REDACT may follow any number of other links.
  * @return Number of context messages added.
  */
 extern int history_attach_context(const char *target,
                                   struct HistoryMessage *messages);
+
+/** The most children other than REDACTs history_attach_context attaches
+ * to one row, and fetches in all for one list. */
+#define HISTORY_CTX_PER_PARENT 100
+#define HISTORY_CTX_BUDGET     2000
+/** A row's children other than REDACTs are fetched no more than this many
+ * times its attach bound: replies an older build indexed as children are
+ * fetched and never attached, and must not spend the whole budget. */
+#define HISTORY_CTX_ROW_READ_FACTOR 4
+
+/** history_attach_context with its own bounds: @a per_parent children of a
+ * row other than REDACTs attached, HISTORY_CTX_ROW_READ_FACTOR times that
+ * fetched for one row, and @a budget such fetches in all.  A children
+ * request (CH Q K) passes the page bounds, not its own cap: the fetches
+ * include replies, which are never sent, so a budget of its cap would
+ * answer short while more children exist; the cap applies to what is
+ * sent. */
+extern int history_attach_context_max(const char *target,
+                                      struct HistoryMessage *messages,
+                                      int per_parent, int budget);
+
+/** The context attach's cuts since this server started (STATS chathistory
+ * "Context attach:"): rows that had children other than REDACTs left
+ * unread past their attach bound, their read bound or the list's budget
+ * (each row counted once per bound and attach), and those children.  A
+ * child is a link typed as one the attach may show ('C'), or an untyped
+ * link read and found to be a TAGMSG; a 'C' link an older build wrote
+ * for a reply counts too. */
+struct HistoryCtxCuts {
+  unsigned long rows_at_bound;
+  unsigned long rows_at_read_bound;
+  unsigned long rows_by_budget;
+  unsigned long children;
+};
+extern void history_ctx_cuts(struct HistoryCtxCuts *out);
 
 /** Check if history subsystem is initialized and available.
  * @return 1 if available, 0 if not.

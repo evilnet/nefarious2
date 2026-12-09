@@ -287,19 +287,20 @@ static void test_ri_link_kind(void **state)
   char v;
 
   (void)state;
-  v = ri_link_value(1);
-  assert_int_equal(v, RI_LINK_REDACT);
+  v = RI_LINK_REDACT;
   assert_int_equal(ri_link_kind(&v, 1), RI_LINK_IS_REDACT);
-  v = ri_link_value(0);
-  assert_int_equal(v, RI_LINK_CHILD);
+  v = RI_LINK_CHILD;
   assert_int_equal(ri_link_kind(&v, 1), RI_LINK_NOT_REDACT);
+  v = RI_LINK_UNSHOWN;
+  assert_int_equal(ri_link_kind(&v, 1), RI_LINK_NOT_SHOWN);
   assert_int_equal(ri_link_kind("", 0), RI_LINK_LEGACY);
   assert_int_equal(ri_link_kind(NULL, 0), RI_LINK_LEGACY);
-  /* Only "C" is a known non-REDACT (fix round 2): any other value is read
+  /* Only "C" and "U" are known non-REDACTs (fix round 2; H10): any other value is read
    * as an older build's -- the row is fetched (fail closed). */
   assert_int_equal(ri_link_kind("X", 1), RI_LINK_LEGACY);
   assert_int_equal(ri_link_kind("Rx", 2), RI_LINK_LEGACY);
   assert_int_equal(ri_link_kind("Cx", 2), RI_LINK_LEGACY);
+  assert_int_equal(ri_link_kind("Ux", 2), RI_LINK_LEGACY);
 }
 
 /* ========== applying a redaction: rdx_row_decide / rdx_watermark_decide ========== */
