@@ -74,6 +74,7 @@ CMOCKA_TESTPROGS = \
 	webpush_mute_cmocka \
 	webpush_endpoint_cmocka \
 	webpush_expiry_cmocka \
+	webpush_list_cmocka \
 	webpush_keyring_cmocka \
 	webpush_attention_cmocka \
 	bouncer_converge_cmocka \
@@ -205,6 +206,7 @@ DEP_SRC = \
 	webpush_mute_cmocka.c \
 	webpush_endpoint_cmocka.c \
 	webpush_expiry_cmocka.c \
+	webpush_list_cmocka.c \
 	webpush_keyring_cmocka.c \
 	webpush_attention_cmocka.c \
 	bouncer_converge_cmocka.c \
@@ -1428,6 +1430,14 @@ webpush_expiry_test.o: ../webpush_expiry.c ../../include/webpush_expiry.h
 WEBPUSH_EXPIRY_CMOCKA_OBJS = webpush_expiry_cmocka.o webpush_expiry_test.o
 webpush_expiry_cmocka: $(WEBPUSH_EXPIRY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_EXPIRY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# webpush_list tests - no ircd deps; libcrypto for the SHA-256 id
+webpush_list_test.o: ../webpush_list.c ../../include/webpush_list.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../webpush_list.c
+
+WEBPUSH_LIST_CMOCKA_OBJS = webpush_list_cmocka.o webpush_list_test.o
+webpush_list_cmocka: $(WEBPUSH_LIST_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_LIST_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 
 # webpush_keyring tests - the module is pure (no log_write, no ircd deps)
 webpush_keyring_test.o: ../webpush_keyring.c ../../include/webpush_keyring.h

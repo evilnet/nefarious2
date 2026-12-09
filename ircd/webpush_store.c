@@ -27,10 +27,8 @@
 #include "ircd_alloc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "webpush_list.h"
 #include "webpush_store.h"
-
-#include <openssl/evp.h>
-#include <openssl/sha.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +46,6 @@ static int            webpush_db_available = 0;
 #define WEBPUSH_MAX_DBS     2
 #define WEBPUSH_MAP_SIZE    (10UL * 1024 * 1024)  /* 10 MB */
 #define WEBPUSH_KEY_MAX     256
-#define WEBPUSH_HASH_PREFIX 16  /* hex chars from SHA-256 of endpoint */
 
 /* ---------------------------------------------------------------------------
  * Key building helpers (unchanged from libmdbx version)
@@ -57,39 +54,26 @@ static int            webpush_db_available = 0;
 static int build_sub_key(char *key, int keysize,
                          const char *account, const char *endpoint)
 {
-  unsigned char hash[SHA256_DIGEST_LENGTH];
-  unsigned int hash_len = 0;
-  EVP_MD_CTX *mdctx;
-  int pos, i;
+  int pos;
   int acct_len;
 
   if (!account || !endpoint)
     return -1;
 
   acct_len = (int)strlen(account);
-  if (acct_len + 1 + WEBPUSH_HASH_PREFIX > keysize)
+  if (acct_len + 1 + WEBPUSH_SUB_ID_LEN + 1 > keysize)
     return -1;
 
   memcpy(key, account, acct_len);
   pos = acct_len;
   key[pos++] = '\0';
 
-  mdctx = EVP_MD_CTX_new();
-  if (!mdctx)
+  /* The hash suffix is the subscription's id (webpush_list.h): WEBPUSH
+   * LIST shows it and UNREGISTER <id> names it, so both must come from
+   * the one function. */
+  if (webpush_sub_id(endpoint, key + pos) != 0)
     return -1;
-
-  if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) != 1 ||
-      EVP_DigestUpdate(mdctx, endpoint, strlen(endpoint)) != 1 ||
-      EVP_DigestFinal_ex(mdctx, hash, &hash_len) != 1) {
-    EVP_MD_CTX_free(mdctx);
-    return -1;
-  }
-  EVP_MD_CTX_free(mdctx);
-
-  for (i = 0; i < WEBPUSH_HASH_PREFIX / 2 && i < (int)hash_len; i++) {
-    snprintf(key + pos + i * 2, 3, "%02x", hash[i]);
-  }
-  pos += WEBPUSH_HASH_PREFIX;
+  pos += WEBPUSH_SUB_ID_LEN;
 
   return pos;
 }

@@ -25,6 +25,14 @@
  *   REGISTER <endpoint> <keys>
  *   UNREGISTER <endpoint>
  *
+ * Extensions (not in the draft), so a user can see and prune the
+ * subscriptions held for their account from any client:
+ *   LIST                  - one `WEBPUSH LIST <id> <armed> <endpoint>`
+ *                           per subscription, then `WEBPUSH LIST *`
+ *   UNREGISTER <id>       - drop the subscription LIST showed as <id>
+ *   UNREGISTER *          - drop every subscription of the account
+ * A LIST line shows "*" for an endpoint too long to fit on it.
+ *
  * This implementation handles webpush subscriptions locally using LMDB for
  * persistent storage and the webpush crypto library for VAPID key management
  * and push delivery. Subscriptions are synchronized across linked servers
@@ -66,6 +74,7 @@
 #include "webpush_mute.h"
 #include "webpush_endpoint.h"
 #include "webpush_expiry.h"
+#include "webpush_list.h"
 #include "webpush_store.h"
 #include "bouncer_session.h"
 #include "channel.h"
@@ -95,9 +104,6 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 #include <stdlib.h>
 #include <stdarg.h>
 
-/** Maximum endpoint URL length */
-#define WEBPUSH_MAX_ENDPOINT_LEN 512
-
 /** Maximum p256dh key length (base64) */
 #define WEBPUSH_MAX_P256DH 128
 
@@ -124,7 +130,7 @@ static void send_webpush_fail(struct Client *sptr, const char *code,
  */
 static int is_valid_endpoint(const char *endpoint)
 {
-  if (strlen(endpoint) > WEBPUSH_MAX_ENDPOINT_LEN)
+  if (strlen(endpoint) > WEBPUSH_MAX_ENDPOINT)
     return 0;
   return webpush_endpoint_url_ok(endpoint);
 }
@@ -230,8 +236,12 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Parse keys */
-  if (!parse_keys(keys, p256dh, sizeof(p256dh), auth, sizeof(auth))) {
+  /* Parse keys.  Every value becomes a field of the stored record, so
+   * none may hold its '|' separator. */
+  if (!parse_keys(keys, p256dh, sizeof(p256dh), auth, sizeof(auth))
+      || !webpush_record_field_ok(endpoint)
+      || !webpush_record_field_ok(p256dh)
+      || !webpush_record_field_ok(auth)) {
     send_webpush_fail(sptr, "INVALID_PARAMS", "REGISTER",
                       "Invalid keys format (expected p256dh=...;auth=...)");
     return 0;
@@ -305,37 +315,21 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
   return 0;
 }
 
-/** Handle WEBPUSH UNREGISTER subcommand.
- * Removes the subscription from LMDB and broadcasts to linked servers.
- * @param[in] sptr Source client.
- * @param[in] parc Parameter count.
- * @param[in] parv Parameters.
- * @return 0 on success.
+/** Drop one of sptr's account's subscriptions: locally, on every peer,
+ * and echo it to sptr (draft/webpush: the echo is the success reply).
+ * @param[in] sptr Source client (logged in).
+ * @param[in] endpoint The subscription's endpoint URL.
  */
-static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
+static void webpush_unregister_one(struct Client *sptr, const char *endpoint)
 {
-  const char *endpoint;
-
-  /* WEBPUSH UNREGISTER <endpoint> */
-  if (parc < 3) {
-    send_webpush_fail(sptr, "INVALID_PARAMS", "UNREGISTER",
-                      "Usage: WEBPUSH UNREGISTER <endpoint>");
-    return 0;
-  }
-
-  endpoint = parv[2];
-
-  /* Must be authenticated */
-  if (!IsAccount(sptr)) {
-    send_webpush_fail(sptr, "ACCOUNT_REQUIRED", "UNREGISTER",
-                      "You must be logged in to unregister push notifications");
-    return 0;
-  }
-
-  /* Remove locally from LMDB */
+  /* Remove locally; a write that fails is reported, and not sent on. */
   if (webpush_store_available()) {
     webpush_subs_cache_invalidate(cli_user(sptr)->account);
-    webpush_store_remove(cli_user(sptr)->account, endpoint);
+    if (webpush_store_remove(cli_user(sptr)->account, endpoint) != 0) {
+      send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
+                        "Failed to remove push subscription");
+      return;
+    }
   }
 
   /* Broadcast to all linked servers */
@@ -349,7 +343,162 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
             "WEBPUSH: %s!%s@%s unregistered endpoint for account %s",
             cli_name(sptr), cli_user(sptr)->username,
             cli_user(sptr)->host, cli_user(sptr)->account);
+}
 
+/** Find the endpoint of the subscription with a given id. */
+struct wp_find {
+  const char *id;
+  char endpoint[WEBPUSH_MAX_ENDPOINT + 1];   /**< empty until found */
+};
+
+static int wp_find_cb(const char *stored, void *data)
+{
+  struct wp_find *wf = data;
+  char id[WEBPUSH_SUB_ID_LEN + 1];
+
+  if (webpush_record_endpoint(stored, wf->endpoint, sizeof(wf->endpoint)) == 0
+      && webpush_sub_id(wf->endpoint, id) == 0
+      && 0 == strcasecmp(wf->id, id))
+    return 1;   /* found: stop */
+  wf->endpoint[0] = '\0';
+  return 0;
+}
+
+/** Handle WEBPUSH UNREGISTER subcommand.
+ *
+ *   UNREGISTER <endpoint>  - draft/webpush: drop that subscription
+ *   UNREGISTER <id>        - drop the subscription WEBPUSH LIST showed
+ *                            under that id (extension)
+ *   UNREGISTER *           - drop every subscription of the account,
+ *                            echoed as `UNREGISTER *` (extension)
+ *
+ * Removes the subscription(s) from the store and broadcasts to linked
+ * servers.  An id or `*` lets a user remove a device's subscription from
+ * any other client, without the endpoint URL only that device knows.
+ * @param[in] sptr Source client.
+ * @param[in] parc Parameter count.
+ * @param[in] parv Parameters.
+ * @return 0 on success.
+ */
+static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
+{
+  const char *arg;
+  struct wp_find wf;
+
+  /* WEBPUSH UNREGISTER <endpoint|id|*> */
+  if (parc < 3 || EmptyString(parv[2])) {
+    send_webpush_fail(sptr, "INVALID_PARAMS", "UNREGISTER",
+                      "Usage: WEBPUSH UNREGISTER <endpoint|id|*>");
+    return 0;
+  }
+
+  arg = parv[2];
+
+  /* Must be authenticated */
+  if (!IsAccount(sptr)) {
+    send_webpush_fail(sptr, "ACCOUNT_REQUIRED", "UNREGISTER",
+                      "You must be logged in to unregister push notifications");
+    return 0;
+  }
+
+  if ((0 == strcmp(arg, "*") || webpush_sub_id_syntax(arg))
+      && !webpush_store_available()) {
+    send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
+                      "Push subscription storage is not available");
+    return 0;
+  }
+
+  /* Every subscription: what an account's removal does (peers told
+   * endpoint by endpoint), echoed as one line. */
+  if (0 == strcmp(arg, "*")) {
+    if (webpush_forget_account(cli_user(sptr)->account) != 0)
+      send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
+                        "Failed to remove push subscriptions");
+    else
+      sendrawto_one(sptr, ":%s WEBPUSH UNREGISTER *", cli_name(&me));
+    return 0;
+  }
+
+  /* An endpoint URL is never 16 hex digits: the spec form. */
+  if (!webpush_sub_id_syntax(arg)) {
+    webpush_unregister_one(sptr, arg);
+    return 0;
+  }
+
+  wf.id = arg;
+  wf.endpoint[0] = '\0';
+  if (webpush_store_foreach(cli_user(sptr)->account, wp_find_cb, &wf) < 0) {
+    send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
+                      "Could not read your push subscriptions");
+    return 0;
+  }
+  if (!wf.endpoint[0]) {
+    sendrawto_one(sptr, ":%s FAIL WEBPUSH INVALID_PARAMS UNREGISTER %s "
+                  ":No push subscription with that id (see WEBPUSH LIST)",
+                  cli_name(&me), arg);
+    return 0;
+  }
+  webpush_unregister_one(sptr, wf.endpoint);
+  return 0;
+}
+
+/** One WEBPUSH LIST line; data is the client asking. */
+static int wp_list_cb(const char *stored, void *data)
+{
+  char endpoint[WEBPUSH_MAX_ENDPOINT + 1];
+  char id[WEBPUSH_SUB_ID_LEN + 1];
+  long long armed = webpush_armed_at(stored);
+  /* ":server WEBPUSH LIST <id> <armed> " is at most this long. */
+  size_t room = 510 - (1 + strlen(cli_name(&me)) + 14 + WEBPUSH_SUB_ID_LEN + 1 + 12 + 1);
+
+  if (webpush_record_endpoint(stored, endpoint, sizeof(endpoint)) != 0
+      || webpush_sub_id(endpoint, id) != 0)
+    return 0;
+
+  /* An endpoint the line cannot hold whole is not shown cut, as if it
+   * were all of it: "*" stands for it, and the id still names it. */
+  sendrawto_one((struct Client *)data, ":%s WEBPUSH LIST %s %lld %s",
+                cli_name(&me), id, armed,
+                strlen(endpoint) <= room ? endpoint : "*");
+  return 0;
+}
+
+/** Handle WEBPUSH LIST subcommand (extension; draft/webpush has none).
+ *
+ * One `WEBPUSH LIST <id> <armed> <endpoint>` line per subscription held
+ * for the account -- <armed> is the unix second of its last REGISTER (0
+ * for a record from before timestamps), <id> what UNREGISTER takes --
+ * then `WEBPUSH LIST *`.  Subscriptions belong to the account, not the
+ * connection: every device that registered under it is listed.
+ * @param[in] sptr Source client.
+ * @param[in] parc Parameter count.
+ * @param[in] parv Parameters.
+ * @return 0 on success.
+ */
+static int webpush_cmd_list(struct Client *sptr, int parc, char *parv[])
+{
+  (void)parc;
+  (void)parv;
+
+  if (!IsAccount(sptr)) {
+    send_webpush_fail(sptr, "ACCOUNT_REQUIRED", "LIST",
+                      "You must be logged in to list push subscriptions");
+    return 0;
+  }
+
+  if (!webpush_store_available()) {
+    send_webpush_fail(sptr, "INTERNAL_ERROR", "LIST",
+                      "Push subscription storage is not available");
+    return 0;
+  }
+
+  if (webpush_store_foreach(cli_user(sptr)->account, wp_list_cb, sptr) < 0) {
+    send_webpush_fail(sptr, "INTERNAL_ERROR", "LIST",
+                      "Could not read your push subscriptions");
+    return 0;
+  }
+
+  sendrawto_one(sptr, ":%s WEBPUSH LIST *", cli_name(&me));
   return 0;
 }
 
@@ -373,7 +522,7 @@ int m_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   if (parc < 2) {
     send_webpush_fail(sptr, "INVALID_PARAMS", "*",
-                      "Usage: WEBPUSH <REGISTER|UNREGISTER> ...");
+                      "Usage: WEBPUSH <REGISTER|UNREGISTER|LIST> ...");
     return 0;
   }
 
@@ -383,9 +532,11 @@ int m_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return webpush_cmd_register(sptr, parc, parv);
   else if (!ircd_strcmp(subcmd, "UNREGISTER"))
     return webpush_cmd_unregister(sptr, parc, parv);
+  else if (!ircd_strcmp(subcmd, "LIST"))
+    return webpush_cmd_list(sptr, parc, parv);
   else {
     send_webpush_fail(sptr, "INVALID_PARAMS", subcmd,
-                      "Unknown subcommand (expected REGISTER or UNREGISTER)");
+                      "Unknown subcommand (expected REGISTER, UNREGISTER or LIST)");
     return 0;
   }
 }
@@ -1226,7 +1377,18 @@ static void webpush_store_receive(const char *account, const char *endpoint,
 
   if (!webpush_store_available())
     return;
-  if (armed <= 0)
+  /* A field holding the record's '|' would shift the ones after it. */
+  if (!webpush_record_field_ok(account) || !webpush_record_field_ok(endpoint)
+      || !webpush_record_field_ok(p256dh) || !webpush_record_field_ok(auth_secret)
+      || (keyid && *keyid && !webpush_record_field_ok(keyid))) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "WEBPUSH: dropped a peer's subscription for %s: a field holds '|'",
+              account);
+    return;
+  }
+  /* No arming time, or one in the future (a record armed then would
+   * outlive the expiry window): now. */
+  if (armed <= 0 || armed > (long long)CurrentTime + 86400)
     armed = (long long)CurrentTime;
   if (webpush_store_get(account, endpoint, existing, sizeof(existing)) == 0
       && webpush_armed_at(existing) >= armed)
@@ -1242,27 +1404,27 @@ struct forget_ctx { const char *account; };
 static int forget_iter_cb(const char *stored, void *data)
 {
   struct forget_ctx *ctx = data;
-  char endpoint[WEBPUSH_MAX_ENDPOINT];
-  size_t len = strcspn(stored, "|");
-  if (len == 0 || len >= sizeof(endpoint))
+  char endpoint[WEBPUSH_MAX_ENDPOINT + 1];
+  if (webpush_record_endpoint(stored, endpoint, sizeof(endpoint)) != 0)
     return 0;
-  memcpy(endpoint, stored, len);
-  endpoint[len] = '\0';
   sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
                            ctx->account, endpoint);
   return 0;
 }
 
-void webpush_forget_account(const char *account)
+int webpush_forget_account(const char *account)
 {
   struct forget_ctx ctx;
+  int rc;
   if (!account || !account[0] || !webpush_store_available())
-    return;
+    return -1;
   /* Tell the peers first, endpoint by endpoint, then drop ours. */
   ctx.account = account;
-  webpush_store_foreach(account, forget_iter_cb, &ctx);
+  rc = webpush_store_foreach(account, forget_iter_cb, &ctx);
   webpush_subs_cache_invalidate(account);
-  webpush_store_clear(account);
+  if (webpush_store_clear(account) < 0 || rc < 0)
+    return -1;
+  return 0;
 }
 
 /** The highlight gate for one member: the account to push to, or NULL
@@ -1886,9 +2048,8 @@ static int sweep_iter_cb(const char *account, const char *stored, void *data)
 {
   struct sweep_ctx *ctx = data;
   long long armed = webpush_armed_at(stored);
-  char endpoint[WEBPUSH_MAX_ENDPOINT];
+  char endpoint[WEBPUSH_MAX_ENDPOINT + 1];
   char keyid[WEBPUSH_KEY_ID_LEN + 1];
-  size_t len;
 
   ctx->checked++;
 
@@ -1904,12 +2065,8 @@ static int sweep_iter_cb(const char *account, const char *stored, void *data)
     return 0;
   }
 
-  /* Endpoint = the record's first field. */
-  len = strcspn(stored, "|");
-  if (len == 0 || len >= sizeof(endpoint))
+  if (webpush_record_endpoint(stored, endpoint, sizeof(endpoint)) != 0)
     return 0;
-  memcpy(endpoint, stored, len);
-  endpoint[len] = '\0';
 
   if (webpush_store_remove(account, endpoint) != 0)
     return 0;
