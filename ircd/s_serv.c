@@ -29,6 +29,7 @@
 #include "s_serv.h"
 #include "IPcheck.h"
 #include "channel.h"
+#include "chathistory.h"
 #include "client.h"
 #include "gline.h"
 #include "hash.h"
@@ -728,9 +729,14 @@ int server_release_burst_gate(struct Client *cptr)
     /* Our burst is fully out now: when the link's own end of burst came
      * already (it waited behind the gate), the holder's away barrier PING
      * goes, and its PONG restates the sessions' away decisions to the link
-     * (bounce_away_restate_to(); W3 Task 16 fix rounds 2 and 4). */
-    if (!IsBurst(cptr))
+     * (bounce_away_restate_to(); W3 Task 16 fix rounds 2 and 4), and the
+     * storage ads its EB left to this release go (chathistory_link_ready).
+     * A link whose EB is still to come gets them there. */
+    if (!IsBurst(cptr)) {
       bounce_away_restate_to(cptr);
+      if (IsIRCv3Aware(cptr))
+        chathistory_link_ready(cptr);
+    }
     return ret;
   }
 }
