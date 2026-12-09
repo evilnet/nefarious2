@@ -2974,6 +2974,76 @@ Trips are logged at L_WARNING.  Note this is per-server, not
 per-network: each server enforces its own budget.  0 disables the
 global limiter.
 
+RENAME
+ * Type: boolean
+ * Default: TRUE
+
+The switch for channel rename.  It turns the RENAME command and the
+'draft/channel-rename' capability on and off together.  While it is
+FALSE the capability is not offered, and this server refuses a RENAME
+from its own users with FAIL RENAME CANNOT_RENAME <channel> :Channel
+rename is disabled on this server; a registered channel's request still
+waiting on services when it is turned off is refused with the same text
+when services answer.  Only the issuing server refuses: a rename relayed
+from another server is applied here whatever this says, so this server
+keeps the same channels as the rest of the network.  Switching it sends
+CAP NEW or CAP DEL of 'draft/channel-rename' to clients with
+cap-notify.
+
+Even with RENAME on, a RENAME is refused with FAIL RENAME CANNOT_RENAME
+<channel> :A linked server does not support channel rename while any
+server on the network is neither IRCv3-aware nor rename-capable (a
+server announcing flag r, as X3 does), since such a server can neither
+relay nor apply a rename.  A registered channel's request is checked
+again when services answer.
+
+A server whose config sets none of RENAME, CAP_draft_channel_rename and
+CAP_evilnet_channel_relocate starts offering 'draft/channel-rename' when
+it runs a build with this feature.  To keep it off, set "RENAME" =
+"FALSE".  A build without this feature only logs Unknown feature
+"RENAME" for that line.
+
+RENAME_CONSENT
+ * Type: boolean
+ * Default: FALSE
+
+A sub-flag of RENAME: while RENAME is FALSE it does nothing.  With
+RENAME on it turns on relocation mode: a rename this server's user
+issues moves only the issuer and users with user mode +F, and everyone
+else stays in the old channel, kept for RELOCATE_GRACE seconds and
+invited to follow.  While RENAME and RENAME_CONSENT are both on, the
+'evilnet.github.io/channel-relocate' capability is offered and ISUPPORT
+carries RELOCATE=<RELOCATE_GRACE>; clients with cap-notify are sent CAP
+NEW or CAP DEL of the capability when switching either flag changes
+whether it is offered.  A rename relayed from another server in
+relocation mode is applied as one whatever this says.
+
+CAP_draft_channel_rename
+ * Type: boolean
+ * Default: TRUE (it is RENAME)
+
+Kept so that old configs still load; it is a deprecated name for
+RENAME.  A config line setting it sets RENAME and logs Feature
+"CAP_draft_channel_rename" deprecated, use "RENAME"; an oper's SET or
+GET of it acts on RENAME and is told Feature deprecated, use RENAME.
+Its meaning changed: it used to switch only the 'draft/channel-rename'
+capability (default FALSE), and any local chanop could issue RENAME
+whatever it said.  Now it is RENAME, so FALSE also refuses this
+server's users the RENAME command.  It will be removed once neither the
+test bed's configs nor Afternet's set it, and no earlier than the
+release after the one that made it an alias.
+
+CAP_evilnet_channel_relocate
+ * Type: boolean
+ * Default: FALSE
+
+Obsolete, kept so that old configs still load: the setting is accepted
+and nothing reads it.  It used to switch the
+'evilnet.github.io/channel-relocate' capability; that capability now
+follows RENAME and RENAME_CONSENT (see RENAME_CONSENT).  It will be
+removed once neither the test bed's configs nor Afternet's set it, and
+no earlier than the release after the one that made it obsolete.
+
 P10_MESSAGE_TAGS
  * Type: boolean
  * Default: TRUE
