@@ -33,6 +33,10 @@
  * "chunk <=300 value bytes per line" bound). */
 #define MDSYNC_CHUNK_BYTES 300
 
+/** The last MdSyncLink.id handed out: each link's state gets the next,
+ * so a link that drops and comes back is a new link to the pull table. */
+static unsigned long mdsync_link_ids;
+
 /** Lazily allocate and return cli_serv(@a link)->mdsync, or NULL if
  * @a link has no Server block.  Shared by mdsync_link_chunk() (the
  * chunk-reassembly state) and mdsync_limit_notice() (the per-link
@@ -55,6 +59,7 @@ static struct MdSyncLink *mdsync_link_state(struct Client *link)
     if (!serv->mdsync)
       return NULL;
     memset(serv->mdsync, 0, sizeof(struct MdSyncLink));
+    serv->mdsync->id = ++mdsync_link_ids;
   }
 
   return serv->mdsync;
@@ -674,39 +679,73 @@ static int mdsync_row_select_cb(const char *key, const struct md_version *v, voi
                * newest MDSYNC_MAX_ROWS among them */
 }
 
-/** One kept read-marker candidate.  mdsync_marker_arg::markers is kept in
- * ascending timestamp order (index 0 is the OLDEST of the kept set), so
- * once the cap is full, [0] is exactly the one a newer marker evicts. */
+/** One kept read-marker candidate. */
 struct mdsync_marker {
   char target[CHANNELLEN + 1];
   char ts[32];
 };
 
+/** Largest number of read markers one pull reply's walk visits for one
+ * account (M2 fix round).  Nothing bounds how many markers an account
+ * stores (MARKREAD takes any target name, and markers never expire), and
+ * with every attach and every end-of-burst sweep asking scope 'A', each
+ * login makes every server walk the account's markers once per direct
+ * link.  The same multiple of the reply's own bound as MDSYNC_MAX_VISIT
+ * is of the rows'.  The walk is in target-name order, so a capped walk
+ * sends the newest MDSYNC_MAX_MARKERS among the first visited targets,
+ * and logs that it stopped. */
+#define MDSYNC_MAX_MARKER_VISIT (32 * MDSYNC_MAX_MARKERS)
+
+/** A pull reply's marker selection.  The kept markers sit in a pool and
+ * never move once written; slot[] holds their pool indexes in ascending
+ * timestamp order (slot[0] is the OLDEST kept, the one a newer marker
+ * evicts once the pool is full).  An insert shifts the int index, not
+ * the ~230-byte markers: an account whose timestamps rise in target
+ * order would otherwise move the whole kept set at every marker. */
 struct mdsync_marker_arg {
   struct Client *link;
   const char *account;
   int count;
+  int visited;  /**< markers visited so far, 0..MDSYNC_MAX_MARKER_VISIT */
   int capped;   /**< 1 once the cap-hit L_WARNING has been logged for
                  *   this account's walk -- logged once, not once per
                  *   evicted/discarded marker. */
+  int visit_capped;  /**< 1 once the visit-cap L_WARNING has been
+                      *   logged -- logged once, distinct from capped. */
+  int slot[MDSYNC_MAX_MARKERS];
   struct mdsync_marker markers[MDSYNC_MAX_MARKERS];
 };
 
 /** metadata_readmarker_foreach callback: keep the MDSYNC_MAX_MARKERS
  * newest-by-timestamp markers seen so far, via insertion into (and, once
- * full, eviction from) the ascending-order array above.  Timestamps
- * compare correctly with strcmp only because they are always the same
+ * full, eviction from) the ascending slot[] order above, and stop the
+ * walk after MDSYNC_MAX_MARKER_VISIT markers.  Timestamps compare
+ * correctly with strcmp only because they are always the same
  * "seconds.milliseconds" decimal width -- the same assumption
  * metadata_readmarker_set already makes for its own newer-than check. */
 static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 {
   struct mdsync_marker_arg *a = (struct mdsync_marker_arg *)arg;
-  int i;
+  int i, ps;
+
+  /* Counted before anything else, so it bounds the walk however many
+   * of the visited markers are kept. */
+  if (++a->visited > MDSYNC_MAX_MARKER_VISIT) {
+    if (!a->visit_capped) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "mdsync_answer_pull: marker visit cap (%d) reached for "
+                "account %s pulled by %C - marker walk stopped early",
+                MDSYNC_MAX_MARKER_VISIT, a->account, a->link);
+      a->visit_capped = 1;
+    }
+    return 1;   /* stop the walk outright */
+  }
 
   if (a->count < MDSYNC_MAX_MARKERS) {
+    ps = a->count;
     i = a->count++;
-    while (i > 0 && strcmp(a->markers[i - 1].ts, ts) > 0) {
-      a->markers[i] = a->markers[i - 1];
+    while (i > 0 && strcmp(a->markers[a->slot[i - 1]].ts, ts) > 0) {
+      a->slot[i] = a->slot[i - 1];
       i--;
     }
   } else {
@@ -722,16 +761,19 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
                 MDSYNC_MAX_MARKERS, a->account, a->link);
       a->capped = 1;
     }
-    if (strcmp(ts, a->markers[0].ts) <= 0)
+    if (strcmp(ts, a->markers[a->slot[0]].ts) <= 0)
       return 0;   /* not newer than the smallest kept -- discard */
+    ps = a->slot[0];   /* the evicted marker's pool slot is reused */
     i = 0;
-    while (i + 1 < MDSYNC_MAX_MARKERS && strcmp(a->markers[i + 1].ts, ts) < 0) {
-      a->markers[i] = a->markers[i + 1];
+    while (i + 1 < MDSYNC_MAX_MARKERS
+           && strcmp(a->markers[a->slot[i + 1]].ts, ts) < 0) {
+      a->slot[i] = a->slot[i + 1];
       i++;
     }
   }
-  ircd_strncpy(a->markers[i].target, target, sizeof(a->markers[i].target));
-  ircd_strncpy(a->markers[i].ts, ts, sizeof(a->markers[i].ts));
+  a->slot[i] = ps;
+  ircd_strncpy(a->markers[ps].target, target, sizeof(a->markers[ps].target));
+  ircd_strncpy(a->markers[ps].ts, ts, sizeof(a->markers[ps].ts));
   return 0;
 }
 
@@ -745,11 +787,14 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
 
 /** Review b4: may this server pull @a account back from @a link now --
  * not pulled back from it within MDSYNC_PULL_INTERVAL?  Records it when
- * so.  Per link, not the attach-pull table: an attach pull of the account
- * that never reached this link (it was split off) must not stand in for
- * the pull back that brings its stale rows.  Two servers that both hold a
- * floor for the account each pull back once and stop: the second pull
- * back finds the first recorded. */
+ * so.  Per link, and not the attach-pull table (M7 fix round): an attach
+ * pull that never reached this link (it was split off), one made before
+ * the CLEAR raised the floor (its rows were refused then, at the key
+ * ceiling, or predate the floor), or an end-of-burst entry still queued
+ * behind an unanswered batch must not stand in for the pull back that
+ * brings the stale rows.  Two servers that both hold a floor for the
+ * account each pull back once and stop: the second pull back finds the
+ * first recorded. */
 static int mdsync_pullback_due(struct Client *link, const char *account)
 {
   struct MdSyncLink *st = mdsync_link_state(link);
@@ -839,16 +884,19 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
       ma->link = link;
       ma->account = accounts[i];
       ma->count = 0;
+      ma->visited = 0;
       ma->capped = 0;
+      ma->visit_capped = 0;
 
       metadata_readmarker_foreach(accounts[i], mdsync_marker_cb, ma);
 
       for (j = 0; j < ma->count; j++) {
-        struct Channel *chptr = FindChannel(ma->markers[j].target);
-        const char *display = chptr ? chptr->chname : ma->markers[j].target;
+        const struct mdsync_marker *mk = &ma->markers[ma->slot[j]];
+        struct Channel *chptr = FindChannel(mk->target);
+        const char *display = chptr ? chptr->chname : mk->target;
 
         sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
-                     accounts[i], display, ma->markers[j].ts);
+                     accounts[i], display, mk->ts);
       }
       MyFree(ma);
     }
@@ -862,10 +910,10 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
    * the CLEAR, during a split) never come here.  For an account whose
    * floor is in force, pull it back from the asking link, rows only: its
    * stale rows arrive, are converted (ms_metadata_stamped()) and their
-   * tombstones go back.  Deduplicated by the attach-pull window
-   * (MDSYNC_PULL_INTERVAL), so two servers that both hold floors for the
-   * account exchange at most one pull each way per window; the asking
-   * server noted its own pull, so it does not pull back again.  A peer
+   * tombstones go back.  Deduplicated per link by the pull back's own
+   * ring (mdsync_pullback_due), so two servers that both hold floors for
+   * the account exchange at most one pull back each way per window, while
+   * the ring holds them.  A peer
    * without this answers the pull as any other. */
   for (i = 0; i < n; i++) {
     const char *one[1];
@@ -879,18 +927,26 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
 }
 
 
-/** Size of the attach-pull dedup table (W4 plan Bounds: "a 4096-entry
- * table; a full table is cleared").  Open-addressed, no per-entry
- * deletion: a full table (every slot holds some other account, within
- * or outside the window) is wiped and the new entry starts a fresh
- * table, rather than evicting one account to make room for another. */
+/** Size of the pull dedup table (W4 plan Bounds: "a 4096-entry table; a
+ * full table is cleared"), one entry per (link, account).
+ * Open-addressed, no per-entry deletion: a full table (every slot holds
+ * some other pair, within or outside the window, or a link now gone) is
+ * wiped and the new entry starts a fresh table, rather than evicting one
+ * pair to make room for another.  A wipe costs at most one more pull of
+ * each pair.  Every link's pairs share it: a hub fills it sooner than a
+ * leaf (one sweep of a busy link, then a few hundred attaches across ten
+ * links), and a gone link's pairs hold their slots until a wipe -- the
+ * window then holds only while its records survive. */
 #define MDSYNC_PULL_TABLE_SIZE 4096
 
-/** One account's most recent attach pull: the scope it was pulled at
- * ('A' or 'R') and when.  An empty account[0] marks a free slot. */
+/** One account's most recent attach pull from one link (its
+ * MdSyncLink.id), at scope 'A' (M2: every writer asks 'A'), and when.  Per
+ * link, because a pull that went only to the links up at the time says
+ * nothing about one that was split off then and has since come back.
+ * An empty account[0] marks a free slot. */
 struct mdsync_pull_record {
+  unsigned long link;
   char   account[ACCOUNTLEN + 1];
-  char   scope;
   time_t at;
 };
 
@@ -899,7 +955,7 @@ static unsigned int mdsync_pull_table_used;
 
 /** FNV-1a over @a key's bytes, same construction as mdsync_marker_cb's
  * neighbours elsewhere in this file use for their own small hashes. */
-static unsigned int mdsync_pull_hash(const char *key)
+static unsigned int mdsync_pull_hash(unsigned long link, const char *key)
 {
   unsigned int h = 2166136261u;
   const unsigned char *p;
@@ -908,7 +964,7 @@ static unsigned int mdsync_pull_hash(const char *key)
     h ^= *p;
     h *= 16777619u;
   }
-  return h;
+  return (h ^ (unsigned int)link) * 16777619u;
 }
 
 /** Find @a key's slot (already casefolded, NUL-terminated) without
@@ -917,9 +973,10 @@ static unsigned int mdsync_pull_hash(const char *key)
  * instead of scanning the whole table.
  * @return the slot, or NULL if @a key is not present.
  */
-static struct mdsync_pull_record *mdsync_pull_find(const char *key)
+static struct mdsync_pull_record *mdsync_pull_find(unsigned long link,
+                                                   const char *key)
 {
-  unsigned int h = mdsync_pull_hash(key) % MDSYNC_PULL_TABLE_SIZE;
+  unsigned int h = mdsync_pull_hash(link, key) % MDSYNC_PULL_TABLE_SIZE;
   unsigned int i;
 
   for (i = 0; i < MDSYNC_PULL_TABLE_SIZE; i++) {
@@ -928,18 +985,19 @@ static struct mdsync_pull_record *mdsync_pull_find(const char *key)
 
     if (!r->account[0])
       return NULL;
-    if (0 == strcmp(r->account, key))
+    if (r->link == link && 0 == strcmp(r->account, key))
       return r;
   }
   return NULL;   /* every slot full, none matched -- treated as absent */
 }
 
 /** Find @a key's slot, creating one (clearing the whole table first if
- * it is completely full of other accounts).
+ * it is completely full of other pairs).
  */
-static struct mdsync_pull_record *mdsync_pull_slot(const char *key)
+static struct mdsync_pull_record *mdsync_pull_slot(unsigned long link,
+                                                   const char *key)
 {
-  struct mdsync_pull_record *r = mdsync_pull_find(key);
+  struct mdsync_pull_record *r = mdsync_pull_find(link, key);
   unsigned int h, i;
 
   if (r)
@@ -950,7 +1008,7 @@ static struct mdsync_pull_record *mdsync_pull_slot(const char *key)
     mdsync_pull_table_used = 0;
   }
 
-  h = mdsync_pull_hash(key) % MDSYNC_PULL_TABLE_SIZE;
+  h = mdsync_pull_hash(link, key) % MDSYNC_PULL_TABLE_SIZE;
   for (i = 0; i < MDSYNC_PULL_TABLE_SIZE; i++) {
     struct mdsync_pull_record *slot =
       &mdsync_pull_table[(h + i) % MDSYNC_PULL_TABLE_SIZE];
@@ -978,41 +1036,51 @@ static void mdsync_pull_key(char *out, const char *account)
   out[len] = '\0';
 }
 
-void mdsync_note_pulled(const char *account, char scope)
+/** Record that @a account was just pulled from @a link at scope 'A'
+ * (mdsync_on_attach, and Task 10's EOB re-pull, which shares the table).
+ * Keyed by the link's id and @a account casefolded the way every store
+ * key is; the table is cleared whole, not evicted one entry at a time,
+ * when a new entry finds it full. */
+static void mdsync_note_pulled(struct Client *link, const char *account)
 {
+  struct MdSyncLink *st = mdsync_link_state(link);
   char key[ACCOUNTLEN + 1];
   struct mdsync_pull_record *r;
 
-  if (!account || !account[0])
+  if (!st || !account || !account[0])
     return;
 
   mdsync_pull_key(key, account);
-  r = mdsync_pull_slot(key);
+  r = mdsync_pull_slot(st->id, key);
   if (!r)
     return;
 
-  if (!r->account[0])
+  if (!r->account[0]) {
+    r->link = st->id;
     ircd_strncpy(r->account, key, sizeof(r->account));
-  r->scope = scope;
+  }
   r->at = CurrentTime;
 }
 
-/** Whether @a account was already pulled, within MDSYNC_PULL_INTERVAL,
- * at a scope that covers @a scope -- 'A' (rows + markers) covers both
- * 'A' and 'R' (rows only); 'R' covers only another 'R'.
+/** Whether @a account was already pulled from @a link, at scope 'A'
+ * (rows and read markers), within MDSYNC_PULL_INTERVAL.  The CLEAR pull
+ * back, the one 'R' pull, keeps its own window (mdsync_pullback_due).
  */
-static int mdsync_pull_recent(const char *account, char scope)
+static int mdsync_pull_recent(struct Client *link, const char *account)
 {
+  struct MdSyncLink *st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
   char key[ACCOUNTLEN + 1];
   struct mdsync_pull_record *r;
 
+  if (!st)
+    return 0;   /* no state yet: never pulled from this link */
   mdsync_pull_key(key, account);
-  r = mdsync_pull_find(key);
+  r = mdsync_pull_find(st->id, key);
   if (!r)
     return 0;
   if ((CurrentTime - r->at) >= MDSYNC_PULL_INTERVAL)
     return 0;
-  return (r->scope == 'A') || (r->scope == scope);
+  return 1;
 }
 
 /** Send one "MD ? <seq> <scope> <acct>[,<acct>...]" pull request to
@@ -1058,16 +1126,12 @@ static void mdsync_send_pull(struct Client *link, unsigned long seq,
 
 void mdsync_on_attach(struct Client *cptr, const char *account)
 {
-  char scope;
   struct DLink *lp;
-  int sent = 0;
 
   if (!cptr || !account || !account[0])
     return;
   if (!metadata_lmdb_is_available())
     return;
-
-  scope = MyConnect(cptr) ? 'A' : 'R';
 
   /* A remote client still mid-burst from our point of view: its own
    * server has not finished telling us about it yet, so a pull now
@@ -1077,29 +1141,27 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
   if (!MyConnect(cptr) && cli_from(cptr) && IsBurst(cli_from(cptr)))
     return;
 
-  if (mdsync_pull_recent(account, scope))
-    return;
-
-  /* Noted only once something actually went out below -- an attach with
-   * no eligible link (split off, or every link mid-burst) accomplishes
-   * nothing, and must not consume the dedup window a LATER attach of the
-   * same account could use once a link is actually there to ask.  Two
-   * local attaches of one account (e.g. the hub during a split, then
-   * again once it heals) must not have the first, link-less one block
-   * the second, useful one within MDSYNC_PULL_INTERVAL. */
+  /* Per link (M7): a link split off at the last pull, and back within
+   * MDSYNC_PULL_INTERVAL, is asked now -- its split-era rows reach this
+   * server no other way when the account is offline at the relink, so
+   * no end-of-burst sweep covers it.  Noted only once a pull actually
+   * went to that link. */
   for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
     struct Client *link = lp->value.cptr;
     const char *one[1];
 
     if (!IsIRCv3Aware(link) || IsBurst(link))
       continue;
+    /* Rows and read markers ('A'), for a remote attach too (M2): a
+     * server with no client of the account still stores its markers and
+     * relays them, and in a chain it is the only way a split-era marker
+     * on the far side reaches the account's own server. */
+    if (mdsync_pull_recent(link, account))
+      continue;
     one[0] = account;
-    mdsync_send_pull(link, 0, scope, one, 1);
-    sent = 1;
+    mdsync_send_pull(link, 0, 'A', one, 1);
+    mdsync_note_pulled(link, account);
   }
-
-  if (sent)
-    mdsync_note_pulled(account, scope);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1107,21 +1169,20 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
 /* ------------------------------------------------------------------ */
 
 /** Transient dedup table used only while building one link's EOB
- * re-pull queue (mdsync_link_eob): maps a casefolded account name to
- * the scope ('A' or 'R') it will be queued at, so a LATER local match
- * can upgrade an earlier remote-only entry from 'R' to 'A' via a
- * direct lookup instead of a linear search over everything already
- * appended.  Sized and probed the same way as mdsync_pull_table above
- * (same mdsync_pull_hash); on the same impossibly-unlikely "every slot
- * full of other accounts" overflow, the account being inserted is
- * simply skipped (logged at L_WARNING) rather than clearing a table
- * that is only alive for the one mdsync_link_eob() call that built it. */
+ * re-pull queue (mdsync_link_eob): the casefolded account names already
+ * queued, found by a direct lookup instead of a linear search over
+ * everything already appended.  Sized and probed the same way as
+ * mdsync_pull_table above (same mdsync_pull_hash); on the same
+ * impossibly-unlikely "every slot full of other accounts" overflow, the
+ * account being inserted is simply skipped (logged at L_WARNING) rather
+ * than clearing a table that is only alive for the one mdsync_link_eob()
+ * call that built it. */
 #define MDSYNC_EOB_DEDUP_SIZE MDSYNC_PULL_TABLE_SIZE
 
 struct mdsync_eob_dedup {
   char account[ACCOUNTLEN + 1];
-  char scope;
   unsigned char used;
+  unsigned char local;   /**< a client of it is here: queued first */
 };
 
 /** Find @a key's slot in @a table, creating one if @a key is not
@@ -1132,7 +1193,7 @@ struct mdsync_eob_dedup {
 static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
     struct mdsync_eob_dedup *table, const char *key)
 {
-  unsigned int h = mdsync_pull_hash(key) % MDSYNC_EOB_DEDUP_SIZE;
+  unsigned int h = mdsync_pull_hash(0, key) % MDSYNC_EOB_DEDUP_SIZE;
   unsigned int i;
 
   for (i = 0; i < MDSYNC_EOB_DEDUP_SIZE; i++) {
@@ -1145,16 +1206,12 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
   return NULL;
 }
 
-/** Send @a link's next EOB batch (<=16 accounts, one scope), or --
+/** Send @a link's next EOB batch (<=16 accounts, scope 'A'), or --
  * once its queue is exhausted -- log the completion line and free it.
  * Called once by mdsync_link_eob() to start a sweep, and once more by
  * mdsync_on_pull_end() for every "MD . seq" that closes the previous
  * batch (W4 plan Task 10: "one outstanding request; the next batch
- * goes out only on MD . <outstanding seq>").  A batch never mixes
- * scope -- the wire form carries exactly one scope token -- so it
- * stops either at 16 entries or at the point (if any) where the
- * queued scope changes, even though the two scope blocks are built
- * contiguously by mdsync_link_eob().
+ * goes out only on MD . <outstanding seq>").
  * @param[in] link The link being asked (unchanged across the sweep).
  * @param[in] st @a link's per-link state, already allocated by the
  *            caller (mdsync_link_state(link)).
@@ -1162,7 +1219,6 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
   const char *batch[16];
-  char scope;
   int n = 0;
   unsigned int i;
 
@@ -1181,10 +1237,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     return;
   }
 
-  scope = st->eob_queue[st->eob_queue_next].scope;
-  for (i = st->eob_queue_next;
-       i < st->eob_queue_count && n < 16 && st->eob_queue[i].scope == scope;
-       i++)
+  for (i = st->eob_queue_next; i < st->eob_queue_count && n < 16; i++)
     batch[n++] = st->eob_queue[i].account;
 
   st->eob_seq_next++;
@@ -1192,7 +1245,13 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
     st->eob_seq_next = 1;
   st->eob_outstanding_seq = st->eob_seq_next;
 
-  mdsync_send_pull(link, st->eob_outstanding_seq, scope, batch, n);
+  mdsync_send_pull(link, st->eob_outstanding_seq, 'A', batch, n);
+  /* Noted as its batch goes, not when it is queued (M2 fix round): an
+   * account still queued behind an unanswered batch has not been asked,
+   * so an attach of it asks the link itself.  At worst that is one pull
+   * more than the sweep's own, within the window. */
+  for (i = 0; i < (unsigned int)n; i++)
+    mdsync_note_pulled(link, batch[i]);
   st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
 }
@@ -1202,8 +1261,8 @@ void mdsync_link_eob(struct Client *link)
   struct MdSyncLink *st;
   struct mdsync_eob_dedup *dedup;
   struct Client *acptr;
-  unsigned int a_count, r_count, total, idx;
-  int i;
+  unsigned int total, idx;
+  int i, pass;
 
   if (!link || !IsIRCv3Aware(link))
     return;
@@ -1223,7 +1282,6 @@ void mdsync_link_eob(struct Client *link)
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr)) {
     char key[ACCOUNTLEN + 1];
     struct mdsync_eob_dedup *slot;
-    char scope;
     const char *account;
 
     if (!IsUser(acptr) || !IsAccount(acptr))
@@ -1233,11 +1291,6 @@ void mdsync_link_eob(struct Client *link)
       continue;
 
     mdsync_pull_key(key, account);
-    /* A held ghost is still MyConnect (bouncer hold/revive keeps the
-     * local Client around) -- counts as local here exactly as
-     * mdsync_on_attach's own scope rule does. */
-    scope = MyConnect(acptr) ? 'A' : 'R';
-
     slot = mdsync_eob_dedup_slot(dedup, key);
     if (!slot) {
       log_write(LS_SYSTEM, L_WARNING, 0,
@@ -1249,26 +1302,17 @@ void mdsync_link_eob(struct Client *link)
     if (!slot->used) {
       slot->used = 1;
       ircd_strncpy(slot->account, key, sizeof(slot->account));
-      slot->scope = scope;
-    } else if (scope == 'A' && slot->scope == 'R') {
-      /* A local client of this account exists too -- 'A' always wins
-       * over an earlier 'R' seen from some other client of the same
-       * account, independent of which one this walk reached first. */
-      slot->scope = 'A';
     }
+    /* A held ghost is still MyConnect (bouncer hold/revive keeps the
+     * local Client around): local here too. */
+    if (MyConnect(acptr))
+      slot->local = 1;
   }
 
-  a_count = 0;
-  r_count = 0;
-  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++) {
-    if (!dedup[idx].used)
-      continue;
-    if (dedup[idx].scope == 'A')
-      a_count++;
-    else
-      r_count++;
-  }
-  total = a_count + r_count;
+  total = 0;
+  for (idx = 0; idx < MDSYNC_EOB_DEDUP_SIZE; idx++)
+    if (dedup[idx].used)
+      total++;
 
   if (total == 0) {
     MyFree(dedup);
@@ -1294,26 +1338,20 @@ void mdsync_link_eob(struct Client *link)
     return;
   }
 
-  /* 'A' entries first, then 'R' (W4 plan Task 10 rule) -- two passes
-   * over the dedup table rather than one, since open addressing gives
-   * no insertion order to rely on. */
+  /* Every account at scope 'A', rows and read markers, whether or not
+   * a client of it is here (M2; mdsync_on_attach says why).  The
+   * accounts with a client here first (W4 plan Task 10's order): their
+   * users are waiting on them now.  Two passes: open addressing gives no
+   * insertion order to rely on. */
   idx = 0;
-  for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'A') {
-      ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
-                  sizeof(st->eob_queue[idx].account));
-      st->eob_queue[idx].scope = 'A';
-      idx++;
+  for (pass = 1; pass >= 0; pass--)
+    for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
+      if (dedup[i].used && dedup[i].local == pass) {
+        ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
+                    sizeof(st->eob_queue[idx].account));
+        idx++;
+      }
     }
-  }
-  for (i = 0; i < (int)MDSYNC_EOB_DEDUP_SIZE; i++) {
-    if (dedup[i].used && dedup[i].scope == 'R') {
-      ircd_strncpy(st->eob_queue[idx].account, dedup[i].account,
-                  sizeof(st->eob_queue[idx].account));
-      st->eob_queue[idx].scope = 'R';
-      idx++;
-    }
-  }
 
   MyFree(dedup);
 
@@ -1328,14 +1366,6 @@ void mdsync_link_eob(struct Client *link)
   st->eob_queue_next = 0;
   st->eob_requests_sent = 0;
   st->eob_outstanding_seq = 0;
-
-  /* Each queued account is noted pulled right away -- not only once
-   * its batch actually sends -- so a near-simultaneous attach pull
-   * (mdsync_on_attach) sees it as already covered and does not fire a
-   * second, redundant ask while this sweep is still working through
-   * its own queue (W4 plan Task 10). */
-  for (i = 0; i < (int)total; i++)
-    mdsync_note_pulled(st->eob_queue[i].account, st->eob_queue[i].scope);
 
   mdsync_eob_send_next(link, st);
 }
