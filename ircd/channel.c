@@ -1413,6 +1413,139 @@ static int nonmember_speak_rules(struct Client *who, struct Client *tls,
   return !client_quiet_banned(who, chptr);
 }
 
+/** Does +Z keep a JOIN of @a chptr out?  Judged per connection (bouncer
+ * invariant #17, #165): the client that becomes the member -- the
+ * session's primary, for a device's JOIN (m_join's alias rewrite) --
+ * must be on TLS, and so must the connection that asked, since a
+ * plaintext device is kept out of a +Z channel (bounce_sync_alias_join())
+ * and its JOIN would join only its primary.  The session's other devices
+ * do not count: a plaintext one is kept out the same way.  Every client
+ * is read by FLAG_SSL, which another server's client carries in its
+ * modes, never by a socket (a remote client's is the link's).
+ * @param[in] chptr The channel.
+ * @param[in] member The client that would become the member.
+ * @param[in] asker The device whose JOIN it is, or NULL for the member's
+ *            own JOIN.
+ * @return Non-zero when +Z refuses the JOIN. */
+int join_sslonly_refused(const struct Channel *chptr, struct Client *member,
+                         struct Client *asker)
+{
+  if (!(chptr->mode.exmode & EXMODE_SSLONLY))
+    return 0;
+  return !IsSSL(member) || (asker && !IsSSL(asker));
+}
+
+/** Does +Z going on in @a chptr take @a m out of it?  A plaintext device's
+ * alias membership leaves a channel that turns +Z (#165): the mirror keeps
+ * a plaintext device out of a +Z channel (bounce_sync_alias_join()), and
+ * this keeps it out when +Z comes later, from any source (a local or
+ * remote MODE, OPMODE, a service's MLOCK, a BURST).  Only a membership
+ * whose primary is a live member here: a device of a primary that is a
+ * zombie leaves with its primary (bounce_sync_alias_part()), and while
+ * one is a live member the channel outlives the removal.  The primary
+ * itself is never taken out, plaintext or not: a member that is no
+ * device keeps the stock +Z rules (it cannot speak, and a Net Rider pass
+ * judges it).  Read by FLAG_SSL, as join_sslonly_refused() reads it.
+ * @param[in] chptr The channel.
+ * @param[in] m A membership of @a chptr.
+ * @return Non-zero when @a m leaves the channel. */
+int sslonly_drops_member(struct Channel *chptr, const struct Membership *m)
+{
+  struct Client *primary;
+  struct Membership *pm;
+
+  if (!IsMemberAlias(m) || IsZombie(m) || IsSSL(m->user))
+    return 0;
+  primary = cli_alias_primary(m->user);
+  if (!primary || primary == m->user)
+    return 0;
+  pm = find_member_link(chptr, primary);
+  return pm && !IsZombie(pm) && !IsMemberAlias(pm);
+}
+
+/** +Z went on in @a chptr, or a BURST that wins is bringing it: every
+ * plaintext device's alias membership here leaves the channel
+ * (sslonly_drops_member()).  Each server does this for the memberships it
+ * holds, when it applies the +Z, so nothing goes on the wire: a device's
+ * own server tells its socket, by a PART under its face and a NOTICE that
+ * says why; another server's device is removed here silently, as its own
+ * server tells it.  The primary and its other devices stay.  The removal
+ * is the ordinary one (remove_user_from_channel()): counts, the presence
+ * interval and the device's ban cache go as for any part.
+ * @param[in] chptr The channel. */
+/** One plaintext device's membership of a +Z channel goes, as
+ * sslonly_drop_plaintext_devices() takes it out: its own server tells its
+ * socket, another server's device is removed silently.
+ * @param[in] chptr The channel.
+ * @param[in] device The device (sslonly_drops_member() said so). */
+static void sslonly_drop_device(struct Channel *chptr, struct Client *device)
+{
+  if (MyConnect(device)) {
+    sendcmdto_one(device, CMD_PART, device, "%H :Channel requires TLS (+Z)",
+                  chptr);
+    sendcmdto_one(&me, CMD_NOTICE, device,
+                  "%C :Left %s \xe2\x80\x94 channel now requires TLS (+Z) "
+                  "but your connection is plaintext. Reconnect with TLS to "
+                  "join.", device, chptr->chname);
+  }
+  /* A device's removal removes it alone (bounce_sync_alias_part() is
+   * for a primary's), so the other memberships stay linked. */
+  remove_user_from_channel(device, chptr);
+}
+
+void sslonly_drop_plaintext_devices(struct Channel *chptr)
+{
+  struct Membership *m, *next;
+
+  for (m = chptr->members; m; m = next) {
+    next = m->next_member;
+    if (sslonly_drops_member(chptr, m))
+      sslonly_drop_device(chptr, m->user);
+  }
+}
+
+/** +Z went off in @a chptr: the devices it took out come back, as the
+ * mirror files a primary's devices when it joins (bounce_sync_alias_join(),
+ * which keeps its own filters: a held account's profile, local channels).
+ * Each server does it for every device it holds, as the +Z's drop did, so
+ * a +Z that another server bounced (or a -Z later) leaves no device out
+ * that the mirror would file.
+ * @param[in] chptr The channel. */
+void sslonly_restore_devices(struct Channel *chptr)
+{
+  struct Membership *m, *next;
+
+  for (m = chptr->members; m; m = next) {
+    next = m->next_member;
+    if (IsMemberAlias(m) || IsZombie(m) || !IsUser(m->user)
+        || IsBouncerAlias(m->user))
+      continue;
+    bounce_sync_alias_join(chptr, m->user);
+  }
+}
+
+/** @a device has just become a device (a demoted face, or another
+ * server's client a BX C made one): each of its memberships in a +Z
+ * channel that sslonly_drops_member() rules out goes.  A swap demotes a
+ * plaintext face whose survivor is already in the channel without a
+ * Net Rider KICK (bounce_swap_membership() SKIP): this keeps it out as
+ * the mirror keeps every plaintext device out.  Each server does it for
+ * its own copy, as for a MODE +Z.
+ * @param[in] device The device. */
+void sslonly_drop_device_memberships(struct Client *device)
+{
+  struct Membership *m, *next;
+
+  if (!device || !cli_user(device) || IsSSL(device))
+    return;
+  for (m = cli_user(device)->channel; m; m = next) {
+    next = m->next_channel;
+    if ((m->channel->mode.exmode & EXMODE_SSLONLY)
+        && sslonly_drops_member(m->channel, m))
+      sslonly_drop_device(m->channel, device);
+  }
+}
+
 /** May a bouncer device of ours speak in a channel?  A device speaks
  * where, and only where, its primary may: everyone else sees only the
  * primary's face (nick, user, host, account), and the device's own host
@@ -5495,6 +5628,8 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   char *modestr;
   struct ParseState state;
   int redated = 0;  /* a server MODE's timestamp re-dated the channel */
+  int sslonly_on = 0;  /* +Z went on (#165) */
+  int sslonly_off = 0; /* +Z went off: its dropped devices return */
 
   assert(0 != cptr);
   assert(0 != sptr);
@@ -5849,6 +5984,10 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
     {
       unsigned int old_exmode = state.chptr->mode.exmode;
       state.chptr->mode.exmode = t_exmode;
+      sslonly_on = !(old_exmode & EXMODE_SSLONLY)
+                   && (t_exmode & EXMODE_SSLONLY);
+      sslonly_off = (old_exmode & EXMODE_SSLONLY)
+                    && !(t_exmode & EXMODE_SSLONLY);
       /* ±H / ±P (MODE, OPMODE, a burst, a TS loss) re-decide the
        * receive window (R43). */
       channel_store_modes_changed(state.chptr, old_exmode);
@@ -5914,6 +6053,13 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   /* process client changes */
   if (state.cli_change[0].flag)
     mode_process_clients(&state);
+
+  /* +Z went on: a plaintext device's alias membership leaves (#165).
+   * Last, so no client change above holds a membership it removes. */
+  if (sslonly_on)
+    sslonly_drop_plaintext_devices(state.chptr);
+  else if (sslonly_off)
+    sslonly_restore_devices(state.chptr);
 
   return state.args_used; /* tell our parent how many args we gobbled */
 }

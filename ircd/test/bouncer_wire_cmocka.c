@@ -2260,7 +2260,7 @@ static void reconcile_demote_converts_nothing(void **s)
     memset(&f, 0, sizeof f);
     f.face_alias = bits & 1;       f.zombie = (bits >> 1) & 1;
     f.local_channel = (bits >> 2) & 1; f.survivor_member = (bits >> 3) & 1;
-    f.ssl_only = (bits >> 4) & 1;  f.plaintext = (bits >> 5) & 1;
+    f.ssl_only = (bits >> 4) & 1;  f.survivor_plaintext = (bits >> 5) & 1;
     f.oper_only = (bits >> 6) & 1; f.survivor_oper = (bits >> 7) & 1;
     f.admin_only = (bits >> 8) & 1; f.survivor_admin = (bits >> 9) & 1;
     assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
@@ -2277,7 +2277,7 @@ static void swap_skips_what_no_server_holds_as_the_sessions(void **s)
    * not join: nothing holds it as the session's, nothing is kicked. */
   f = swap_member(); f.face_alias = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
-  f.ssl_only = 1; f.plaintext = 1;
+  f.ssl_only = 1; f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
   f = swap_member(); f.zombie = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
@@ -2293,7 +2293,7 @@ static void swap_keeps_the_survivors_own_membership(void **s)
    * own server admitted it). */
   f.survivor_member = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
-  f.ssl_only = 1; f.plaintext = 1;
+  f.ssl_only = 1; f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
 }
 
@@ -2301,11 +2301,17 @@ static void swap_kicks_from_a_tls_only_channel_a_plaintext_session(void **s)
 {
   struct bounce_swap_facts f = swap_member();
   (void)s;
-  /* +Z: m_join refuses a plaintext survivor, or one whose session has a
-   * plaintext device; the face leaves the channel. */
+  /* +Z, per connection (#165): a plaintext survivor may not take the
+   * membership, and a plaintext face may not keep it as its device's;
+   * either way the face leaves the channel.  The session's other devices
+   * are no fact: a plaintext one is kept out by the mirror. */
   f.ssl_only = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
-  f.plaintext = 1;
+  f.survivor_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
+  f.survivor_plaintext = 0; f.face_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
+  f.survivor_plaintext = 1;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
   f.ssl_only = 0;
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
@@ -2332,7 +2338,7 @@ static void swap_membership_matrix(void **s)
 {
   int bits;
   (void)s;
-  for (bits = 0; bits < 2048; bits++) {
+  for (bits = 0; bits < 4096; bits++) {
     struct bounce_swap_facts f;
     enum bounce_swap_member want;
     int refused;
@@ -2340,10 +2346,12 @@ static void swap_membership_matrix(void **s)
     f.swap = bits & 1;             f.face_alias = (bits >> 1) & 1;
     f.zombie = (bits >> 2) & 1;    f.local_channel = (bits >> 3) & 1;
     f.survivor_member = (bits >> 4) & 1;
-    f.ssl_only = (bits >> 5) & 1;  f.plaintext = (bits >> 6) & 1;
+    f.ssl_only = (bits >> 5) & 1;  f.survivor_plaintext = (bits >> 6) & 1;
     f.oper_only = (bits >> 7) & 1; f.survivor_oper = (bits >> 8) & 1;
     f.admin_only = (bits >> 9) & 1; f.survivor_admin = (bits >> 10) & 1;
-    refused = (f.ssl_only && f.plaintext) || (f.oper_only && !f.survivor_oper)
+    f.face_plaintext = (bits >> 11) & 1;
+    refused = (f.ssl_only && (f.survivor_plaintext || f.face_plaintext))
+              || (f.oper_only && !f.survivor_oper)
               || (f.admin_only && !f.survivor_admin);
     if (!f.swap || f.face_alias || f.zombie || f.local_channel || f.survivor_member)
       want = BOUNCE_SWAP_SKIP;
@@ -2499,10 +2507,95 @@ static void choose_held_on_another_server(void **s)
   bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_HELD_REMOTE);
   assert_int_equal(c.index, 0);
-  /* A plaintext login under REQUIRE_TLS: the registration's remote paths
-   * never read the TLS rule (the planner does). */
+  /* A plaintext login under REQUIRE_TLS is refused here too (#308). */
   bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+}
+
+static void choose_require_tls_refuses_every_attach(void **s)
+{
+  /* BOUNCER_REQUIRE_TLS refuses a plaintext login wherever it would go
+   * into a session (#308): a session held here (the revive) or on
+   * another server, a live one whose primary is here or on another
+   * server, and a live one with no primary (the reclaim).  The index is
+   * the session refused. */
+  struct bounce_choose_row r[2];
+  struct bounce_choice c;
+  (void)s;
+  r[0] = held_ours(5);
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
+  r[0] = held_remote(5);
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  r[0] = live_remote();
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
+  r[0] = live_ours();
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  r[0] = live_remote();
+  r[0].primary = r[0].primary_server = 0;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  /* The best held session is the one refused, ours before a live one. */
+  r[0] = live_ours();
+  r[1] = held_ours(4);
+  bounce_choose(r, 2, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 1);
+
+  /* No session: no create for a plaintext login either.  It registers
+   * in no session, as an ordinary client, so no session of its own
+   * refuses it later (#308); a TLS login makes one. */
+  bounce_choose(r, 0, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_NONE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
+  bounce_choose(r, 0, 0, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_NONE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_CREATE);
+
+  /* What is not an attach keeps its answer: a full session, another
+   * identity's primary, a primary on its way. */
+  r[0] = live_remote();
+  r[0].full = r[0].devices = 1;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
+  r[0] = held_remote(3);
+  r[0].primary_other = 1;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_FOREIGN);
+  r[0] = live_remote();
+  r[0].primary = r[0].primary_server = 0;
+  r[0].announced = 1;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_WAIT);
+  /* A held session passed over for want of room is not refused for TLS:
+   * the live-session check decides, as for a TLS login. */
+  r[0] = held_remote(3);
+  r[0].full = r[0].devices = 1;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_UNREACHABLE);
+  assert_true(c.held_full);
+
+  /* A TLS login is unchanged everywhere. */
+  r[0] = held_ours(5);
+  bounce_choose(r, 1, 0, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_HELD_LOCAL);
+  r[0] = held_remote(5);
+  bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_HELD_REMOTE);
+  r[0] = live_remote();
+  r[0].primary = r[0].primary_server = 0;
+  bounce_choose(r, 1, 0, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_ORPHAN);
 }
 
 static void choose_passes_over_a_full_held_session(void **s)
@@ -2737,6 +2830,10 @@ static void plan_follows_the_chooser(void **s)
   f = join_facts(BOUNCE_CHOOSE_FULL);
   assert_int_equal(bounce_hold_on_plan(&f), BOUNCE_HOLD_REFUSE_FULL);
   f = join_facts(BOUNCE_CHOOSE_TLS);
+  assert_int_equal(bounce_hold_on_plan(&f), BOUNCE_HOLD_REFUSE_TLS);
+  /* A plaintext client under REQUIRE_TLS makes no session either (#308). */
+  f = join_facts(BOUNCE_CHOOSE_NONE);
+  f.tls_refused = 1;
   assert_int_equal(bounce_hold_on_plan(&f), BOUNCE_HOLD_REFUSE_TLS);
   /* Persistent states: not "try again" (fix round 1, item 4). */
   f = join_facts(BOUNCE_CHOOSE_ORPHAN);
@@ -2991,7 +3088,7 @@ static void registration_routes(void **s)
   c.kind = BOUNCE_CHOOSE_FULL;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
   c.kind = BOUNCE_CHOOSE_TLS;
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
   c.kind = BOUNCE_CHOOSE_UNREACHABLE;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
   /* Never an alias of (or a revive into) another identity (W3-T12c-2b-f1b). */
@@ -3033,7 +3130,8 @@ static void registration_and_hold_on_agree(void **s)
    * registration would attach a login, +b joins the same session (or
    * refuses it for the TLS rule it reads more widely, or for room the
    * revive does not need); the registration's refusal of another
-   * Keycloak user's session is +b's; a create is a create; and +b never
+   * Keycloak user's session is +b's; a create is a create, and a
+   * plaintext login under REQUIRE_TLS makes none on either path; and +b never
    * makes a second session where the registration would not. */
   unsigned int a, b, tls;
   unsigned int grid = 3 * 2048;
@@ -3083,7 +3181,10 @@ static void registration_and_hold_on_agree(void **s)
           break;
         case BOUNCE_ROUTE_REJECT_DUPLICATE:
           assert_true(plan == BOUNCE_HOLD_REFUSE_FULL
-                      || plan == BOUNCE_HOLD_REFUSE_TLS
+                      || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
+          break;
+        case BOUNCE_ROUTE_REJECT_TLS:
+          assert_true(plan == BOUNCE_HOLD_REFUSE_TLS
                       || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
           break;
         case BOUNCE_ROUTE_DEFER:
@@ -3095,8 +3196,12 @@ static void registration_and_hold_on_agree(void **s)
           break;
         case BOUNCE_ROUTE_RECLAIM:
         case BOUNCE_ROUTE_PLAIN:
+          /* A plaintext login under REQUIRE_TLS with no session registers
+           * in none; its +b is refused for TLS (#308). */
           assert_true(plan == BOUNCE_HOLD_REFUSE_UNREACHABLE
                       || plan == BOUNCE_HOLD_REFUSE_FULL
+                      || (f.choice.kind == BOUNCE_CHOOSE_NONE && tls
+                          && plan == BOUNCE_HOLD_REFUSE_TLS)
                       || ((f.choice.end_stale
                            || f.choice.kind == BOUNCE_CHOOSE_FOREIGN)
                           && plan == BOUNCE_HOLD_REFUSE_KC));
@@ -4125,6 +4230,7 @@ int main(void)
     cmocka_unit_test(choose_our_held_ghost),
     cmocka_unit_test(choose_best_held_keeps_its_order),
     cmocka_unit_test(choose_held_on_another_server),
+    cmocka_unit_test(choose_require_tls_refuses_every_attach),
     cmocka_unit_test(choose_passes_over_a_full_held_session),
     cmocka_unit_test(choose_drops_garbage_and_looks_again),
     cmocka_unit_test(choose_live_sessions),

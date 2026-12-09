@@ -2524,11 +2524,14 @@ extern int bounce_enabled(void);
 /** Check if bouncer is enabled for a specific client (class flag or global). */
 extern int bounce_enabled_for(struct Client *cptr);
 
-/** Check if a bouncer session has any non-TLS connection.
- * Returns 1 if any connection (primary or alias) lacks TLS.
- * Returns 0 for non-bouncer clients or if all connections are TLS.
- */
-extern int bounce_session_has_plaintext(struct Client *cptr);
+/** Does BOUNCER_REQUIRE_TLS keep @a cptr, a client of ours, out of every
+ * session: the setting is on and the connection is not TLS (#308)?  Such a
+ * client neither makes a session nor goes into one -- a login registers
+ * in none (or is refused, where the account has a session), and a hold
+ * turned on is refused.  TLS is FLAG_SSL (+z), the test +Z uses, so a
+ * WEBIRC gateway's "secure" connection counts as TLS for both.  Always 0
+ * in a build without USE_SSL. */
+extern int bounce_tls_refused(struct Client *cptr);
 
 /** Get the number of sessions for an account. */
 extern int bounce_count(const char *account);
@@ -2579,6 +2582,12 @@ extern struct BouncerSession *bounce_find_best_held(const char *account);
  * wait for a new NICK, before the route changes anything (W3 12c-2b
  * carry, Minor 1). */
 #define BOUNCE_RESUME_NICK_HELD 9
+/** A plaintext login under BOUNCER_REQUIRE_TLS where the account has a
+ * session it would go into -- held or live, here or on another server
+ * (bounce_choose()'s TLS): the login is refused (caller register_user
+ * exits the client), never attached and never registered beside it
+ * (#308). */
+#define BOUNCE_RESUME_REJECT_TLS 10
 /** Is @a cptr's nick another client's in the nick hash (it holds it
  * unhashed)?  A registration's route other than the alias attach must not
  * go on under it (W3 12c-2b carry, Minor 1). */

@@ -798,6 +798,12 @@ int register_user(struct Client *cptr, struct Client *sptr)
         revive_target = NULL;
       }
 
+      /* A plaintext login under BOUNCER_REQUIRE_TLS revives nothing: it
+       * would be the session's primary.  The chooser in
+       * bounce_auto_resume() below refuses it (#308). */
+      if (revive_target && bounce_tls_refused(sptr))
+        revive_target = NULL;
+
       /* Did the reviving socket say AWAY before registration -- present
        * included (draft/pre-away; mu_away stamps every one)?  Read before
        * the revive moves it onto the ghost and the socket's client goes. */
@@ -993,11 +999,6 @@ int register_user(struct Client *cptr, struct Client *sptr)
                          "Could not attach as alias to existing session");
     }
 
-    /* An ACTIVE bouncer session with a live primary exists for this
-     * account but the alias path was never attempted (aliases disabled,
-     * max reached, or TLS policy mismatch).  Proceeding with a normal
-     * NICK N introduction would collide with the primary on upstream
-     * servers (same user@host kill).  Reject the duplicate. */
     /* A session of this account belongs to a different Keycloak user and
      * is still in use: never joined (bounce_auto_resume), and this login
      * cannot register beside it.  Nothing was introduced, so no QUIT. */
@@ -1009,6 +1010,22 @@ int register_user(struct Client *cptr, struct Client *sptr)
                          "Keycloak user; ask an operator");
     }
 
+    /* BOUNCER_REQUIRE_TLS: a plaintext login goes into no session of the
+     * account, and cannot register beside one (#308).  Nothing was
+     * introduced, so no QUIT. */
+    if (auto_resumed == BOUNCE_RESUME_REJECT_TLS) {
+      ++ServerStats->is_ref;
+      SetFlag(sptr, FLAG_KILLED);
+      return exit_client(cptr, sptr, &me,
+                         "This account's session requires TLS; "
+                         "connect with TLS");
+    }
+
+    /* An ACTIVE bouncer session with a live primary exists for this
+     * account but has no room for another device (bounce_auto_resume()'s
+     * FULL).  Proceeding with a normal NICK N introduction would collide
+     * with the primary on upstream servers (same user@host kill).  Reject
+     * the duplicate. */
     if (auto_resumed == BOUNCE_RESUME_REJECT_DUPLICATE) {
       ++ServerStats->is_ref;
       /* See note above: no numeric, no prior introduction → no QUIT. */

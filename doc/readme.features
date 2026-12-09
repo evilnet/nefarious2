@@ -911,6 +911,43 @@ gates new attach attempts.  A connection refused here (and unable to
 attach any other way) is rejected with "Account already has an active
 session on this network".
 
+BOUNCER_REQUIRE_TLS
+ * Type: boolean
+ * Default: TRUE
+
+Bouncer sessions are for TLS connections only.  A connection counts as
+TLS when it has user mode +z, the test channel mode +Z uses: a TLS
+listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option.
+A plaintext connection neither makes a bouncer session nor goes into
+one, by any route:
+
+ - A plaintext login of an account that has no session registers as an
+   ordinary client in no session (its disconnect ends it, nothing is
+   held), even on a bouncer-class port or with BOUNCER_DEFAULT_HOLD.
+   It is told so by NOTE BOUNCER TLS_REQUIRED.
+ - A plaintext login of an account that has a session -- held or live,
+   on this server or another -- is refused with "This account's session
+   requires TLS; connect with TLS".  It is not attached, and it cannot
+   register beside the session, whose nick and user@host it would
+   collide with.
+ - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
+   on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
+   PERSISTENCE, a FAIL otherwise), whether it would join the account's
+   session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
+   TLS_REQUIRED the same way.
+
+Upgrading: a session held when this takes effect refuses its own
+account's plaintext logins for the rest of its hold, including a session
+a plaintext login made under an older build.  So does a WEBIRC gateway
+that connects over TLS but does not pass "secure": it used to count as
+TLS by its socket, and now counts by +z.  Have such gateways pass
+"secure", and expect plaintext-only users of held sessions to be locked
+out until the hold ends.
+
+When this is FALSE, plaintext connections make and join sessions as TLS
+ones do (a +Z channel still keeps each plaintext connection out).  The
+setting is read only in a build with TLS support.
+
 Idle time of a bouncer session.  WHOIS idle is answered by the server of
 the session's face, from the most recent activity of any of its
 connections.  The public last_present metadata key is the session's

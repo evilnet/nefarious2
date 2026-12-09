@@ -1076,6 +1076,18 @@ int bounce_enabled_for(struct Client *cptr)
   return bounce_enabled();
 }
 
+/** See include/bouncer_session.h. */
+int bounce_tls_refused(struct Client *cptr)
+{
+#ifdef USE_SSL
+  /* FLAG_SSL (+z), as +Z reads it: a WEBIRC gateway's "secure" sets it on
+   * a connection whose own socket is not TLS, and clears it otherwise. */
+  return feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !IsSSL(cptr);
+#else
+  return 0;
+#endif
+}
+
 /* ---------------------------------------------------------------- */
 /* M4b reconciler helpers                                            */
 /* ---------------------------------------------------------------- */
@@ -1155,6 +1167,16 @@ static void bounce_visibility_apply_local(struct Client *alias,
   if (add) {
     if (find_member_link(chptr, alias))
       return; /* already a member */
+    /* A plaintext device stays out of a +Z channel, as the mirror keeps it
+     * out (bounce_sync_alias_join()): a BX V + that crossed a MODE +Z, or
+     * that waited for its BX C, would otherwise file it after the +Z's
+     * drop (sslonly_drop_plaintext_devices(), #165).  Its own server tells
+     * its socket. */
+    if ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(alias)) {
+      if (MyConnect(alias) && IsUser(alias))
+        send_reply(alias, ERR_SSLONLYCHAN, chptr->chname);
+      return;
+    }
     primary = cli_alias_primary(alias);
     primary_mem = primary ? find_member_link(chptr, primary) : NULL;
     {
@@ -1243,44 +1265,6 @@ struct BouncerSession *bounce_find_best_held(const char *account)
   }
   best = bounce_choose_best_held(rows, n, 0);
   return best >= 0 ? sessions[best] : NULL;
-}
-
-/** Check if a bouncer session has any non-TLS connection.
- * Used for session-wide TLS enforcement: one plaintext connection
- * means the entire session is treated as non-TLS for +Z purposes.
- * @param[in] cptr Client to check (must be the primary).
- * @return 1 if any connection (primary or alias) lacks TLS, 0 otherwise.
- * Local primaries only: for a remote primary cli_socket() is the server
- * link's socket, so the primary check would read the link's TLS state.
- */
-int bounce_session_has_plaintext(struct Client *cptr)
-{
-#ifdef USE_SSL
-  struct BouncerSession *session;
-
-  session = bounce_get_session(cptr);
-  if (!session || session->hs_state != BOUNCE_ACTIVE)
-    return 0;
-
-  /* Check primary */
-  if (session->hs_client && !cli_socket(session->hs_client).ssl)
-    return 1;
-
-  /* Check aliases — remote clients, so check FLAG_SSL (set from their
-   * actual socket on the remote server) rather than a local socket. */
-  if (session->hs_alias_count > 0) {
-    int i;
-    for (i = 0; i < session->hs_alias_count; i++) {
-      struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
-      if (alias && IsBouncerAlias(alias) && !IsSSL(alias))
-        return 1;
-    }
-  }
-
-  return 0;
-#else
-  return 0;
-#endif
 }
 
 /** Recover a session's hs_client from its recorded ghost numeric.
@@ -1672,11 +1656,8 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     struct bounce_choose_row rows[BOUNCE_CHOOSE_MAX_ROWS];
     struct bounce_choice ch;
     enum bounce_choose_kind kind;
-    int n, i, idx, tls_refused = 0;
+    int n, i, idx, tls_refused = bounce_tls_refused(cptr);
 
-#ifdef USE_SSL
-    tls_refused = feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !cli_socket(cptr).ssl;
-#endif
   rechoose:
     n = bounce_choose_read(cptr, account, sessions, rows, "Keycloak-id check", 1);
     bounce_choose(rows, n, tls_refused, &ch);
@@ -1888,16 +1869,22 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       return BOUNCE_RESUME_ALIAS_LOCAL;
 
     case BOUNCE_CHOOSE_TLS:
+      /* A plaintext login under BOUNCER_REQUIRE_TLS, where the account has
+       * a session it would go into: held or live, its primary here or on
+       * another server, or none to reclaim (#308).  Registering beside it
+       * would collide with its primary, as for FULL: refuse. */
+      log_write(LS_USER, L_INFO, 0,
+                "Bouncer: refusing plaintext client of %s: session %s requires "
+                "TLS (BOUNCER_REQUIRE_TLS)", account, session->hs_sessid);
+      *out_session = session;
+      return BOUNCE_RESUME_REJECT_TLS;
+
     case BOUNCE_CHOOSE_FULL:
       /* ACTIVE session with live primary but no alias slot available
-       * (max reached, or TLS policy).  Letting this connection proceed
-       * to register_user's NICK N broadcast would collide with the
-       * primary (same user@host) on any upstream hub that already has
-       * the primary.  Reject instead. */
-      if (kind == BOUNCE_CHOOSE_TLS)
-        log_write(LS_USER, L_INFO, 0,
-                  "Bouncer: skipping alias for plaintext client of %s (REQUIRE_TLS)",
-                  account);
+       * (max reached).  Letting this connection proceed to
+       * register_user's NICK N broadcast would collide with the primary
+       * (same user@host) on any upstream hub that already has the
+       * primary.  Reject instead. */
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: REJECT_DUPLICATE for %s session %s "
                 "(alias_count=%u)",
@@ -1907,6 +1894,35 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       return BOUNCE_RESUME_REJECT_DUPLICATE;
 
     case BOUNCE_CHOOSE_NONE:
+      /* BOUNCER_REQUIRE_TLS: a plaintext login makes no session either
+       * (#308).  Its session's revive and every attach would refuse that
+       * same login once it disconnected, for as long as the hold lasts:
+       * it registers on its own, in no session, as an ordinary client. */
+      if (tls_refused) {
+        /* The same race guard as a session's creation below: a BS C for
+         * this account may be in the unread bytes, and the drain's retry
+         * would then refuse this login (REJECT_TLS).  Registered at once
+         * it would meet the new primary as an outsider of the same nick. */
+        struct Client *link = bounce_peer_has_inbound_data();
+
+        if (link) {
+          log_write(LS_USER, L_INFO, 0,
+                    "Bouncer: deferring the plaintext registration of %s "
+                    "(%s): the link to %s has unread bytes that may carry "
+                    "its session's BS C", cli_name(cptr), account,
+                    cli_name(link));
+          return BOUNCE_RESUME_DEFER_PEER_INBOUND;
+        }
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session: plaintext "
+                  "under BOUNCER_REQUIRE_TLS", cli_name(cptr), account);
+        /* Told, as a refused attach is (TLS_REQUIRED), so a client that
+         * expected its session knows why it has none. */
+        send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
+                  "Connected without a bouncer session: bouncer sessions "
+                  "require a TLS connection");
+        return 0;
+      }
       break;
 
     case BOUNCE_CHOOSE_FOREIGN:
@@ -9758,8 +9774,10 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
 
 #ifdef USE_SSL
   /* Gate: Refuse revival if ghost is in +Z channels and temp is plaintext.
-   * A non-TLS connection cannot be in SSL-only channels. */
-  if (!con_socket(temp_con).ssl && cli_user(ghost)) {
+   * A non-TLS connection cannot be in SSL-only channels.  FLAG_SSL, as
+   * +Z and BOUNCER_REQUIRE_TLS read it (a WEBIRC gateway's "secure" sets
+   * it on a plaintext socket); Step 10 carries the same flag over. */
+  if (!IsSSL(temp) && cli_user(ghost)) {
     for (member = cli_user(ghost)->channel; member; member = member->next_channel) {
       if (member->channel->mode.exmode & EXMODE_SSLONLY) {
         Debug((DEBUG_INFO,
@@ -10174,10 +10192,12 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   }
 
 #ifdef USE_SSL
-  /* Step 10: Update FLAG_SSL and channel nonsslusers counters */
+  /* Step 10: Update FLAG_SSL and channel nonsslusers counters.  The new
+   * connection's own FLAG_SSL, the flag the gates above judged, not the
+   * socket: a WEBIRC gateway's "secure" sets it on a plaintext socket. */
   {
     int was_ssl = IsSSL(ghost) ? 1 : 0;   /* flag beyond bit 31: never store the mask in an int */
-    int now_ssl = (con_socket(ghost_con).ssl != NULL);
+    int now_ssl = IsSSL(temp) ? 1 : 0;
     if (now_ssl && !was_ssl) {
       SetSSL(ghost);
       if (cli_user(ghost)) {
@@ -10816,24 +10836,6 @@ static void bounce_announce_alias(struct BouncerSession *session,
                                                     (long)CurrentTime));
 }
 
-/** Is the survivor of a swap plaintext for m_join's +Z rule, as this
- * server knows the session at the swap: the survivor itself, the face
- * being demoted, or a device of the session's record here not on TLS. */
-static int swap_session_plaintext(struct BouncerSession *s, struct Client *face,
-                                  struct Client *survivor)
-{
-  int i;
-
-  if (!IsSSL(survivor) || !IsSSL(face))
-    return 1;
-  for (i = 0; s && i < s->hs_alias_count; i++) {
-    struct Client *a = findNUser(s->hs_aliases[i].ba_numeric);
-    if (a && IsBouncerAlias(a) && !IsSSL(a))
-      return 1;
-  }
-  return 0;
-}
-
 /** A swap's survivor may not be in @a chptr by its admission modes
  * (bounce_swap_membership() KICK): @a face, the face being demoted, leaves
  * it everywhere it is held, as the netjoin's Net Rider KICK makes a member
@@ -11222,8 +11224,10 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
     f.local_channel = IsLocalChannel(chptr->chname);
     f.survivor_member = find_member_link(chptr, new_primary) != NULL;
     f.ssl_only = (chptr->mode.exmode & EXMODE_SSLONLY) != 0;
-    f.plaintext = f.ssl_only && swap_session_plaintext(session, acptr,
-                                                       new_primary);
+    /* +Z per connection (#165): the survivor's and the face's own TLS,
+     * not the session's other devices (kept out by the mirror). */
+    f.survivor_plaintext = !IsSSL(new_primary);
+    f.face_plaintext = !IsSSL(acptr);
     f.oper_only = (chptr->mode.exmode & EXMODE_OPERONLY) != 0;
     f.survivor_oper = IsAnOper(new_primary) ? 1 : 0;
     f.admin_only = (chptr->mode.exmode & EXMODE_ADMINONLY) != 0;
@@ -11387,6 +11391,10 @@ int bounce_finish_live_primary_demote(struct Client *demoted_alias,
    * goes to the channels: the BX C below is the network's identity update,
    * and an alias membership is not shown in NAMES. */
   bounce_alias_take_face(demoted_alias, new_primary, BOUNCE_FACE_LIVE);
+  /* A plaintext face that stayed in a +Z channel beside its survivor (the
+   * swap's SKIP) is a device there now: it leaves, as every plaintext
+   * device does (#165), before the BX C below lists its channels. */
+  sslonly_drop_device_memberships(demoted_alias);
 
   /* Broadcast BX C so other peers learn about the newly-aliased
    * local connection — they'll create a remote-alias replica with
@@ -11764,9 +11772,7 @@ static enum bounce_hold_on_plan hold_on_read(struct Client *cptr,
   }
   if (!f.member && !f.foreign_member) {
     f.burst = bounce_links_mid_burst();
-#ifdef USE_SSL
-    f.tls_refused = feature_bool(FEAT_BOUNCER_REQUIRE_TLS) && !cli_socket(cptr).ssl;
-#endif
+    f.tls_refused = bounce_tls_refused(cptr);
     n = bounce_choose_read(cptr, cli_account(cptr), sessions, rows, "hold on", 0);
     bounce_choose(rows, n, f.tls_refused, &f.choice);
     if (f.choice.index >= 0) {
@@ -11998,8 +12004,8 @@ void bounce_hold_on_fail(struct Client *to, const char *command,
     break;
   case BOUNCE_HOLD_REFUSE_TLS:
     code = "TLS_REQUIRED";
-    text = "The account's session requires a TLS connection; reconnect "
-           "with TLS to join it";
+    /* Joining the account's session or making one alike (#308). */
+    text = "Bouncer sessions require a TLS connection; reconnect with TLS";
     break;
   case BOUNCE_HOLD_REFUSE_UNREACHABLE:
     /* Not a passing state: no "try again" (fix round 1, item 4), and no
@@ -14238,6 +14244,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   char *parv[2] = { NULL, NULL };
   int active;
   time_t prior;
+  int own_ssl = IsSSL(sptr) ? 1 : 0;   /* before bounce_copy_umodes() */
 
   assert(sptr != NULL);
   assert(session != NULL);
@@ -14386,9 +14393,12 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   }
 
   /* Re-assert the alias's own SSL state — bounce_copy_umodes copies the
-   * primary's FLAG_SSL, but local aliases have their own TLS connection. */
+   * primary's FLAG_SSL, but local aliases have their own TLS connection.
+   * Its own flag as it registered, not the socket: a WEBIRC gateway's
+   * "secure" sets it on a plaintext socket, and BOUNCER_REQUIRE_TLS and
+   * +Z judged that flag. */
 #ifdef USE_SSL
-  if (cli_socket(sptr).ssl)
+  if (own_ssl)
     SetSSL(sptr);
   else
     ClearSSL(sptr);
@@ -15354,6 +15364,9 @@ track_alias:
   /* ... and the primary's privileges, on this copy too: the device may be
    * the session's primary one day (bounce_copy_privs()). */
   bounce_copy_privs(primary, alias);
+  /* A plaintext device keeps no +Z membership it held as a face (a
+   * demote's, #165): its own server drops it there as here. */
+  sslonly_drop_device_memberships(alias);
 
   /* Track the alias in its session's record (a re-filed alias has its
    * record chosen above), once. */

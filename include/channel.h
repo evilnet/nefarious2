@@ -654,6 +654,13 @@ extern struct Membership* find_channel_member(struct Client* cptr, struct Channe
 extern int member_can_send_to_channel(struct Membership* member, int reveal);
 extern void member_ban_cache_clear(struct Client *cptr);
 extern int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr, int reveal);
+extern int join_sslonly_refused(const struct Channel *chptr,
+                                struct Client *member, struct Client *asker);
+extern int sslonly_drops_member(struct Channel *chptr,
+                                const struct Membership *m);
+extern void sslonly_drop_plaintext_devices(struct Channel *chptr);
+extern void sslonly_drop_device_memberships(struct Client *device);
+extern void sslonly_restore_devices(struct Channel *chptr);
 
 extern void remove_user_from_channel(struct Client *sptr, struct Channel *chptr);
 #ifdef USE_ROCKSDB

@@ -1202,6 +1202,112 @@ static void reveal_named_after_the_mode_that_carries_it(void **state)
   reveal_reset(NULL, NULL);
 }
 
+/** +Z at JOIN is judged per connection (#165, bouncer invariant #17): the
+ * client that becomes the member (the primary, for a device's JOIN) and
+ * the connection that asked, each by its own TLS.  Another server's
+ * primary is judged by its FLAG_SSL, never by the link's socket. */
+static void join_plus_z_is_per_connection(void **state)
+{
+  struct fake_client prim, dev;
+  struct Channel *ch = chan_new("#z");
+  int ours, prim_tls, dev_tls;
+
+  ch->mode.exmode = EXMODE_SSLONLY;
+  for (ours = 0; ours < 2; ours++)
+    for (prim_tls = 0; prim_tls < 2; prim_tls++)
+      for (dev_tls = 0; dev_tls < 2; dev_tls++) {
+        fake_init(&prim, "prim", "prim.host", "acct", ours, prim_tls);
+        fake_init(&dev, "prim", "dev.host", "acct", 1, dev_tls);
+        SetFlag(&dev.cli, FLAG_BOUNCER_ALIAS);
+        dev.user.alias_primary = &prim.cli;
+        /* The primary's own JOIN: its TLS alone, whatever its device. */
+        assert_int_equal(join_sslonly_refused(ch, &prim.cli, NULL),
+                         !prim_tls);
+        /* A device's JOIN: the primary becomes the member, and the
+         * device that asked must be on TLS too. */
+        assert_int_equal(join_sslonly_refused(ch, &prim.cli, &dev.cli),
+                         !prim_tls || !dev_tls);
+      }
+  /* No +Z: nobody is kept out by it, a plaintext primary and device
+   * included. */
+  ch->mode.exmode = 0;
+  fake_init(&prim, "prim", "prim.host", "acct", 1, 0);
+  fake_init(&dev, "prim", "dev.host", "acct", 1, 0);
+  SetFlag(&dev.cli, FLAG_BOUNCER_ALIAS);
+  dev.user.alias_primary = &prim.cli;
+  assert_int_equal(join_sslonly_refused(ch, &prim.cli, NULL), 0);
+  assert_int_equal(join_sslonly_refused(ch, &prim.cli, &dev.cli), 0);
+}
+
+/** +Z going on (#165): a plaintext device's alias membership leaves, and
+ * only that.  A TLS device stays; a primary stays, plaintext or not, as
+ * does a client in no session; a zombie membership is already out; a
+ * device whose primary is not a live member here leaves with its primary
+ * instead; a membership that is not an alias one is no device's. */
+static void sslonly_drops_plaintext_devices_only(void **state)
+{
+  struct fake_client prim, tls, plain, sprim, stranger, solo;
+  struct Channel *ch = chan_new("#z");
+  struct Membership *pm, *tm, *dm, *sm, *xm, *om;
+  int ours;
+
+  (void)state;
+  ch->mode.exmode = EXMODE_SSLONLY;
+  for (ours = 0; ours < 2; ours++) {
+    ch->members = NULL;
+    fake_init(&prim, "prim", "prim.host", "acct", ours, 0);
+    fake_init(&tls, "prim", "tls.host", "acct", 1, 1);
+    fake_init(&plain, "prim", "plain.host", "acct", 1, 0);
+    fake_init(&sprim, "sprim", "sprim.host", "acct2", 1, 1);
+    fake_init(&stranger, "sprim", "stranger.host", "acct2", 0, 0);
+    fake_init(&solo, "solo", "solo.host", "acct3", ours, 0);
+    SetFlag(&tls.cli, FLAG_BOUNCER_ALIAS);
+    SetFlag(&plain.cli, FLAG_BOUNCER_ALIAS);
+    SetFlag(&stranger.cli, FLAG_BOUNCER_ALIAS);
+    tls.user.alias_primary = plain.user.alias_primary = &prim.cli;
+    stranger.user.alias_primary = &sprim.cli;
+    pm = join(ch, &prim, CHFL_CHANOP);
+    tm = join(ch, &tls, CHFL_ALIAS | CHFL_CHANOP);
+    dm = join(ch, &plain, CHFL_ALIAS | CHFL_CHANOP);
+    sm = join(ch, &sprim, 0);
+    xm = join(ch, &stranger, CHFL_ALIAS);
+    om = join(ch, &solo, 0);
+
+    /* The plaintext devices leave, ours and another server's alike. */
+    assert_int_equal(sslonly_drops_member(ch, dm), 1);
+    assert_int_equal(sslonly_drops_member(ch, xm), 1);
+    /* The TLS device, the primaries (one plaintext) and a client in no
+     * session stay. */
+    assert_int_equal(sslonly_drops_member(ch, tm), 0);
+    assert_int_equal(sslonly_drops_member(ch, pm), 0);
+    assert_int_equal(sslonly_drops_member(ch, sm), 0);
+    assert_int_equal(sslonly_drops_member(ch, om), 0);
+
+    /* A zombie membership is out of the channel already. */
+    dm->status |= CHFL_ZOMBIE;
+    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    dm->status &= ~CHFL_ZOMBIE;
+    /* A membership that is not an alias one is no device's. */
+    dm->status &= ~CHFL_ALIAS;
+    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    dm->status |= CHFL_ALIAS;
+    /* Its primary a zombie: it leaves with the primary instead. */
+    pm->status |= CHFL_ZOMBIE;
+    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    pm->status &= ~CHFL_ZOMBIE;
+    /* An orphan (no primary): its input is held and the promote or the
+     * session's end settles it. */
+    plain.user.alias_primary = NULL;
+    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    plain.user.alias_primary = &prim.cli;
+    /* Its primary not a member here. */
+    ch->members = NULL;
+    prim.user.channel = plain.user.channel = NULL;
+    dm = join(ch, &plain, CHFL_ALIAS);
+    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+  }
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1211,6 +1317,8 @@ int main(void)
     cmocka_unit_test(identity_modes_are_primary),
     cmocka_unit_test(nonmember_device_and_plus_n),
     cmocka_unit_test(stock_member_unchanged),
+    cmocka_unit_test(join_plus_z_is_per_connection),
+    cmocka_unit_test(sslonly_drops_plaintext_devices_only),
     cmocka_unit_test(remote_device_unchanged),
     cmocka_unit_test(device_only_ban_lets_it_speak),
     cmocka_unit_test(held_ghost_primary),

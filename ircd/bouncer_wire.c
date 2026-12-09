@@ -606,8 +606,9 @@ bounce_swap_membership(const struct bounce_swap_facts *f)
    * client of another server can be in, that the survivor is not in. */
   if (f->face_alias || f->zombie || f->local_channel || f->survivor_member)
     return BOUNCE_SWAP_SKIP;
-  /* The channel's admission modes, as m_join reads them. */
-  if ((f->ssl_only && f->plaintext)
+  /* The channel's admission modes, as m_join reads them, for the
+   * survivor; +Z for the face too, which stays in as a device. */
+  if ((f->ssl_only && (f->survivor_plaintext || f->face_plaintext))
       || (f->oper_only && !f->survivor_oper)
       || (f->admin_only && !f->survivor_admin))
     return BOUNCE_SWAP_KICK;
@@ -686,12 +687,16 @@ static void choose_live(const struct bounce_choose_row *rows, int n,
      * record; the holder's BX P or BS X, or the backstop, ends the wait. */
     *kind = BOUNCE_CHOOSE_WAIT;
   else if (!r->primary_ours && r->primary_server && r->primary && !r->full)
-    *kind = BOUNCE_CHOOSE_ACTIVE_REMOTE;
+    /* BOUNCER_REQUIRE_TLS holds wherever the primary is (#308). */
+    *kind = tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_ACTIVE_REMOTE;
   else if (!r->primary)
     /* A record a peer has just announced has no primary only until that
      * peer's N and BS A arrive (fix round 3, I-1): reclaiming it would
-     * make a second live primary under its id. */
-    *kind = r->announced ? BOUNCE_CHOOSE_WAIT : BOUNCE_CHOOSE_ORPHAN;
+     * make a second live primary under its id.  A plaintext login under
+     * BOUNCER_REQUIRE_TLS reclaims nothing: it would be the session's
+     * primary (#308). */
+    *kind = r->announced ? BOUNCE_CHOOSE_WAIT
+            : tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_ORPHAN;
   else if (r->full)
     *kind = BOUNCE_CHOOSE_FULL;
   else if (tls_refused)
@@ -713,6 +718,7 @@ void bounce_choose(const struct bounce_choose_row *rows, int n,
   out->held_full = 0;
   out->active_kind = BOUNCE_CHOOSE_NONE;
   out->active_index = -1;
+  out->tls_refused = tls_refused;
   if (!rows || n <= 0)
     return;
   if (n > BOUNCE_CHOOSE_MAX_ROWS)
@@ -744,13 +750,15 @@ void bounce_choose(const struct bounce_choose_row *rows, int n,
       out->index = best;
       break;
     }
+    /* A plaintext login under BOUNCER_REQUIRE_TLS goes into no session,
+     * held here (the revive) or on another server alike (#308). */
     if (r->primary_ours) {
-      out->kind = BOUNCE_CHOOSE_HELD_LOCAL;
+      out->kind = tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_HELD_LOCAL;
       out->index = best;
       break;
     }
     if (r->primary_server && r->primary && !r->full) {
-      out->kind = BOUNCE_CHOOSE_HELD_REMOTE;
+      out->kind = tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_HELD_REMOTE;
       out->index = best;
       break;
     }
@@ -778,15 +786,18 @@ enum bounce_resume_route bounce_resume_route(const struct bounce_choice *c)
   if (!c)
     return BOUNCE_ROUTE_PLAIN;
   switch (c->kind) {
-  case BOUNCE_CHOOSE_NONE:          return BOUNCE_ROUTE_CREATE;
+  case BOUNCE_CHOOSE_NONE:
+    /* A plaintext login under BOUNCER_REQUIRE_TLS makes no session: it
+     * registers in none (#308). */
+    return c->tls_refused ? BOUNCE_ROUTE_PLAIN : BOUNCE_ROUTE_CREATE;
   case BOUNCE_CHOOSE_KC_REFUSE:     return BOUNCE_ROUTE_REJECT_KC;
   case BOUNCE_CHOOSE_HELD_LOCAL:    return BOUNCE_ROUTE_REVIVE;
   case BOUNCE_CHOOSE_HELD_REMOTE:   return BOUNCE_ROUTE_ALIAS_REMOTE;
   case BOUNCE_CHOOSE_ACTIVE_REMOTE: return BOUNCE_ROUTE_ALIAS_REMOTE;
   case BOUNCE_CHOOSE_ACTIVE_ALIAS:  return BOUNCE_ROUTE_ALIAS_LOCAL;
   case BOUNCE_CHOOSE_ORPHAN:        return BOUNCE_ROUTE_RECLAIM;
-  case BOUNCE_CHOOSE_FULL:
-  case BOUNCE_CHOOSE_TLS:           return BOUNCE_ROUTE_REJECT_DUPLICATE;
+  case BOUNCE_CHOOSE_FULL:         return BOUNCE_ROUTE_REJECT_DUPLICATE;
+  case BOUNCE_CHOOSE_TLS:           return BOUNCE_ROUTE_REJECT_TLS;
   case BOUNCE_CHOOSE_UNREACHABLE:   break;
   case BOUNCE_CHOOSE_FOREIGN:       break;   /* never another identity */
   case BOUNCE_CHOOSE_WAIT:          return BOUNCE_ROUTE_DEFER;
@@ -815,7 +826,9 @@ bounce_hold_on_plan(const struct bounce_hold_on_facts *f)
   case BOUNCE_CHOOSE_KC_REFUSE:
     return BOUNCE_HOLD_REFUSE_KC;
   case BOUNCE_CHOOSE_NONE:
-    return BOUNCE_HOLD_CREATE;
+    /* A plaintext client under BOUNCER_REQUIRE_TLS makes no session, as
+     * its login makes none (#308). */
+    return f->tls_refused ? BOUNCE_HOLD_REFUSE_TLS : BOUNCE_HOLD_CREATE;
   case BOUNCE_CHOOSE_FULL:
     return BOUNCE_HOLD_REFUSE_FULL;
   case BOUNCE_CHOOSE_TLS:

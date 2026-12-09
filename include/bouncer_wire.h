@@ -1337,8 +1337,10 @@ struct bounce_swap_facts {
   int local_channel;     /**< the channel is a local (&) one */
   int survivor_member;   /**< the survivor is in the channel already */
   int ssl_only;          /**< the channel is +Z */
-  int plaintext;         /**< the survivor, or a device of its session this
-                          *   server knows, is not on TLS (m_join's +Z rule) */
+  int survivor_plaintext; /**< the survivor is not on TLS (m_join's +Z
+                           *   rule, per connection: #165) */
+  int face_plaintext;    /**< the face, whose membership stays in place as
+                          *   its device's, is not on TLS */
   int oper_only;         /**< the channel is +O */
   int survivor_oper;     /**< the survivor is an IRC operator */
   int admin_only;        /**< the channel is +a */
@@ -1356,8 +1358,16 @@ struct bounce_swap_facts {
  * member of it.
  *
  * Unless the survivor may not be in the channel by the channel's
- * admission modes -- +Z while the survivor or a device of its session is
- * plaintext, +O for a non-oper, +a for a non-admin, m_join's rules: then
+ * admission modes -- +Z while the survivor is plaintext, +O for a
+ * non-oper, +a for a non-admin, m_join's rules -- or the face may not stay
+ * in it as a device (+Z while the face is plaintext).  Taking it and
+ * dropping only the face's alias membership (as a +Z going on does,
+ * sslonly_drop_plaintext_devices()) would need every fork server to make
+ * that choice at the swap, where a KICK is one event every server sees
+ * alike; so a plaintext face still takes its TLS survivor out of a +Z
+ * channel here (#165).  The session's other devices do not
+ * count: a plaintext one is kept out of a +Z channel by the mirror
+ * (bouncer invariant #17; per connection, #165).  Then
  * the face leaves the channel (KICK), on its server and on the legacy
  * links that hold it there, the one outcome every server agrees on.
  *
@@ -1432,9 +1442,13 @@ enum bounce_choose_kind {
                                 *   found (index) */
   BOUNCE_CHOOSE_FULL,          /**< a live session with a primary and no
                                 *   room (index) */
-  BOUNCE_CHOOSE_TLS,           /**< a live session with a primary and room,
-                                *   for a plaintext login while
-                                *   BOUNCER_REQUIRE_TLS is set (index) */
+  BOUNCE_CHOOSE_TLS,           /**< a session the login would go into --
+                                *   held here or elsewhere, live with its
+                                *   primary here or elsewhere, or live with
+                                *   no primary to reclaim -- for a
+                                *   plaintext login while
+                                *   BOUNCER_REQUIRE_TLS is set (index,
+                                *   #308) */
   BOUNCE_CHOOSE_UNREACHABLE,   /**< sessions are left, none can be joined
                                 *   by these rules */
   BOUNCE_CHOOSE_FOREIGN,       /**< the session it would go into has a
@@ -1468,6 +1482,9 @@ struct bounce_choice {
                                         *   what a held revive that fails
                                         *   falls back to */
   int active_index;              /**< its row, or -1 */
+  int tls_refused;               /**< the login was plaintext under
+                                  *   BOUNCER_REQUIRE_TLS: NONE makes no
+                                  *   session (#308) */
 };
 
 /** Which session a login of the account goes into, in the order a fresh
@@ -1482,7 +1499,8 @@ struct bounce_choice {
  *  2. The best held session (bounce_find_best_held()'s order: ours
  *     first, then the latest disconnect): our own held ghost's
  *     (HELD_LOCAL); another server's with a primary found and room for a
- *     device (HELD_REMOTE).  One nothing reachable holds -- no holder
+ *     device (HELD_REMOTE); either is TLS for a plaintext login under
+ *     BOUNCER_REQUIRE_TLS (#308).  One nothing reachable holds -- no holder
  *     here, no primary, no ghost numeric, no devices -- is garbage: it is
  *     dropped (discard) and the next best one is taken.  Any other is
  *     passed over (held_full when it had no room).
@@ -1490,8 +1508,9 @@ struct bounce_choice {
  *     kept for a crossed promote (WAIT, M-2); a primary on another server
  *     with room (ACTIVE_REMOTE); no primary (ORPHAN, or WAIT while a
  *     peer's announcement of it is fresh); a primary and room
- *     (ACTIVE_ALIAS), or TLS for a plaintext login under
- *     BOUNCER_REQUIRE_TLS; a primary and no room (FULL).
+ *     (ACTIVE_ALIAS); a primary and no room (FULL).  ACTIVE_REMOTE,
+ *     ORPHAN and ACTIVE_ALIAS are TLS for a plaintext login under
+ *     BOUNCER_REQUIRE_TLS (#308); FULL, WAIT and FOREIGN stay.
  *  4. No session left: NONE.  Sessions left, none of the above:
  *     UNREACHABLE.
  * Wherever the session taken (2. or 3.) has a primary of another identity
@@ -1527,7 +1546,9 @@ extern int bounce_choose_best_held(const struct bounce_choose_row *rows, int n,
 /** What a fresh registration does with the chooser's answer
  * (bounce_auto_resume()). */
 enum bounce_resume_route {
-  BOUNCE_ROUTE_CREATE,           /**< no session: make one */
+  BOUNCE_ROUTE_CREATE,           /**< no session: make one (not for a
+                                  *   plaintext login under
+                                  *   BOUNCER_REQUIRE_TLS: PLAIN, #308) */
   BOUNCE_ROUTE_PLAIN,            /**< register as a client in no session */
   BOUNCE_ROUTE_REVIVE,           /**< our own held ghost: take it over */
   BOUNCE_ROUTE_ALIAS_REMOTE,     /**< attach as a device of a primary on
@@ -1536,7 +1557,9 @@ enum bounce_resume_route {
   BOUNCE_ROUTE_RECLAIM,          /**< a live session with no primary:
                                   *   become its primary */
   BOUNCE_ROUTE_REJECT_KC,        /**< refuse: another Keycloak user's */
-  BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room, or TLS */
+  BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room */
+  BOUNCE_ROUTE_REJECT_TLS,       /**< refuse: a plaintext login under
+                                  *   BOUNCER_REQUIRE_TLS (#308) */
   BOUNCE_ROUTE_DEFER             /**< wait: the session's primary is on its
                                   *   way (the login is deferred again) */
 };
@@ -1559,8 +1582,10 @@ enum bounce_hold_on_plan {
                                  *   with nothing connected (never ended
                                  *   by a hold-on: ruling W3-T12c-2b-a) */
   BOUNCE_HOLD_REFUSE_FULL,      /**< the session has no room */
-  BOUNCE_HOLD_REFUSE_TLS,       /**< the session wants TLS; the client is
-                                 *   plaintext */
+  BOUNCE_HOLD_REFUSE_TLS,       /**< BOUNCER_REQUIRE_TLS and the client is
+                                 *   plaintext: it neither joins the
+                                 *   account's session nor makes one
+                                 *   (#308) */
   BOUNCE_HOLD_DEFER,            /**< not now: a server link is mid-burst
                                  *   (R14(g)), or the session's primary is
                                  *   dying; try again */
@@ -1611,7 +1636,8 @@ struct bounce_hold_on_facts {
  * the sessions with no session ending (bounce_kc_join()'s session_unused
  * 0), so the chooser refuses there itself.  FOREIGN (a primary of
  * another identity, W3-T12c-2b-f1b) refuses REFUSE_KC too, or
- * REFUSE_UNREACHABLE for an alias in the slot.  NONE is CREATE; FULL and
+ * REFUSE_UNREACHABLE for an alias in the slot.  NONE is CREATE, or
+ * REFUSE_TLS for a plaintext client under REQUIRE_TLS (#308); FULL and
  * TLS refuse; ORPHAN, and UNREACHABLE unless the held session it passed
  * over had no room (REFUSE_FULL), are REFUSE_UNREACHABLE: the session
  * cannot be joined from here while it stays so -- not a "try again" (fix

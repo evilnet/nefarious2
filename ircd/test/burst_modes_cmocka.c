@@ -26,6 +26,23 @@
 
 #include "../channel.c"
 
+/* What +Z's drop of a plaintext device (sslonly_drop_plaintext_devices(),
+ * #165) links in from mode_parse(): a member's removal.  No device is a
+ * member in these tests, so none is reached. */
+struct UserStatistics UserStats;
+void bounce_sync_alias_part(struct Channel *chptr, struct Client *who)
+{ (void)chptr; (void)who; fail(); }
+/* ... and -Z's return of the devices (sslonly_restore_devices()): no
+ * member here has a session, so the mirror files nothing. */
+void bounce_sync_alias_join(struct Channel *chptr, struct Client *who)
+{ (void)chptr; (void)who; }
+void presence_on_channel_remove(struct Client *who, struct Channel *chptr)
+{ (void)who; (void)chptr; fail(); }
+void schedule_destruct_event_48h(struct Channel *chptr) { (void)chptr; fail(); }
+void relocate_tombstone_channel_gone(struct Channel *chptr) { (void)chptr; fail(); }
+void metadata_free_channel(struct Channel *chptr) { (void)chptr; fail(); }
+int hRemChannel(struct Channel *chptr) { (void)chptr; fail(); return 0; }
+
 /* ------------------------------------------------------------------ */
 /* The ircd around modebuf_extract() and mode_parse()                  */
 /* ------------------------------------------------------------------ */

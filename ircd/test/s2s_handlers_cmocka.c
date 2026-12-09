@@ -808,10 +808,9 @@ void metadata_burst_mark(struct Client *link, struct Channel *chptr, int lost)
   (void)link; (void)chptr; (void)lost;
 }
 
-int bounce_session_has_plaintext(struct Client *cptr)
+void sslonly_drop_plaintext_devices(struct Channel *chptr)
 {
-  (void)cptr;
-  return 0;
+  (void)chptr;
 }
 
 struct Channel *hSeekChannel(const char *name)
@@ -1089,6 +1088,13 @@ int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr,
 {
   (void)cptr; (void)chptr; (void)reveal;
   return 1;
+}
+
+int join_sslonly_refused(const struct Channel *chptr, struct Client *member,
+                         struct Client *asker)
+{
+  (void)chptr; (void)member; (void)asker;
+  return 0;
 }
 
 int is_chan_op(struct Client *cptr, struct Channel *chptr)

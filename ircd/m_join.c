@@ -103,8 +103,11 @@ last0(struct Client *cptr, struct Client *sptr, char *chanlist)
   return chanlist;
 }
 
+/* @a device is the bouncer device whose JOIN this is (m_join's alias
+ * rewrite made @a sptr its primary), or NULL. */
 void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
-             struct JoinBuf *create, char *chan, char *key, int level)
+             struct JoinBuf *create, char *chan, char *key, int level,
+             struct Client *device)
 {
   struct Channel *chptr;
   struct Gline *gline;
@@ -185,7 +188,8 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
           send_reply(sptr, ERR_NOSUCHCHANNEL, chptr->mode.redir);
         else {
           send_reply(sptr, ERR_LINKSET, chptr->chname, chptr->chname, chptr->mode.redir);
-          do_join(cptr, sptr, join, create, chptr->mode.redir, key, level+1);
+          do_join(cptr, sptr, join, create, chptr->mode.redir, key, level+1,
+                  device);
         }
         return;
       }
@@ -198,9 +202,11 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     }
 
     /* Check Apass/Upass -- since we only ever look at a single
-     * "key" per channel now, this hampers brute force attacks. */
-    if (feature_bool(FEAT_CHMODE_Z_STRICT) && (chptr->mode.exmode & EXMODE_SSLONLY) &&
-        (!IsSSL(sptr) || bounce_session_has_plaintext(sptr)))
+     * "key" per channel now, this hampers brute force attacks.
+     * +Z is judged per connection (#165): the joiner's own TLS and the
+     * asking device's, not the session's other devices. */
+    if (feature_bool(FEAT_CHMODE_Z_STRICT)
+        && join_sslonly_refused(chptr, sptr, device))
       err = ERR_SSLONLYCHAN;
     else if (key && !strcmp(key, chptr->mode.apass))
       flags = CHFL_CHANOP | CHFL_CHANNEL_MANAGER;
@@ -212,8 +218,7 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
       chptr->creationtime++;
     } else if (IsXtraOp(sptr)) {
       /* XtraOp bypasses all other checks. */
-    } else if ((chptr->mode.exmode & EXMODE_SSLONLY) &&
-               (!IsSSL(sptr) || bounce_session_has_plaintext(sptr)))
+    } else if (join_sslonly_refused(chptr, sptr, device))
       err = ERR_SSLONLYCHAN;
     else if (IsInvited(sptr, chptr)) {
       /* Invites bypass these other checks. */
@@ -278,6 +283,11 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
                      ERR_NEEDREGGEDNICK,
                      chptr->chname,
                      feature_str(FEAT_URLREG));
+          break;
+        case ERR_SSLONLYCHAN:
+          /* To the connection that asked: the device, for a device's
+           * JOIN, not its primary (#165). */
+          send_reply(device ? device : sptr, err, chptr->chname);
           break;
         default:
           send_reply(sptr, err, chptr->chname);
@@ -463,11 +473,18 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         struct Channel *snap_chptr = FindChannel(name);
         int already_member = snap_chptr && find_member_link(snap_chptr, sptr);
 
-        do_join(cptr, sptr, &join, &create, name, key, 0);
+        do_join(cptr, sptr, &join, &create, name, key, 0, alias_source);
 
         if (already_member && alias_source && MyConnect(alias_source)) {
           struct Channel *chptr2 = FindChannel(name);
-          if (chptr2 && IsBouncerAlias(alias_source)) {
+          /* A plaintext device is kept out of a +Z channel its primary
+           * is in (bouncer invariant #17): it is told so, and is shown
+           * nothing of the channel (#165). */
+          if (chptr2 && IsBouncerAlias(alias_source)
+              && (chptr2->mode.exmode & EXMODE_SSLONLY)
+              && !IsSSL(alias_source))
+            send_reply(alias_source, ERR_SSLONLYCHAN, chptr2->chname);
+          else if (chptr2 && IsBouncerAlias(alias_source)) {
             char alias_full[6];
             ircd_snprintf(0, alias_full, sizeof(alias_full), "%s%s",
                           cli_yxx(&me), cli_yxx(alias_source));
