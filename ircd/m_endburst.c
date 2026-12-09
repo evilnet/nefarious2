@@ -195,6 +195,13 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
    * one primary + alias here; older lastnick wins the primary slot. */
   bounce_post_burst_reconcile();
 
+  /* M9: a fork server this burst brings in behind a stock one gets no
+   * metadata, read markers, presence or history store ads from this side;
+   * say so.  For every EB, relayed ones included: a fork server joining
+   * behind a stock server already linked is told here at its own EB.
+   * Each server is told once per boot, so a legacy relink is quiet. */
+  mdsync_legacy_path_notice(sptr);
+
   if (MyConnect(sptr)) {
     sendcmdto_one(&me, CMD_END_OF_BURST_ACK, sptr, "");
 

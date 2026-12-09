@@ -18,6 +18,7 @@
 #include "ircd_alloc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
 #include "metadata.h"
@@ -1365,4 +1366,124 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
 
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* M9: servers reached only through a stock server                     */
+/* ------------------------------------------------------------------ */
+
+/** How many servers the notice of mdsync_legacy_path_notice() names
+ * (last in it, so a line cut at its length loses names, not the advice).
+ * The log names every one. */
+#define MDSYNC_LEGACY_NAMED 5
+/** How many names are remembered as told since boot.  Past it a server
+ * is still told, at every end of burst that brings it: louder, never
+ * silent. */
+#define MDSYNC_LEGACY_TOLD_MAX 256
+/** Bytes of names in one log line; a longer list goes on more lines. */
+#define MDSYNC_LEGACY_LOG_CHUNK 400
+
+/** The servers already told of since boot, by name. */
+static char mdsync_legacy_told[MDSYNC_LEGACY_TOLD_MAX][HOSTLEN + 1];
+static unsigned int mdsync_legacy_n_told;
+
+static int mdsync_legacy_was_told(const char *name)
+{
+  unsigned int i;
+
+  for (i = 0; i < mdsync_legacy_n_told; i++)
+    if (!ircd_strcmp(mdsync_legacy_told[i], name))
+      return 1;
+  return 0;
+}
+
+struct mdsync_legacy_walk {
+  int logging;               /**< second pass: log and remember */
+  unsigned int n;            /**< servers behind a stock one, not yet told */
+  char names[MDSYNC_LEGACY_NAMED * (2 * HOSTLEN + 10)];
+  char log[MDSYNC_LEGACY_LOG_CHUNK + 2 * HOSTLEN + 10];
+};
+
+static void mdsync_legacy_log_flush(struct mdsync_legacy_walk *w)
+{
+  if (w->log[0])
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "IRCv3 sync: reached only through a stock server: %s",
+              w->log);
+  w->log[0] = '\0';
+}
+
+/** Visit @a s and the servers behind it, @a via being the stock server
+ * nearest us on the path to @a s (NULL: none so far).  The first pass
+ * counts the servers behind a stock one that were not told of yet and
+ * names the first few for the notice; the second logs every one of them
+ * and remembers it. */
+static void mdsync_legacy_walk(struct Client *s, struct Client *via,
+                               struct mdsync_legacy_walk *w)
+{
+  struct DLink *lp;
+
+  if (via && !IsService(s) && !mdsync_legacy_was_told(cli_name(s))) {
+    if (w->logging) {
+      size_t len = strlen(w->log);
+
+      if (len > MDSYNC_LEGACY_LOG_CHUNK) {
+        mdsync_legacy_log_flush(w);
+        len = 0;
+      }
+      ircd_snprintf(0, w->log + len, sizeof(w->log) - len, "%s%s (via %s)",
+                    len ? ", " : "", cli_name(s), cli_name(via));
+      if (mdsync_legacy_n_told < MDSYNC_LEGACY_TOLD_MAX)
+        ircd_strncpy(mdsync_legacy_told[mdsync_legacy_n_told++],
+                     cli_name(s), HOSTLEN + 1);
+    } else {
+      if (w->n < MDSYNC_LEGACY_NAMED) {
+        size_t len = strlen(w->names);
+
+        ircd_snprintf(0, w->names + len, sizeof(w->names) - len,
+                      "%s%s (via %s)", len ? ", " : "", cli_name(s),
+                      cli_name(via));
+      }
+      w->n++;
+    }
+  }
+  if (!via && !IsIRCv3Aware(s))
+    via = s;
+  for (lp = cli_serv(s)->down; lp; lp = lp->next)
+    mdsync_legacy_walk(lp->value.cptr, via, w);
+}
+
+void mdsync_legacy_path_notice(struct Client *sptr)
+{
+  struct mdsync_legacy_walk w;
+  struct Client *via = NULL;
+  struct Client *up;
+
+  if (!sptr || !IsServer(sptr) || !cli_serv(sptr))
+    return;
+  /* A relayed end of burst: the servers it brings are behind the stock
+   * server nearest us on the path to it, if there is one. */
+  for (up = cli_serv(sptr)->up; up && !IsMe(up) && cli_serv(up);
+       up = cli_serv(up)->up)
+    if (!IsIRCv3Aware(up))
+      via = up;
+  memset(&w, 0, sizeof(w));
+  mdsync_legacy_walk(sptr, via, &w);
+  if (!w.n)
+    return;
+  sendto_opmask_butone(0, SNO_NETWORK,
+                       "IRCv3 sync: %u server%s newly reach%s this one "
+                       "only through a stock server. A stock one needs "
+                       "nothing; a fork one gets no metadata, read "
+                       "markers, presence or history store ads from here "
+                       "until it links through fork servers: %s%s",
+                       w.n, w.n == 1 ? "" : "s", w.n == 1 ? "es" : "",
+                       w.names, w.n > MDSYNC_LEGACY_NAMED ? ", ..." : "");
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "IRCv3 sync: %u server(s) newly reach this one only through "
+            "a stock server; a fork one gets no metadata, read markers, "
+            "presence or history store ads from here", w.n);
+  w.logging = 1;
+  mdsync_legacy_walk(sptr, via, &w);
+  mdsync_legacy_log_flush(&w);
 }
