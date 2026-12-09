@@ -310,6 +310,20 @@ extern void mdsync_note_pulled(const char *account, char scope);
  */
 extern void mdsync_link_eob(struct Client *link);
 
+/** At the end of burst of @a sptr, a direct link or a relayed one (M9):
+ * tell opers of every server it brings (itself and those behind it) that
+ * reaches this one only through a stock server, one without the 'v'
+ * flag.  A stock server relays a SERVER line without the flags it does
+ * not know, so a fork server behind one cannot be told from a stock one,
+ * and gets nothing that goes only to IRCv3-aware links from this side:
+ * metadata, read markers, presence, history store ads.  Each server is
+ * told once per boot (up to MDSYNC_LEGACY_TOLD_MAX remembered names).
+ * One SNO_NETWORK notice naming the first few, with the stock server
+ * nearest this one on each path, and log lines naming every one;
+ * services are left out.  Nothing when none is new.
+ */
+extern void mdsync_legacy_path_notice(struct Client *sptr);
+
 /** Handle "MD . <seq>" from @a link: if @a seq matches @a link's one
  * outstanding EOB re-pull request (mdsync_link_eob /
  * mdsync_on_pull_end's own previous call), clear it and send the
