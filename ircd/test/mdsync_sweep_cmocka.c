@@ -189,8 +189,6 @@ static int setup(void **state)
   st->eob_queue = (struct MdSyncEobEntry *)MyMalloc(40 * sizeof(*st->eob_queue));
   for (i = 0; i < 40; i++) {
     snprintf(st->eob_queue[i].account, sizeof(st->eob_queue[i].account), "acct%02d", i);
-    st->eob_queue[i].scope = 'R';
-    mdsync_note_pulled(&link_cli, st->eob_queue[i].account, 'R');   /* as the sweep */
   }
   st->eob_queue_count = 40;
   mdsync_eob_send_next(&link_cli, st);
@@ -247,9 +245,11 @@ static void an_unanswered_request_moves_on(void **state)
   assert_int_equal(warnings, 1);
   assert_int_equal(n_sent, 3);
   assert_string_equal(sent[2].first, "acct32");
-  /* the sweep's accounts are out of the pull window by now */
-  assert_false(mdsync_pull_recent(&link_cli, "acct16", 'R'));
-  assert_false(mdsync_pull_recent(&link_cli, "acct39", 'R'));
+  /* an account is noted as pulled when its batch is sent: the batch
+   * passed over is out of the pull window by now, so an attach may pull
+   * one of its accounts; the batch asked just now is in it */
+  assert_false(mdsync_pull_recent(&link_cli, "acct16"));
+  assert_true(mdsync_pull_recent(&link_cli, "acct39"));
 
   mdsync_on_pull_end(&link_cli, sent[1].seq);      /* late: ignored */
   assert_int_equal(n_sent, 3);
@@ -268,8 +268,8 @@ static void a_link_that_never_answers_waits(void **state)
   assert_int_equal(warnings, 1);
   assert_int_equal(wait_notices, 1);
   assert_int_equal(n_sent, 1);
-  assert_false(mdsync_pull_recent(&link_cli, "acct00", 'R'));
-  assert_false(mdsync_pull_recent(&link_cli, "acct39", 'R'));
+  assert_false(mdsync_pull_recent(&link_cli, "acct00"));
+  assert_false(mdsync_pull_recent(&link_cli, "acct39"));
 
   CurrentTime += MDSYNC_PULL_DEADLINE;             /* nothing more sent */
   mdsync_sweep_check();
