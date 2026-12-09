@@ -1484,6 +1484,20 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
             session->hs_sessid, session->hs_account, id);
   ircd_strncpy(session->hs_kc_id, id, sizeof(session->hs_kc_id));
   bounce_session_fill_member_ids(session);
+  /* An oper grant the session held before its id was known was given to a
+   * user nobody can name now -- the previous owner of a deleted and
+   * recreated account, perhaps (#309).  It is not carried over to the id
+   * adopted: cleared, durably, and the network told; the user opers again
+   * if it is theirs. */
+  if (session->hs_oper_name[0]) {
+    log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s drops the oper "
+              "grant %s it held before its Keycloak id was known",
+              session->hs_sessid, session->hs_account, session->hs_oper_name);
+    session->hs_oper_name[0] = '\0';
+    session->hs_oper_granted_at = 0;
+    bounce_session_persist_now(session, 1);
+    bounce_broadcast(session, 'O', NULL);
+  }
   bounce_db_put(session);
   bounce_emit_session_kc_id(session);
 }
@@ -6642,12 +6656,16 @@ static void bounce_announce_session_to(struct BouncerSession *s,
    * never reach the new peer, and the peer would silently demote
    * the session if it later took over as primary or restarted.
    * Empty grant: nothing to send (default state). */
-  if (s->hs_oper_name[0])
+  if (s->hs_oper_name[0]) {
+    const char *kc = bounce_session_kc_id(s);
+
     sendcmdto_one(&me, CMD_BOUNCER_SESSION,
                   link,
-                  "O %s %s %Tu %s",
+                  "O %s %s %Tu %s%s%s",
                   s->hs_account, s->hs_sessid,
-                  s->hs_oper_granted_at, s->hs_oper_name);
+                  s->hs_oper_granted_at, s->hs_oper_name,
+                  kc[0] ? " kcid=" : "", kc);
+  }
 
   /* Follow with BS A so the receiver can resolve hs_client
    * for alias support.  Applies to both HOLDING (ghost) and
@@ -6726,6 +6744,30 @@ void bounce_burst(struct Client *cptr)
   for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
     for (s = tokenHash[i]; s; s = s->hs_tnext)
       bounce_announce_session_to(s, cptr, 1);
+}
+
+/** The record a BS O grant for @a account's session @a sessid, for
+ * Keycloak user @a kc ("" when the line names none), is about: a record
+ * under that id whose user is not another one.  Every record under the
+ * id is read, not the first only.  *@a refused is set when a record under
+ * the id belongs to another Keycloak user (#309).  A clear is never
+ * judged this way: it applies to every record under the id. */
+static struct BouncerSession *bso_target(const char *account,
+                                         const char *sessid, const char *kc,
+                                         int *refused)
+{
+  struct AccountSessions *as = bounce_find_by_account(account);
+  struct BouncerSession *s;
+
+  *refused = 0;
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    if (0 != strcmp(s->hs_sessid, sessid))
+      continue;
+    if (!bounce_rebind_kc_conflict(bounce_session_kc_id(s), kc))
+      return s;
+    *refused = 1;
+  }
+  return NULL;
 }
 
 /** Broadcast a session state change to all other servers. */
@@ -6817,17 +6859,22 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
              * NULL or empty to clear.  Receivers apply the grant to
              * any local session members and persist it on the local
              * session record so server-restart restores it. */
-    if (extra && *extra)
+    if (extra && *extra) {
+      /* The grant names the Keycloak user it is for (#309): a server whose
+       * record under this id belongs to another user leaves it alone. */
+      const char *kc = bounce_session_kc_id(session);
+
       sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
                             NULL,
-                            "O %s %s %Tu %s",
+                            "O %s %s %Tu %s%s%s",
                             session->hs_account, session->hs_sessid,
-                            session->hs_oper_granted_at, extra);
-    else
-      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
-                            NULL,
-                            "O %s %s",
-                            session->hs_account, session->hs_sessid);
+                            session->hs_oper_granted_at, extra,
+                            kc[0] ? " kcid=" : "", kc);
+    } else
+      /* A clear names nobody: it is applied to every record under the id
+       * (failing closed; a user it did not concern opers again). */
+      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION, NULL, "O %s %s",
+                               session->hs_account, session->hs_sessid);
     break;
   }
 }
@@ -8486,17 +8533,36 @@ bsc_forward:
   case 'O': /* Oper grant set or clear (cross-server propagation) */
   {
     /* Wire forms:
-     *   BS O <account> <sessid> <granted_at> <opername>  (set)
-     *   BS O <account> <sessid>                          (clear)
-     */
+     *   BS O <account> <sessid> <granted_at> <opername> [kcid=<id>]  (set)
+     *   BS O <account> <sessid>                                      (clear)
+     * A grant names the Keycloak user of the sending server's session
+     * (#309): an account deleted and recreated while the network was split
+     * can leave two sessions of two users under one id, and a grant for
+     * one must not be written into the other's record (a restart of its
+     * holder would give it oper).  A missing id never vetoes.  A clear
+     * names nobody and is applied to every record under the id: a clear
+     * that missed a record would leave a grant a restart gives back, and
+     * one that reaches another user's only takes oper away. */
     time_t granted_at = 0;
     const char *opername = NULL;
+    const char *line_kc = "";
+    const char *kcarg = NULL;
+    int refused;
 
     if (parc >= 6) {
       granted_at = (time_t)atol(parv[4]);
       opername = parv[5];
+      if (parc >= 7)
+        kcarg = parv[6];
     } else if (parc != 4) {
       break;  /* malformed */
+    }
+    /* A grant's one extra word is its id, well formed, or the line is
+     * malformed (dropped, as a clear with extra words is). */
+    if (kcarg) {
+      if (0 != strncmp(kcarg, "kcid=", 5) || !account_id_valid(kcarg + 5))
+        break;
+      line_kc = kcarg + 5;
     }
 
     /* Forward to other peers first (this server bounces it onward like
@@ -8507,15 +8573,33 @@ bsc_forward:
     if (opername && *opername)
       sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
                             cptr,
-                            "O %s %s %Tu %s",
-                            account, sessid, granted_at, opername);
+                            "O %s %s %Tu %s%s%s",
+                            account, sessid, granted_at, opername,
+                            line_kc[0] ? " kcid=" : "", line_kc);
     else
-      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
-                            cptr,
-                            "O %s %s",
-                            account, sessid);
+      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION, cptr, "O %s %s",
+                               account, sessid);
 
-    session = bounce_find_by_token_sessid(account, sessid);
+    if (!(opername && *opername)) {
+      /* A clear: every record under the id (see above). */
+      struct AccountSessions *as = bounce_find_by_account(account);
+      struct BouncerSession *next;
+
+      for (session = as ? as->as_sessions : NULL; session; session = next) {
+        next = session->hs_anext;
+        if (0 == strcmp(session->hs_sessid, sessid))
+          bounce_apply_remote_oper_grant(cptr, session, NULL, 0);
+      }
+      break;
+    }
+    session = bso_target(account, sessid, line_kc, &refused);
+    if (!session && refused) {
+      log_write(LS_USER, L_INFO, 0, "BS O: %s grants oper %s on %s's session "
+                "%s of Keycloak id %s; ours under that id belongs to another "
+                "user: not applied", cli_name(sptr), opername, account, sessid,
+                line_kc);
+      break;
+    }
     if (session)
       bounce_apply_remote_oper_grant(cptr, session, opername, granted_at);
     break;
