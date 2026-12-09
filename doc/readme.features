@@ -3255,10 +3255,12 @@ keys written with no client of it online are held to it too.  Set it
 together with METADATA_MAX_KEYS_CHANNEL and METADATA_MAX_KEYS_UNAUTH:
 both of those follow this setting when unset, so raising it alone raises
 the cap of channels and of unauthenticated users with it.  Do not raise
-it to hundreds of keys until every fork server on the network carries
-the server-to-server metadata catch-up that pages and fingerprints an
-account's rows; the catch-up of earlier builds carries only the newest
-128 rows of an account.
+it past about a hundred keys yet.  The server-to-server catch-up of
+earlier builds carries only the newest 128 rows of an account.  This
+build pages the rest after a relink, and when an account logs in on a
+server that holds none of it; a server that already holds part of an
+account still gets only the newest 128 rows when the account logs in
+there, and the rest only as each row next changes.
 
 METADATA_MAX_KEYS_CHANNEL
  * Type: integer
