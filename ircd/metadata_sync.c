@@ -292,6 +292,19 @@ int metadata_account_write(struct Client *src, const char *account,
      * writer said "this, now": a peer's older, different value must not
      * win later), and the writer still gets its reply (761 / 766, the
      * caller's). */
+    /* Stamped past the row it replaces (M5): a row taken from a peer
+     * whose clock runs ahead of ours stays ahead of our HLC.  A row whose
+     * value cannot be read (-1) may still have a good clock: beaten from
+     * that alone (metadata_account_stamp_past), never written bare over
+     * it; no stamp past the row, no write (M5 fix round). */
+    if ((rc == 0 && md_stamp_beat(&st, &old.st) < 0)
+        || (rc < 0 && metadata_account_stamp_past(account, key, &st) < 0)) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "metadata_account_write: no stamp past the stored %s/%s - "
+                "not applied, not sent", account, key);
+      return -1;
+    }
+    v.st = st;
     if (rc == 0 || rc == 1) {
       unchanged = md_row_unchanged(rc == 0 ? &old : NULL, &v);
       /* A delete is announced as the row it replaces was visible (an

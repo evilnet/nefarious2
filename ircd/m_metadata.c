@@ -1426,6 +1426,26 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
             || md_key_replicable(entry->key)))
       md_clear_key_push(&keys, entry->key, entry->visibility);
 
+  /* A key of an account no stamp can beat (its row at the last stamp)
+   * is not deleted (metadata_account_write() refuses it): not named
+   * either (M5 fix round 2).  Probed with the zero stamp, which mints
+   * nothing: each delete below mints its own. */
+  if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()
+      && (!MyConnect(target_client) || IsRegistered(target_client))) {
+    struct md_clear_key **kp = &keys;
+
+    while ((k = *kp)) {
+      struct md_stamp probe = { 0, 0, 0 };
+
+      if (metadata_account_stamp_past(cli_user(target_client)->account,
+                                      k->key, &probe) < 0) {
+        *kp = k->next;
+        MyFree(k);
+      } else
+        kp = &k->next;
+    }
+  }
+
   send_batch_start(sptr, "metadata");
   for (k = keys; k; k = k->next)
     send_reply(sptr, RPL_KEYNOTSET, display_target, k->key);
@@ -1534,9 +1554,13 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
    * `metadata` batch with one RPL_KEYNOTSET per cleared key (#605). */
   {
     struct MetadataEntry *entry;
-    struct md_stamp st = metadata_stamp_now();
-    struct clear_key { char key[METADATA_KEY_LEN]; int vis; } *keys;
-    int n = 0, i;
+    struct md_stamp floor = metadata_stamp_now();
+    struct clear_key {
+      char key[METADATA_KEY_LEN];
+      int vis;
+      struct md_stamp st;
+    } *keys;
+    int n = 0, i, k;
 
     /* Only the keys the requester may write (metadata_channel_writable(),
      * owner 2026-11-30): a halfop's CLEAR leaves the private ones, and --
@@ -1556,20 +1580,24 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
           continue;
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
+        /* Each delete its own stamp, past that key's row (M5 fix round):
+         * one key's far-ahead row must not lend its time to the others'
+         * tombstones, which would then beat writes made elsewhere after
+         * the CLEAR.  A key nothing sorts after is left. */
+        keys[n].st = floor;
+        if (md_stamp_beat(&keys[n].st, &entry->st) < 0)
+          continue;
         n++;
       }
 
-    send_batch_start(sptr, "metadata");
-    for (i = 0; i < n; i++)
-      send_reply(sptr, RPL_KEYNOTSET, target, keys[i].key);
-    send_batch_end(sptr);
-
-    for (i = 0; i < n; i++) {
+    /* The deletes first, then the reply: a key whose delete was not taken
+     * (a store error) is not told as cleared. */
+    for (i = k = 0; i < n; i++) {
       struct md_version t;
       int old_vis;
 
       memset(&t, 0, sizeof(t));
-      t.st = st;
+      t.st = keys[i].st;
       t.tombstone = 1;
       if (metadata_channel_merge(target_channel, keys[i].key, &t, &old_vis) < 1)
         continue;
@@ -1577,9 +1605,16 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
                                   keys[i].vis);
       metadata_emit_channel_versioned(sptr, NULL, NULL, target_channel->chname,
                                       keys[i].key, &t);
+      keys[k++] = keys[i];
     }
+
+    send_batch_start(sptr, "metadata");
+    for (i = 0; i < k; i++)
+      send_reply(sptr, RPL_KEYNOTSET, target, keys[i].key);
+    send_batch_end(sptr);
+
     if (whole)
-      metadata_channel_floor_raise(target_channel, &st);
+      metadata_channel_floor_raise(target_channel, &floor);
     if (keys)
       MyFree(keys);
   }
@@ -3052,6 +3087,7 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   const char *flags_tok;
   const char *piece;
   struct md_stamp st;
+  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3122,11 +3158,12 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
+                         hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
+              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
               "ahead of our clock — dropped, not relayed",
-              account_name, wire_key, sptr);
+              account_name, wire_key, sptr, (unsigned long long)(st.ms - wall));
     return 0;
   }
 
@@ -3247,6 +3284,7 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
   const char *chname = target + 1;
   const char *stamp_text, *wire_key, *flags_tok, *piece;
   struct md_stamp st;
+  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3287,11 +3325,12 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_stamp_ahead(&st, hlc_wall_clock_ms(), hlc_max_forward_ms())) {
+  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
+                         hlc_max_forward_ms())) {
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads too far "
+              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
               "ahead of our clock — dropped, not relayed",
-              chname, wire_key, sptr);
+              chname, wire_key, sptr, (unsigned long long)(st.ms - wall));
     return 0;
   }
 
@@ -3470,13 +3509,24 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
        * metadata_set_client's own local-client resilience); the store
        * write itself is a no-op (metadata_write_versioned's own guard)
        * when storage isn't available. */
+      rc = 0;
       if (metadata_lmdb_is_available()) {
+        /* Store first, and not applied when the store does not take it
+         * (M5 fix round 2): memory and the clients would show a value
+         * the store, and so the next pull, does not hold. */
         st = metadata_stamp_now();
-        rc = metadata_account_put_versioned(account_name, key, value, visibility, &st);
-        (void)rc;
+        if (metadata_account_stamp_past(account_name, key, &st) < 0) {
+          log_write(LS_SYSTEM, L_WARNING, 0,
+                    "ms_metadata: no stamp past the stored %s/%s - not applied",
+                    account_name, key);
+          rc = -1;
+        } else
+          rc = metadata_account_put_versioned(account_name, key, value,
+                                              visibility, &st);
       }
-      metadata_account_apply_memory_ex(account_name, key, value, nvis,
-                                       NULL, NULL, tell);
+      if (rc == 0)
+        metadata_account_apply_memory_ex(account_name, key, value, nvis,
+                                         NULL, NULL, tell);
     }
 
     if (value)
@@ -3607,13 +3657,15 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
       /* Apply the change with visibility (a user target: a channel's
        * row returned above).  metadata_set_client() persists
-       * PERMANENTLY for authed users (metadata_account_set_permanent). */
-      if (target_client)
-        metadata_set_client(target_client, key, value, visibility);
+       * PERMANENTLY for authed users (metadata_account_set_permanent),
+       * and applies nothing when the store refuses it. */
+      int applied = !target_client
+                    || metadata_set_client(target_client, key, value,
+                                           visibility) == 0;
 
       /* Notify local subscribers (vis-aware -- see
-       * metadata_notify_subscribers). */
-      if (value || was)
+       * metadata_notify_subscribers), of a change applied here. */
+      if (applied && (value || was))
         metadata_notify_subscribers_change(target, key, value, nvis, ovis,
                                            NULL);
     }
