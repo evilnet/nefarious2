@@ -3365,6 +3365,19 @@ static void targets_note_cut(struct FedRequest *req, struct Client *from)
     r->cut = 1;
 }
 
+/** The requester's identity token, so a responder never takes a reused or
+ * swapped numeric (BX P) for it: A<account>, else S<session id>
+ * (targets_requester).  TARGETS and the page queries (Q L/B/A/R/W) carry
+ * it; not K (its list is that slot) nor S (its selectors are). */
+static const char *requester_idtok(struct Client *sptr, char *buf, size_t len)
+{
+  if (IsAccount(sptr) && cli_user(sptr) && cli_user(sptr)->account[0])
+    ircd_snprintf(0, buf, len, "A%s", cli_user(sptr)->account);
+  else
+    ircd_snprintf(0, buf, len, "S%s", cli_session_id(sptr));
+  return buf;
+}
+
 /** Initiate a federated TARGETS query to storage servers.  Takes
  * ownership of @a local_targets when it returns a request. */
 static struct FedRequest *start_fed_targets_query(
@@ -3406,13 +3419,7 @@ static struct FedRequest *start_fed_targets_query(
    * responder pages from the first: hm_targets_responder). */
   ircd_snprintf(0, s2s_ref, sizeof(s2s_ref), "%s,%s", ts1, ts2);
 
-  /* The requester's identity, so a responder never takes a reused or
-   * swapped numeric (BX P) for it: A<account>, else S<session id>
-   * (targets_requester). */
-  if (IsAccount(sptr) && cli_user(sptr) && cli_user(sptr)->account[0])
-    ircd_snprintf(0, idtok, sizeof(idtok), "A%s", cli_user(sptr)->account);
-  else
-    ircd_snprintf(0, idtok, sizeof(idtok), "S%s", cli_session_id(sptr));
+  requester_idtok(sptr, idtok, sizeof(idtok));
 
   /* Generate request ID */
   ircd_snprintf(0, reqid, sizeof(reqid), "%s%lu",
@@ -3479,7 +3486,7 @@ static struct FedRequest *start_fed_targets_query(
        * type mask's slot (a responder parses parv[10] as a hex mask for
        * every subcommand: 0 = all), and the identity token follows
        * (parv[11]; a middle hop re-emits it, older responders ignore it). */
-      sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s 0 %s",
+      sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * T %s %d %s %s * P%s 0 :%s",
                     s2s_ref, limit, reqid, dest_yxx, req->client_yxx, idtok);
     }
   }
@@ -6675,6 +6682,8 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     int si;
     unsigned int mask = req->type_mask;
     char token = ops_override ? 'F' : 'P';
+    char idbuf[ACCOUNTLEN + S2S_SESSID_BUFSIZE + 2];
+    const char *idtok = requester_idtok(sptr, idbuf, sizeof(idbuf));
     char kreqid[sizeof(req->reqid) + 1] = "";
     size_t room = 0;
 
@@ -6734,10 +6743,16 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
          * receive, so the responder skips the rest INSIDE its walk and
          * its limit+1 probe counts VISIBLE rows.  0 = all types.  Older
          * responders ignore the extra param (audit #8). */
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x",
+        /* The identity token goes last, as a trailing parameter (an
+         * account may hold any byte a parameter may not), and only for a
+         * channel: a responder reads it for a channel page alone, and a
+         * PM page would tell every hop who reads which conversation. */
+        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s %c %s %d %s %s %s %c%s %x%s%s",
                       target, s2s_subcmd, s2s_ref, limit, reqid, dest_yxx,
                       s2s_ref2[0] ? s2s_ref2 : "*",
-                      token, req->client_yxx, mask);
+                      token, req->client_yxx, mask,
+                      IsChannelName(target) ? " :" : "",
+                      IsChannelName(target) ? idtok : "");
         pages_sent++;
       }
 
@@ -7288,6 +7303,8 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     /* Send LATEST * query to all storage servers */
     {
       int si;
+      char idbuf[ACCOUNTLEN + S2S_SESSID_BUFSIZE + 2];
+      const char *idtok = requester_idtok(sptr, idbuf, sizeof(idbuf));
       for (si = 0; si < MAX_AD_SERVERS; si++) {
         struct ChathistoryAd *ad = server_ads[si];
         struct Client *server;
@@ -7310,10 +7327,10 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
          * rows this connection can receive (re-review 2026-09-07 R7;
          * the bare six-param form left the responder unfiltered and a
          * JOIN/PART run longer than the limit emptied the page). */
-        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s L %s %d %s %s * P%s %x",
+        sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q %s L %s %d %s %s * P%s %x :%s",
                       channame, ctx->timestamp[0] ? ctx->timestamp : "*",
                       ctx->limit, reqid, dest_yxx, ctx->client_yxx,
-                      ctx->type_mask);
+                      ctx->type_mask, idtok);
       }
     }
 
@@ -8856,21 +8873,30 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
      * server walks with the requester's presence and its limit+1
      * truncation probe counts VISIBLE rows -- otherwise a remote page
      * full of rows the requester never saw is reported truncated, and
-     * the origin's post-filter can only shrink it.  Only ACCOUNT
-     * anchors qualify: account presence replicates by observation, a
-     * session anchor lives in memory on the origin alone.  Unresolvable
-     * or session-anchored requesters get the unfiltered walk (the
-     * origin post-filters, as before). */
+     * the origin's post-filter can only shrink it.  The identity token
+     * (parv[11], requester_idtok) keeps a reused or swapped numeric from
+     * standing in for it (targets_requester).  Only ACCOUNT anchors
+     * qualify: account presence replicates by observation, a session
+     * anchor lives in memory on the origin alone.  A requester this store
+     * cannot resolve walks unfiltered, the origin post-filtering what it
+     * is sent, as before the token: no leak, but rows it never saw can
+     * fill the page and the limit+1 probe can report a cut that is not
+     * there (H11).  What to do with A<account> then is still open. */
     if (requester && (requester[0] == 'P' || requester[0] == 'F')
         && requester[1] && IsChannelName(target)) {
-      struct Client *rq = findNUser(requester + 1);
-      if (rq && IsUser(rq) && IsAccount(rq) && cli_user(rq)
-          && cli_user(rq)->account[0]) {
-        if (open_query_presence(rq, target, requester[0] == 'F', &fed_pf) < 0) {
-          /* Fail closed exactly as the origin would. */
-          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
-          return 0;
-        }
+      const char *idtok = (parc >= 12 && (parv[11][0] == 'A' || parv[11][0] == 'S')
+                           && parv[11][1]
+                           && query_subcmd_char
+                           && strchr("LBARW", query_subcmd_char)) ? parv[11] : NULL;
+      struct Client *rq = targets_requester(requester, idtok);
+      int rc = 0;
+
+      if (rq && IsAccount(rq) && cli_user(rq)->account[0])
+        rc = open_query_presence(rq, target, requester[0] == 'F', &fed_pf);
+      if (rc < 0) {
+        /* Fail closed exactly as the origin would. */
+        sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0", reqid);
+        return 0;
       }
     }
 

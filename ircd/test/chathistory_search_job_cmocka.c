@@ -22,7 +22,10 @@
  * the program keeps ms_chathistory() and what it reaches.  The S path
  * runs for real; so do the L, A and R page paths, as far as the row
  * limit a page query carries goes (the cases at the end: their walks
- * are a table too).  The other subcommands' world is named at the end of
+ * are a table too), and which requester a page query names (its
+ * identity token, on both sides: the lines start_fed_query() and the
+ * bouncer's replay send to one linked store, and what the responder
+ * makes of them).  The other subcommands' world is named at the end of
  * this file so the program links, and fails the case if it is reached.
  * The real ../store_job.o runs the jobs.  The thread pool is the test's:
  * thread_pool_submit() keeps the task, and a case runs the work function
@@ -96,7 +99,11 @@ static int muted;
 void log_thread_mute(int on) { muted = on; }
 int log_thread_muted(void) { return muted; }
 int feature_int(enum Feature feat) { return 100; }  /* CHATHISTORY_MAX */
-int feature_bool(enum Feature feat) { return 0; }
+static int fed_on;                /**< FEAT_CHATHISTORY_FEDERATION */
+int feature_bool(enum Feature feat)
+{
+  return fed_on && feat == FEAT_CHATHISTORY_FEDERATION;
+}
 
 /* ---- what the server sends ---- */
 
@@ -367,7 +374,7 @@ struct PresenceQueryFilter *presence_query_filter_open(struct Client *sptr,
                                                        int *rc)
 {
   assert_ptr_equal(sptr, &requester);
-  assert_int_equal(ops_override, 0);
+  assert_int_equal(ops_override, 0);   /* has_ops_override(): not an op */
   snprintf(presence_target, sizeof(presence_target), "%s", target);
   if (pf_open_fails) {
     *rc = -1;
@@ -1021,6 +1028,180 @@ static void q_page(const char *sub, const char *limit)
   assert_int_equal(ms_chathistory(&origin, &origin, 11, parv), 0);
 }
 
+/** A page query naming its requester: @a req (P<yxx> / F<yxx>) and the
+ * identity token @a idtok (NULL: none, as an older origin sends). */
+static void q_page_as(const char *sub, const char *req, const char *idtok)
+{
+  static char buf[12][64];
+  const char *in[12] = { "CD", "Q", "#chan", sub, "*", "50", "CD7", "AB",
+                         "*", req, "0", idtok ? idtok : "" };
+  char *parv[13];
+  int i, parc = idtok ? 12 : 11;
+
+  for (i = 0; i < parc; i++) {
+    snprintf(buf[i], sizeof(buf[i]), "%s", in[i]);
+    parv[i] = buf[i];
+  }
+  parv[parc] = NULL;
+  pf_opens = pf_closes = 0;
+  assert_int_equal(ms_chathistory(&origin, &origin, parc, parv), 0);
+}
+
+/** A page query's identity token.  A numeric that carries the account
+ * the origin named is filtered by it, :full included (has_ops_override on
+ * that client); one now carrying another account is not taken for it.  A
+ * requester this store cannot resolve -- unknown here, reused, a session
+ * token -- walks unfiltered.  An older origin's line, with no token, is
+ * read by its numeric alone, as before. */
+static void a_page_s_requester_is_named_by_its_account(void **state)
+{
+  q_page_as("L", "PCDAAZ", "Aann");          /* not known here */
+  assert_int_equal(pf_opens, 0);
+
+  strcpy(requester_user.account, "bob");     /* the numeric, reused */
+  q_page_as("A", "PCDAAB", "Aann");
+  assert_int_equal(pf_opens, 0);
+
+  strcpy(requester_user.account, "ann");
+  q_page_as("L", "PCDAAB", "Aann");          /* the one it names */
+  assert_int_equal(pf_opens, 1);
+  assert_string_equal(presence_target, "#chan");
+
+  /* An older origin sends no token: the numeric alone, as before. */
+  q_page_as("L", "PCDAAB", NULL);
+  assert_int_equal(pf_opens, 1);
+  /* A token that is neither A nor S is no token. */
+  q_page_as("L", "PCDAAB", "Xann");
+  assert_int_equal(pf_opens, 1);
+
+  /* :full for a numeric now carrying another account: the override is
+   * not checked on a client the origin did not name. */
+  q_page_as("L", "FCDAAB", "Abob");
+  assert_int_equal(pf_opens, 0);
+  q_page_as("L", "FCDAAB", "Aann");          /* :full, the one it names */
+  assert_int_equal(pf_opens, 1);
+
+  /* A requester without an account names its session: a numeric reused
+   * by an account user is not taken for it. */
+  strcpy(requester_user.account, "bob");
+  q_page_as("L", "PCDAAB", "Ssess1");
+  assert_int_equal(pf_opens, 0);
+}
+
+/** A SEARCH line's parameter after the type mask is its selectors, not
+ * an identity token, whatever letter they start with: the numeric alone
+ * names the requester. */
+static void a_search_s_selectors_are_not_an_identity_token(void **state)
+{
+  q_s("#chan", "*", "50", "*", "PCDAAB", "0", "Abob");
+  assert_lines(1, "E CD7 0");
+  assert_int_equal(pf_opens, 1);
+  assert_all_given_back();
+}
+
+/* ------------------------------------------------------------------ */
+/* The asking side: what a page query carries                          */
+/* ------------------------------------------------------------------ */
+
+static struct Connection requester_con, origin_con;
+
+/** One store linked, CD (the origin stands in for it), and the requester
+ * a local user of this server. */
+static void a_store_is_linked(void)
+{
+  char yxx[3];
+  int si = 2 * 64 + 3;                  /* "CD" */
+
+  assert_string_equal(inttobase64(yxx, si, 2), "CD");
+  server_ads[si] = (struct ChathistoryAd *)MyCalloc(1, sizeof(struct ChathistoryAd));
+  server_ads[si]->has_advertisement = 1;
+  server_ads[si]->is_storage_server = 1;
+  memset(&requester_con, 0, sizeof(requester_con));
+  memset(&origin_con, 0, sizeof(origin_con));
+  cli_connect(&requester) = &requester_con;
+  cli_connect(&origin) = &origin_con;   /* no U:line (cli_confs) */
+  requester_user.server = &me;
+  strcpy(cli_yxx(&requester), "AAB");
+  fed_on = 1;
+}
+
+static void the_store_goes(void)
+{
+  int i;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i]) {
+      MyFree(fed_requests[i]);
+      fed_requests[i] = NULL;
+    }
+  MyFree(server_ads[2 * 64 + 3]);
+  server_ads[2 * 64 + 3] = NULL;
+  fed_on = 0;
+}
+
+/** A channel page names its requester by its account, last and trailing;
+ * one without an account by its session id. */
+static void a_channel_page_carries_the_identity_token(void **state)
+{
+  a_store_is_linked();
+  assert_non_null(start_fed_query(&requester, "#chan", "#chan", "LATEST",
+                                  "*", 50, NULL, 0, 0, NULL, 1));
+  assert_int_equal(nlines, 1);
+  assert_non_null(strstr(lines[0], " PABAAB "));
+  assert_int_equal(strlen(lines[0]) - strlen(" :Aann"),
+                   (size_t)(strstr(lines[0], " :Aann") - lines[0]));
+
+  ClrFlag(&requester, FLAG_ACCOUNT);
+  requester_user.account[0] = '\0';
+  strcpy(cli_session_id(&requester), "sess1");
+  assert_non_null(start_fed_query(&requester, "#chan", "#chan", "LATEST",
+                                  "*", 50, NULL, 0, 0, NULL, 1));
+  assert_int_equal(nlines, 2);
+  assert_non_null(strstr(lines[1], " :Ssess1"));
+  the_store_goes();
+}
+
+/** A private page carries no identity token: every hop would learn who
+ * reads which conversation, and no responder reads it there. */
+static void a_private_page_carries_no_identity_token(void **state)
+{
+  a_store_is_linked();
+  assert_non_null(start_fed_query(&requester, "bob", "bob", "LATEST",
+                                  "*", 50, NULL, 0, 0, NULL, 1));
+  assert_int_equal(nlines, 1);
+  assert_non_null(strstr(lines[0], " PABAAB "));
+  assert_null(strchr(lines[0], ':'));
+  assert_null(strstr(lines[0], "ann"));
+  the_store_goes();
+}
+
+/** The bouncer's replay asks each channel's page as a channel page does:
+ * with the identity token last. */
+static void the_autoreplay_page_carries_the_identity_token(void **state)
+{
+  static char chanbuf[sizeof(struct Channel) + 8];
+  struct Channel *chptr = (struct Channel *)chanbuf;
+  struct Membership member;
+  struct AutoReplayContext *ctx;
+
+  a_store_is_linked();
+  memset(chanbuf, 0, sizeof(chanbuf));
+  strcpy(chptr->chname, "#chan");
+  memset(&member, 0, sizeof(member));
+  member.channel = chptr;
+  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(*ctx));
+  strcpy(ctx->client_yxx, "CDAAB");
+  ctx->cursor = &member;
+  ctx->limit = 50;
+  autoreplay_next_channel(ctx);
+  assert_int_equal(nlines, 1);
+  assert_non_null(strstr(lines[0], "Q #chan L * 50 "));
+  assert_int_equal(strlen(lines[0]) - strlen(" :Aann"),
+                   (size_t)(strstr(lines[0], " :Aann") - lines[0]));
+  MyFree(ctx);
+  the_store_goes();
+}
+
 /** The limit text, as the responder answers it. */
 static void the_page_limit_is_read_into_a_bounded_range(void **state)
 {
@@ -1125,6 +1306,11 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(the_line_is_copied_into_the_job, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_page_s_requester_is_named_by_its_account, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_s_selectors_are_not_an_identity_token, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_channel_page_carries_the_identity_token, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_private_page_carries_no_identity_token, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_autoreplay_page_carries_the_identity_token, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_requester_the_walk_is_unfiltered, setup, teardown),
     cmocka_unit_test_setup_teardown(the_limit_is_cut_to_what_a_requester_keeps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_limit_within_the_bound_is_kept, setup, teardown),
@@ -1162,8 +1348,9 @@ int main(void)
 /* ------------------------------------------------------------------ */
 
 /* What ms_chathistory()'s other subcommands, and the requester's side of
- * a federated query, call.  The S path and the page-limit cases reach
- * none of it: a case that gets here has left the path under test. */
+ * a federated query, call.  The S path, the page cases and the asking
+ * side's page lines reach none of it: a case that gets here has left the
+ * path under test. */
 static void never(const char *what) __attribute__((noreturn));
 static void never(const char *what)
 {
@@ -1178,11 +1365,11 @@ size_t ch_ad_letters(const char *p0, char *p1, size_t p2) { never("ch_ad_letters
 unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
-size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { never("client_find_by_session_id"); }
+size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { return 0; }
 void del_isupport(const char *p0) { never("del_isupport"); }
-struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { never("find_conf_byhost"); }
+struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { return NULL; }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
-struct Channel *hSeekChannel(const char *p0) { never("hSeekChannel"); }
+struct Channel *hSeekChannel(const char *p0) { return NULL; }   /* :full: no such channel here */
 struct Client *hSeekClient(const char *p0, int p1) { never("hSeekClient"); }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
 int history_deserialize_record(const void *p0, size_t p1, struct HistoryMessage *p2) { never("history_deserialize_record"); }
@@ -1192,6 +1379,11 @@ void history_format_ms(char *buf, size_t n, uint64_t ms)
   snprintf(buf, n, "%lu.%03lu", (unsigned long)(ms / 1000), (unsigned long)(ms % 1000));
 }
 void history_free_targets(struct HistoryTarget *p0) { never("history_free_targets"); }
+int history_iso_to_unix(const char *p0, char *p1, size_t p2) { never("history_iso_to_unix"); }
+uint64_t history_live_floor_ms(void) { never("history_live_floor_ms"); }
+int history_recv_covers(const char *p0, uint64_t p1, uint64_t p2) { never("history_recv_covers"); }
+uint64_t history_recv_now_ms(void) { never("history_recv_now_ms"); }
+int history_recv_peer_missing(void) { never("history_recv_peer_missing"); }
 int history_has_channel(const char *p0) { never("history_has_channel"); }
 int history_has_msgid(const char *p0) { never("history_has_msgid"); }
 int history_identity_pm_targets(const char *p0, uint64_t p1, uint64_t p2, int p3, int p4, struct HistoryTarget **p5, history_target_filter_fn p6, void *p7) { never("history_identity_pm_targets"); }
@@ -1217,7 +1409,18 @@ int history_store_message(const char *p0, const char *p1, const char *p2, const 
 int history_target_latest(const char *p0, char *p1, size_t p2) { never("history_target_latest"); }
 int history_unix_to_iso(const char *p0, char *p1, size_t p2) { never("history_unix_to_iso"); }
 int htc_owner_key(char *p0, size_t p1, const char *p2, const struct irc_in_addr *p3, const char *p4) { never("htc_owner_key"); }
-const char *inttobase64(char *p0, unsigned int p1, unsigned int p2) { never("inttobase64"); }
+const char *inttobase64(char *buf, unsigned int v, unsigned int count)
+{
+  static const char b64[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[]";
+
+  buf[count] = '\0';
+  while (count > 0) {
+    buf[--count] = b64[v & 63];
+    v >>= 6;
+  }
+  return buf;
+}
 const char *presence_anchor_for(const struct Client *p0, int *p1) { never("presence_anchor_for"); }
 int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { never("presence_filter_messages"); }
 int presence_was_present(const char *p0, int p1, const char *p2, int64_t p3) { never("presence_was_present"); }
@@ -1236,7 +1439,9 @@ void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage
 void send_isupport_update(void) { never("send_isupport_update"); }
 void sendcmdto_serv_butone_v3(struct Client *p0, const char *p1, const char *p2, struct Client *p3, const char *p4, ...) { never("sendcmdto_serv_butone_v3"); }
 void sendrawto_one(struct Client *p0, const char *p1, ...) { never("sendrawto_one"); }
+int sendq_replay_ok(struct Client *p0) { never("sendq_replay_ok"); }
 time_t stale_limit(void) { never("stale_limit"); }
-void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) { never("timer_add"); }
+/* The asking side's request timer: never fires in these cases. */
+void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) {}
 void timer_del(struct Timer *p0) { never("timer_del"); }
-struct Timer *timer_init(struct Timer *p0) { never("timer_init"); }
+struct Timer *timer_init(struct Timer *p0) { return p0; }
