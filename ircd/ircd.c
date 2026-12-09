@@ -321,6 +321,9 @@ static void shutdown_stores(void)
                               * and socket_del() while their numbers are
                               * still theirs */
   bounce_db_shutdown();      /* persist bouncer sessions (metadata env) */
+  /* Absences a write failed for (H1), before history_shutdown's last
+   * heartbeat, which stays put while one is still not stored. */
+  history_recv_alive_hold(chathistory_absences_flush() > 0);
   history_shutdown();        /* history, multiline content, presence state:
                               * the presence CF lives on the metadata env,
                               * so this goes first.  It first waits for the
@@ -789,6 +792,9 @@ static void presence_alive_callback(struct Event* ev)
 {
   (void)ev;
   presence_alive_tick();
+  /* Absences a write failed for (H1) first: while one is still not stored
+   * the heartbeat stays put, so a restart opens it no later than it was. */
+  history_recv_alive_hold(chathistory_absences_flush() > 0);
   history_recv_alive_tick();   /* the receive windows' own (W5 Task 9) */
 }
 
@@ -1360,6 +1366,7 @@ int main(int argc, char **argv) {
      * build that keeps them was running.  Nothing opens again until the
      * first storage peer's burst has ended. */
     history_recv_boot();
+    chathistory_boot_absences();
   }
 #endif
 
