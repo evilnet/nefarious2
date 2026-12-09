@@ -42,7 +42,9 @@ extern struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
 /** Merge two time-ordered row lists into a new one.  Ties on the
  * millisecond go in msgid order; a row that duplicates one already kept
  * (hm_find_dup) is dropped, and the kept row takes the dropped one's
- * client-only tags when it has none of its own.  Each kept row is a copy
+ * client-only tags when it has none of its own.  Either list may be in
+ * any order (a peer leg's is in arrival order): each is sorted by time,
+ * then msgid, first.  Each kept row is a copy
  * that takes over its source's heap content (dyn_content, raw_content):
  * the source rows stay in @a a and @a b for their owner to free.  The
  * result is then cut to @a limit rows: the oldest when @a keep_oldest,
@@ -139,6 +141,25 @@ extern void hm_splice_context(struct HistoryMessage *merged,
 extern int hm_children_wanted(const struct HistoryMessage *rows,
                               int (*received)(uint64_t ms, void *ctx), void *ctx,
                               const char **ids, int max);
+
+/** hm_children_wanted for rows only peers held (H2): the non-context rows
+ * of @a peer that are not in @a local (hm_find_dup) and not already
+ * @a listed (asked in the first children request), oldest first and cut
+ * the same way.  A third store may hold children of these too, and the
+ * first ask could not name them because this server never had them.
+ * Only rows the page's merge keeps, picked as hm_merge picks them (each
+ * list in order, each message once): with @a around, centred on the
+ * reference (@a ref_ms, @a ref_msgid) as hm_trim_around centres it; else
+ * the oldest (@a keep_oldest) or newest @a limit.
+ * @return how many ids were written (at most @a max). */
+extern int hm_peer_children_wanted(struct HistoryMessage *peer,
+                                   struct HistoryMessage *local,
+                                   int limit, int keep_oldest, int around,
+                                   uint64_t ref_ms, const char *ref_msgid,
+                                   int (*listed)(const char *msgid, void *ctx),
+                                   void *lctx,
+                                   int (*received)(uint64_t ms, void *ctx),
+                                   void *rctx, const char **ids, int max);
 
 /** Pack ids[from..n) space-separated into @a out while the text stays
  * within @a room bytes (and fits @a outsz with its NUL).
@@ -368,6 +389,14 @@ extern struct HistoryMessage *hm_leg_extract_context(struct hm_page_leg *leg);
  * @return how many rows became context. */
 extern int hm_leg_derive(struct hm_page_leg *leg, const struct HistoryMessage *local,
                          struct HistoryMessage **ctx_list);
+
+/** hm_leg_derive, the rows it moves kept on the leg as its context
+ * (is_context, their parent set; counted in leg->ctx), for
+ * hm_leg_extract_context to take later: so a decision made before the
+ * merge (the second children request, H2) sees the rows as the merge
+ * will.  @return how many moved. */
+extern int hm_leg_derive_in_place(struct hm_page_leg *leg,
+                                  const struct HistoryMessage *local);
 
 /** Does @a leg hold a row (not only context)?  The federated auto-replay
  * delivers a channel only then. */

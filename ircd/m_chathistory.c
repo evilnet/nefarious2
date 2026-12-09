@@ -1768,10 +1768,16 @@ static unsigned long fed_slot_misses;
 static unsigned long fed_window_misses;
 /** The children request (CH Q K, W5 Task 14), since this server started:
  * stores asked and the lines sent them; children kept, and dropped (past
- * the request's cap, no parent, not a TAGMSG/REDACT); stores whose
- * last-line E never came before the request's timeout. */
+ * the request's cap, no parent, not a TAGMSG/REDACT; a copy of a child
+ * already held is not counted); stores whose last-line E never came
+ * before the request's timeout. */
 static unsigned long fed_children_asked, fed_children_lines;
 static unsigned long fed_children_rows, fed_children_dropped, fed_children_unanswered;
+/** The second children request (H2), since this server started: pages
+ * that asked it (fed_ask_peer_children), and those whose deadline came
+ * with a store still owing its answer to it: pages that waited out the
+ * deadline for it, and went out without that store's children. */
+static unsigned long fed_children_second, fed_children_second_cut;
 /** Stores a request had asked for its page and counted off when they left
  * before their CH E (chathistory_fed_store_gone; on the children leg they
  * are counted unanswered), and reply lines for a request of ours refused
@@ -1802,9 +1808,10 @@ void chathistory_fed_report(struct Client *to)
              fed_replies_refused);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "H :  Federation children: asked %lu (lines %lu), rows %lu, "
-             "dropped %lu, unanswered %lu",
+             "dropped %lu, unanswered %lu, second asks %lu (cut %lu)",
              fed_children_asked, fed_children_lines, fed_children_rows,
-             fed_children_dropped, fed_children_unanswered);
+             fed_children_dropped, fed_children_unanswered,
+             fed_children_second, fed_children_second_cut);
 }
 
 /** The part of a channel page's claimed span [@a lo, @a hi] (unix seconds,
@@ -2852,6 +2859,7 @@ struct FedRequest {
   int local_count;                    /**< Number of local messages */
   int servers_pending;                /**< Servers we're waiting for */
   time_t start_time;                  /**< When request started */
+  time_t deadline;                    /**< When its timer fires (fed_timer_start) */
   int limit;                          /**< Original limit requested */
   int ops_override;                   /**< Whether client requested :full override */
   struct Timer timer;                 /**< Timeout timer (embedded) */
@@ -2894,6 +2902,7 @@ struct FedRequest {
   int k_decl_count;
   char (*k_ids)[HISTORY_MSGID_LEN];   /**< the msgids asked about, sorted (fed_k_listed) */
   int k_id_count;
+  int k_second;                       /**< the peers' rows were asked about (H2) */
   void (*completion_cb)(struct FedRequest *); /**< Custom completion (NULL = send_fed_response) */
   void *cb_data;                      /**< Custom data for completion callback */
   void (*cleanup_cb)(void *cb_data);  /**< Custom cleanup for cb_data (NULL = MyFree) */
@@ -2961,6 +2970,7 @@ static int server_ad_index(struct Client *server);   /* below */
 static void fed_note_asked(struct FedRequest *req, struct Client *server, int k_leg);
 static struct FedRequest *find_fed_request(const char *reqid);
 static const char *fed_wire_id(const char *reqid, const char *dest_yxx);
+static int fed_ask_peer_children(struct FedRequest *req);
 
 /** Context for federated TARGETS query, stored in FedRequest.cb_data. */
 struct TargetsFedContext {
@@ -3390,6 +3400,16 @@ static void targets_note_cut(struct FedRequest *req, struct Client *from)
     r->cut = 1;
 }
 
+/** Start @a req's timer, CHATHISTORY_TIMEOUT from now, and note when it
+ * fires: the deadline every leg asked later (H2) keeps. */
+static void fed_timer_start(struct FedRequest *req)
+{
+  req->deadline = CurrentTime + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+  timer_add(timer_init(&req->timer), fed_timeout_callback, (void *)req,
+            TT_ABSOLUTE, req->deadline);
+  req->timer_active = 1;
+}
+
 /** Initiate a federated TARGETS query to storage servers.  Takes
  * ownership of @a local_targets when it returns a request. */
 static struct FedRequest *start_fed_targets_query(
@@ -3474,11 +3494,7 @@ static struct FedRequest *start_fed_targets_query(
 
   fed_requests[i] = req;
 
-  /* Set timeout timer */
-  timer_add(timer_init(&req->timer), fed_timeout_callback,
-            (void *)req, TT_RELATIVE,
-            feature_int(FEAT_CHATHISTORY_TIMEOUT));
-  req->timer_active = 1;
+  fed_timer_start(req);
 
   /* Send targeted queries to all storage servers in the network */
   {
@@ -5614,9 +5630,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   req->completion_cb = complete_redact_catchup;
   req->cb_data = rc;
   fed_requests[i] = req;
-  timer_add(timer_init(&req->timer), fed_timeout_callback, (void *)req, TT_RELATIVE,
-            feature_int(FEAT_CHATHISTORY_TIMEOUT));
-  req->timer_active = 1;
+  fed_timer_start(req);
   sendcmdto_one(&me, CMD_CHATHISTORY, server, "Q * D %llu %d %s %s",
                 (unsigned long long)since_ms, req->limit, fed_wire_id(reqid, store_yxx),
                 store_yxx);
@@ -5973,16 +5987,48 @@ static int fed_k_listed(const struct FedRequest *req, const char *msgid)
                  fed_k_id_cmp) != NULL;
 }
 
+/** Is @a m a copy of child @a c: the same msgid, time and type, under the
+ * same parent? */
+static int fed_child_copy(const struct HistoryMessage *m, const struct HistoryMessage *c,
+                          const char *parent)
+{
+  return m->is_context && m->type == c->type && !strcmp(m->msgid, c->msgid)
+         && !strcmp(m->timestamp, c->timestamp) && !strcmp(m->ctx_parent, parent);
+}
+
+/** Does @a req hold a copy of child @a c of @a parent already
+ * (fed_child_copy): on its children leg (req->k_msgs), or on its page leg
+ * (the children a responder attached to the row it returned)?  With the
+ * second children request (H2) a store that returned a row answers for
+ * its children again, and every store that holds them answers. */
+static int fed_child_held(const struct FedRequest *req, const struct HistoryMessage *c,
+                          const char *parent)
+{
+  const struct HistoryMessage *m;
+
+  for (m = req->k_msgs; m; m = m->next)
+    if (fed_child_copy(m, c, parent))
+      return 1;
+  for (m = req->leg.msgs; m; m = m->next)
+    if (fed_child_copy(m, c, parent))
+      return 1;
+  return 0;
+}
+
 /** Add a row of the children leg (CH Q K, W5 Task 14) to req->k_msgs as a
  * context child.  Its parent is its CH C declaration's (removed from the
  * table on match), else the row's own (hm_context_parent: a TAGMSG's
  * +reply / +draft/reply, a REDACT's first content word); the
- * declaration's tags fill in when the row brought none.  Dropped (and
- * counted) past FED_CHILDREN_MAX children (a REDACT's target is kept in
- * req->leg.side all the same), with no parent, with a parent the request
- * did not ask about (fed_k_listed), after the answer went out, or unless
- * it is a TAGMSG or a REDACT.  Never touches the page leg's rows,
- * fed_truncated or cut: a child lost costs a page context, never a row. */
+ * declaration's tags fill in when the row brought none.  A copy of a
+ * child the request holds under the same parent already (fed_child_held)
+ * is dropped uncounted: it takes none of the FED_CHILDREN_MAX budget, so
+ * the copies two stores send cannot crowd out a third store's only child
+ * (H2).  Else dropped (and counted) past FED_CHILDREN_MAX children (a
+ * REDACT's target is kept in req->leg.side all the same), with no parent,
+ * with a parent the request did not ask about (fed_k_listed), after the
+ * answer went out, or unless it is a TAGMSG or a REDACT.  Never touches
+ * the page leg's rows, fed_truncated or cut: a child lost costs a page
+ * context, never a row. */
 static void add_fed_child(struct FedRequest *req, const char *msgid,
                           const char *timestamp, int type,
                           const char *sender, const char *account,
@@ -5991,7 +6037,7 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
   struct HistoryMessage *msg, **tp;
   char parent[HISTORY_MSGID_LEN] = "";
   char dtags[sizeof(req->k_decl[0].tags)] = "";
-  int i;
+  int i, has_parent;
 
   /* A type out of range (CH R / B carry it as a number) is never taken. */
   if (!history_type_valid(type)) {
@@ -6007,12 +6053,7 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
       break;
     }
   }
-  if (req->response_sent || req->k_count >= FED_CHILDREN_MAX
-      || (type != HISTORY_TAGMSG && type != HISTORY_REDACT)) {
-    /* A REDACT past the cap still hides its target (W5 Task 15 fix round
-     * 1): it is kept in the request's side set. */
-    if (!req->response_sent && req->k_count >= FED_CHILDREN_MAX)
-      hm_idset_note_redact(&req->leg.side, type, content);
+  if (req->response_sent || (type != HISTORY_TAGMSG && type != HISTORY_REDACT)) {
     fed_children_dropped++;
     return;
   }
@@ -6030,8 +6071,20 @@ static void add_fed_child(struct FedRequest *req, const char *msgid,
     ircd_strncpy(msg->client_tags, client_tags, sizeof(msg->client_tags));
   else if (dtags[0])
     ircd_strncpy(msg->client_tags, dtags, sizeof(msg->client_tags));
-  if ((!parent[0] && !hm_context_parent(msg, parent, sizeof(parent)))
-      || !fed_k_listed(req, parent)) {
+  has_parent = (parent[0] || hm_context_parent(msg, parent, sizeof(parent)))
+               && fed_k_listed(req, parent);
+  /* A copy of a child held: one is all the page shows (hm_splice_context).
+   * #339's copy check (hm_same_copy) is to replace this test where the
+   * two meet. */
+  if (has_parent && fed_child_held(req, msg, parent)) {
+    history_free_messages(msg);
+    return;
+  }
+  if (req->k_count >= FED_CHILDREN_MAX || !has_parent) {
+    /* A REDACT past the cap still hides its target (W5 Task 15 fix round
+     * 1): it is kept in the request's side set. */
+    if (req->k_count >= FED_CHILDREN_MAX)
+      hm_idset_note_redact(&req->leg.side, type, content);
     history_free_messages(msg);
     fed_children_dropped++;
     return;
@@ -6230,6 +6283,83 @@ static struct HistoryMessage *context_only_peer_rows(struct FedRequest *req,
   return ctx_list;
 }
 
+/** @a req's page as send_fed_response sends it, before the presence and
+ * redaction filters: the local and the peers' rows merged, their context
+ * (both legs') spliced after its parent; *@a total is the rows, counted
+ * before the context.  The caller owns the list. */
+static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total)
+{
+  /* Merge local and federated results.  Context children declared by
+   * remote responders (CH C) are pulled aside first -- they splice
+   * after their parents below instead of competing as rows. */
+  struct HistoryMessage *merged, *fed_ctx = extract_fed_context(req);
+
+  /* Every REDACT the peers sent keeps its target past the merge's cut
+   * (I-B). */
+  fed_seed_side(req, fed_ctx);
+
+  if (req->context_only) {
+    /* Federated for the rows' context only: the page's own span was
+     * received here and no absence overlaps it, so the local rows are
+     * complete for it and ARE the page -- a peer's wider page (an AROUND
+     * centred where it lacks our rows, an AFTER that runs on past them)
+     * must not move or trim it.  The peers add context to those rows: the
+     * children they declared (CH C) and any row of theirs that is a
+     * child of ours; a duplicate of ours lends it its client-only tags
+     * (context_only_peer_rows).  The local list goes to the replay engine
+     * whole; it leaves the request so free_fed_request does not free it
+     * too. */
+    merged = req->local_msgs;
+    req->local_msgs = NULL;
+    fed_ctx = context_only_peer_rows(req, merged, fed_ctx);
+  } else {
+    /* Once a CH C was lost to a full table (and only then), a peer row
+     * with no declaration whose own parent is a row of the page is
+     * context, not a row (W5 Task 15, F-3's fallback): one whose parent
+     * arrived after it, from another responder (add_fed_message took the
+     * rest).  A child whose parent the merge drops is freed by the
+     * splice. */
+    hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
+    if (req->around) {
+      /* Merged uncut, then centred on the reference (hm_trim_around frees
+       * the rows it cuts, which are the merge's own copies). */
+      merged = hm_trim_around(hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0),
+                              req->limit, req->around_ms, req->around_msgid);
+    } else
+      merged = hm_merge(req->local_msgs, req->leg.msgs, req->limit, req->keep_oldest);
+  }
+
+  /* The children leg's (CH Q K, W5 Task 14) go after the page leg's
+   * context: the children of local rows a peer holds and this store
+   * lacks.  They are never counted (total is counted before them) and
+   * spliced like the rest, so a child already on the page -- attached
+   * locally, brought by the page leg, or a row of the merge -- appears
+   * once (hm_splice_context's hm_find_dup), and one whose parent the
+   * merge dropped is freed. */
+  if (req->k_msgs) {
+    struct HistoryMessage **tp = &fed_ctx;
+    while (*tp)
+      tp = &(*tp)->next;
+    *tp = req->k_msgs;
+    req->k_msgs = NULL;
+    req->k_count = 0;
+  }
+
+  /* Count total */
+  *total = 0;
+  for (struct HistoryMessage *m = merged; m; m = m->next)
+    (*total)++;
+
+  /* Attach context messages (reactions, redacts) to their parents;
+   * then splice the remote-only children (dedup against the local
+   * attach by msgid). */
+  history_attach_context(req->target, merged);
+  hm_splice_context(merged, fed_ctx);
+  /* A REDACT lost with its target unknown: the page fails closed. */
+  fed_close_page(req, &merged);
+  return merged;
+}
+
 /** Send federation results to client (does NOT free the request)
  * Call this to send results, then let timer destroy event free the request.
  */
@@ -6251,76 +6381,7 @@ static void send_fed_response(struct FedRequest *req)
     return;
   }
 
-  /* Merge local and federated results.  Context children declared by
-   * remote responders (CH C) are pulled aside first -- they splice
-   * after their parents below instead of competing as rows. */
-  {
-    struct HistoryMessage *fed_ctx = extract_fed_context(req);
-
-    /* Every REDACT the peers sent keeps its target past the merge's cut
-     * (I-B). */
-    fed_seed_side(req, fed_ctx);
-
-    if (req->context_only) {
-      /* Federated for the rows' context only: the page's own span was
-       * received here and no absence overlaps it, so the local rows are
-       * complete for it and ARE the page -- a peer's wider page (an AROUND
-       * centred where it lacks our rows, an AFTER that runs on past them)
-       * must not move or trim it.  The peers add context to those rows: the
-       * children they declared (CH C) and any row of theirs that is a
-       * child of ours; a duplicate of ours lends it its client-only tags
-       * (context_only_peer_rows).  The local list goes to the replay engine
-       * whole; it leaves the request so free_fed_request does not free it
-       * too. */
-      merged = req->local_msgs;
-      req->local_msgs = NULL;
-      fed_ctx = context_only_peer_rows(req, merged, fed_ctx);
-    } else {
-      /* Once a CH C was lost to a full table (and only then), a peer row
-       * with no declaration whose own parent is a row of the page is
-       * context, not a row (W5 Task 15, F-3's fallback): one whose parent
-       * arrived after it, from another responder (add_fed_message took the
-       * rest).  A child whose parent the merge drops is freed by the
-       * splice. */
-      hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
-      if (req->around) {
-        /* Merged uncut, then centred on the reference (hm_trim_around frees
-         * the rows it cuts, which are the merge's own copies). */
-        merged = hm_trim_around(hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0),
-                                req->limit, req->around_ms, req->around_msgid);
-      } else
-        merged = hm_merge(req->local_msgs, req->leg.msgs, req->limit, req->keep_oldest);
-    }
-
-    /* The children leg's (CH Q K, W5 Task 14) go after the page leg's
-     * context: the children of local rows a peer holds and this store
-     * lacks.  They are never counted (total is counted before them) and
-     * spliced like the rest, so a child already on the page -- attached
-     * locally, brought by the page leg, or a row of the merge -- appears
-     * once (hm_splice_context's hm_find_dup), and one whose parent the
-     * merge dropped is freed. */
-    if (req->k_msgs) {
-      struct HistoryMessage **tp = &fed_ctx;
-      while (*tp)
-        tp = &(*tp)->next;
-      *tp = req->k_msgs;
-      req->k_msgs = NULL;
-      req->k_count = 0;
-    }
-
-    /* Count total */
-    total = 0;
-    for (struct HistoryMessage *m = merged; m; m = m->next)
-      total++;
-
-    /* Attach context messages (reactions, redacts) to their parents;
-     * then splice the remote-only children (dedup against the local
-     * attach by msgid). */
-    history_attach_context(req->target, merged);
-    hm_splice_context(merged, fed_ctx);
-    /* A REDACT lost with its target unknown: the page fails closed. */
-    fed_close_page(req, &merged);
-  }
+  merged = fed_merged_page(req, &total);
   /* Async replay — ownership of merged list transfers to ReplayState.
    * Completeness judged on the PRE-filter merged total (see the
    * query_count note in the subcommand handlers). */
@@ -6382,6 +6443,17 @@ static void fed_timeout_callback(struct Event *ev)
 
   switch (ev_type(ev)) {
   case ET_EXPIRE:
+    /* Both legs in before the deadline: a store's departure settled the
+     * last E owed (chathistory_fed_store_gone moved the timer to now).
+     * The peers' rows' children are asked as at a last E (H2), within
+     * the deadline the request started with (a rehash since does not move
+     * it: the last-E path keeps that timer too; fed_ask_peer_children asks
+     * nothing once it has passed); the timer goes back to it. */
+    if (req->servers_pending <= 0 && req->k_pending <= 0
+        && fed_ask_peer_children(req) > 0) {
+      timer_chg(&req->timer, TT_ABSOLUTE, req->deadline);
+      break;
+    }
     /* Timer expired - complete with whatever we have.  Any responder
      * that never answered means the page is INCOMPLETE: mark it so the
      * merged completeness withholds @draft/chathistory-end instead of
@@ -6396,8 +6468,13 @@ static void fed_timeout_callback(struct Event *ev)
     }
     /* A children-leg store that never answered (W5 Task 14) costs the page
      * context only: counted, never partial. */
-    if (req->k_pending > 0)
+    if (req->k_pending > 0) {
       fed_children_unanswered += (unsigned long)req->k_pending;
+      /* The second ask (H2) is made with no store owing the first one an
+       * E, so what is owed now is owed to it. */
+      if (req->k_second)
+        fed_children_second_cut++;
+    }
     complete_fed_request(req);
     break;
 
@@ -6584,6 +6661,135 @@ static int send_children_request(struct Client *server, const char *dest_yxx,
     lines++;
   }
   return lines;
+}
+
+/** Ask every K-capable store (children_store) for the children of @a kids
+ * (CH Q K, W5 Task 14) on @a req's children leg, <reqid>K, and add them to
+ * the msgids its replies are checked against (fed_k_listed).  The lines'
+ * fixed part is measured once (every destination is two characters), the
+ * list in what is left of the 510 a P10 line may carry, 4 bytes spare
+ * (send_ch_response's margin).  An id that could not fit a line alone is
+ * dropped (none can: a msgid is at most 63 bytes, the room at least
+ * ~245).  @a kids is compacted in place.
+ * @return the stores asked. */
+static int fed_ask_children(struct FedRequest *req, const char **kids, int k_n)
+{
+  char kreqid[sizeof(req->reqid) + 1], fixed[BUFSIZE];
+  char token = req->ops_override ? 'F' : 'P';
+  size_t flen, room;
+  int si, j, kept = 0, asked = 0;
+
+  ircd_snprintf(0, kreqid, sizeof(kreqid), "%sK", req->reqid);
+  ircd_snprintf(0, fixed, sizeof(fixed), "Q %s K * %d %s AA * %c%s %x",
+                req->target, FED_CHILDREN_MAX, fed_wire_id(kreqid, "AA"), token,
+                req->client_yxx, req->type_mask);
+  flen = strlen(fixed);
+  room = (6 /* "<YY> CH " */ + flen + 2 /* " :" */ + 4 < 510)
+         ? 510 - 6 - flen - 2 - 4 : 0;
+  for (j = 0; j < k_n; j++)
+    if (strlen(kids[j]) <= room)
+      kids[kept++] = kids[j];
+  k_n = kept;
+  if (k_n <= 0)
+    return 0;
+
+  for (si = 0; si < MAX_AD_SERVERS; si++) {
+    struct Client *server = children_store(si);
+    char dest_yxx[4];
+
+    if (!server)
+      continue;
+    inttobase64(dest_yxx, si, 2);
+    fed_children_lines += send_children_request(server, dest_yxx, req->target, kreqid,
+                                                 token, req->client_yxx,
+                                                 req->type_mask, kids, k_n, room);
+    fed_note_asked(req, server, 1);
+    fed_children_asked++;
+    asked++;
+  }
+
+  if (asked > 0) {
+    req->k_ids = MyRealloc(req->k_ids, (size_t)(req->k_id_count + k_n)
+                                       * sizeof(req->k_ids[0]));
+    for (j = 0; j < k_n; j++)
+      ircd_strncpy(req->k_ids[req->k_id_count + j], kids[j], sizeof(req->k_ids[0]));
+    req->k_id_count += k_n;
+    qsort(req->k_ids, (size_t)req->k_id_count, sizeof(req->k_ids[0]), fed_k_id_cmp);
+  }
+  return asked;
+}
+
+/** fed_k_listed as hm_peer_children_wanted's callback. */
+static int fed_k_listed_cb(const char *msgid, void *ctx)
+{
+  return fed_k_listed((const struct FedRequest *)ctx, msgid);
+}
+
+/** Is there a store a children request may go to (children_store)? */
+static int children_store_any(void)
+{
+  int si;
+
+  for (si = 0; si < MAX_AD_SERVERS; si++)
+    if (children_store(si))
+      return 1;
+  return 0;
+}
+
+/** The second children request (H2): a row only a peer returned may have
+ * children on a third store, which the first request could not name (it
+ * asked about this store's own rows).  Once both legs are in, every
+ * K-capable store is asked about the peers' rows whose context range was
+ * not received here (hm_peer_children_wanted), on the same children leg:
+ * no store owes an E there now, so each E that comes is this round's.  A
+ * history page only (req->leg.derive), not one federated for its local
+ * rows' context alone (the peers' rows are not on it), and once.  Nothing
+ * is picked when the ask could not help: the deadline has come (the
+ * timer would complete the request at once and drop the replies), the
+ * requester is gone (completion sends nothing), or no store answers K.
+ * @return the stores asked (0: complete now). */
+static int fed_ask_peer_children(struct FedRequest *req)
+{
+  const char **kids;
+  int rows = 0, k_n, asked = 0;
+  struct HistoryMessage *m;
+
+  if (req->k_second || req->response_sent || !req->leg.derive || req->context_only
+      || !IsChannelName(req->target) || !feature_bool(FEAT_CHATHISTORY_FED_CHILDREN))
+    return 0;
+  if (req->deadline <= CurrentTime || !findNUser(req->client_yxx)
+      || !children_store_any())
+    return 0;
+  req->k_second = 1;
+  /* The rows the merge will take for context are not rows here either:
+   * one reclassified after this pick would hold a slot the page gives
+   * to a kept row (H2 fix round). */
+  hm_leg_derive_in_place(&req->leg, req->local_msgs);
+  for (m = req->leg.msgs; m; m = m->next)
+    rows++;
+  if (rows == 0)
+    return 0;
+  kids = (const char **)MyMalloc((size_t)rows * sizeof(*kids));
+  k_n = hm_peer_children_wanted(req->leg.msgs, req->local_msgs,
+                                req->limit, req->keep_oldest, req->around,
+                                req->around_ms, req->around_msgid,
+                                fed_k_listed_cb, req, fed_ctx_received, req->target,
+                                kids, rows);
+  if (k_n > 0)
+    asked = fed_ask_children(req, kids, k_n);
+  MyFree(kids);
+  if (asked > 0)
+    fed_children_second++;
+  return asked;
+}
+
+/** Both legs are in: ask about the peers' rows' children (once), else
+ * complete. */
+static void fed_legs_done(struct FedRequest *req)
+{
+  if (fed_ask_peer_children(req) > 0)
+    return;
+  complete_fed_request(req);
 }
 
 /** start_fed_query, and the bouncer catch-up's legs (W5 Push F, I-2)
@@ -6792,11 +6998,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
 
   fed_requests[i] = req;
 
-  /* Set timeout timer */
-  timer_add(timer_init(&req->timer), fed_timeout_callback,
-            (void *)req, TT_RELATIVE,
-            feature_int(FEAT_CHATHISTORY_TIMEOUT));
-  req->timer_active = 1;
+  fed_timer_start(req);
 
   /* Send targeted queries to all storage servers in the network.
    * Uses dest_numeric for multi-hop routing — intermediates forward
@@ -6808,31 +7010,6 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     int si;
     unsigned int mask = req->type_mask;
     char token = ops_override ? 'F' : 'P';
-    char kreqid[sizeof(req->reqid) + 1] = "";
-    size_t room = 0;
-
-    /* The children request's lines: the fixed part measured once (every
-     * destination is two characters), the list in what is left of the 510
-     * a P10 line may carry, 4 bytes spare (send_ch_response's margin).  An
-     * id that could not fit a line alone is dropped (none can: a msgid is
-     * at most 63 bytes, the room at least ~245). */
-    if (k_n > 0) {
-      char fixed[BUFSIZE];
-      int j, kept = 0;
-      size_t flen;
-
-      ircd_snprintf(0, kreqid, sizeof(kreqid), "%sK", reqid);
-      ircd_snprintf(0, fixed, sizeof(fixed), "Q %s K * %d %s AA * %c%s %x",
-                    target, FED_CHILDREN_MAX, fed_wire_id(kreqid, "AA"), token,
-                    req->client_yxx, mask);
-      flen = strlen(fixed);
-      room = (6 /* "<YY> CH " */ + flen + 2 /* " :" */ + 4 < 510)
-             ? 510 - 6 - flen - 2 - 4 : 0;
-      for (j = 0; j < k_n; j++)
-        if (strlen(kids[j]) <= room)
-          kids[kept++] = kids[j];
-      k_n = kept;
-    }
 
     for (si = 0; si < MAX_AD_SERVERS; si++) {
       struct Client *server = fed_store_at(si);
@@ -6867,30 +7044,14 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
                       token, req->client_yxx, mask);
         fed_note_asked(req, server, 0);
       }
-
-      /* Then the children request (W5 Task 14), to every K-capable store
-       * whatever the page's retention filter (children_store).  On its own
-       * reply leg, <reqid>K. */
-      if (k_n > 0 && children_store(si) == server) {
-        fed_children_lines += send_children_request(server, dest_yxx, target, kreqid,
-                                                     token, req->client_yxx, mask,
-                                                     kids, k_n, room);
-        fed_note_asked(req, server, 1);
-        fed_children_asked++;
-      }
     }
   }
 
-  /* The msgids asked about, kept to check each child's parent against
-   * (fed_k_listed; fix round 1). */
-  if (req->k_pending > 0 && k_n > 0) {
-    int j;
-    req->k_ids = MyMalloc((size_t)k_n * sizeof(req->k_ids[0]));
-    for (j = 0; j < k_n; j++)
-      ircd_strncpy(req->k_ids[j], kids[j], sizeof(req->k_ids[0]));
-    qsort(req->k_ids, (size_t)k_n, sizeof(req->k_ids[0]), fed_k_id_cmp);
-    req->k_id_count = k_n;
-  }
+  /* Then the children request (W5 Task 14), to every K-capable store
+   * whatever the page's retention filter.  On its own reply leg,
+   * <reqid>K. */
+  if (k_n > 0)
+    fed_ask_children(req, kids, k_n);
   if (kids)
     MyFree(kids);
 
@@ -7274,11 +7435,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
 
   fed_requests[i] = req;
 
-  /* Set timeout timer */
-  timer_add(timer_init(&req->timer), fed_timeout_callback,
-            (void *)req, TT_RELATIVE,
-            feature_int(FEAT_CHATHISTORY_TIMEOUT));
-  req->timer_active = 1;
+  fed_timer_start(req);
 
   /* CH Q X to every storage server counted above, each addressed (a
    * store asked through a hop answers under its own numeric, and owes the
@@ -7398,6 +7555,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     req->local_msgs = NULL;
     req->local_count = 0;
     req->leg.derive = 1;   /* a page: F-3's fallback may apply */
+    req->type_mask = ctx->type_mask;   /* as its CH Q (and a children ask) */
     req->start_time = CurrentTime;
     req->limit = ctx->limit;
     req->ops_override = 0;
@@ -7407,11 +7565,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
 
     fed_requests[i] = req;
 
-    /* Set timeout timer */
-    timer_add(timer_init(&req->timer), fed_timeout_callback,
-              (void *)req, TT_RELATIVE,
-              feature_int(FEAT_CHATHISTORY_TIMEOUT));
-    req->timer_active = 1;
+    fed_timer_start(req);
 
     /* Send LATEST * query to all storage servers */
     {
@@ -8285,9 +8439,8 @@ static struct HistoryMessage *search_fed_rows(struct FedRequest *req)
     history_free_messages(req->leg.msgs);
     req->leg.msgs = NULL;
   }
-  /* No trim in the merge (its limit is a hard cap, 0 keeps nothing):
-   * the union is sorted and trimmed below.  hm_merge assumes sorted
-   * inputs; responders' rows arrive in reply order, hence the sort. */
+  /* The union, deduplicated and sorted (hm_merge sorts its inputs), then
+   * the newest limit of it. */
   merged = hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0);
   req->local_msgs = NULL;
   req->leg.msgs = NULL;
@@ -8459,9 +8612,7 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
     cli_label_responded(sptr) = 1;
   }
   fed_requests[i] = req;
-  timer_add(timer_init(&req->timer), fed_timeout_callback, (void *)req, TT_RELATIVE,
-            feature_int(FEAT_CHATHISTORY_TIMEOUT));
-  req->timer_active = 1;
+  fed_timer_start(req);
 
   for (si = 0; si < MAX_AD_SERVERS; si++) {
     struct Client *server = fed_store_at(si);
@@ -9644,7 +9795,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
                (kflags & CH_E_TRUNCATED) ? " truncated" : ""));
       req->k_pending--;
       if (req->servers_pending <= 0 && req->k_pending <= 0)
-        complete_fed_request(req);
+        fed_legs_done(req);
       return 0;
     }
 
@@ -9668,9 +9819,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
 
     /* If all servers have responded -- on both legs: a children request
      * (W5 Task 14) may still be out -- complete the request */
-    if (req->servers_pending <= 0 && req->k_pending <= 0) {
-      complete_fed_request(req);
-    }
+    if (req->servers_pending <= 0 && req->k_pending <= 0)
+      fed_legs_done(req);
   }
   else if (strcmp(subcmd, "A") == 0) {
     /* Advertisement: A <subtype> [params...]
