@@ -78,13 +78,20 @@ size_t ch_ad_letters(const char *param, char *out, size_t outsz);
  * key (target\0parent\0ts\0child) is unchanged; an older build reads keys
  * only, and an entry it wrote is empty (RI_LINK_LEGACY: read the row). */
 #define RI_LINK_REDACT 'R'   /* the child is a REDACT of the parent */
-#define RI_LINK_CHILD  'C'   /* any other child: a reaction, a reply */
-enum ri_link { RI_LINK_LEGACY, RI_LINK_IS_REDACT, RI_LINK_NOT_REDACT };
-/* The value byte to store for a REDACT link (@a redact) or any other. */
-char ri_link_value(int redact);
+#define RI_LINK_CHILD  'C'   /* any other child the context attach may show:
+                              * a reaction (a TAGMSG), or any child a build
+                              * before 'U' indexed */
+#define RI_LINK_UNSHOWN 'U'  /* a child the context attach never shows (H10):
+                              * a reply other than a TAGMSG or REDACT, or a
+                              * reaction since redacted (rewritten from 'C'
+                              * when its REDACT is stored) */
+enum ri_link { RI_LINK_LEGACY, RI_LINK_IS_REDACT, RI_LINK_NOT_REDACT,
+               RI_LINK_NOT_SHOWN };
 /* What an entry value says: exactly "R" = IS_REDACT; exactly "C" =
- * NOT_REDACT; anything else -- empty (an older build), NULL, or a value
- * this build never writes -- = LEGACY: read the child row (fail closed). */
+ * NOT_REDACT; exactly "U" = NOT_SHOWN (not a REDACT either); anything else
+ * -- empty (an older build), NULL, or a value this build never writes --
+ * = LEGACY: read the child row (fail closed).  A build before 'U' reads it
+ * as LEGACY too. */
 enum ri_link ri_link_kind(const void *value, size_t len);
 
 /* Applying one redaction (a peer's live REDACT, a catch-up row, or a

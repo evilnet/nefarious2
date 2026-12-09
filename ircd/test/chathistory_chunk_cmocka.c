@@ -887,6 +887,7 @@ enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, ui
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }
+int history_attach_context_max(const char *p0, struct HistoryMessage *p1, int p2, int p3) { never("history_attach_context_max"); }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
 int history_deserialize_record(const void *p0, size_t p1, struct HistoryMessage *p2) { never("history_deserialize_record"); }
 int history_has_channel(const char *p0) { return 1; }
