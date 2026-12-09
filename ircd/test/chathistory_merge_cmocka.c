@@ -1404,6 +1404,9 @@ static void test_chunk_of_request(void **s)
 {
   (void)s;
   assert_int_equal(hm_chunk_of_request("Bj12:AAAA", "Bj12"), 1);
+  assert_int_equal(hm_chunk_of_request("Bj12:AAAA:CD", "Bj12"), 1);
+  assert_int_equal(hm_chunk_of_request("Bj12K:AAAA:CD", "Bj12"), 1);
+  assert_int_equal(hm_chunk_of_request("Bj123:AAAA:CD", "Bj12"), 0);
   assert_int_equal(hm_chunk_of_request("Bj12K:AAAA", "Bj12"), 1);
   assert_int_equal(hm_chunk_of_request("Bj123:AAAA", "Bj12"), 0);
   assert_int_equal(hm_chunk_of_request("Bj12KK:AAAA", "Bj12"), 0);

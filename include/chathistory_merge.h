@@ -351,9 +351,10 @@ extern int hm_leg_close_page(const struct hm_page_leg *leg, struct HistoryMessag
 extern void hm_responder_skip(struct HistoryMessage **head, int skip_unread_rows,
                               hm_redacted_fn redacted, void *arg);
 
-/** Does the CH B reassembly key @a key ("<reqid>:<msgid>", or
- * "<reqid>K:<msgid>" on the children leg) belong to request @a reqid?  A
- * request freed mid-row frees its entries (fix round 2). */
+/** Does the CH B reassembly key @a key ("<reqid>:<msgid>:<responder>",
+ * or "<reqid>K:<msgid>:<responder>" on the children leg) belong to
+ * request @a reqid?  Only the reqid prefix and the ':' after it are read.
+ * A request freed mid-row frees its entries (fix round 2). */
 extern int hm_chunk_of_request(const char *key, const char *reqid);
 
 /** Unlink @a leg's context children (they splice after their parents,
