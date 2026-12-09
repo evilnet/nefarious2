@@ -227,7 +227,9 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (!(chptr = get_channel(sptr, name, CGT_NO_CREATE)))
     return send_reply(sptr, ERR_NOSUCHCHANNEL, name);
 
-  if (!(member2 = find_member_link(chptr, sptr)) || IsZombie(member2)
+  /* The kicker's status: a device of ours acts by its primary's
+   * (find_acting_member(), #305). */
+  if (!(member2 = find_acting_member(chptr, sptr)) || IsZombie(member2)
       || !(IsChanOp(member2) || IsHalfOp(member2)))
     return send_reply(sptr, ERR_CHANOPRIVSNEEDED, name);
 
@@ -250,9 +252,13 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   /* Redirect alias KICK to primary — kicking an alias alone would desync */
   if (IsMemberAlias(member)) {
-    who = cli_alias_primary(who);
-    if (!who || !(member = find_member_link(chptr, who)) || IsZombie(member))
+    struct Client *primary = cli_alias_primary(who);
+
+    /* An orphan device (no primary): answered by the name asked for, not
+     * the missing primary's. */
+    if (!primary || !(member = find_member_link(chptr, primary)) || IsZombie(member))
       return send_reply(sptr, ERR_USERNOTINCHANNEL, cli_name(who), chptr->chname);
+    who = primary;
   }
 
   /* Prevent halfops from kicking ops */
@@ -439,7 +445,9 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
    * operator, bounce the kick
    */
   if (!IsServer(sptr) && !IsChannelService(sptr) && member && cli_from(who) != cptr &&
-      (!(sptr_link = find_member_link(chptr, sptr)) ||
+      /* A device by its primary's status (find_acting_member(), #305),
+       * as its own server judged it. */
+      (!(sptr_link = find_acting_member(chptr, sptr)) ||
         (!IsChanOp(sptr_link) && !IsHalfOp(sptr_link)))) {
     sendto_opmask_butone(0, SNO_HACK2, "HACK: %C KICK %H %C %s", sptr, chptr,
 			 who, comment);

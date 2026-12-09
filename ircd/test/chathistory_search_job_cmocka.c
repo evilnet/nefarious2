@@ -1182,6 +1182,7 @@ size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) 
 void del_isupport(const char *p0) { never("del_isupport"); }
 struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { never("find_conf_byhost"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
+struct Membership *find_acting_member(struct Channel *p0, struct Client *p1) { never("find_acting_member"); }
 struct Channel *hSeekChannel(const char *p0) { never("hSeekChannel"); }
 struct Client *hSeekClient(const char *p0, int p1) { never("hSeekClient"); }
 int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }

@@ -24,6 +24,7 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "numeric.h"
 #include "client.h"
 #include "gline.h"
 #include "handlers.h"
@@ -343,6 +344,10 @@ static void expire_all_timers(void)
 
 /* --- setup / teardown --- */
 
+/* find_acting_member()'s answer for one client (see it, below). */
+static struct Client *acting_for;
+static struct Membership *acting_member;
+
 static int world_setup(void **state)
 {
   (void)state;
@@ -373,6 +378,8 @@ static int world_setup(void **state)
   cli_status(&his) = STAT_SERVER;
   cli_connect(&his) = &me_con;
 
+  acting_for = NULL;
+  acting_member = NULL;
   feat_rename_services = 1;
   feat_rename = 1;
   feat_rename_consent = 0;
@@ -635,6 +642,24 @@ struct Membership *find_channel_member(struct Client *cptr,
   struct Membership *m;
   for (m = chptr->members; m; m = m->next_member)
     if (m->user == cptr && !IsZombie(m))
+      return m;
+  return NULL;
+}
+
+/* channel.c's find_acting_member(): the membership whose status a
+ * client acts by as a channel operator.  Its rule (a bouncer device of
+ * ours by its primary's, #305) is reveal_handlers' test; here a case may
+ * set it apart from the client's own membership (acting_for /
+ * acting_member), so it sees which one RENAME reads. */
+struct Membership *find_acting_member(struct Channel *chptr,
+                                      struct Client *cptr)
+{
+  struct Membership *m;
+
+  if (acting_for && cptr == acting_for)
+    return acting_member;
+  for (m = chptr->members; m; m = m->next_member)
+    if (m->user == cptr)
       return m;
   return NULL;
 }
@@ -1596,6 +1621,58 @@ static void origin_denies_with_services_reason(void **state)
   assert_string_equal(sent_to(alice, 0),
                       "FAIL RENAME CANNOT_RENAME #reg :You must be the channel owner to rename it.");
   assert_non_null(channel_named("#reg"));
+}
+
+/* A bouncer device of ours renames by its primary's status (#305), not
+ * by its own alias membership's, which may be stale.  Its own membership
+ * op, the one it acts by not: refused before services are asked. */
+static void client_rename_needs_the_acting_members_op(void **state)
+{
+  struct Client *x3 = linked("x3.services", "AX", "sr");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  struct Membership not_op;
+  (void)state;
+
+  registered_channel("#reg", alice);
+  memset(&not_op, 0, sizeof(not_op));
+  not_op.user = alice;
+  acting_for = alice;
+  acting_member = &not_op;
+  client_rename(alice, "#reg", "#new", "");
+  assert_int_equal(nsent, 1);
+  assert_int_equal(sent_count_to(x3), 0);
+  {
+    char expect[32];
+    snprintf(expect, sizeof(expect), "numeric %d", ERR_CHANOPRIVSNEEDED);
+    assert_string_equal(sent_to(alice, 0), expect);
+  }
+  assert_non_null(channel_named("#reg"));
+}
+
+/* The approval re-checks by the same membership: op at the request, no
+ * longer by the time services answer -- denied. */
+static void approval_rechecks_the_acting_members_op(void **state)
+{
+  struct Client *x3 = linked("x3.services", "AX", "sr");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  struct Membership not_op;
+  char reply[64];
+  (void)state;
+
+  registered_channel("#reg", alice);
+  client_rename(alice, "#reg", "#new", "");
+  snprintf(reply, sizeof(reply), "%s", cookie_of(sent[0].text));
+  forget();
+
+  memset(&not_op, 0, sizeof(not_op));
+  not_op.user = alice;
+  acting_for = alice;
+  acting_member = &not_op;
+  account_line(x3, x3, 3, reply, "A", "RENAME");
+  assert_string_equal(sent_to(alice, 0),
+                      "FAIL RENAME CANNOT_RENAME #reg :Channel changed while awaiting services");
+  assert_non_null(channel_named("#reg"));
+  assert_null(channel_named("#new"));
 }
 
 /* An approval answers ONE request: a second copy finds nothing. */
@@ -7389,6 +7466,8 @@ int main(void)
     T(reply_from_a_server_that_is_not_services_is_refused),
     T(origin_completes_on_an_approval_for_its_own_cookie),
     T(origin_denies_with_services_reason),
+    T(client_rename_needs_the_acting_members_op),
+    T(approval_rechecks_the_acting_members_op),
     T(a_second_reply_for_the_same_cookie_does_nothing),
     T(bare_number_reply_from_the_asked_services_server_linked_here),
     T(bare_number_reply_from_services_further_away_is_dropped),

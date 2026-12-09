@@ -90,6 +90,7 @@ CMOCKA_TESTPROGS = \
 	metadata_store_cmocka \
 	stale_cmocka \
 	chathistory_absence_cmocka \
+	chathistory_ops_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -113,6 +114,7 @@ CMOCKA_TESTPROGS = \
 	auth_recheck_cmocka \
 	iauth_held_cmocka \
 	channel_speak_cmocka \
+	silence_device_cmocka \
 	burst_modes_cmocka \
 	reveal_handlers_cmocka \
 	dbuf_find_line_cmocka \
@@ -221,6 +223,7 @@ DEP_SRC = \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
 	chathistory_absence_cmocka.c \
+	chathistory_ops_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -254,6 +257,7 @@ DEP_SRC = \
 	auth_recheck_cmocka.c \
 	iauth_held_cmocka.c \
 	channel_speak_cmocka.c \
+	silence_device_cmocka.c \
 	burst_modes_cmocka.c \
 	reveal_handlers_cmocka.c \
 	dbuf_find_line_cmocka.c \
@@ -874,6 +878,18 @@ channel_speak_cmocka.o: ${srcdir}/channel_speak_cmocka.c ../channel.c
 channel_speak_cmocka: $(CHANNEL_SPEAK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHANNEL_SPEAK_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
+# silence_device tests - a private message for a bouncer device is judged
+# by its session primary's SILENCE list (and its own): the REAL
+# is_silenced().  s_user.c is compiled here with -ffunction-sections and
+# the program linked with --gc-sections, so only is_silenced() is kept;
+# find_ban() and the send are stubbed in the test.
+sd_s_user.o: ../s_user.c
+	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../s_user.c
+
+SILENCE_DEVICE_CMOCKA_OBJS = silence_device_cmocka.o sd_s_user.o
+silence_device_cmocka: $(SILENCE_DEVICE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SILENCE_DEVICE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
 # burst_modes tests - the modes a relayed BURST carries: the REAL
 # modebuf_extract() and mode_parse().  The test includes channel.c,
 # compiled with -ffunction-sections and linked with --gc-sections, as
@@ -888,16 +904,21 @@ burst_modes_cmocka: $(BURST_MODES_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BURST_MODES_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # reveal_handlers tests - the JOIN that shows a hidden (+D) member, as a
-# TOPIC and a MODE send it and relay their line: the REAL
-# handlers with the real channel.c and send.c (each compiled here with
-# -ffunction-sections, the program linked with --gc-sections) and the
-# real HLC; the lines are formatted and kept, the rest is stubbed in the
-# test.
-REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o
+# TOPIC and a MODE send it and relay their line, and the status a bouncer
+# device of ours acts by in TOPIC, KICK, MODE, INVITE and HISTORY SET
+# (#305): the REAL handlers with the real channel.c and send.c (each
+# compiled here with -ffunction-sections, the program linked with
+# --gc-sections) and the real HLC; the lines are formatted and kept, the
+# rest is stubbed in the test.
+REVEAL_HANDLERS_REAL = rv_channel.o rv_send.o rv_m_topic.o rv_m_mode.o \
+	rv_m_kick.o rv_m_invite.o rv_m_history.o
 rv_channel.o: ../channel.c
 rv_send.o: ../send.c
 rv_m_topic.o: ../m_topic.c
 rv_m_mode.o: ../m_mode.c
+rv_m_kick.o: ../m_kick.c
+rv_m_invite.o: ../m_invite.c
+rv_m_history.o: ../m_history.c
 ${REVEAL_HANDLERS_REAL}:
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused-function -Wno-format-truncation -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
 
@@ -1051,6 +1072,17 @@ chathistory_absence_cmocka.o: ${srcdir}/chathistory_absence_cmocka.c ../m_chathi
 
 chathistory_absence_cmocka: $(CHATHISTORY_ABSENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_ABSENCE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# chathistory_ops tests - the ops override's channel operator: the
+# membership a client acts by (find_acting_member(), a bouncer device of
+# ours by its primary's, #305), not its own.  Built as chathistory_absence
+# is: the real m_chathistory.c, included and garbage-collected.
+CHATHISTORY_OPS_CMOCKA_OBJS = chathistory_ops_cmocka.o
+chathistory_ops_cmocka.o: ${srcdir}/chathistory_ops_cmocka.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_ops_cmocka.c
+
+chathistory_ops_cmocka: $(CHATHISTORY_OPS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_OPS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
 # alloc_nomem tests - an allocation that fails off the main thread never
 # runs the out-of-memory handler (the restart): the other handler says

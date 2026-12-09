@@ -1097,6 +1097,13 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
   return m && (m->status & CHFL_CHANOP);
 }
 
+/* No bouncer device here: the acting membership is the client's own. */
+struct Membership *find_acting_member(struct Channel *chptr,
+                                      struct Client *cptr)
+{
+  return find_member_link(chptr, cptr);
+}
+
 int is_half_op(struct Client *cptr, struct Channel *chptr)
 {
   (void)cptr; (void)chptr;

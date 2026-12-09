@@ -670,6 +670,8 @@ extern void remove_user_from_all_channels(struct Client* cptr);
 extern void channel_account_adjust(struct Client *cptr, int delta);
 
 extern int is_chan_op(struct Client *cptr, struct Channel *chptr);
+extern struct Membership *find_acting_member(struct Channel *chptr,
+                                             struct Client *cptr);
 extern int is_zombie(struct Client *cptr, struct Channel *chptr);
 extern int is_half_op(struct Client *cptr, struct Channel *chptr);
 extern int has_voice(struct Client *cptr, struct Channel *chptr);

@@ -56,6 +56,7 @@ static int lookup_fails;        /* the store cannot be read */
 static int no_store;            /* this server keeps no history */
 static int fed_answer = -1;     /* start_redact_fed_query()'s answer */
 static int fed_queries;
+static int fed_chanop = -1;     /* the is_chanop the last lookup carried */
 
 int history_is_available(void)
 {
@@ -158,6 +159,20 @@ struct Membership *find_member_link(struct Channel *chptr, const struct Client *
   return chptr == the_chan ? &the_member : NULL;
 }
 
+/* The membership whose status the client acts by: channel.c's rule (a
+ * bouncer device of ours by its primary's, #305) is reveal_handlers'
+ * test; here it is set apart from the client's own membership, so a
+ * case sees which one m_redact() reads. */
+static struct Membership the_acting;
+static int acting_set;          /* find_acting_member() answers the_acting */
+struct Membership *find_acting_member(struct Channel *chptr, struct Client *cptr)
+{
+  (void)cptr;
+  if (chptr != the_chan)
+    return NULL;
+  return acting_set ? &the_acting : &the_member;
+}
+
 void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description)
 {
@@ -172,7 +187,8 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                            const char *reason, int is_chanop, int is_oper)
 {
   (void)sptr; (void)chptr; (void)target; (void)msgid; (void)reason;
-  (void)is_chanop; (void)is_oper;
+  (void)is_oper;
+  fed_chanop = is_chanop;
   fed_queries++;
   return fed_answer;
 }
@@ -204,6 +220,29 @@ static void local_redact(int oper, int chanop, const char *msgid)
   free(c);
 }
 
+/* Run "REDACT #c <msgid>" from a client whose own membership has
+ * @a own_status; what it acts by is the_acting when acting_set. */
+static void local_redact_own(unsigned int own_status, const char *msgid)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+  struct User *u = calloc(1, sizeof(*u));
+  char *parv[] = { "n", "#c", (char *)msgid, NULL };
+
+  assert_non_null(c);
+  assert_non_null(u);
+  the_chan = calloc(1, sizeof(*the_chan) + 8);  /* chname[] runs on */
+  assert_non_null(the_chan);
+  strcpy(the_chan->chname, "#c");
+  memset(&the_member, 0, sizeof(the_member));
+  the_member.status = own_status;
+  cli_user(c) = u;
+  assert_int_equal(m_redact(c, c, 3, parv), 0);
+  free(the_chan);
+  the_chan = NULL;
+  free(u);
+  free(c);
+}
+
 /* ------------------------------------------------------------------ */
 /* Tests                                                               */
 /* ------------------------------------------------------------------ */
@@ -215,6 +254,9 @@ static int reset(void **state)
   redacted_rows = stored_rows = live_lookups = raw_lookups = 0;
   lookup_fails = fails_sent = no_store = fed_queries = 0;
   fed_answer = -1;
+  fed_chanop = -1;
+  acting_set = 0;
+  memset(&the_acting, 0, sizeof(the_acting));
   last_fail[0] = '\0';
   return 0;
 }
@@ -316,6 +358,28 @@ static void local_redact_busy_when_the_lookup_is_refused(void **state)
   assert_int_equal(stored_rows, 0);
 }
 
+/* A bouncer device of ours is a channel operator by its primary's status
+ * (#305), not by its own alias membership's, which may be stale: the
+ * op status m_redact() authorizes by -- here carried into the storage
+ * servers' lookup -- is the acting membership's. */
+static void local_redact_op_is_the_acting_members(void **state)
+{
+  (void)state;
+  fed_answer = 0;
+  no_store = 1;
+
+  acting_set = 1;                         /* own op, acting not */
+  the_acting.status = 0;
+  local_redact_own(CHFL_CHANOP, "m1");
+  assert_int_equal(fed_queries, 1);
+  assert_int_equal(fed_chanop, 0);
+
+  the_acting.status = CHFL_CHANOP;        /* acting op, own not */
+  local_redact_own(0, "m1");
+  assert_int_equal(fed_queries, 2);
+  assert_int_equal(fed_chanop, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -324,6 +388,7 @@ int main(void)
     cmocka_unit_test_setup(catchup_row_leaves_previous_incarnation_alone, reset),
     cmocka_unit_test_setup(local_redact_refused_when_the_row_cannot_be_read, reset),
     cmocka_unit_test_setup(local_redact_busy_when_the_lookup_is_refused, reset),
+    cmocka_unit_test_setup(local_redact_op_is_the_acting_members, reset),
   };
 
   return cmocka_run_group_tests_name("redact_judge", tests, NULL, NULL);

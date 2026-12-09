@@ -1239,6 +1239,44 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
   return 0;
 }
 
+/** The membership whose status says what @a cptr may do in @a chptr as
+ * a channel operator (TOPIC under +t, KICK, MODE, INVITE, REDACT of
+ * another's message, HISTORY SET, RENAME, the chathistory ops override).
+ * A bouncer device acts by its primary's status (#305), as it speaks by
+ * it (device_can_send_to_channel()): everyone else sees only
+ * the primary's face, the device's MODE and KICK reach the other servers
+ * as the primary's, and a device's own alias membership is not kept in
+ * step with the primary's status everywhere (a status the primary lost
+ * while the device's server could not hear of it stays on the device).
+ * So for a device that is a member here: the primary's membership when
+ * the primary is a member (not a zombie); else, in a local (&) channel,
+ * the device's own -- another server's primary can never be a member
+ * there, so a device left in one (its face swapped to another server's
+ * client, or its primary parted) is judged as the member it is; else
+ * NULL, no status (an orphan, or a primary not in a global channel).  A
+ * device's zombie membership is returned as is.  Anyone else: its own
+ * membership (find_member_link()).  Another server's device is judged
+ * the same way where its MODE or KICK arrives (ms_mode(), ms_kick()), so
+ * the servers that relay it agree with the one that accepted it.
+ * @param chptr The channel.
+ * @param cptr The client acting.
+ * @returns The membership to judge by, or NULL. */
+struct Membership *find_acting_member(struct Channel *chptr,
+                                      struct Client *cptr)
+{
+  struct Membership *own = find_member_link(chptr, cptr);
+  struct Membership *pm;
+  struct Client *primary;
+
+  if (!own || IsZombie(own) || !IsUser(cptr) || !IsBouncerAlias(cptr))
+    return own;
+  if (!(primary = cli_alias_primary(cptr)))
+    return NULL;
+  if ((pm = find_member_link(chptr, primary)) && !IsZombie(pm))
+    return pm;
+  return IsLocalChannel(chptr->chname) && !pm ? own : NULL;
+}
+
 /** Check if a user is a Zombie on a specific channel.
  *
  * @param cptr		The client to check.
@@ -1649,6 +1687,7 @@ void channel_modes(struct Client *cptr, char *mbuf, char *pbuf, int buflen,
 {
   int previous_parameter = 0;
   size_t pbuf_pos = 0;
+  struct Membership *acting;
 
   assert(0 != mbuf);
   assert(0 != pbuf);
@@ -1712,7 +1751,9 @@ void channel_modes(struct Client *cptr, char *mbuf, char *pbuf, int buflen,
   }
   if (*chptr->mode.key) {
     *mbuf++ = 'k';
-    if (is_chan_op(cptr, chptr) || IsServer(cptr) || IsOper(cptr)) {
+    if (IsServer(cptr) || IsOper(cptr)
+        || ((acting = find_acting_member(chptr, cptr)) && !IsZombie(acting)
+            && IsChanOp(acting))) {
       append_mode_param(pbuf, &pbuf_pos, buflen, chptr->mode.key, &previous_parameter);
     } else {
       append_mode_param(pbuf, &pbuf_pos, buflen, "*", &previous_parameter);
@@ -1728,7 +1769,11 @@ void channel_modes(struct Client *cptr, char *mbuf, char *pbuf, int buflen,
   }
   if (*chptr->mode.upass && (IsOpLevels(cptr) || !IsServer(cptr))) {
     *mbuf++ = 'U';
-    if (IsServer(cptr) || (member && IsChanOp(member) && OpLevel(member) == 0) || IsOper(cptr)) {
+    /* A device by its primary's status and level (#305). */
+    if (member && IsUser(cptr) && IsBouncerAlias(cptr))
+      member = find_acting_member(chptr, cptr);
+    if (IsServer(cptr) || (member && !IsZombie(member) && IsChanOp(member)
+                           && OpLevel(member) == 0) || IsOper(cptr)) {
       append_mode_param(pbuf, &pbuf_pos, buflen, chptr->mode.upass, &previous_parameter);
     } else {
       append_mode_param(pbuf, &pbuf_pos, buflen, "*", &previous_parameter);
@@ -3818,6 +3863,7 @@ struct ParseState {
   struct ModeBuf *mbuf;
   struct Client *cptr;
   struct Client *sptr;
+  struct Client *self;     /* who sptr is in the channel: a device's primary (#305) */
   struct Channel *chptr;
   struct Membership *member;
   int parc;
@@ -4401,8 +4447,12 @@ mode_parse_apass(struct ParseState *state, int *flag_p)
 	 channel manager) during a net.break, and only sets the Apass
 	 after the net rejoined, they will have oplevel MAXOPLEVEL on
 	 all remote servers. */
-      if (state->member)
+      if (state->member) {
         SetOpLevel(state->member, 0);
+        /* A primary's devices keep its level, as for its op status
+         * (their alias memberships mirror the primary's, #305). */
+        bounce_sync_alias_chanmodes(state->chptr, state->member->user);
+      }
     } else { /* remove the old apass */
       *state->chptr->mode.apass = '\0';
       /* Clear Upass so that there is never a Upass set when a zannel is burst. */
@@ -5060,7 +5110,7 @@ mode_parse_client(struct ParseState *state, int *flag_p)
     return; /* find_chasing() already reported an error to the user */
 
   if (notoper && (state->dir == MODE_DEL) &&
-      !((state->sptr == acptr) && (*flag_p == CHFL_HALFOP) && feature_bool(FEAT_HALFOP_DEHALFOP_SELF))) {
+      !((state->self == acptr) && (*flag_p == CHFL_HALFOP) && feature_bool(FEAT_HALFOP_DEHALFOP_SELF))) {
     send_notoper(state);
     return;
   }
@@ -5175,7 +5225,7 @@ mode_process_clients(struct ParseState *state)
       if (MyUser(state->sptr)) {
 
 	/* don't allow local opers to be deopped on local channels */
-	if (state->cli_change[i].client != state->sptr &&
+	if (state->cli_change[i].client != state->self &&
 	    IsLocalChannel(state->chptr->chname) &&
 	    HasPriv(state->cli_change[i].client, PRIV_DEOP_LCHAN)) {
 	  send_reply(state->sptr, ERR_ISOPERLCHAN,
@@ -5187,7 +5237,7 @@ mode_process_clients(struct ParseState *state)
 	/* Forbid deopping other members with an oplevel less than
          * one's own level, and other members with an oplevel the same
          * as one's own unless both are at MAXOPLEVEL. */
-	if (state->sptr != state->cli_change[i].client
+	if (state->self != state->cli_change[i].client
             && state->member
             && ((OpLevel(member) < OpLevel(state->member))
                 || (OpLevel(member) == OpLevel(state->member)
@@ -5505,6 +5555,10 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   state.mbuf = mbuf;
   state.cptr = cptr;
   state.sptr = sptr;
+  /* A device's MODE names its session's nick, which is its primary's: a
+   * change aimed at "itself" is one aimed at the primary (#305). */
+  state.self = (IsUser(sptr) && IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+               ? cli_alias_primary(sptr) : sptr;
   state.chptr = chptr;
   state.member = member;
   state.parc = parc;

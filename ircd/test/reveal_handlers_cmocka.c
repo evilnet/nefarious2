@@ -22,6 +22,12 @@
  *    under.
  *  - A TOPIC from another server whose time parse.c replaced: the JOIN is
  *    before the TOPIC, under the derived id, in each channel it names.
+ *
+ * And, through the same handlers (m_kick.c too), what a bouncer device of
+ * ours may do as a channel operator (#305): it acts by its primary's
+ * status, not by its own alias membership's (which may be stale), for
+ * TOPIC under +t, KICK and MODE; an orphan device, or one whose primary
+ * is not in the channel, has none.
  */
 #include "config.h"
 
@@ -48,8 +54,15 @@
 #include "msgq.h"
 #include "numeric.h"
 #include "numnicks.h"
+#include "querycmds.h"
 #include "s_conf.h"
 #include "send.h"
+#include "s_bsd.h"
+#include "s_user.h"
+#include "class.h"
+#include "forwarded_label.h"
+#include "metadata.h"
+#include "metadata_sync.h"
 #include "struct.h"
 
 /* ------------------------------------------------------------------ */
@@ -179,6 +192,41 @@ int send_reply(struct Client *to, int reply, ...)
 int need_more_params(struct Client *cptr, const char *cmd) { fail(); return 0; }
 int protocol_violation(struct Client *cptr, const char *pattern, ...) { fail(); return 0; }
 
+/* HISTORY SET's write, counted. */
+static int metadata_writes;
+
+/* What INVITE and HISTORY reach of the rest. */
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+const char *away_text_for(struct Client *viewer, const char *away) { return away; }
+int check_target_limit(struct Client *sptr, void *target, const char *name,
+                       int created) { return 0; }
+int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg) { return 0; }
+/* (INVITE asks this one once the SILENCE answer fix (#227) is in.) */
+int is_silenced_private(struct Client *sptr, struct Client *acptr) { return 0; }
+void fwd_label_note_untracked(struct Client *cptr, unsigned int bits) {}
+/* ... and ms_mode() (an oper's privileges, never sent here). */
+void client_sendtoserv_privs(struct Client *client) { (void)client; }
+unsigned int get_client_maxchans(struct Client *acptr) { return 10; }
+struct SLink *make_link(void) { return calloc(1, sizeof(struct SLink)); }
+const struct Numeric *get_error_numeric(int err)
+{
+  static struct Numeric n = { 0, "%s %s", "341" };
+  return &n;
+}
+int metadata_channel_write(struct Channel *chptr, const char *key,
+                           const char *value, int vis, struct md_version *out)
+{
+  metadata_writes++;
+  return 1;
+}
+void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
+                                     struct Client *butone, const char *chname,
+                                     const char *key, const struct md_version *v) {}
+struct MetadataEntry *metadata_get_channel(struct Channel *chptr, const char *key) { return NULL; }
+int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
+                              struct MetadataEntry *entry) { return 1; }
+
 /* What exists: looked up by name, as the hash would. */
 static struct Channel *channels[8];
 static struct Client *users[8];
@@ -270,6 +318,19 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
                                         int old_visibility,
                                         struct Client *butone) {}
 
+/* What a KICK that went through would reach (none of the cases here
+ * removes a member). */
+struct UserStatistics UserStats;
+void schedule_destruct_event_48h(struct Channel *chptr) {}
+void relocate_tombstone_channel_gone(struct Channel *chptr) {}
+void metadata_free_channel(struct Channel *chptr) {}
+int hAddChannel(struct Channel *chptr) { return 0; }
+int hRemChannel(struct Channel *chptr) { return 0; }
+void bounce_sync_alias_part(struct Channel *chptr, struct Client *who) {}
+void presence_on_channel_remove(struct Client *who, struct Channel *chptr) {}
+int64_t presence_event_time(const char *msgid, uint64_t event_ms) { return 0; }
+void presence_set_event_time(int64_t t) {}
+
 /* ------------------------------------------------------------------ */
 /* Servers, users, channels                                            */
 /* ------------------------------------------------------------------ */
@@ -286,7 +347,7 @@ static struct Server me_serv, peer_serv;
 static struct Client peer;
 static struct DLink peer_link;
 
-static struct fake_client watcher, actor, hid1;
+static struct fake_client watcher, actor, hid1, prim, victim;
 
 static void server_init(struct Client *c, struct Connection *con,
                         struct Server *serv, const char *name, const char *yxx)
@@ -382,6 +443,7 @@ static int setup(void **state)
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
   nlines = nreplies = 0;
+  metadata_writes = 0;
   memset(lines, 0, sizeof(lines));
   sendcmdto_set_inbound_link(NULL);
   sendcmdto_reset_s2s_overrides();
@@ -540,12 +602,417 @@ static void replaced_time_join_before_its_topic(void **state)
   assert_string_not_equal(id_of(join_line[0]), id_of(join_line[1]));
 }
 
+/* ------------------------------------------------------------------ */
+/* A device acts by its primary's status (#305)                        */
+/* ------------------------------------------------------------------ */
+
+/** A device of ours (@a dev) of another server's primary (@a p, "user"),
+ * both members of @a ch: the primary with @a pstatus, the device's alias
+ * membership with @a dstatus. */
+static void device_in(struct Channel *ch, unsigned int pstatus,
+                      unsigned int dstatus)
+{
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(ch, &prim, pstatus);
+  join(ch, &actor, CHFL_ALIAS | dstatus);
+}
+
+/** The primary was deopped where the device's server could not hear it:
+ * the device's alias membership still says op.  TOPIC under +t is
+ * refused, as it is for the primary. */
+static void device_topic_stale_op_refused(void **state)
+{
+  struct Channel *t = chan_new("#t", MODE_TOPICLIMIT, 0);
+  char chname[] = "#t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  device_in(t, 0, CHFL_CHANOP);
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_string_equal(t->topic, "");
+}
+
+/** The primary is op and the device's membership is not (yet): the
+ * device sets the topic under +t. */
+static void device_topic_by_primary_op(void **state)
+{
+  struct Channel *t = chan_new("#t", MODE_TOPICLIMIT, 0);
+  char chname[] = "#t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  device_in(t, CHFL_CHANOP, 0);
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_string_equal(t->topic, "new topic");
+}
+
+/** An orphan device (no primary) with an op membership has no status. */
+static void orphan_device_topic_refused(void **state)
+{
+  struct Channel *t = chan_new("#t", MODE_TOPICLIMIT, 0);
+  char chname[] = "#t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  device_in(t, CHFL_CHANOP, CHFL_CHANOP);
+  actor.user.alias_primary = NULL;
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_string_equal(t->topic, "");
+}
+
+/** KICK from a device whose membership still says op, its primary not:
+ * refused, the victim stays. */
+static void device_kick_stale_op_refused(void **state)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", nick[] = "victim", reason[] = "bye";
+  char *parv[] = { "", chname, nick, reason, NULL };
+
+  join(k, &watcher, 0);
+  user_init(&victim, &me, "victim", "AAV");
+  join(k, &victim, 0);
+  device_in(k, 0, CHFL_CHANOP);
+
+  m_kick(&actor.cli, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_null(line_with("user!", " KICK #k", 0));
+}
+
+/** MODE +m from a device whose membership still says op, its primary
+ * not: refused as a member that is not an op, the mode unset. */
+static void device_mode_stale_op_refused(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, 0, CHFL_CHANOP);
+
+  m_mode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_false(c->mode.mode & MODE_MODERATED);
+}
+
+/** MODE +m from a device whose primary is op: set. */
+static void device_mode_by_primary_op(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, 0);
+
+  m_mode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_true(c->mode.mode & MODE_MODERATED);
+}
+
+/** INVITE from a device whose membership still says op, its primary
+ * not: refused, nothing sent to the invitee. */
+static void device_invite_stale_op_refused(void **state)
+{
+  struct Channel *c = chan_new("#i", MODE_INVITEONLY, 0);
+  char nick[] = "victim", chname[] = "#i";
+  char *parv[] = { "", nick, chname, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, 0, CHFL_CHANOP);
+  user_init(&victim, &me, "victim", "AAV");
+
+  m_invite(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+}
+
+/** INVITE from a device whose primary is op: answered RPL_INVITING. */
+static void device_invite_by_primary_op(void **state)
+{
+  struct Channel *c = chan_new("#i", MODE_INVITEONLY, 0);
+  char nick[] = "victim", chname[] = "#i";
+  char *parv[] = { "", nick, chname, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, 0);
+  user_init(&victim, &me, "victim", "AAV");
+
+  m_invite(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_true(nreplies >= 1);
+  assert_int_equal(replies[0], RPL_INVITING);
+}
+
+/** HISTORY SET from a device whose membership still says op, its
+ * primary not: refused, nothing written. */
+static void device_history_set_stale_op_refused(void **state)
+{
+  struct Channel *c = chan_new("#h", 0, 0);
+  char set[] = "SET", chname[] = "#h", quota[] = "QUOTA", val[] = "50";
+  char *parv[] = { "", set, chname, quota, val, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, 0, CHFL_CHANOP);
+
+  m_history(&actor.cli, &actor.cli, 5, parv);
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_int_equal(metadata_writes, 0);
+}
+
+/** HISTORY SET from a device whose primary is op: written. */
+static void device_history_set_by_primary_op(void **state)
+{
+  struct Channel *c = chan_new("#h", 0, 0);
+  char set[] = "SET", chname[] = "#h", quota[] = "QUOTA", val[] = "50";
+  char *parv[] = { "", set, chname, quota, val, NULL };
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, 0);
+
+  m_history(&actor.cli, &actor.cli, 5, parv);
+
+  assert_int_equal(nreplies, 0);
+  assert_int_equal(metadata_writes, 1);
+}
+
+/** A device in a global channel whose primary is not a member, the
+ * device's own membership op: no status (MODE refused). */
+static void device_mode_primary_absent_refused(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(c, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  m_mode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_false(c->mode.mode & MODE_MODERATED);
+}
+
+/** A device left in a local (&) channel, where its primary -- another
+ * server's client -- can never be a member: it is judged by its own
+ * membership.  Op: TOPIC under +t and MODE are allowed. */
+static void device_local_channel_own_op(void **state)
+{
+  struct Channel *t = chan_new("&t", MODE_TOPICLIMIT, 0);
+  char chname[] = "&t", topic[] = "new topic", modes[] = "+m";
+  char *tparv[] = { "", chname, topic, NULL };
+  char *mparv[] = { "", chname, modes, NULL };
+
+  join(t, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(t, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  m_topic(&actor.cli, &actor.cli, 3, tparv);
+  sendcmdto_reset_s2s_overrides();
+  m_mode(&actor.cli, &actor.cli, 3, mparv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_string_equal(t->topic, "new topic");
+  assert_true(t->mode.mode & MODE_MODERATED);
+}
+
+/** The same device not op in the & channel: refused. */
+static void device_local_channel_own_nonop_refused(void **state)
+{
+  struct Channel *t = chan_new("&t", MODE_TOPICLIMIT, 0);
+  char chname[] = "&t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(t, &actor, CHFL_ALIAS);
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+}
+
+/** A local primary that is in the & channel still decides there: the
+ * device's stale op does not count. */
+static void device_local_channel_primary_member_decides(void **state)
+{
+  struct Channel *t = chan_new("&t", MODE_TOPICLIMIT, 0);
+  char chname[] = "&t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  user_init(&prim, &me, "user", "AAP");
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(t, &prim, 0);
+  join(t, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+}
+
+/** Another server's device (@a actor behind the peer) whose own alias
+ * membership still says op, its primary not: where its MODE arrives
+ * (ms_mode()) it is judged by the primary too, so the mode is bounced,
+ * not set (#305). */
+static void remote_device_mode_stale_op_bounced(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &peer, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(c, &prim, 0);
+  join(c, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  ms_mode(&peer, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_false(c->mode.mode & MODE_MODERATED);
+}
+
+/** The same remote device, its primary op: the MODE is applied. */
+static void remote_device_mode_by_primary_op(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "+m";
+  char *parv[] = { "", chname, modes, NULL };
+
+  join(c, &watcher, 0);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &peer, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(c, &prim, CHFL_CHANOP);
+  join(c, &actor, CHFL_ALIAS);
+
+  ms_mode(&peer, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_true(c->mode.mode & MODE_MODERATED);
+}
+
+/** KICK of an orphan device (an alias membership with no primary): the
+ * kicker is told the name it asked for, and nothing dereferences the
+ * missing primary. */
+static void kick_orphan_device_target(void **state)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", nick[] = "victim", reason[] = "bye";
+  char *parv[] = { "", chname, nick, reason, NULL };
+
+  user_init(&watcher, &me, "watcher", "AAW");
+  join(k, &watcher, CHFL_CHANOP);
+  user_init(&victim, &me, "victim", "AAV");
+  SetFlag(&victim.cli, FLAG_BOUNCER_ALIAS);
+  victim.user.alias_primary = NULL;
+  join(k, &victim, CHFL_ALIAS);
+
+  m_kick(&watcher.cli, &watcher.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_USERNOTINCHANNEL);
+}
+
+/** A device that deops "itself" -- its session's nick, the primary's --
+ * is not refused as a deop of another member of the same level: in
+ * mode_parse() the device is its primary (#305). */
+static void device_deop_self_by_own_level(void **state)
+{
+  struct Channel *c = chan_new("#m", 0, 0);
+  char chname[] = "#m", modes[] = "-o", nick[] = "user";
+  char *parv[] = { "", chname, modes, nick, NULL };
+  struct Membership *pm;
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, CHFL_CHANOP);
+  pm = c->members->next_member;          /* the primary's, joined before the device's */
+  SetOpLevel(pm, 5);
+
+  m_mode(&actor.cli, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_false(IsChanOp(pm));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(topic_two_channels_two_join_ids, setup),
     cmocka_unit_test_setup(mode_split_join_named_after_its_mode, setup),
     cmocka_unit_test_setup(replaced_time_join_before_its_topic, setup),
+    cmocka_unit_test_setup(device_topic_stale_op_refused, setup),
+    cmocka_unit_test_setup(device_topic_by_primary_op, setup),
+    cmocka_unit_test_setup(orphan_device_topic_refused, setup),
+    cmocka_unit_test_setup(device_kick_stale_op_refused, setup),
+    cmocka_unit_test_setup(device_mode_stale_op_refused, setup),
+    cmocka_unit_test_setup(device_mode_by_primary_op, setup),
+    cmocka_unit_test_setup(device_invite_stale_op_refused, setup),
+    cmocka_unit_test_setup(device_invite_by_primary_op, setup),
+    cmocka_unit_test_setup(device_history_set_stale_op_refused, setup),
+    cmocka_unit_test_setup(device_history_set_by_primary_op, setup),
+    cmocka_unit_test_setup(device_mode_primary_absent_refused, setup),
+    cmocka_unit_test_setup(device_local_channel_own_op, setup),
+    cmocka_unit_test_setup(device_local_channel_own_nonop_refused, setup),
+    cmocka_unit_test_setup(device_local_channel_primary_member_decides, setup),
+    cmocka_unit_test_setup(remote_device_mode_stale_op_bounced, setup),
+    cmocka_unit_test_setup(remote_device_mode_by_primary_op, setup),
+    cmocka_unit_test_setup(kick_orphan_device_target, setup),
+    cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

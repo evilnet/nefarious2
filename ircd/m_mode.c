@@ -110,6 +110,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   struct Channel *chptr = 0;
   struct ModeBuf mbuf;
   struct Membership *member;
+  struct Membership *own_member;
   int hoflags = 0;
   int lb;
 
@@ -150,7 +151,11 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   ClrFlag(sptr, FLAG_TS8);
 
-  member = find_member_link(chptr, sptr);
+  /* The setter's status: a device of ours acts by its primary's
+   * (find_acting_member(), #305); whether it is on the channel at all is
+   * its own membership. */
+  own_member = find_member_link(chptr, sptr);
+  member = find_acting_member(chptr, sptr);
 
   if (parc < 3) {
     char modebuf[MODEBUFLEN];
@@ -159,7 +164,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     lb = labeled_batch_start(sptr);
     *modebuf = *parabuf = '\0';
     modebuf[1] = '\0';
-    channel_modes(sptr, modebuf, parabuf, sizeof(parabuf), chptr, member);
+    channel_modes(sptr, modebuf, parabuf, sizeof(parabuf), chptr, own_member);
     send_reply(sptr, RPL_CHANNELMODEIS, chptr->chname, modebuf, parabuf);
     send_reply(sptr, RPL_CREATIONTIME, chptr->chname, chptr->creationtime);
     if (lb) labeled_batch_end(sptr);
@@ -178,7 +183,7 @@ m_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       return modebuf_flush(&mbuf);
     } else
       mode_parse(0, cptr, sptr, chptr, parc - 2, parv + 2,
-		 (member ? MODE_PARSE_NOTOPER : MODE_PARSE_NOTMEMBER), member);
+		 (own_member ? MODE_PARSE_NOTOPER : MODE_PARSE_NOTMEMBER), member);
     return 0;
   }
 
@@ -366,7 +371,8 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                   MODE_PARSE_STRICT | /* Interpret it strictly */
                   MODE_PARSE_FORCE),  /* And force it to be accepted */
                   NULL);
-    } else if (!(member = find_member_link(chptr, sptr)) || (!IsChanOp(member) && !IsHalfOp(member))) {
+    } else if (!(member = find_acting_member(chptr, sptr))   /* a device by its primary's status (#305) */
+               || (!IsChanOp(member) && !IsHalfOp(member))) {
       modebuf_init(&mbuf, sptr, cptr, chptr,
 		   (MODEBUF_DEST_SERVER |  /* Send mode to server */
 		    MODEBUF_DEST_HACK2  |  /* Send a HACK(2) message */
