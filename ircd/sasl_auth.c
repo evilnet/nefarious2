@@ -55,8 +55,8 @@
 #endif
 
 /* Forward declarations */
-static void sasl_local_timeout_cb(struct Event *ev);
 #ifdef USE_LIBKC
+static void sasl_local_timeout_cb(struct Event *ev);
 static void sasl_health_cb(int result, const struct kc_access_token *token, void *data);
 static void sasl_abort_from_kc(struct Client *acptr);
 #endif
@@ -65,6 +65,7 @@ static void sasl_abort_from_kc(struct Client *acptr);
  * Login identity resolution — SASL authzid allowlist gate (F-A1)
  * ================================================================== */
 
+#ifdef USE_LIBKC
 /** Resolve the identity to authenticate as, enforcing the authzid allowlist.
  * Honors a client-asserted authzid only when it differs from the KC-verified
  * id AND that verified id is on FEAT_SASL_TRUSTED_AUTHZID; otherwise ignores
@@ -78,6 +79,7 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
     return session->authzid;
   return verified_id;
 }
+#endif /* USE_LIBKC */
 
 /* ==================================================================
  * The end of an exchange: registration goes on
@@ -128,6 +130,7 @@ static void sasl_hold_release_from_kc(struct Client *acptr)
 
 /* ---- Health tracking ---- */
 
+#ifdef USE_LIBKC
 /** Whether the Keycloak SASL backend is currently healthy. */
 static int kc_sasl_healthy = 0;
 
@@ -138,7 +141,6 @@ static int sasl_local_initialized = 0;
 static struct Timer sasl_health_retry_timer;
 static int sasl_health_retry_timer_active = 0;
 
-#ifdef USE_LIBKC
 /** How many password grants in a row Keycloak may answer by refusing the
  * ircd's own client (KC_CLIENT_REFUSED: a wrong client secret, or Direct
  * Access Grants off for it) before sasl is withdrawn as for an unusable
@@ -169,6 +171,7 @@ static void sasl_mark_healthy(void);
 
 #define AUTHCACHE_BUCKETS 1024
 
+#ifdef USE_LIBKC
 /** SipHash-2-4 reference implementation (public domain, J-P Aumasson / D.J. Bernstein). */
 static inline uint64_t rotl64(uint64_t x, int b) { return (x << b) | (x >> (64 - b)); }
 
@@ -224,8 +227,10 @@ static uint64_t siphash24(const void *src, size_t len, const uint8_t key[16])
 
 /** Random SipHash key, set once at init. */
 static uint8_t authcache_siphash_key[16];
+#endif /* USE_LIBKC */
 static int     authcache_initialized = 0;
 
+#ifdef USE_LIBKC
 /** Compute SipHash of lowercase(username) + NUL + password, and with
  * \a addr (the negative cache's key) + NUL + addr. */
 static uint64_t authcache_hash(const char *username, const char *password,
@@ -260,6 +265,7 @@ static uint64_t authcache_hash(const char *username, const char *password,
   return siphash24(buf, total, authcache_siphash_key);
 }
 
+#endif /* USE_LIBKC */
 /* ---- Negative auth cache ---- */
 
 struct negcache_entry {
@@ -273,6 +279,7 @@ static struct negcache_entry *negcache_table[AUTHCACHE_BUCKETS];
 
 static struct sasl_cache_stats cache_stats;
 
+#ifdef USE_LIBKC
 /** Insert or update a negative cache entry. */
 static void negcache_insert(const char *username, uint64_t hash)
 {
@@ -341,6 +348,7 @@ static void negcache_remove(uint64_t hash)
   }
 }
 
+#endif /* USE_LIBKC */
 /** Invalidate all negative cache entries for a username (webhook use). */
 static void negcache_invalidate_user(const char *username)
 {
@@ -375,6 +383,7 @@ struct poscache_entry {
 
 static struct poscache_entry *poscache_table[AUTHCACHE_BUCKETS];
 
+#ifdef USE_LIBKC
 /** Insert or update a positive cache entry. */
 static void poscache_insert(const char *username, const char *account,
                             uint64_t hash, const char *kc_id)
@@ -453,6 +462,7 @@ static void poscache_remove(uint64_t hash)
   }
 }
 
+#endif /* USE_LIBKC */
 /** Invalidate all positive cache entries for a username (webhook use). */
 static void poscache_invalidate_user(const char *username)
 {
@@ -509,6 +519,7 @@ static int poscache_invalidate_id(const char *kc_id,
   return n;
 }
 
+#ifdef USE_LIBKC
 /** Sweep expired entries from both caches. Called periodically. */
 static void authcache_expire_sweep(void)
 {
@@ -581,6 +592,7 @@ static void authcache_init(void)
             feature_int(FEAT_SASL_NEGCACHE_TTL),
             feature_int(FEAT_SASL_POSCACHE_TTL));
 }
+#endif /* USE_LIBKC */
 
 /* ---- Public cache API for webhook invalidation ---- */
 
@@ -668,6 +680,7 @@ static int sasl_base64_decode(const char *input, unsigned char *output,
 
 /* ---- Session management ---- */
 
+#ifdef USE_LIBKC
 /** Allocate and initialize a new SASL session. */
 static struct SASLSession *sasl_session_alloc(enum SASLMechanism mech)
 {
@@ -676,6 +689,7 @@ static struct SASLSession *sasl_session_alloc(enum SASLMechanism mech)
   s->state = SASL_STATE_INIT;
   return s;
 }
+#endif /* USE_LIBKC */
 
 /** Free a SASL session and all its resources. */
 void sasl_session_free(struct Client *sptr)
@@ -3156,6 +3170,7 @@ int sasl_start(struct Client *sptr, const char *mechanism)
     return 0;
   }
 #else
+  (void)mech;   /* no local mechanism without Keycloak */
   return -1;
 #endif
 }
@@ -3330,6 +3345,7 @@ static void sasl_abort_from_kc(struct Client *acptr)
 }
 #endif
 
+#ifdef USE_LIBKC
 /* ---- Timeout callback for local SASL ---- */
 
 /* The timer lives in the client's Connection and keeps it allocated
@@ -3366,6 +3382,7 @@ static void sasl_local_timeout_cb(struct Event *ev)
     }
   }
 }
+#endif /* USE_LIBKC */
 
 /* ---- Initialization and health tracking ---- */
 

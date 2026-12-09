@@ -89,12 +89,13 @@ UMKPASSWD_SRC = ${CRYPTO_SRC} \
 
 # The KC_SRC list below is the vendored ircd/kc/*.c sources plus
 # webhook_subject.c (its header includes kc/kc_webhook.h, so jansson).  configure
-# substitutes them only under --enable-keycloak, and nothing otherwise:
-# unlike every other optional consumer (sasl_auth.c, ircd_kc_adapter.c,
-# ...) the kc/ sources are verbatim from evilnet/libkc and carry no
-# #ifdef USE_LIBKC, so they must be gated at the source-list level or a
-# default (keycloak-disabled) build fails to link against libcurl and
-# libjansson.  See configure.in's Keycloak block.
+# substitutes them whenever Keycloak support is on -- by default when
+# libcurl and libjansson are found, always under --enable-keycloak -- and
+# nothing under --disable-keycloak or without them: unlike every other
+# optional consumer (sasl_auth.c, ircd_kc_adapter.c, ...) the kc/ sources
+# are kept verbatim and carry no #ifdef USE_LIBKC, so they must be gated
+# at the source-list level or such a build fails to link against libcurl
+# and libjansson.  See configure.in's Keycloak block.
 IRCD_SRC = \
 	batch_meter.c \
 	bouncer_session.c \
