@@ -267,6 +267,7 @@ static struct Channel *channel_named(const char *name)
 /* --- features --- */
 
 static int feat_rename_services;
+static int feat_rename;
 static int feat_rename_consent;
 static int feat_channellen;
 static int feat_utf8_only;
@@ -373,6 +374,7 @@ static int world_setup(void **state)
   cli_connect(&his) = &me_con;
 
   feat_rename_services = 1;
+  feat_rename = 1;
   feat_rename_consent = 0;
   feat_channellen = CHANNELLEN;
   feat_utf8_only = 0;
@@ -455,6 +457,7 @@ int feature_bool(enum Feature feat)
 {
   switch (feat) {
   case FEAT_RENAME_SERVICES: return feat_rename_services;
+  case FEAT_RENAME: return feat_rename;
   case FEAT_RENAME_CONSENT: return feat_rename_consent;
   case FEAT_VALID_UTF8_CHANNELS_ONLY: return feat_utf8_only;
   default: return 0;
@@ -7294,6 +7297,71 @@ static void tombstone_channel_corrected_to_an_older_timestamp_is_kept(void **sta
   assert_true(was_destroyed(oldch));
 }
 
+/* ====================================================================
+ * The RENAME switch: only the issuing server refuses
+ * ==================================================================== */
+
+/* With RENAME off this server's users cannot rename, and nothing leaves
+ * this server. */
+static void client_rename_refused_while_rename_is_off(void **state)
+{
+  struct Client *peer = linked("peer.example", "Bj", "v");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  (void)state;
+
+  plain_channel("#chan", alice);
+  feat_rename = 0;
+  expect_refused(alice, peer, "#chan", "#new",
+                 "Channel rename is disabled on this server");
+  assert_null(channel_named("#new"));
+}
+
+/* A rename from a peer is applied all the same: the switch is the
+ * issuing server's, and a server that dropped the RN would differ from
+ * the network. */
+static void server_rename_applied_while_rename_is_off(void **state)
+{
+  struct Client *peer = linked("peer.example", "Bj", "v");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  (void)state;
+
+  plain_channel("#chan", alice);
+  feat_rename = 0;
+  server_rename(peer, peer, "#chan", "#new", "x");
+  assert_int_equal(nviolations, 0);
+  assert_non_null(channel_named("#new"));
+  assert_null(channel_named("#chan"));
+}
+
+/* RENAME turned off while a registered channel's request waits on
+ * services: the approval renames nothing, and the issuer is told. */
+static void pending_rename_denied_when_rename_turned_off(void **state)
+{
+  struct Client *hub = linked("hub.example", "AB", "v");
+  struct Client *x3 = behind(hub, "x3.services", "AX", "sr");
+  struct Client *other = linked("other.example", "Bm", "v");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  char reply[64];
+  (void)state;
+
+  CapSet(cli_active_own(alice), CAP_DRAFT_CHANRENAME);
+  registered_channel("#chan", alice);
+  client_rename(alice, "#chan", "#new", "rebrand");
+  snprintf(reply, sizeof(reply), "%s", cookie_of(sent[0].text));
+  forget();
+
+  feat_rename = 0;
+  assert_int_equal(account_line(hub, x3, 3, reply, "A", "RENAME"), 1);
+
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_to(alice, 0),
+                      "FAIL RENAME CANNOT_RENAME #chan :Channel rename is disabled on this server");
+  assert_int_equal(sent_count_to(hub), 0);
+  assert_int_equal(sent_count_to(other), 0);
+  assert_non_null(channel_named("#chan"));
+  assert_null(channel_named("#new"));
+}
+
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
 
 int main(void)
@@ -7524,6 +7592,10 @@ int main(void)
     T(relocations_per_issuer_are_bounded),
     T(relocations_per_issuer_are_bounded_through_services),
     T(relocation_from_a_peer_is_not_bounded_here),
+
+    T(client_rename_refused_while_rename_is_off),
+    T(server_rename_applied_while_rename_is_off),
+    T(pending_rename_denied_when_rename_turned_off),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

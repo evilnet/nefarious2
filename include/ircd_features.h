@@ -384,14 +384,19 @@ enum Feature {
   FEAT_REGISTER_THROTTLE_LIMIT,
   FEAT_REGISTER_THROTTLE_PERIOD,
   FEAT_REGISTER_THROTTLE_GLOBAL,
+  /* channel rename: advertises draft/channel-rename and lets a local
+   * client issue RENAME; RENAME_CONSENT is its sub-flag */
+  FEAT_RENAME,
   FEAT_RENAME_SERVICES,
-  /* relocation mode -- renames move only the issuer and +F users;
-   * see docs/specs/channel-relocate.md in the testnet repo */
+  /* relocation mode -- renames move only the issuer and +F users; a
+   * sub-flag of RENAME, it also advertises
+   * evilnet.github.io/channel-relocate.
+   * See docs/specs/channel-relocate.md in the testnet repo */
   FEAT_RENAME_CONSENT,
   FEAT_RELOCATE_GRACE,
   FEAT_CAP_draft_read_marker,
-  FEAT_CAP_draft_channel_rename,
-  FEAT_CAP_evilnet_channel_relocate,
+  FEAT_CAP_draft_channel_rename, /* deprecated alias of RENAME */
+  FEAT_CAP_evilnet_channel_relocate, /* obsolete: nothing reads it */
   FEAT_CAP_draft_metadata_2,
   FEAT_CAP_draft_webpush,
   FEAT_CAP_draft_authtoken,

@@ -4876,9 +4876,13 @@ void init_isupport(void)
     }
   }
 
-  /* evilnet.github.io/channel-relocate: relocation mode + tombstone grace period */
-  if (feature_bool(FEAT_RENAME_CONSENT))
+  /* evilnet.github.io/channel-relocate: relocation mode + tombstone grace
+   * period.  RENAME_CONSENT is RENAME's sub-flag; a REHASH that turns
+   * either off takes the token away. */
+  if (feature_bool(FEAT_RENAME) && feature_bool(FEAT_RENAME_CONSENT))
     add_isupport_i("RELOCATE", feature_int(FEAT_RELOCATE_GRACE));
+  else
+    del_isupport("RELOCATE");
 
   /* IRCv3 CLIENTTAGDENY - advertise blocked client-only tag patterns.
    * Sanitised through ircd_clienttagdeny_isupport() (ircd_string.c),

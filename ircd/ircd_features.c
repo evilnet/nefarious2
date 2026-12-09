@@ -682,8 +682,47 @@ DEFINE_CAP_NOTIFY("draft/pre-away", draft_pre_away)
 DEFINE_CAP_NOTIFY("draft/event-playback", draft_event_playback)
 DEFINE_CAP_NOTIFY("draft/message-redaction", draft_message_redaction)
 DEFINE_CAP_NOTIFY("draft/read-marker", draft_read_marker)
-DEFINE_CAP_NOTIFY("draft/channel-rename", draft_channel_rename)
-DEFINE_CAP_NOTIFY("evilnet.github.io/channel-relocate", evilnet_channel_relocate)
+/** evilnet.github.io/channel-relocate is offered while RENAME and its
+ * sub-flag RENAME_CONSENT are both on (cap_offered_at(), m_cap.c).  The
+ * hook of RENAME_CONSENT, and of RENAME after its own NEW or DEL:
+ * clients are told only a change from what they were last told, so
+ * switching RENAME with RENAME_CONSENT off says nothing of relocation.
+ * cap_announced (m_cap.c) is not the memory for this, for the reason
+ * feature_notify_metadata_batch_capvalue() gives.  Both defaults leave
+ * the capability withdrawn, hence the 0. */
+static void feature_notify_relocate_cap(void)
+{
+  static int offered = 0;   /* what clients were last told */
+  int now = feature_bool(FEAT_RENAME) && feature_bool(FEAT_RENAME_CONSENT);
+
+  if (now == offered)
+    return;
+  offered = now;
+  send_cap_notify("evilnet.github.io/channel-relocate", now, NULL);
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "evilnet.github.io/channel-relocate: capability %s, sent CAP %s "
+            "to cap-notify clients", now ? "enabled" : "disabled",
+            now ? "NEW" : "DEL");
+}
+
+/** RENAME: draft/channel-rename is offered while it is on, and only then
+ * may a local client issue RENAME (m_rename()); a rename from a peer is
+ * applied whatever it says (ms_rename()).  CAP NEW or DEL of
+ * draft/channel-rename, then of evilnet.github.io/channel-relocate, which
+ * follows RENAME as well as RENAME_CONSENT. */
+static void feature_notify_rename(void)
+{
+  if (feature_bool(FEAT_RENAME)) {
+    send_cap_notify("draft/channel-rename", 1, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/channel-rename: capability enabled, sent CAP NEW to cap-notify clients");
+  } else {
+    send_cap_notify("draft/channel-rename", 0, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/channel-rename: capability disabled, sent CAP DEL to cap-notify clients");
+  }
+  feature_notify_relocate_cap();
+}
 /** draft/metadata-2: CAP NEW or DEL as for a simple capability, and then
  * evilnet.github.io/metadata-batch, which is offered only while a
  * metadata capability is (MetadataBatchOffered()): its own hook decides
@@ -1520,21 +1559,24 @@ static struct FeatureDesc {
   F_I(REGISTER_THROTTLE_LIMIT, 0, 3, 0),
   F_I(REGISTER_THROTTLE_PERIOD, 0, 3600, 0),
   F_I(REGISTER_THROTTLE_GLOBAL, 0, 60, 0),
+  /* Channel rename, on by default: advertises draft/channel-rename and
+   * lets a local client issue RENAME.  Off, only this server's own users
+   * are refused; a rename from a peer is still applied here. */
+  F_B(RENAME, 0, 1, feature_notify_rename),
   /* Off by default: only a services build that disambiguates RENAME
    * requests from account-stamp notifications on the AC 'R' subcommand
    * (see the protocol-history comment in m_rename.c) should have this
    * enabled. */
   F_B(RENAME_SERVICES, 0, 0, 0),
   /* relocation mode -- renames move only the issuer and +F users;
-   * see docs/specs/channel-relocate.md in the testnet repo */
-  F_B(RENAME_CONSENT, 0, 0, 0),
+   * see docs/specs/channel-relocate.md in the testnet repo.  A sub-flag
+   * of RENAME: nothing while RENAME is off.  With RENAME on it also
+   * advertises evilnet.github.io/channel-relocate. */
+  F_B(RENAME_CONSENT, 0, 0, feature_notify_relocate_cap),
   F_I(RELOCATE_GRACE, 0, 900, 0),
   F_B(CAP_draft_read_marker, 0, 0, feature_notify_cap_draft_read_marker),
-  F_B(CAP_draft_channel_rename, 0, 0, feature_notify_cap_draft_channel_rename),
-  /* Off by default: a CAP REQ for it is NAKed until this is TRUE.  The
-   * RENAME_CONSENT feature gates the relocation BEHAVIOR, not the cap --
-   * negotiating this cap alone is harmless. */
-  F_B(CAP_evilnet_channel_relocate, 0, 0, feature_notify_cap_evilnet_channel_relocate),
+  F_A(CAP_draft_channel_rename, RENAME),
+  F_B(CAP_evilnet_channel_relocate, 0, 0, 0),  /* obsolete: RENAME_CONSENT advertises the cap; nothing reads it */
   F_B(CAP_draft_metadata_2, 0, 0, feature_notify_cap_draft_metadata_2),
   F_B(CAP_draft_webpush, 0, 0, feature_notify_cap_draft_webpush),  /* NEW also follows the VAPID key */
   /* draft/authtoken: advertised only while an Authtoken{} service exists */

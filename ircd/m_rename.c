@@ -468,6 +468,14 @@ void pending_rename_complete(struct PendingRename *pr)
     return;
   }
 
+  /* RENAME can be switched off during the round-trip too (a SET or a
+   * REHASH): the request is this server's user's, so it is refused as
+   * m_rename() would refuse it now. */
+  if (!feature_bool(FEAT_RENAME)) {
+    pending_rename_deny(pr, "Channel rename is disabled on this server");
+    return;
+  }
+
   /* Re-resolve the channel by name instead of trusting a cached pointer:
    * across the round-trip the channel may have been destroyed (last
    * member parted mid-flight) or, absent the request-time dedup, freed
@@ -1056,7 +1064,8 @@ static void send_rename_to_members(struct Client *sptr, struct Channel *chptr,
  */
 static int rename_is_consent(void)
 {
-  return feature_bool(FEAT_RENAME_CONSENT);
+  /* RENAME_CONSENT is RENAME's sub-flag: nothing while RENAME is off. */
+  return feature_bool(FEAT_RENAME) && feature_bool(FEAT_RENAME_CONSENT);
 }
 
 /** Where a tombstone record's embedded timer stands.  It decides who
@@ -4062,6 +4071,16 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   /* Need at least old and new channel names */
   if (parc < 3 || EmptyString(parv[1]) || EmptyString(parv[2])) {
     return send_reply(sptr, ERR_NEEDMOREPARAMS, "RENAME");
+  }
+
+  /* RENAME off: this server's own users may not rename.  Only the issuing
+   * server refuses -- a rename from a peer is applied whatever this
+   * server's switch says (ms_rename()), or it would differ from the
+   * network. */
+  if (!feature_bool(FEAT_RENAME)) {
+    send_fail(sptr, "RENAME", "CANNOT_RENAME", parv[1],
+              "Channel rename is disabled on this server");
+    return 0;
   }
 
   oldname = parv[1];

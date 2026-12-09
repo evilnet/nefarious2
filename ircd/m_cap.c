@@ -755,8 +755,8 @@ static struct capabilities capab_list[] = {
   _CAP(DRAFT_REDACT, 0, "draft/message-redaction", FEAT_CAP_draft_message_redaction),
   _CAP_V(DRAFT_ACCOUNTREG, 0, "draft/account-registration", FEAT_CAP_draft_account_registration, "before-connect,custom-account-name,min-password-length=5,max-password-length=300"),
   _CAP(DRAFT_READMARKER, 0, "draft/read-marker", FEAT_CAP_draft_read_marker),
-  _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", FEAT_CAP_draft_channel_rename),
-  _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", FEAT_CAP_evilnet_channel_relocate),
+  _CAP(DRAFT_CHANRENAME, 0, "draft/channel-rename", FEAT_RENAME),
+  _CAP(EVILNET_RELOCATE, 0, "evilnet.github.io/channel-relocate", FEAT_RENAME_CONSENT),  /* and RENAME (cap_offered_at()) */
   _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=34,max-value-bytes=300"),  /* the defaults; feature_notify_metadata_capvalue() replaces it from the settings at boot */
   _CAP_V(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", FEAT_CAP_evilnet_metadata_batch, "max-lines=100,max-bytes=32768,before-connect"),  /* the defaults; feature_notify_metadata_batch_capvalue() replaces it from the settings at boot */
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", FEAT_CAP_draft_webpush),
@@ -980,6 +980,8 @@ static void cap_reply(struct Client *sptr, char lines[][BUFSIZE], int n)
  *   command itself never needs the cap;
  * - evilnet.github.io/metadata-batch: METADATA_BATCH_MAX_LINES above 0 (0
  *   withdraws it) and a metadata capability offered (MetadataBatchOffered());
+ * - evilnet.github.io/channel-relocate: RENAME as well as its own switch,
+ *   RENAME_CONSENT, which is RENAME's sub-flag;
  * - draft/webpush: libkc's HTTP transport, which delivers the pushes and
  *   is set up only at boot (switching the feature on later cannot
  *   start it);
@@ -1004,6 +1006,8 @@ cap_offered_at(const struct capabilities *cap, unsigned short version)
     available = kc_transport_ready;   /* no delivery without libkc */
   else if (cap->cap == CAP_EVILNET_METADATA_BATCH)
     available = MetadataBatchOffered(); /* 0 lines, or no metadata capability, withdraws it */
+  else if (cap->cap == CAP_EVILNET_RELOCATE)
+    available = feature_bool(FEAT_RENAME);   /* RENAME_CONSENT is RENAME's sub-flag */
 #ifdef USE_SSL
   else if (cap->cap == CAP_STS)
     min_version = CAP_VERSION_302;
