@@ -224,11 +224,30 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
   md_emit_versioned(src, one, butone, '%', chname, key, v);
 }
 
-int metadata_account_live_vis(const char *account, const char *key, int *vis)
+int metadata_account_memory_keys(const char *account, const char *key,
+                                 int *held)
 {
   struct Client *cptr;
-  struct MetadataEntry *e;
+  int most = 0, n;
 
+  *held = 0;
+  if (!account || !account[0])
+    return 0;
+  for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
+        || ircd_strcmp(cli_user(cptr)->account, account) != 0)
+      continue;
+    if (key && metadata_get_client(cptr, key))
+      *held = 1;
+    n = metadata_count_client(cptr);
+    if (n > most)
+      most = n;
+  }
+  return most;
+}
+
+int metadata_account_live_vis(const char *account, const char *key, int *vis)
+{
   if (!account || !account[0] || !key || !vis)
     return 0;
 
@@ -243,12 +262,33 @@ int metadata_account_live_vis(const char *account, const char *key, int *vis)
     return 1;
   }
 
+  {
+    struct md_version m;
+
+    if (!metadata_account_memory_row(account, key, &m))
+      return 0;
+    *vis = m.vis;
+    return 1;
+  }
+}
+
+int metadata_account_memory_row(const char *account, const char *key,
+                                struct md_version *out)
+{
+  struct Client *cptr;
+  struct MetadataEntry *e;
+
+  if (!account || !account[0] || !key || !out)
+    return 0;
   for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
     if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
         || ircd_strcmp(cli_user(cptr)->account, account) != 0)
       continue;
-    if ((e = metadata_get_client(cptr, key))) {
-      *vis = e->visibility;
+    if ((e = metadata_get_client(cptr, key)) && e->value) {
+      memset(out, 0, sizeof(*out));
+      out->vis = e->visibility;
+      out->value = e->value;
+      out->vlen = strlen(e->value);
       return 1;
     }
   }
@@ -304,13 +344,18 @@ int metadata_account_write(struct Client *src, const char *account,
                 "not sent", account, key);
       return -1;
     }
-  } else if (!value) {
-    /* No store: a delete is told as the memory entry it removes was
-     * visible, as the stored row says it with a store (md_notify_vis()). */
-    int ovis;
+  } else {
+    /* No store: the write's stamp is noted, so a peer's older row of the
+     * key that arrives later is dropped (metadata_memory_stamp_take). */
+    (void)metadata_memory_stamp_take(account, key, &v);
+    /* A delete is told as the memory entry it removes was visible, as the
+     * stored row says it with a store (md_notify_vis()). */
+    if (!value) {
+      int ovis;
 
-    if (metadata_account_live_vis(account, key, &ovis))
-      nvis = ovis;
+      if (metadata_account_live_vis(account, key, &ovis))
+        nvis = ovis;
+    }
   }
 
   /* Memory and mode flags whatever the row said before (a mode already so
@@ -511,6 +556,33 @@ void mdsync_limit_notice(struct Client *link, const char *target,
                        "METADATA_MAX_VALUE_BYTES setting differs between "
                        "servers",
                        link, why);
+}
+
+void mdsync_store_error_notice(struct Client *link, const char *target,
+                               const char *key)
+{
+  struct MdSyncLink *st;
+
+  if (!link || !target || !key)
+    return;
+  st = mdsync_link_state(link);
+  if (!st)
+    return;
+  st->store_errors++;
+  if (st->store_notice_last
+      && (CurrentTime - st->store_notice_last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S)
+    return;
+  st->store_notice_last = CurrentTime;
+
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "ms_metadata: the metadata store failed on %s/%s from %C - "
+            "relayed, not applied (%lu row(s) since the last warning)",
+            target, key, link, st->store_errors);
+  sendto_opmask_butone(0, SNO_NETWORK,
+                       "METADATA from %C: this server's metadata store is "
+                       "failing; %lu row(s) relayed, not applied here",
+                       link, st->store_errors);
+  st->store_errors = 0;
 }
 
 /** Largest number of rows (live + tombstone) a pull reply sends for one

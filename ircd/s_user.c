@@ -645,7 +645,9 @@ int register_user(struct Client *cptr, struct Client *sptr)
    * idempotent if a flow happens to also touch one of the residue hooks
    * (wasted store iteration only, never wrong data). */
   if (IsAccount(sptr) && user->account[0])
-    metadata_load_account(sptr, user->account);
+    /* A remote client's introduction: a server with no store keeps the
+     * memory its N gave it (M8). */
+    metadata_load_account_ex(sptr, user->account, MyConnect(sptr));
 
   if (MyConnect(sptr))
   {

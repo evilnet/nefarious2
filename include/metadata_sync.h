@@ -54,6 +54,11 @@ struct MdSyncLink {
                                *   notice for a "!sessid" row from this
                                *   link that named no one client here
                                *   (mdsync_session_miss_notice()). */
+  time_t store_notice_last;  /**< CurrentTime of the last warning that
+                               *   a row from this link was relayed and
+                               *   not stored, the store failing
+                               *   (mdsync_store_error_notice()). */
+  unsigned long store_errors; /**< such rows since that warning */
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
@@ -158,6 +163,32 @@ extern void metadata_emit_channel_versioned(struct Client *src,
 extern int metadata_account_write(struct Client *src, const char *account,
                                   const char *key, const char *value, int vis);
 
+/** Fold a peer's row stamp @a st, once the row is taken, into this
+ * server's HLC (as metadata_account_merge does), so a write made here
+ * after it gets a later stamp. */
+extern void metadata_stamp_seen(const struct md_stamp *st);
+
+/** With no store, the account's keys as memory holds them: the most
+ * counted keys (metadata_count_client) any client of @a account here
+ * holds, and in *@a held whether any holds @a key.  The storeless receive
+ * ceiling (M8). */
+extern int metadata_account_memory_keys(const char *account, const char *key,
+                                        int *held);
+
+/** With no store, the last row of @a account's @a key this server took
+ * or wrote (the account and the key folded, as the store folds them): does
+ * @a v replace it, by md_lww_take's rule?  Then it is noted as that row
+ * and 1 is returned; 0 for a row that does not (a peer's stale row, from
+ * a side that missed a later write, is dropped as a merge drops it).  An
+ * equal stamp is settled by the tie rules, on the noted row's first
+ * bytes (m_metadata.c).  A key with nothing noted takes any row.  A
+ * delete is noted as any row is: it beats an older row of the key.  The
+ * table is bounded (m_metadata.c): an account past its bound, or the
+ * account holding the most when the table is full, loses its
+ * oldest-stamped key. */
+extern int metadata_memory_stamp_take(const char *account, const char *key,
+                                      const struct md_version *v);
+
 /** The entry of @a key that a delete for @a account would remove: the
  * stored row when there is a store, else the memory of a client of the
  * account here.  A delete line carries no visibility of its own: it is
@@ -170,6 +201,13 @@ extern int metadata_account_write(struct Client *src, const char *account,
  */
 extern int metadata_account_live_vis(const char *account, const char *key,
                                      int *vis);
+
+/** With no store, the account's live entry of @a key as memory holds it:
+ * the first client of @a account here holding it.  @a out's value points
+ * into that entry; its stamp is zero (memory keeps none).
+ * @return 1 when one is held, 0 when none is. */
+extern int metadata_account_memory_row(const char *account, const char *key,
+                                       struct md_version *out);
 
 /** Whether a user's metadata goes to other servers by its session id
  * ("MD !<sessid>"): it has no account, it has a session id, and
@@ -254,6 +292,15 @@ extern void mdsync_session_miss_notice(struct Client *link,
                                        size_t total, size_t qualified);
 extern void mdsync_limit_notice(struct Client *link, const char *target,
                                 const char *key, const char *why);
+/** A row from @a link that this server's store failed to take (the
+ * merge's -1: a clock read or a write failed) is relayed unchanged, not
+ * applied here: the servers behind this one judge it by their own
+ * stores.  Logged and told to opers on SNO_NETWORK at most once per link
+ * per MDSYNC_LIMIT_NOTICE_INTERVAL_S, with the count since the last
+ * warning, so a failing store is seen without flooding the log it may
+ * share a disk with. */
+extern void mdsync_store_error_notice(struct Client *link, const char *target,
+                                      const char *key);
 
 /** Pull an account's rows (and, for a local attach, its read markers)
  * from every other direct fork peer, called at the end of

@@ -317,6 +317,54 @@ static void without_a_store_there_are_none(void **state)
   assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
 }
 
+/** No store: a login still drops the keys the client set before it --
+ * they are not the account's (M8). */
+static void without_a_store_a_login_drops_the_keys_set_before_it(void **state)
+{
+  struct Client c;
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  memset(&c, 0, sizeof(c));
+  strcpy(e->key, "avatar");
+  e->value = strdup("pre-login.png");
+  cli_metadata(&c) = e;
+  metadata_lmdb_shutdown();
+  /* A remote client's introduction, or a services rename: memory is all
+   * there is of the account here, and stays (M8 fix round). */
+  metadata_load_account_ex(&c, "ann", 0);
+  assert_ptr_equal(cli_metadata(&c), e);
+  /* A client of ours logging in: its keys from before are not the
+   * account's. */
+  metadata_load_account_ex(&c, "ann", 1);
+  assert_null(cli_metadata(&c));
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
+/** No store: any other account change empties memory, a remote client's
+ * too (M8 fix round): metadata_load_account() always scrubs.  A remote
+ * user's pre-login key, or the private keys of the account it switched
+ * from, are not the new account's. */
+static void without_a_store_a_remote_login_drops_its_keys(void **state)
+{
+  struct Client c, server;
+  struct Connection conn;
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  memset(&c, 0, sizeof(c));
+  memset(&conn, 0, sizeof(conn));
+  cli_connect(&c) = &conn;
+  con_client(&conn) = &server;       /* reached through a link: remote */
+  strcpy(e->key, "avatar");
+  e->value = strdup("pre-login.png");
+  e->visibility = METADATA_VIS_PRIVATE;
+  cli_metadata(&c) = e;
+  metadata_lmdb_shutdown();
+  assert_false(MyConnect(&c));
+  metadata_load_account(&c, "ann");
+  assert_null(cli_metadata(&c));
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
 /** A name longer than any key prefix the store builds has none. */
 static void an_overlong_name_has_none(void **state)
 {
@@ -1722,6 +1770,8 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(an_account_with_rows_has_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_store_a_login_drops_the_keys_set_before_it, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_store_a_remote_login_drops_its_keys, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_without_rows_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_with_only_tombstones_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(a_server_managed_row_counts, setup, teardown),
@@ -1801,6 +1851,7 @@ struct BouncerSession *bounce_get_session(struct Client *cptr) { never("bounce_g
 int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
+int metadata_memory_stamp_take(const char *account, const char *key, const struct md_version *v) { never("metadata_memory_stamp_take"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
 void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
