@@ -1231,6 +1231,8 @@ int replay_pm_display_nick(struct Client *p0, const char *p1, char *p2, size_t p
 struct PmNickMap *replay_pm_nick_map(struct Client *p0) { never("replay_pm_nick_map"); }
 int replay_pm_nick_map_find(const struct PmNickMap *p0, const char *p1, char *p2, size_t p3) { never("replay_pm_nick_map_find"); }
 void replay_pm_nick_map_free(struct PmNickMap *p0) { never("replay_pm_nick_map_free"); }
+/* A request freed: no catch-up waits for a slot here. */
+void replay_fed_slot_freed(void) {}
 int replay_pm_pair_for_nick(struct Client *p0, const char *p1, char *p2, size_t p3) { never("replay_pm_pair_for_nick"); }
 void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage *p2, int p3, int p4, const char *p5, int p6, const char *p7, unsigned int p8) { never("replay_start_batch"); }
 void send_isupport_update(void) { never("send_isupport_update"); }

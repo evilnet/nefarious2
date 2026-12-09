@@ -139,6 +139,7 @@ CMOCKA_TESTPROGS = \
 	persistence_profile_cmocka \
 	conf_include_cmocka \
 	gitsync_timer_cmocka \
+	replay_slot_cmocka \
 	gitsync_content_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
@@ -147,6 +148,7 @@ CMOCKA_TESTPROGS = \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
 	chathistory_search_job_cmocka \
+	chathistory_leg_reserve_cmocka \
 	persistence_cmocka
 
 CMOCKA_LIBS = -lcmocka
@@ -277,6 +279,7 @@ DEP_SRC = \
 	persistence_profile_cmocka.c \
 	conf_include_cmocka.c \
 	gitsync_timer_cmocka.c \
+	replay_slot_cmocka.c \
 	gitsync_content_cmocka.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
@@ -285,6 +288,7 @@ DEP_SRC = \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
 	chathistory_search_job_cmocka.c \
+	chathistory_leg_reserve_cmocka.c \
 	persistence_cmocka.c \
 	crdt_hlc_cmocka.c \
 	db_api_cmocka.c \
@@ -1039,6 +1043,21 @@ chathistory_search_job_cmocka.o: ${srcdir}/chathistory_search_job_cmocka.c ../m_
 chathistory_search_job_cmocka: $(CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
+# chathistory_leg_reserve tests - a bouncer catch-up leg leaves the
+# FED_SLOTS_RESERVE request slots to on-demand pages: the real
+# chathistory_replay_leg and start_fed_query_ex over a slot table the test
+# fills.  Built as chathistory_search_job is: the real m_chathistory.c,
+# included and garbage-collected; the store, the network and the timer
+# queue are the test's.
+CHATHISTORY_LEG_RESERVE_CMOCKA_OBJS = chathistory_leg_reserve_cmocka.o \
+	../chathistory_merge.o ../chathistory_ref.o ../chathistory_recv.o \
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o ../stale.o
+chathistory_leg_reserve_cmocka.o: ${srcdir}/chathistory_leg_reserve_cmocka.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_leg_reserve_cmocka.c
+
+chathistory_leg_reserve_cmocka: $(CHATHISTORY_LEG_RESERVE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_LEG_RESERVE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
 # chathistory_absence tests - the storage-server absence table and the
 # partial decision over it: an absent store is forgotten after
 # STALE_AFTER.  Built as chathistory_search_job is: the real
@@ -1258,6 +1277,16 @@ CONF_INCLUDE_CMOCKA_OBJS = conf_include_cmocka.o ../ircd_string.o ../match.o \
 	../ircd_snprintf.o
 conf_include_cmocka: $(CONF_INCLUDE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CONF_INCLUDE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# replay_slot tests - a bouncer catch-up leg waiting for a federation
+# request slot: one deadline per wait, waits keyed by their own number, no
+# wait after one ran out.  Includes the real ../ircd_events.c (the timer
+# queue) and ../replay.c, garbage-collected; the leg itself is the test's.
+replay_slot_cmocka.o: ${srcdir}/replay_slot_cmocka.c ../ircd_events.c ../replay.c
+	${CC} ${CFLAGS} -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/replay_slot_cmocka.c
+
+replay_slot_cmocka: replay_slot_cmocka.o
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections replay_slot_cmocka.o $(CMOCKA_LIBS)
 
 # gitsync_timer tests - GitSync's first sync runs a second after GitSync
 # starts, from the event loop, once (a rehash while it runs schedules none,
