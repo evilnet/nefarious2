@@ -111,10 +111,10 @@ static void test_missing_kc_id_does_not_conflict(void **state)
 static void test_kc_join_same_or_missing_id_joins(void **state)
 {
   (void)state;
-  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "a6p7gJ2tEdGAtADAT9QwyA", 0), BKJ_JOIN);
-  assert_int_equal(bounce_kc_join("", "a6p7gJ2tEdGAtADAT9QwyA", 0), BKJ_JOIN);
-  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "", 1), BKJ_JOIN);
-  assert_int_equal(bounce_kc_join(NULL, NULL, 1), BKJ_JOIN);
+  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "a6p7gJ2tEdGAtADAT9QwyA", 0, 0), BKJ_JOIN);
+  assert_int_equal(bounce_kc_join("", "a6p7gJ2tEdGAtADAT9QwyA", 0, 0), BKJ_JOIN);
+  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "", 1, 0), BKJ_JOIN);
+  assert_int_equal(bounce_kc_join(NULL, NULL, 1, 0), BKJ_JOIN);
 }
 
 /* The previous user's leftover with nothing connected anywhere ends; the
@@ -122,7 +122,7 @@ static void test_kc_join_same_or_missing_id_joins(void **state)
 static void test_kc_join_conflict_ends_an_unused_leftover(void **state)
 {
   (void)state;
-  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "AAAAAAAAAAAAAAAAAAAAAA", 1),
+  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "AAAAAAAAAAAAAAAAAAAAAA", 1, 0),
                    BKJ_END_STALE);
 }
 
@@ -131,8 +131,21 @@ static void test_kc_join_conflict_ends_an_unused_leftover(void **state)
 static void test_kc_join_conflict_refuses_while_in_use(void **state)
 {
   (void)state;
-  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "AAAAAAAAAAAAAAAAAAAAAA", 0),
+  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "AAAAAAAAAAAAAAAAAAAAAA", 0, 0),
                    BKJ_REFUSE);
+}
+
+/* A session whose Keycloak user no longer exists (Keycloak said so to a
+ * lookup during this login) ends even while in use; a missing id on
+ * either side still never conflicts, so it is never ended for that. */
+static void test_kc_join_conflict_ends_a_deleted_users_session(void **state)
+{
+  (void)state;
+  assert_int_equal(bounce_kc_join("a6p7gJ2tEdGAtADAT9QwyA", "AAAAAAAAAAAAAAAAAAAAAA", 0, 1),
+                   BKJ_END_STALE);
+  assert_int_equal(bounce_kc_join("", "AAAAAAAAAAAAAAAAAAAAAA", 0, 1), BKJ_JOIN);
+  assert_int_equal(bounce_kc_join("AAAAAAAAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAAAAAAAA", 0, 1),
+                   BKJ_JOIN);
 }
 
 /* A same-nick verdict's Keycloak check: our side's id is its session's
@@ -175,6 +188,7 @@ int main(void)
     cmocka_unit_test(test_kc_join_same_or_missing_id_joins),
     cmocka_unit_test(test_kc_join_conflict_ends_an_unused_leftover),
     cmocka_unit_test(test_kc_join_conflict_refuses_while_in_use),
+    cmocka_unit_test(test_kc_join_conflict_ends_a_deleted_users_session),
     cmocka_unit_test(test_side_kc_conflict_reads_the_session_else_the_client),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

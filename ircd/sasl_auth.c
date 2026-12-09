@@ -31,6 +31,7 @@
 #include "random.h"
 #include "send.h"
 #include "history.h"
+#include "account_id.h"
 #include "bouncer_session.h"
 #include "bouncer_rebind_auth.h"
 #include "s_auth.h"
@@ -1495,16 +1496,17 @@ int sasl_complete_login(struct Client *sptr, const char *account,
 /** sasl_complete_login() for a Keycloak answer: the same login, and the
  * registration check left to the event loop (sasl_hold_release_from_kc()).
  */
-static void sasl_complete_login_from_kc(struct Client *acptr,
-                                        const char *account,
-                                        time_t acc_create, const char *kc_id,
-                                        int id_live)
+static void sasl_complete_login_now(struct Client *acptr,
+                                    const char *account,
+                                    time_t acc_create, const char *kc_id,
+                                    int id_live)
 {
   if (sasl_login_apply(acptr, account, acc_create, kc_id, id_live,
                        LOGIN_BY_SASL) == CPTR_KILLED)
     return;
   sasl_hold_release_from_kc(acptr);
 }
+
 #endif
 
 /** A REGISTER created \a account (e-mail verification off): log \a acptr
@@ -1609,6 +1611,123 @@ static void sasl_kc_answer_end(struct sasl_kc_answer *st)
   cli_label_responded(st->cptr) = st->responded;
 }
 
+/** A registering login's question to Keycloak about the user of a bouncer
+ * session of its account that is not the login's user.  It asks twice:
+ * first about the login's own user, which must be found (the admin lookup
+ * works and names users as this server writes them), then about the
+ * session's user, whose "no such user" then means the user was deleted. */
+struct sasl_gone_ctx {
+  struct sasl_cb_ctx cb;   /**< first: sasl_kc_answer_begin() reads it */
+  int stage;               /**< 0: the login's own user; 1: the session's */
+  char account[ACCOUNTLEN + 1];
+  time_t acc_create;
+  char kc_id[ACCOUNT_ID_LEN + 1];
+  int id_live;
+  char own_uuid[ACCOUNT_ID_UUID_LEN + 1];
+  char old_id[ACCOUNT_ID_LEN + 1];
+  char old_uuid[ACCOUNT_ID_UUID_LEN + 1];
+};
+
+static void sasl_gone_cb(int result, const struct kc_user *user, void *data);
+
+/** Keycloak's answers about the two users.  Only when the login's own user
+ * is found under its id, and then the session's user is not found, is the
+ * session's id marked gone for the chooser (cli_saslkcidgone,
+ * bounce_kc_user_gone()).  Any other answer, a failure included, marks
+ * nothing: the chooser then refuses the login while the session is in use,
+ * as before.  The login completes either way. */
+static void sasl_gone_answer(int result, const struct kc_user *user,
+                             void *data)
+{
+  struct sasl_gone_ctx *ctx = (struct sasl_gone_ctx *)data;
+  struct Client *acptr = ctx->cb.fd < MAXCONNECTIONS
+                         ? LocalClientArray[ctx->cb.fd] : NULL;
+
+  if (!acptr || !MyConnect(acptr) || cli_saslcookie(acptr) != ctx->cb.cookie) {
+    MyFree(ctx);
+    return;   /* the client left, or the exchange ended meanwhile */
+  }
+  if (ctx->stage == 0) {
+    if (result == KC_SUCCESS && user && user->id
+        && 0 == ircd_strcmp(user->id, ctx->own_uuid)) {
+      ctx->stage = 1;
+      if (kc_user_get_by_id(ctx->old_uuid, sasl_gone_cb, ctx) == 0)
+        return;   /* the second answer completes the login */
+      result = KC_ERROR;
+    }
+    log_write(LS_SYSTEM, L_WARNING, 0, "SASL: could not ask Keycloak whether "
+              "user %s of %s's bouncer session still exists: the lookup of "
+              "the login's own user %s answered %d", ctx->old_id,
+              ctx->account, ctx->kc_id, result);
+  } else if (result == KC_NOT_FOUND) {
+    ircd_strncpy(cli_saslkcidgone(acptr), ctx->old_id,
+                 sizeof(cli_saslkcidgone(acptr)));
+    log_write(LS_USER, L_INFO, 0, "SASL: %s's bouncer session belongs to "
+              "Keycloak user %s, which no longer exists (login of %s)",
+              ctx->account, ctx->old_id, ctx->kc_id);
+  } else if (result != KC_SUCCESS)
+    log_write(LS_SYSTEM, L_WARNING, 0, "SASL: could not ask Keycloak whether "
+              "user %s of %s's bouncer session still exists (result %d)",
+              ctx->old_id, ctx->account, result);
+  sasl_complete_login_now(acptr, ctx->account, ctx->acc_create,
+                          ctx->kc_id, ctx->id_live);
+  MyFree(ctx);
+}
+
+/** sasl_gone_answer(), set apart from a later line it may come inside
+ * (sasl_kc_answer_begin()). */
+static void sasl_gone_cb(int result, const struct kc_user *user, void *data)
+{
+  struct sasl_kc_answer st;
+
+  sasl_kc_answer_begin(data, &st);
+  sasl_gone_answer(result, user, data);
+  sasl_kc_answer_end(&st);
+}
+
+/** A login Keycloak confirmed, before registration: when a bouncer session
+ * of the account belongs to another Keycloak user (the account was deleted
+ * and its name given to this user), ask Keycloak first whether that user
+ * still exists, so the chooser can end a session whose user is gone even
+ * while it is in use (#309; an oper's BOUNCER ORESET did that until now).
+ * Otherwise, or when the question cannot be asked, the login completes
+ * now.  @a line is the line that made the login's request
+ * (sasl_cb_ctx). */
+static void sasl_complete_login_from_kc(struct Client *acptr,
+                                        const char *account,
+                                        time_t acc_create, const char *kc_id,
+                                        int id_live, unsigned int line)
+{
+  const char *old_id;
+  struct sasl_gone_ctx *ctx;
+
+  cli_saslkcidgone(acptr)[0] = '\0';
+  if (!id_live || IsRegistered(acptr) || !kc_id || !account_id_valid(kc_id)
+      || !(old_id = bounce_account_other_kc_id(account, kc_id))) {
+    sasl_complete_login_now(acptr, account, acc_create, kc_id, id_live);
+    return;
+  }
+  ctx = (struct sasl_gone_ctx *)MyCalloc(1, sizeof(*ctx));
+  if (!account_id_to_uuid(kc_id, ctx->own_uuid)
+      || !account_id_to_uuid(old_id, ctx->old_uuid)) {
+    MyFree(ctx);
+    sasl_complete_login_now(acptr, account, acc_create, kc_id, id_live);
+    return;
+  }
+  ctx->cb.fd = cli_fd(acptr);
+  ctx->cb.cookie = cli_saslcookie(acptr);
+  ctx->cb.line = line;
+  ircd_strncpy(ctx->account, account, sizeof(ctx->account));
+  ctx->acc_create = acc_create;
+  ircd_strncpy(ctx->kc_id, kc_id, sizeof(ctx->kc_id));
+  ctx->id_live = id_live;
+  ircd_strncpy(ctx->old_id, old_id, sizeof(ctx->old_id));
+  if (kc_user_get_by_id(ctx->own_uuid, sasl_gone_cb, ctx) != 0) {
+    MyFree(ctx);
+    sasl_complete_login_now(acptr, account, acc_create, kc_id, id_live);
+  }
+}
+
 /** Copy text that came from the network into \a out (size \a outsz,
  * at least 4) for a log line: control characters and DEL become '?', and
  * text too long for \a out is cut and ends in "...".
@@ -1654,6 +1773,7 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
                               const char *reason, void *data)
 {
   struct sasl_cb_ctx *ctx = (struct sasl_cb_ctx *)data;
+  unsigned int line;
   struct Client *acptr;
   struct SASLSession *session;
 
@@ -1663,6 +1783,7 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
     MyFree(ctx);
     return;  /* Client disconnected or FD reused */
   }
+  line = ctx->line;   /* for the answer about another session's user */
   MyFree(ctx);
 
   session = cli_saslsession(acptr);
@@ -1710,7 +1831,8 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
               login_as, acptr);
     sasl_complete_login_from_kc(acptr, login_as,
                                 0,
-                                sasl_id_for(login_as, session->authcid, kcid), 1);  /* the grant */
+                                sasl_id_for(login_as, session->authcid, kcid), 1,  /* the grant */
+                                line);
   } else {
     if (result == KC_UNVERIFIED) {
       /* Account exists and Keycloak is healthy — the account has a pending
@@ -1923,6 +2045,7 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
 static void sasl_external_answer(int result, const struct kc_user *users, int count, void *data)
 {
   struct sasl_cb_ctx *ctx = (struct sasl_cb_ctx *)data;
+  unsigned int line;
   struct Client *acptr;
   struct SASLSession *session;
 
@@ -1932,6 +2055,7 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
     MyFree(ctx);
     return;
   }
+  line = ctx->line;   /* for the answer about another session's user */
   MyFree(ctx);
 
   session = cli_saslsession(acptr);
@@ -1955,7 +2079,8 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
       sasl_complete_login_from_kc(acptr, users[0].username,
                                   0,
                                   kcid[0] ? kcid : NULL,    /* no authzid on this path */
-                                  1);                       /* the user search */
+                                  1,                        /* the user search */
+                                  line);
     }
   } else if (count > 1) {
     log_write(LS_SYSTEM, L_WARNING, 0,
@@ -2117,6 +2242,7 @@ static int oauth_token_policy_ok(const struct kc_token_info *info,
 static void sasl_oauth_introspect_answer(int result, const struct kc_token_info *info, void *data)
 {
   struct sasl_cb_ctx *ctx = (struct sasl_cb_ctx *)data;
+  unsigned int line;
   struct Client *acptr;
   struct SASLSession *session;
 
@@ -2125,6 +2251,7 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
     MyFree(ctx);
     return;
   }
+  line = ctx->line;   /* for the answer about another session's user */
   MyFree(ctx);
 
   session = cli_saslsession(acptr);
@@ -2170,7 +2297,8 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
       sasl_complete_login_from_kc(acptr, login_as,
                                   0,
                                   sasl_id_for(login_as, info->username, kcid),
-                                  1);  /* introspection */
+                                  1,   /* introspection */
+                                  line);
     }
   } else {
     /* Connectivity errors should degrade health; invalid/inactive tokens should not */

@@ -1484,6 +1484,20 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
             session->hs_sessid, session->hs_account, id);
   ircd_strncpy(session->hs_kc_id, id, sizeof(session->hs_kc_id));
   bounce_session_fill_member_ids(session);
+  /* An oper grant the session held before its id was known was given to a
+   * user nobody can name now -- the previous owner of a deleted and
+   * recreated account, perhaps (#309).  It is not carried over to the id
+   * adopted: cleared, durably, and the network told; the user opers again
+   * if it is theirs. */
+  if (session->hs_oper_name[0]) {
+    log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s drops the oper "
+              "grant %s it held before its Keycloak id was known",
+              session->hs_sessid, session->hs_account, session->hs_oper_name);
+    session->hs_oper_name[0] = '\0';
+    session->hs_oper_granted_at = 0;
+    bounce_session_persist_now(session, 1);
+    bounce_broadcast(session, 'O', NULL);
+  }
   bounce_db_put(session);
   bounce_emit_session_kc_id(session);
 }
@@ -1493,6 +1507,43 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
  * sends BS C, N and BS A back to back from one registration; this only
  * bounds a BS A that never comes (W3 12c-2b fix round 3, I-1). */
 #define BOUNCE_ANNOUNCED_WAIT 5
+
+const char *bounce_account_other_kc_id(const char *account, const char *kc_id)
+{
+  struct AccountSessions *as = account ? bounce_find_by_account(account) : NULL;
+  struct BouncerSession *s;
+
+  if (!account_id_valid(kc_id))
+    return NULL;
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    const char *id = bounce_session_kc_id(s);
+    if (account_id_valid(id) && strcmp(id, kc_id))
+      return id;
+  }
+  return NULL;
+}
+
+/** Did Keycloak, asked during @a cptr's registering login, answer that
+ * the user @a s belongs to no longer exists (sasl_auth.c's lookup,
+ * cli_saslkcidgone)?  Only for a registration (@a may_end) whose login
+ * Keycloak itself confirmed: the account was deleted and its name given to
+ * the login's user, and the previous user's session ends even while in use
+ * -- what an oper's BOUNCER ORESET did until now (#309).  Not when the end
+ * could not reach the session's holder (BOUNCE_ROUTE_OWN_COPY): the login
+ * is then refused while the session is in use, as before. */
+static int bounce_kc_user_gone(struct Client *cptr, struct BouncerSession *s,
+                               int may_end)
+{
+  const char *id = bounce_session_kc_id(s);
+
+  return may_end && MyConnect(cptr) && cli_saslkcidlive(cptr) && id[0]
+         && account_id_valid(cli_saslkcidgone(cptr))
+         && 0 == strcmp(id, cli_saslkcidgone(cptr))
+         /* the end must reach the session's holder: a copy whose end would
+          * only be ours (a hop, a holder without flag H) is refused as
+          * before, touching nothing (bounce_member_end_route()) */
+         && bounce_member_end_route(s) != BOUNCE_ROUTE_OWN_COPY;
+}
 
 /** Read every session of @a account as the chooser reads it
  * (bounce_choose(), bouncer_wire.h) for a login of @a cptr, in the
@@ -1540,7 +1591,8 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
     r = &rows[n];
     memset(r, 0, sizeof(*r));
     r->kc = bounce_kc_join(bounce_session_kc_id(s),
-                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL, unused);
+                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL, unused,
+                           bounce_kc_user_gone(cptr, s, may_end));
     r->held = s->hs_state == BOUNCE_HOLDING;
     r->primary = p != NULL;
     r->primary_ours = p && MyUser(p);
@@ -1690,6 +1742,34 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
 
       if (!(ch.end_stale & (1UL << i)))
         continue;
+      /* Keycloak has no such user any more (bounce_kc_user_gone()): the
+       * session may be in use, here or elsewhere, so it ends the way an
+       * oper's BOUNCER ORESET ends one -- every connection of it, by its
+       * holder (bounce_member_end()).  When that holder is another server
+       * the end is carried there and the record stays until it answers:
+       * this login is refused for now and its reconnect finds it gone. */
+      if (bounce_kc_user_gone(cptr, s, 1)) {
+        char sessid[sizeof(s->hs_sessid)];
+        enum bounce_end_route route;
+
+        ircd_strncpy(sessid, s->hs_sessid, sizeof(sessid));
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: ending %s's session %s: its Keycloak user %s no "
+                  "longer exists, the login is %s", account, sessid,
+                  bounce_session_kc_id(s), cli_user(cptr)->kc_id);
+        sendto_opmask_butone_global(&me, SNO_OLDSNO,
+                                    "Ending session %s of %s: its Keycloak "
+                                    "user no longer exists (login of %s)",
+                                    sessid, account, cli_name(cptr));
+        route = bounce_member_end(s, NULL, NULL, BOUNCE_MEMBER_END_RESET,
+                                  "Session ended: its Keycloak account was "
+                                  "deleted");
+        if (route != BOUNCE_ROUTE_HERE) {
+          *out_session = NULL;
+          return BOUNCE_RESUME_REJECT_KC_ENDING;
+        }
+        goto rechoose;   /* the session list changed */
+      }
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: ending %s's session %s: it carries Keycloak id %s, "
                 "the login %s", account, s->hs_sessid, bounce_session_kc_id(s),
@@ -3285,8 +3365,11 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   session->hs_attach_time = CurrentTime;
   /* The session's Keycloak id: adopted from this login when it had none
    * (the transition), else given to this connection when it carries none.
-   * A different one never attaches (bounce_auto_resume's gate). */
-  if (cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id))
+   * A different one never attaches (bounce_auto_resume's gate).  Adopted
+   * only from a login Keycloak itself confirmed (cli_saslkcidlive), as an
+   * alias attach does. */
+  if (cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id)
+      && MyConnect(cptr) && cli_saslkcidlive(cptr))
     bounce_session_adopt_kc_id(session, cli_user(cptr)->kc_id);
   bounce_session_fill_member_ids(session);
 
@@ -6642,12 +6725,16 @@ static void bounce_announce_session_to(struct BouncerSession *s,
    * never reach the new peer, and the peer would silently demote
    * the session if it later took over as primary or restarted.
    * Empty grant: nothing to send (default state). */
-  if (s->hs_oper_name[0])
+  if (s->hs_oper_name[0]) {
+    const char *kc = bounce_session_kc_id(s);
+
     sendcmdto_one(&me, CMD_BOUNCER_SESSION,
                   link,
-                  "O %s %s %Tu %s",
+                  "O %s %s %Tu %s%s%s",
                   s->hs_account, s->hs_sessid,
-                  s->hs_oper_granted_at, s->hs_oper_name);
+                  s->hs_oper_granted_at, s->hs_oper_name,
+                  kc[0] ? " kcid=" : "", kc);
+  }
 
   /* Follow with BS A so the receiver can resolve hs_client
    * for alias support.  Applies to both HOLDING (ghost) and
@@ -6726,6 +6813,30 @@ void bounce_burst(struct Client *cptr)
   for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
     for (s = tokenHash[i]; s; s = s->hs_tnext)
       bounce_announce_session_to(s, cptr, 1);
+}
+
+/** The record a BS O grant for @a account's session @a sessid, for
+ * Keycloak user @a kc ("" when the line names none), is about: a record
+ * under that id whose user is not another one.  Every record under the
+ * id is read, not the first only.  *@a refused is set when a record under
+ * the id belongs to another Keycloak user (#309).  A clear is never
+ * judged this way: it applies to every record under the id. */
+static struct BouncerSession *bso_target(const char *account,
+                                         const char *sessid, const char *kc,
+                                         int *refused)
+{
+  struct AccountSessions *as = bounce_find_by_account(account);
+  struct BouncerSession *s;
+
+  *refused = 0;
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext) {
+    if (0 != strcmp(s->hs_sessid, sessid))
+      continue;
+    if (!bounce_rebind_kc_conflict(bounce_session_kc_id(s), kc))
+      return s;
+    *refused = 1;
+  }
+  return NULL;
 }
 
 /** Broadcast a session state change to all other servers. */
@@ -6817,17 +6928,22 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
              * NULL or empty to clear.  Receivers apply the grant to
              * any local session members and persist it on the local
              * session record so server-restart restores it. */
-    if (extra && *extra)
+    if (extra && *extra) {
+      /* The grant names the Keycloak user it is for (#309): a server whose
+       * record under this id belongs to another user leaves it alone. */
+      const char *kc = bounce_session_kc_id(session);
+
       sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
                             NULL,
-                            "O %s %s %Tu %s",
+                            "O %s %s %Tu %s%s%s",
                             session->hs_account, session->hs_sessid,
-                            session->hs_oper_granted_at, extra);
-    else
-      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
-                            NULL,
-                            "O %s %s",
-                            session->hs_account, session->hs_sessid);
+                            session->hs_oper_granted_at, extra,
+                            kc[0] ? " kcid=" : "", kc);
+    } else
+      /* A clear names nobody: it is applied to every record under the id
+       * (failing closed; a user it did not concern opers again). */
+      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION, NULL, "O %s %s",
+                               session->hs_account, session->hs_sessid);
     break;
   }
 }
@@ -8486,17 +8602,36 @@ bsc_forward:
   case 'O': /* Oper grant set or clear (cross-server propagation) */
   {
     /* Wire forms:
-     *   BS O <account> <sessid> <granted_at> <opername>  (set)
-     *   BS O <account> <sessid>                          (clear)
-     */
+     *   BS O <account> <sessid> <granted_at> <opername> [kcid=<id>]  (set)
+     *   BS O <account> <sessid>                                      (clear)
+     * A grant names the Keycloak user of the sending server's session
+     * (#309): an account deleted and recreated while the network was split
+     * can leave two sessions of two users under one id, and a grant for
+     * one must not be written into the other's record (a restart of its
+     * holder would give it oper).  A missing id never vetoes.  A clear
+     * names nobody and is applied to every record under the id: a clear
+     * that missed a record would leave a grant a restart gives back, and
+     * one that reaches another user's only takes oper away. */
     time_t granted_at = 0;
     const char *opername = NULL;
+    const char *line_kc = "";
+    const char *kcarg = NULL;
+    int refused;
 
     if (parc >= 6) {
       granted_at = (time_t)atol(parv[4]);
       opername = parv[5];
+      if (parc >= 7)
+        kcarg = parv[6];
     } else if (parc != 4) {
       break;  /* malformed */
+    }
+    /* A grant's one extra word is its id, well formed, or the line is
+     * malformed (dropped, as a clear with extra words is). */
+    if (kcarg) {
+      if (0 != strncmp(kcarg, "kcid=", 5) || !account_id_valid(kcarg + 5))
+        break;
+      line_kc = kcarg + 5;
     }
 
     /* Forward to other peers first (this server bounces it onward like
@@ -8507,15 +8642,33 @@ bsc_forward:
     if (opername && *opername)
       sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
                             cptr,
-                            "O %s %s %Tu %s",
-                            account, sessid, granted_at, opername);
+                            "O %s %s %Tu %s%s%s",
+                            account, sessid, granted_at, opername,
+                            line_kc[0] ? " kcid=" : "", line_kc);
     else
-      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION,
-                            cptr,
-                            "O %s %s",
-                            account, sessid);
+      sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_SESSION, cptr, "O %s %s",
+                               account, sessid);
 
-    session = bounce_find_by_token_sessid(account, sessid);
+    if (!(opername && *opername)) {
+      /* A clear: every record under the id (see above). */
+      struct AccountSessions *as = bounce_find_by_account(account);
+      struct BouncerSession *next;
+
+      for (session = as ? as->as_sessions : NULL; session; session = next) {
+        next = session->hs_anext;
+        if (0 == strcmp(session->hs_sessid, sessid))
+          bounce_apply_remote_oper_grant(cptr, session, NULL, 0);
+      }
+      break;
+    }
+    session = bso_target(account, sessid, line_kc, &refused);
+    if (!session && refused) {
+      log_write(LS_USER, L_INFO, 0, "BS O: %s grants oper %s on %s's session "
+                "%s of Keycloak id %s; ours under that id belongs to another "
+                "user: not applied", cli_name(sptr), opername, account, sessid,
+                line_kc);
+      break;
+    }
     if (session)
       bounce_apply_remote_oper_grant(cptr, session, opername, granted_at);
     break;
@@ -10283,8 +10436,10 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * from before the id was kept, an X3 login) adopts it (user decision
    * 2026-10-21) -- the ghost, its aliases here, the network.  A session
    * with a different id never gets here -- register_user refuses that
-   * revive. */
-  if (cli_user(temp) && account_id_valid(cli_user(temp)->kc_id))
+   * revive.  Only an id Keycloak itself confirmed at this login
+   * (cli_saslkcidlive), as an alias attach does. */
+  if (cli_user(temp) && account_id_valid(cli_user(temp)->kc_id)
+      && cli_saslkcidlive(temp))
     bounce_session_adopt_kc_id(session, cli_user(temp)->kc_id);
   bounce_session_fill_member_ids(session);
 
@@ -14238,9 +14393,16 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   char *parv[2] = { NULL, NULL };
   int active;
   time_t prior;
+  char login_kc_id[ACCOUNT_ID_LEN + 1];
 
   assert(sptr != NULL);
   assert(session != NULL);
+
+  /* The Keycloak id this device's own login proved, before Step 2 gives it
+   * the primary's face (and with it the primary's id, "" for a session
+   * that began with an X3 login).  The session adopts it below. */
+  ircd_strncpy(login_kc_id, cli_user(sptr) ? cli_user(sptr)->kc_id : "",
+               sizeof(login_kc_id));
 
   /* A device that declared itself away before registration is no activity
    * (bounce_connect_is_activity()): its clock -- register_user() set it to
@@ -14542,6 +14704,22 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
       bounce_emit_last_active(alias_full, cli_user(sptr)->last);
     }
   } /* end YYXXX numeric scope */
+
+  /* A session without a Keycloak id adopts the one this login proved, as a
+   * revive does (bounce_revive) and a SASL re-login does (sasl_auth.c):
+   * the record, its members here, and the peers (BX U kcid=, after the
+   * BX C above so they know the alias).  Without it, two copies of an
+   * id-less session that two Keycloak users joined while split stay
+   * id-less, so a relink merges them and nothing can tell their BS O
+   * apart (#309).  A different id never attaches (bounce_auto_resume's
+   * gate); a member already tied to another id keeps the session as it
+   * is (bounce_session_adopt_kc_id).  Only an id Keycloak itself confirmed
+   * at this login (cli_saslkcidlive): a cached login of a deleted user
+   * would otherwise give its id to the new owner's session, and the new
+   * owner's next confirmed login would end that session as the deleted
+   * user's (#330 review). */
+  if (account_id_valid(login_kc_id) && cli_saslkcidlive(sptr))
+    bounce_session_adopt_kc_id(session, login_kc_id);
 
   /* --- Step 9: Send welcome sequence to the alias client ---
    * The client expects 001-005 + MOTD on connect (inside the
