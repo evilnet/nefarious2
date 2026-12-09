@@ -491,22 +491,30 @@ static int hm_before_ref(const struct HistoryMessage *m, uint64_t ref_ms,
   return ref_msgid && ref_msgid[0] && strcmp(m->msgid, ref_msgid) < 0;
 }
 
+/** How many of an AROUND page's @a before rows (those before its
+ * reference) and @a after rows it keeps (hm_trim_around). */
+static void hm_around_keep(int before, int after, int limit,
+                           int *keep_before, int *keep_after)
+{
+  if (limit < 0)
+    limit = 0;
+  *keep_before = before < limit / 2 ? before : limit / 2;
+  *keep_after = after < limit - *keep_before ? after : limit - *keep_before;
+}
+
 struct HistoryMessage *hm_trim_around(struct HistoryMessage *list, int limit,
                                       uint64_t ref_ms, const char *ref_msgid)
 {
   struct HistoryMessage *m, **pp;
   int before = 0, after = 0, keep_before, keep_after, drop_before;
 
-  if (limit < 0)
-    limit = 0;
   for (m = list; m; m = m->next) {
     if (hm_before_ref(m, ref_ms, ref_msgid))
       before++;
     else
       after++;
   }
-  keep_before = before < limit / 2 ? before : limit / 2;
-  keep_after = after < limit - keep_before ? after : limit - keep_before;
+  hm_around_keep(before, after, limit, &keep_before, &keep_after);
   /* The list is in time order: the before rows to drop are the first ones
    * met (the oldest), the after rows to keep the first ones met. */
   drop_before = before - keep_before;
@@ -622,12 +630,42 @@ void hm_splice_context(struct HistoryMessage *merged,
   }
 }
 
+/** The cut shared by both children asks: @a v holds @a n rows oldest
+ * first; returns the index of the newest row whose context range was not
+ * received (-1 when every row's was).
+ *
+ * received() is monotone in the row's time (a later start is a sub-range
+ * of an earlier one): every row up to the newest rejected one is
+ * rejected, every row after it passes.  So the oldest row decides whether
+ * anything is wanted, the newest whether everything is, and between them
+ * a bisection finds the cut: at most ceil(log2 n) + 2 calls (each reads
+ * the window record and scans every storage peer's absences; fix round
+ * 1). */
+static int wanted_cut(const struct HistoryMessage **v, int n,
+                      int (*received)(uint64_t ms, void *ctx), void *ctx)
+{
+  int lo = 0, hi = n - 1;   /* v[lo] rejected, v[hi] passes */
+
+  if (received(hm_ts_ms(v[0]->timestamp), ctx))
+    return -1;
+  if (n == 1 || !received(hm_ts_ms(v[n - 1]->timestamp), ctx))
+    return n - 1;
+  while (hi - lo > 1) {
+    int mid = lo + (hi - lo) / 2;
+    if (received(hm_ts_ms(v[mid]->timestamp), ctx))
+      hi = mid;
+    else
+      lo = mid;
+  }
+  return lo;
+}
+
 int hm_children_wanted(const struct HistoryMessage *rows,
                        int (*received)(uint64_t ms, void *ctx), void *ctx,
                        const char **ids, int max)
 {
   const struct HistoryMessage *m, **v;
-  int n = 0, i, cut = -1, out = 0;
+  int n = 0, i, cut, out = 0;
 
   if (!rows || !received || !ids || max <= 0)
     return 0;
@@ -640,32 +678,68 @@ int hm_children_wanted(const struct HistoryMessage *rows,
   for (i = 0, m = rows; m; m = m->next)
     if (!m->is_context)
       v[i++] = m;
-  /* received() is monotone in the row's time (a later start is a
-   * sub-range of an earlier one): every row up to the newest rejected one
-   * is rejected, every row after it passes.  So the oldest row decides
-   * whether anything is wanted, the newest whether everything is, and
-   * between them a bisection finds the cut: at most ceil(log2 n) + 2
-   * calls (each reads the window record and scans every storage peer's
-   * absences; fix round 1). */
-  if (!received(hm_ts_ms(v[0]->timestamp), ctx)) {
-    if (n == 1 || !received(hm_ts_ms(v[n - 1]->timestamp), ctx))
-      cut = n - 1;
-    else {
-      int lo = 0, hi = n - 1;   /* v[lo] rejected, v[hi] passes */
-      while (hi - lo > 1) {
-        int mid = lo + (hi - lo) / 2;
-        if (received(hm_ts_ms(v[mid]->timestamp), ctx))
-          hi = mid;
-        else
-          lo = mid;
-      }
-      cut = lo;
-    }
-  }
+  cut = wanted_cut(v, n, received, ctx);
   for (i = 0; i <= cut && out < max; i++)
     ids[out++] = v[i]->msgid;
   MyFree(v);
   return out;
+}
+
+int hm_peer_children_wanted(struct HistoryMessage *peer,
+                            struct HistoryMessage *local,
+                            int limit, int keep_oldest, int around,
+                            uint64_t ref_ms, const char *ref_msgid,
+                            int (*listed)(const char *msgid, void *ctx),
+                            void *lctx,
+                            int (*received)(uint64_t ms, void *ctx), void *rctx,
+                            const char **ids, int max)
+{
+  struct HistoryMessage **va, **vb, **out;
+  const struct HistoryMessage **v;
+  int na, nb, n, lo, hi, i, k = 0, cut, out_n = 0;
+
+  if (!peer || !received || !ids || max <= 0)
+    return 0;
+  vb = hm_rows_vec(peer, 1, &nb);
+  if (nb == 0)
+    return 0;
+  va = hm_rows_vec(local, 1, &na);
+  /* The rows the page's merge will keep, as it keeps them: in order, each
+   * message once (the same message under two msgids included), cut to
+   * the limit or centred on an AROUND reference (H2 fix round: a cut of
+   * our own let a row the page drops crowd out one it keeps). */
+  out = (struct HistoryMessage **)MyMalloc((size_t)(na + nb) * sizeof(*out));
+  n = hm_merge_walk(va, na, vb, nb, 0, out);
+  if (around) {
+    int before = 0, kb, ka;
+
+    while (before < n && hm_before_ref(out[before], ref_ms, ref_msgid))
+      before++;
+    hm_around_keep(before, n - before, limit, &kb, &ka);
+    lo = before - kb;
+    hi = before + ka;
+  } else
+    hm_limit_range(n, limit, keep_oldest, &lo, &hi);
+  /* The peers' rows on the page that are not ours (the same message under
+   * another msgid included: a peer's copy can sort ahead of ours) nor
+   * asked about already. */
+  v = (const struct HistoryMessage **)out;
+  for (i = lo; i < hi; i++) {
+    if (hm_find_dup(local, out[i])
+        || (listed && listed(out[i]->msgid, lctx)))
+      continue;
+    v[k++] = out[i];
+  }
+  if (k > 0) {
+    cut = wanted_cut(v, k, received, rctx);
+    for (i = 0; i <= cut && out_n < max; i++)
+      ids[out_n++] = v[i]->msgid;
+  }
+  MyFree(out);
+  if (va)
+    MyFree(va);
+  MyFree(vb);
+  return out_n;
 }
 
 int hm_pack_ids(const char *const *ids, int n, int from, size_t room,
@@ -1259,6 +1333,20 @@ int hm_leg_derive(struct hm_page_leg *leg, const struct HistoryMessage *local,
   moved = hm_derive_context(&leg->msgs, local, ctx_list);
   leg->rows -= moved;
   return moved;
+}
+
+int hm_leg_derive_in_place(struct hm_page_leg *leg, const struct HistoryMessage *local)
+{
+  struct HistoryMessage *moved = NULL, **tp;
+  int n = hm_leg_derive(leg, local, &moved);
+
+  if (n > 0) {
+    for (tp = &leg->msgs; *tp; tp = &(*tp)->next)
+      ;
+    *tp = moved;
+    leg->ctx += n;   /* context of the leg now: hm_leg_extract_context */
+  }
+  return n;
 }
 
 int hm_leg_has_rows(const struct hm_page_leg *leg)

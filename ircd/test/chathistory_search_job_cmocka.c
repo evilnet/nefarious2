@@ -1788,4 +1788,5 @@ time_t stale_limit(void) { never("stale_limit"); }
 /* The asking side's request timer: never fires in these cases. */
 void timer_add(struct Timer *p0, EventCallBack p1, void *p2, enum TimerType p3, time_t p4) {}
 void timer_del(struct Timer *p0) { never("timer_del"); }
+void timer_chg(struct Timer *p0, enum TimerType p1, time_t p2) { never("timer_chg"); }
 struct Timer *timer_init(struct Timer *p0) { return p0; }

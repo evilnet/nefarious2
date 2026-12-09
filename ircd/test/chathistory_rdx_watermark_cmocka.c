@@ -136,6 +136,8 @@ int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv
   (void)name; (void)linked; (void)iv; (void)n;
   return 0;
 }
+/* Nothing was trimmed: no floor under the receive windows. */
+uint64_t history_trimmed_floor_ms(void) { return 0; }
 void add_isupport_i(const char *name, int value) { (void)name; (void)value; }
 void del_isupport(const char *name) { (void)name; }
 void send_isupport_update(void) { }
@@ -167,6 +169,9 @@ struct Membership *find_member_link(struct Channel *p0, const struct Client *p1)
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }
 int history_attach_context_max(const char *p0, struct HistoryMessage *p1, int p2, int p3) { never("history_attach_context_max"); }
 uint64_t history_parse_ms(const char *p0) { never("history_parse_ms"); }
+uint64_t history_live_floor_ms(void) { never("history_live_floor_ms"); }
+int history_recv_covers(const char *p0, uint64_t p1, uint64_t p2) { never("history_recv_covers"); }
+int history_recv_peer_missing(void) { never("history_recv_peer_missing"); }
 int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
 void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
 struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }
