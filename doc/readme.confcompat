@@ -1,0 +1,32 @@
+Config shared between builds
+
+GitSync gives one config file to every server on the network.  While those
+servers run different builds (legacy upstream Nefarious next to the fork, or
+a fork build next to the one before it), every build reads the same file.
+These four rules keep that file readable by all of them.
+
+1. The shared file holds only lines that every build in use parses.  No
+   block, and no item inside a block, that one of those builds lacks.  A
+   build meeting a block or item it does not know stops at a syntax error,
+   and that server does not load the file.
+
+2. A feature that one build lacks may go in the shared file only when it is
+   meant to act on the other builds.  The build that lacks it logs
+   Unknown feature "<name>" at every load and every REHASH, and nothing
+   else happens.  Say so in the commit message to the shared repository.
+
+3. Before pushing a change to the shared file, run the check with one ircd
+   binary of each build the network runs:
+
+     tools/conf-compat-check.sh FILE /path/to/fork/ircd /path/to/legacy/ircd
+
+   Exit 0 means every binary parses the file.  Exit 1 means at least one
+   does not (the summary line says which, and why), and blocks the push.
+   The check cannot see features: "ircd -k" keeps its logs quiet, so an
+   unknown feature passes it.  When the file has a features block the check
+   prints a NOTE saying so.  Check each features line by hand against
+   rule 2: an oper's GET <name> on a running server of each build answers
+   "<name> :No such feature" (numeric 493) when that build lacks it.
+
+4. A line meant for fork servers that a legacy build cannot parse goes in
+   each fork server's own config, not the shared file.
