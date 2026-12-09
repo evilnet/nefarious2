@@ -90,6 +90,7 @@ CMOCKA_TESTPROGS = \
 	metadata_store_cmocka \
 	stale_cmocka \
 	chathistory_absence_cmocka \
+	mdsync_pull_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -221,6 +222,7 @@ DEP_SRC = \
 	metadata_store_cmocka.c \
 	stale_cmocka.c \
 	chathistory_absence_cmocka.c \
+	mdsync_pull_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -1051,6 +1053,18 @@ chathistory_absence_cmocka.o: ${srcdir}/chathistory_absence_cmocka.c ../m_chathi
 
 chathistory_absence_cmocka: $(CHATHISTORY_ABSENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_ABSENCE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# mdsync_pull tests - the attach pull's de-duplication window is per
+# link (M7).  Built as chathistory_absence is: the real metadata_sync.c,
+# included and garbage-collected; what the attach pull reaches of the
+# rest of the ircd is the test's.
+MDSYNC_PULL_CMOCKA_OBJS = mdsync_pull_cmocka.o \
+	../ircd_string.o ../ircd_alloc.o
+mdsync_pull_cmocka.o: ${srcdir}/mdsync_pull_cmocka.c ../metadata_sync.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/mdsync_pull_cmocka.c
+
+mdsync_pull_cmocka: $(MDSYNC_PULL_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MDSYNC_PULL_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # alloc_nomem tests - an allocation that fails off the main thread never
 # runs the out-of-memory handler (the restart): the other handler says
