@@ -488,11 +488,15 @@ extern void history_recv_boot(void);
 extern void history_recv_alive_tick(void);
 
 /** STATS chathistory: "Federation: started N (unreceived N, short N,
- * absence N, context N), slot misses N, window misses N" (m_chathistory.c;
- * window misses: pages federated for their context only whose peers held
- * a row inside the page's own received span that this store lacks -- a
- * sign, not proof, of a wrong window; not counted when the peers' walks
- * were wider: strict presence with a requester that has no account). */
+ * absence N, context N), slot misses N, window misses N, stores counted
+ * off N, replies refused N" (m_chathistory.c; window misses: pages
+ * federated for their context only whose peers held a row inside the
+ * page's own received span that this store lacks -- a sign, not proof, of
+ * a wrong window; not counted when the peers' walks were wider: strict
+ * presence with a requester that has no account; stores counted off:
+ * stores asked for a page that left before their last line; replies
+ * refused: reply lines for a request of ours from a server other than the
+ * store the id names, or from one that no longer owed them). */
 extern void chathistory_fed_report(struct Client *to);
 
 #ifdef USE_ROCKSDB
