@@ -189,7 +189,11 @@ static void b_line(struct Client *link, struct Client *store, const char *reqid,
   parv[parc++] = (char *)reqid;
   parv[parc++] = (char *)msgid;
   if (first) {
-    parv[parc++] = "1700000001.000";
+    /* each store's copy at its own millisecond (as a store that re-stamped
+     * a row would have it): two copies of the row are kept, each to be
+     * checked whole */
+    parv[parc++] = store == &store_x ? "1700000001.000"
+                   : store == &store_y ? "1700000001.001" : "1700000001.002";
     parv[parc++] = (char *)row_type;
     parv[parc++] = "ann!a@h";
     parv[parc++] = "ann";

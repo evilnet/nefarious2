@@ -3779,7 +3779,6 @@ int m_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *parv
 /** Structure for tracking base64 chunked messages */
 struct ChunkEntry {
   char key[128];           /**< reqid:msgid:responder (chunk_key_for) */
-  char reqid[32];
   char msgid[64];
   char timestamp[32];
   int type;
@@ -3818,7 +3817,7 @@ static struct ChunkEntry *pending_chunks[MAX_PENDING_CHUNKS];
 
 /** Structure for tracking CH WB chunked writes */
 struct WriteChunkEntry {
-  char key[CHANNELLEN + HISTORY_MSGID_LEN + 8];  /**< target:msgid:forwarder (write_chunk_key_for) */
+  char key[CHANNELLEN + HISTORY_MSGID_LEN + 8];  /**< target:msgid:forwarder (chunk_key_for) */
   char target[CHANNELLEN + 1];
   char msgid[HISTORY_MSGID_LEN];
   char timestamp[HISTORY_TIMESTAMP_LEN];
@@ -3834,16 +3833,18 @@ struct WriteChunkEntry {
 /** Global array of pending write chunks */
 static struct WriteChunkEntry *pending_write_chunks[MAX_PENDING_WRITE_CHUNKS];
 
-/** The CH WB reassembly key of @a msgid's row for @a target from
- * @a forwarder: "<target>:<msgid>:<forwarder's numeric>".  Two servers
- * can forward the same row to one store at once (each storeless server
- * with local members of the channel forwards what it was relayed), so
- * the forwarder is part of the key, as the responder is in CH B's
- * (chunk_key_for). */
-static void write_chunk_key_for(char *key, size_t keylen, const char *target,
-                                const char *msgid, struct Client *forwarder)
+/** The reassembly key of @a msgid's row, sent in pieces by @a sender:
+ * "<scope>:<msgid>:<sender's numeric>", the scope being the reqid as sent
+ * for a CH B reply, the target for a CH WB write-forward.  Two senders
+ * can send the same row at once -- every store asked gets the same reqid
+ * and holds the same rows; two storeless servers with local members of a
+ * channel forward the same relayed row -- over two links or interleaved
+ * by a hub on one, so the sender (not the link) is part of the key (H3).
+ * hm_chunk_of_request reads a CH B key only up to its first ':'. */
+static void chunk_key_for(char *key, size_t keylen, const char *scope,
+                          const char *msgid, struct Client *sender)
 {
-  ircd_snprintf(0, key, keylen, "%s:%s:%s", target, msgid, cli_yxx(forwarder));
+  ircd_snprintf(0, key, keylen, "%s:%s:%s", scope, msgid, cli_yxx(sender));
 }
 
 /** Find a write chunk by key */
@@ -3874,7 +3875,7 @@ static void free_write_chunk(struct WriteChunkEntry *chunk)
   MyFree(chunk);
 }
 
-/** Create a new write chunk entry under @a key (write_chunk_key_for) */
+/** Create a new write chunk entry under @a key (chunk_key_for) */
 static struct WriteChunkEntry *create_write_chunk(const char *key,
                                                    const char *target, const char *msgid,
                                                    const char *timestamp, int type,
@@ -5089,19 +5090,6 @@ int server_retention_covers(struct Client *server, time_t query_time)
   }
 }
 
-/** The CH B reassembly key of @a msgid's row from @a responder on the
- * leg @a reqid names: "<reqid>:<msgid>:<responder's numeric>".  Every
- * store asked gets the same reqid and holds the same rows, so two of
- * them can send the same long row at once, over two links or
- * interleaved by a hub on one; without the responder in the key their
- * pieces went into one entry (H3).  hm_chunk_of_request reads the key
- * only up to its first ':'. */
-static void chunk_key_for(char *key, size_t keylen, const char *reqid,
-                          const char *msgid, struct Client *responder)
-{
-  ircd_snprintf(0, key, keylen, "%s:%s:%s", reqid, msgid, cli_yxx(responder));
-}
-
 /** Find a chunk entry by key */
 static struct ChunkEntry *find_chunk(const char *key)
 {
@@ -5153,8 +5141,7 @@ void chathistory_fed_cleanup_link(struct Client *link)
 /** Create a new chunk entry under @a key (chunk_key_for).  @a client_tags
  * are the first line's ,C tags (may be NULL or empty): only that line
  * carries them. */
-static struct ChunkEntry *create_chunk(const char *key,
-                                       const char *reqid, const char *msgid,
+static struct ChunkEntry *create_chunk(const char *key, const char *msgid,
                                        const char *timestamp, int type,
                                        const char *sender, const char *account,
                                        const char *client_tags)
@@ -5171,7 +5158,6 @@ static struct ChunkEntry *create_chunk(const char *key,
 
   chunk = (struct ChunkEntry *)MyCalloc(1, sizeof(struct ChunkEntry));
   ircd_strncpy(chunk->key, key, sizeof(chunk->key));
-  ircd_strncpy(chunk->reqid, reqid, sizeof(chunk->reqid));
   ircd_strncpy(chunk->msgid, msgid, sizeof(chunk->msgid));
   ircd_strncpy(chunk->timestamp, timestamp, sizeof(chunk->timestamp));
   chunk->type = type;
@@ -9453,7 +9439,7 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
     } else {
       /* Only the first line carries the row's ,C tags: keep them for
        * the final chunk. */
-      chunk = create_chunk(chunk_key, reqid, msgid, parv[4], atoi(parv[5]),
+      chunk = create_chunk(chunk_key, msgid, parv[4], atoi(parv[5]),
                            parv[6], parv[7], cli_s2s_client_tags(cptr));
       if (!chunk) {
         /* No slot: the row is lost before it is read.  Its continuations
@@ -9847,8 +9833,8 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       }
     }
 
-    /* The forwarder is part of the key (write_chunk_key_for). */
-    write_chunk_key_for(chunk_key, sizeof(chunk_key), target, msgid, sptr);
+    /* The forwarder is part of the key (chunk_key_for). */
+    chunk_key_for(chunk_key, sizeof(chunk_key), target, msgid, sptr);
 
     if (is_continuation) {
       chunk = find_write_chunk(chunk_key);
