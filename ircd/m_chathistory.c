@@ -36,6 +36,7 @@
 #include "chathistory.h"
 #include "chathistory_ephemeral.h"
 #include "chathistory_merge.h"
+#include "chathistory_recv.h"
 #include "chathistory_presence.h"
 #include "chathistory_ref.h"
 #include "client.h"
@@ -1420,6 +1421,12 @@ static int fed_start_unasked = 0;
  * request slot, or federation off here (callers: the page is partial unless
  * only its rows' context was wanted). */
 #define fed_start_missed() (fed_start_capacity_miss || fed_start_unasked)
+/** Set by a bouncer catch-up leg around its start_fed_query_ex: the request
+ * may not take one of the FED_SLOTS_RESERVE slots on-demand pages keep. */
+static int fed_start_keep_reserve = 0;
+/** Set by start_fed_query_ex when fed_start_keep_reserve kept out a request
+ * that had a store covering the page to ask: the leg waits for a slot. */
+static int fed_start_held = 0;
 static struct FedRequest *start_fed_query(struct Client *sptr, const char *target,
                                            const char *requested,
                                            const char *subcmd, const char *ref,
@@ -1760,6 +1767,11 @@ enum fed_reason {
  * since this server started (STATS chathistory "Federation:"). */
 static unsigned long fed_started_why[FED_WHY_COUNT];
 static unsigned long fed_slot_misses;
+/** Bouncer catch-up legs that waited for a request slot past the reserve
+ * (each once, however often it waited), and legs that went out as their
+ * local rows, unasked, for want of one: a wait that ran out, or one that
+ * may not wait (chathistory_replay_leg). */
+static unsigned long fed_legs_deferred, fed_legs_unasked;
 /** Pages federated for their context only whose peers held a row inside
  * the page's own (received) span that this store lacks: a sign that a
  * receive window claimed what this server did not receive
@@ -1791,6 +1803,10 @@ void chathistory_fed_report(struct Client *to)
              fed_started_why[FED_WHY_UNRECEIVED], fed_started_why[FED_WHY_SHORT],
              fed_started_why[FED_WHY_ABSENCE], fed_started_why[FED_WHY_CONTEXT],
              fed_slot_misses, fed_window_misses);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "H :  Federation catch-up legs: waited for a slot %lu, "
+             "unasked for want of one %lu",
+             fed_legs_deferred, fed_legs_unasked);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "H :  Federation children: asked %lu (lines %lu), rows %lu, "
              "dropped %lu, unanswered %lu",
@@ -2902,6 +2918,17 @@ static int fed_requests_of(struct Client *sptr,
     if (fed_requests[i]
         && fed_requests[i]->completion_cb == cb
         && 0 == strcmp(fed_requests[i]->client_yxx, yxx))
+      n++;
+  return n;
+}
+
+/** The federation request slots free now. */
+static int fed_free_slots(void)
+{
+  int i, n = 0;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (!fed_requests[i])
       n++;
   return n;
 }
@@ -5763,6 +5790,7 @@ static void free_fed_request(struct FedRequest *req)
   }
 
   MyFree(req);
+  replay_fed_slot_freed();   /* a catch-up leg waiting for a slot may go */
 }
 
 /** Add a message to the federated results list.  @a client_tags are the
@@ -6470,6 +6498,7 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
 
   fed_start_capacity_miss = 0;
   fed_start_unasked = 0;
+  fed_start_held = 0;
   char reqid[32];
   char s2s_ref[HISTORY_MSGID_LEN + 8];    /* msgid=<id> */
   char s2s_ref2[HISTORY_MSGID_LEN + 8];
@@ -6558,6 +6587,15 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     if (kids)
       MyFree(kids);
     return NULL;  /* No storage servers to query */
+  }
+
+  /* A catch-up leg leaves the reserve to on-demand pages.  Held only when a
+   * store covers the page: children alone are not worth a wait. */
+  if (fed_start_keep_reserve && !chathistory_catchup_slot_open()) {
+    fed_start_held = server_count > 0;
+    if (kids)
+      MyFree(kids);
+    return NULL;
   }
 
   /* Find empty slot */
@@ -7083,7 +7121,6 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   char s2s_ref[HISTORY_MSGID_LEN + 2];  /* M<msgid>\0 */
   int i, server_count;
   struct DLink *lp;
-  int free_slots = 0;
 
   /* Check if federation is enabled */
   if (!feature_bool(FEAT_CHATHISTORY_FEDERATION))
@@ -7098,10 +7135,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
     return -1;
 
   /* Its own bound, and the reserve, as for SEARCH's parts. */
-  for (i = 0; i < MAX_FED_REQUESTS; i++)
-    if (!fed_requests[i])
-      free_slots++;
-  if (!hm_fed_slots_admit(free_slots, fed_requests_of(sptr, complete_redact_fed),
+  if (!hm_fed_slots_admit(fed_free_slots(), fed_requests_of(sptr, complete_redact_fed),
                           1, REDACT_FED_MAX, FED_SLOTS_RESERVE))
     return -2;
 
@@ -7513,9 +7547,14 @@ static void complete_replay_leg(struct FedRequest *req)
                   req->type_mask);
 }
 
+int chathistory_catchup_slot_open(void)
+{
+  return fed_free_slots() > FED_SLOTS_RESERVE;
+}
+
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
                            const char *since_timestamp, const char *since_msgid,
-                           unsigned long seq, int may_federate,
+                           unsigned long seq, int may_federate, time_t slot_deadline,
                            struct HistoryMessage **out, int *flags)
 {
   struct HistoryMessage *messages = NULL;
@@ -7555,12 +7594,30 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
     struct FedRequest *req = NULL;
     int missed = 1;
 
-    if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
+    /* A catch-up leg leaves the reserve to on-demand pages: held out of it
+     * (fed_start_held), it waits for a slot -- the caller asks again when
+     * one frees or its deadline comes -- and once the wait has run out it
+     * goes with its local rows, partial, without asking
+     * (rcv_catchup_leg_slot). */
+    if (rcv_catchup_leg_slot(0, slot_deadline, CurrentTime) != RCV_LEG_ASK) {
+      fed_legs_unasked++;   /* its wait ran out */
+    } else if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
       ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
+      fed_start_keep_reserve = 1;
       req = start_fed_query_ex(sptr, target, target, "LATEST", ref, limit,
                                messages, count, 0, NULL, complete, /*own_label=*/0);
+      fed_start_keep_reserve = 0;
+      if (!req && fed_start_held) {
+        if (rcv_catchup_leg_slot(1, slot_deadline, CurrentTime) == RCV_LEG_WAIT) {
+          if (!slot_deadline)
+            fed_legs_deferred++;   /* its first wait */
+          history_free_messages(messages);
+          return REPLAY_LEG_DEFERRED;
+        }
+        fed_legs_unasked++;   /* it may not wait */
+      }
       fed_count(req, why);
-      missed = fed_start_missed();
+      missed = fed_start_missed() || fed_start_held;
     }
     if (req) {
       struct ReplayLegCtx *ctx = (struct ReplayLegCtx *)MyCalloc(1, sizeof(*ctx));
@@ -10143,7 +10200,7 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   {
     struct Membership *member;
     struct SearchAgg *agg;
-    int free_slots = 0, parts_left = SEARCH_FED_PARTS_MAX;
+    int free_slots, parts_left = SEARCH_FED_PARTS_MAX;
     int parts_wanted = 0, own_parts;
     time_t query_time = after_unix[0] ? (time_t)strtoul(after_unix, NULL, 10) : 0;
 
@@ -10162,10 +10219,7 @@ int m_search(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         return 0;
       }
 
-    for (i = 0; i < MAX_FED_REQUESTS; i++) {
-      if (!fed_requests[i])
-        free_slots++;
-    }
+    free_slots = fed_free_slots();
     if (feature_bool(FEAT_CHATHISTORY_FEDERATION))
       for (member = cli_user(sptr)->channel;
            member && parts_wanted < SEARCH_FED_PARTS_MAX;

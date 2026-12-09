@@ -479,8 +479,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
        * alias that was never counted, the right decrement for a local one.  No
        * MyConnect gate needed (the flag carries that information). */
       userstats_count_clear(bcptr);
-      if (MyUser(bcptr))
+      if (MyUser(bcptr)) {
         del_list_watch(bcptr);
+        replay_forget(bcptr);   /* its catch-up goes with it, silently */
+      }
       bounce_alias_untrack(bcptr);
       remove_user_from_all_channels(bcptr);
       /* What a user holds besides its channels, freed as the normal branch
@@ -544,8 +546,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
       }
       /* Release the held ghost's oper/inv count (flag-keyed). */
       userstats_count_clear(bcptr);
-      if (MyUser(bcptr))
+      if (MyUser(bcptr)) {
         del_list_watch(bcptr);
+        replay_forget(bcptr);   /* one the hold did not drop */
+      }
       remove_user_from_all_channels(bcptr);
       hRemClient(bcptr);
       RemoveYXXClient(cli_user(bcptr)->server, cli_yxx(bcptr));

@@ -40,6 +40,7 @@
 #include "history.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
+#include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_relay.h"
 #include "ircd_snprintf.h"
@@ -48,6 +49,7 @@
 #include "metadata.h"
 #include "msg.h"
 #include "msgq.h"
+#include "numnicks.h"
 #include "s_bsd.h"
 #include "send.h"
 
@@ -775,6 +777,156 @@ static int replay_send_messages(struct Client *sptr, struct ReplayState *rs)
  * new one started, finds nobody waiting for it. */
 static unsigned long replay_leg_counter;
 
+/* ---- catch-up legs waiting for a request slot (REPLAY_LEG_DEFERRED) ---- */
+/* A leg the reserve held out (chathistory_replay_leg) waits.  Its client  */
+/* is queued here by numeric and by the number of the wait (leg_seq, never */
+/* reused), and one timer looks at the queue: at once when a slot frees,   */
+/* else at the soonest deadline.  An entry whose client is gone, or whose  */
+/* catch-up no longer waits under that number (cancelled, replaced, a      */
+/* revived device on the same numeric), is dropped when it is reached.     */
+
+struct SlotWaiter {
+  struct SlotWaiter *next;
+  char yxx[NUMNICKLEN + 1];   /**< the client's numeric */
+  unsigned long seq;      /**< the wait's number (ReplayState.leg_seq) */
+  time_t deadline;        /**< its wait runs out (ReplayState.slot_deadline) */
+};
+static struct SlotWaiter *slot_waiters;
+static struct SlotWaiter **slot_waiters_tail = &slot_waiters;
+static struct Timer slot_timer;
+
+static void slot_timer_cb(struct Event *ev);
+
+/** Look at the queue at @a when, or sooner if the timer is set sooner.
+ * Inside its own expiry nothing is done here: the expiry re-arms last. */
+static void slot_timer_at(time_t when)
+{
+  if (!t_active(&slot_timer))
+    timer_add(timer_init(&slot_timer), slot_timer_cb, NULL, TT_ABSOLUTE, when);
+  else if (t_onqueue(&slot_timer) && when < t_value(&slot_timer))
+    timer_chg(&slot_timer, TT_ABSOLUTE, when);
+}
+
+/** The catch-up state of @a sptr whose leg @a seq is pending (federated,
+ * or waiting for a slot): the active one, or one suspended behind an
+ * on-demand page (replay_start_batch keeps it in ->resume); NULL for
+ * none. */
+static struct ReplayState *leg_waiting_state(struct Client *sptr, unsigned long seq)
+{
+  struct ReplayState *rs;
+
+  if (!sptr || !MyConnect(sptr) || IsDead(sptr))
+    return NULL;
+  for (rs = cli_replay(sptr); rs; rs = rs->resume)
+    if (rs->leg_pending && rs->leg_seq == seq)
+      return rs;
+  return NULL;
+}
+
+/** The current leg of @a rs waits for a slot: hold the catch-up and queue
+ * the client.  Its deadline is set once, at its first wait. */
+static void slot_wait(struct Client *sptr, struct ReplayState *rs)
+{
+  struct SlotWaiter *w = (struct SlotWaiter *)MyCalloc(1, sizeof(*w));
+
+  if (!rs->slot_deadline)
+    rs->slot_deadline = CurrentTime + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+  rs->leg_pending = 1;
+  rs->leg_seq = ++replay_leg_counter;
+  ircd_snprintf(0, w->yxx, sizeof(w->yxx), "%s%s", NumNick(sptr));
+  w->seq = rs->leg_seq;
+  w->deadline = rs->slot_deadline;
+  *slot_waiters_tail = w;
+  slot_waiters_tail = &w->next;
+  slot_timer_at(w->deadline);
+}
+
+/** The deadline @a rs's next leg passes to chathistory_replay_leg: the
+ * one it has when it waits already (a timeout changed meanwhile moves
+ * nothing, as for a federated leg), else -1 when it may not wait (an
+ * earlier wait of this catch-up ran out, or there is no timeout), else 0
+ * (it has not waited). */
+static time_t slot_deadline_for(const struct ReplayState *rs)
+{
+  if (rs->slot_deadline > 0)
+    return rs->slot_deadline;
+  if (rs->slot_gave_up || feature_int(FEAT_CHATHISTORY_TIMEOUT) <= 0)
+    return -1;
+  return 0;
+}
+
+/** The leg of @a rs is done waiting (asked, local, or skipped): a wait
+ * that ran out stops every later leg of this catch-up from waiting. */
+static void slot_wait_done(struct ReplayState *rs)
+{
+  if (rs->slot_deadline > 0 && CurrentTime >= rs->slot_deadline)
+    rs->slot_gave_up = 1;
+  rs->slot_deadline = 0;
+}
+
+void replay_fed_slot_freed(void)
+{
+  if (slot_waiters)
+    slot_timer_at(CurrentTime);
+}
+
+static void slot_timer_cb(struct Event *ev)
+{
+  struct SlotWaiter *w, *keep = NULL, **kt = &keep;
+  time_t next = 0;
+
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+
+  /* Taken off the queue first: a leg that waits again is queued anew. */
+  w = slot_waiters;
+  slot_waiters = NULL;
+  slot_waiters_tail = &slot_waiters;
+  while (w) {
+    struct SlotWaiter *n = w->next;
+    struct Client *sptr = findNUser(w->yxx);
+    struct ReplayState *rs = leg_waiting_state(sptr, w->seq);
+
+    if (rs && rs->slot_deadline <= 0)
+      rs = NULL;   /* that number is a federated leg's: not a wait */
+
+    if (rs && CurrentTime < rs->slot_deadline && !chathistory_catchup_slot_open()) {
+      w->next = NULL;   /* still no slot for it: keeps its place */
+      *kt = w;
+      kt = &w->next;
+      w = n;
+      continue;
+    }
+    MyFree(w);
+    if (rs) {
+      /* Asked again when it goes on: the leg is read anew. */
+      rs->leg_pending = 0;
+      rs->leg_seq = 0;
+      if (rs == cli_replay(sptr)) {
+        update_write(sptr);
+        replay_continue(sptr);
+      }
+    }
+    w = n;
+  }
+  /* The ones still waiting go ahead of any queued meanwhile. */
+  if (keep) {
+    *kt = slot_waiters;
+    if (!slot_waiters)
+      slot_waiters_tail = kt;
+    slot_waiters = keep;
+  }
+  /* The one re-arm: at once when a slot is free for a waiter still
+   * queued, else at the soonest deadline (always after now: a waiter at
+   * or past its deadline was let go above, and a new one's is ahead). */
+  for (w = slot_waiters; w; w = w->next)
+    if (!next || w->deadline < next)
+      next = w->deadline;
+  if (next)
+    timer_chg(&slot_timer, TT_ABSOLUTE,
+              chathistory_catchup_slot_open() ? CurrentTime : next);
+}
+
 /** Advance to the next channel in a bouncer replay.
  * Queries history for each channel, skipping channels with no missed messages.
  * @return 1 if a new batch was started, 0 if channels exhausted, -1 when a
@@ -793,8 +945,10 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 
     /* Verify channel still exists and user is still a member */
     chptr = FindChannel(channame);
-    if (!chptr || !find_member_link(chptr, sptr))
+    if (!chptr || !find_member_link(chptr, sptr)) {
+      slot_wait_done(rs);   /* a wait for it ends with it */
       continue;
+    }
 
     /* NOTE: replay used to fast-forward past the account's READ MARKER
      * here ("don't re-send what was read").  Markers are account-global
@@ -831,7 +985,13 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 
       count = chathistory_replay_leg(sptr, channame, rs->replay_limit,
                                      chan_since, rs->since_msgid, seq, 1,
-                                     &messages, &flags);
+                                     slot_deadline_for(rs), &messages, &flags);
+      if (count == REPLAY_LEG_DEFERRED) {
+        rs->chan_index--;   /* this channel again, when a slot frees */
+        slot_wait(sptr, rs);
+        return -1;
+      }
+      slot_wait_done(rs);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
@@ -873,8 +1033,10 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
     rs->pm_cursor = tgt->next;
 
     /* Check if this PM target involves us */
-    if (!strchr(tgt->target, ':') || !is_pm_target_for_client(tgt->target, sptr))
+    if (!strchr(tgt->target, ':') || !is_pm_target_for_client(tgt->target, sptr)) {
+      slot_wait_done(rs);   /* a wait for it ends with it */
       continue;
+    }
 
     /* The channel legs' builder: a short page asks the eligible stores
      * (within REPLAY_PM_FED_LEGS_MAX) and comes back through
@@ -889,7 +1051,13 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
                                      rcv_pm_leg_may_federate(rs->pm_fed_legs,
                                                              REPLAY_PM_FED_LEGS_MAX,
                                                              rs->pm_fed_timed_out),
-                                     &messages, &flags);
+                                     slot_deadline_for(rs), &messages, &flags);
+      if (count == REPLAY_LEG_DEFERRED) {
+        rs->pm_cursor = tgt;   /* this pair again, when a slot frees */
+        slot_wait(sptr, rs);
+        return -1;
+      }
+      slot_wait_done(rs);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
@@ -1411,14 +1579,8 @@ void replay_leg_done(struct Client *sptr, unsigned long seq, const char *target,
                      struct HistoryMessage *msgs, int count, int flags,
                      unsigned int type_mask)
 {
-  struct ReplayState *rs = NULL;
+  struct ReplayState *rs = leg_waiting_state(sptr, seq);
 
-  /* The catch-up waiting for this leg: the active state, or one suspended
-   * behind an on-demand page (replay_start_batch keeps it in ->resume). */
-  if (sptr && MyConnect(sptr) && !IsDead(sptr))
-    for (rs = cli_replay(sptr); rs; rs = rs->resume)
-      if (rs->leg_pending && rs->leg_seq == seq)
-        break;
   if (!rs) {
     if (msgs)
       history_free_messages(msgs);

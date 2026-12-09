@@ -250,6 +250,15 @@ int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out)
   return !timed_out && fed_legs < max;
 }
 
+int rcv_catchup_leg_slot(int held, int64_t deadline, int64_t now)
+{
+  if (deadline > 0 && now >= deadline)
+    return RCV_LEG_LOCAL;
+  if (!held)
+    return RCV_LEG_ASK;
+  return deadline < 0 ? RCV_LEG_LOCAL : RCV_LEG_WAIT;
+}
+
 int rcv_creation_start_ok(int64_t creation_s, int64_t now_s,
                           int sole_session, int store_shut)
 {
