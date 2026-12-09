@@ -4324,7 +4324,7 @@ void forward_history_write(struct Channel *chptr, struct Client *sptr,
  * don't store history or don't have relevant channels.
  *
  * Protocol:
- *   CH A S <retention_days>  - Storage capability (sent at BURST)
+ *   CH A S <retention_days>  - Storage capability (once both bursts are done)
  *   CH A R <retention_days>  - Retention update (on REHASH)
  *   CH A F :<channel> ...    - Full channel sync
  *   CH A + :<channel> ...    - Add channel(s)
@@ -4457,10 +4457,13 @@ void chathistory_update_retention_isupport(int announce)
 /** Clear advertisement entry for a server (on SQUIT).
  * @param[in] server Server client.
  */
+static void rdx_catchup_store_left(const char *yxx);
+
 void clear_server_ad(struct Client *server)
 {
   int idx = server_ad_index(server);
   int i;
+  char yxx[4];
   if (idx < 0)
     return;
   if (server_ads[idx] && server_ads[idx]->has_advertisement
@@ -4473,6 +4476,7 @@ void clear_server_ad(struct Client *server)
       history_redact_watermark_touch(cli_name(server), server_ads[idx]->back_at);
   }
   rdx_retry_cancel(idx);   /* its catch-up waits for its next advertisement */
+  rdx_catchup_store_left(inttobase64(yxx, idx, 2));   /* not the one out now */
   if (server_ads[idx]) {
     /* Free channel array if present */
     if (server_ads[idx]->channels) {
@@ -4489,18 +4493,32 @@ void clear_server_ad(struct Client *server)
   history_recv_peers_linked(storage_peers_linked());
 }
 
-/** Re-flood every known storage advertisement to a newly linked peer,
- * on behalf of each ad's owner.  Only the owner self-advertises (CH A S
- * at END_OF_BURST_ACK), so a server already behind a hub was never made
- * known to a peer that links later -- its ad stays NULL there and it is
- * never federated to, an asymmetric look-alike of the SOLO condition
- * (audit 2026-09-06 #21).  Skips servers reached VIA the new peer (they
- * are on its side and it already knows them). */
-void chathistory_reflood_ads(struct Client *newpeer)
+static int send_channel_advertisements(struct Client *server);
+
+/** Both bursts with @a newpeer are done: our own storage ad, then every
+ * known storage advertisement re-flooded to it on behalf of each ad's
+ * owner.  Only the owner self-advertises, so a server already behind a
+ * hub was never made known to a peer that links later -- its ad stays
+ * NULL there and it is never federated to, an asymmetric look-alike of
+ * the SOLO condition (audit 2026-09-06 #21).  Skips servers reached VIA
+ * the new peer (they are on its side and it already knows them). */
+
+void chathistory_link_ready(struct Client *newpeer)
 {
   int si;
   if (!newpeer || !IsServer(newpeer))
     return;
+  /* Ours first.  The retention tells the peer how far back our history
+   * really goes: the configured retention, or less once oldest-overall
+   * eviction left a coverage floor inside it (later changes go out as CH A
+   * R, chathistory_coverage_changed).  A trailing K says we answer CH Q K,
+   * the children request (W5 Task 14), unless CHATHISTORY_FED_CHILDREN is
+   * off.  Only when we store (CHATHISTORY_STORE), not just relay. */
+  if (feature_bool(FEAT_CHATHISTORY_STORE)) {
+    sendcmdto_one(&me, CMD_CHATHISTORY, newpeer, "A S %d%s", history_coverage_days(),
+                  feature_bool(FEAT_CHATHISTORY_FED_CHILDREN) ? " K" : "");
+    send_channel_advertisements(newpeer);   /* Layer 1: CH A F */
+  }
   for (si = 0; si < MAX_AD_SERVERS; si++) {
     struct ChathistoryAd *ad = server_ads[si];
     struct Client *owner;
@@ -4912,18 +4930,15 @@ static int channel_ad_callback(const char *channel, void *data)
   return 0;  /* Continue enumeration */
 }
 
-/** Send channel advertisements to a specific server.
- * Called after END_OF_BURST_ACK to advertise our local history channels.
+/** Send channel advertisements to a specific server, once both bursts
+ * with it are done (chathistory_link_ready).
  * @param[in] server Server to send advertisements to.
  * @return Number of channels advertised, or -1 on error.
  */
-int send_channel_advertisements(struct Client *server)
+static int send_channel_advertisements(struct Client *server)
 {
   struct ChannelAdCtx ctx;
   int count;
-
-  if (!feature_bool(FEAT_CHATHISTORY_STORE))
-    return 0;  /* Only storage servers advertise channels */
 
   ctx.target = server;
   ctx.buffer[0] = '\0';
@@ -5029,7 +5044,7 @@ static int coverage_advertised = -1;
  * committed oldest-overall slice, about once a second during a drain, and
  * at every pass start; the value changes far more rarely.  Links that
  * come up later hear the value of the moment in their CH A S
- * (ms_end_of_burst).  Main thread, never inside a store: it sends. */
+ * (chathistory_link_ready).  Main thread, never inside a store: it sends. */
 void chathistory_coverage_changed(void)
 {
   int now;
@@ -5264,6 +5279,9 @@ struct RdxCatchup {
   int      round;
   uint64_t start_ms;      /* when this round was issued */
   uint64_t last_ms;       /* newest row time seen (for a truncated continuation) */
+  int      left;          /* the store left while this was out: a return
+                           * starts its own catch-up, and this one, when it
+                           * ends, starts nothing more (rdx_catchup_store_left) */
 };
 
 static struct FedRequest *find_fed_request(const char *reqid);
@@ -5378,12 +5396,18 @@ static void complete_redact_catchup(struct FedRequest *req)
   if (!rc)
     return;
 
-  wd = rdx_watermark_decide(req->cut, req->fed_truncated, rc->round, RDX_CATCHUP_ROUNDS,
-                            rc->last_ms, rc->start_ms, &wm);
+  /* The store left while this was out: the answer may be another store's
+   * (a hub that took the SQUIT first answers from its own index), so it
+   * moves no watermark -- it is cut, as a timeout is.  The rows applied
+   * stand: each is a redaction, whoever sent it. */
+  wd = rdx_watermark_decide(req->cut || rc->left, req->fed_truncated, rc->round,
+                            RDX_CATCHUP_ROUNDS, rc->last_ms, rc->start_ms, &wm);
   if (wd != RDX_WM_KEEP)
     history_redact_watermark_set(rc->store_name, wm);
 
-  if (wd == RDX_WM_KEEP && unread)
+  if (wd == RDX_WM_KEEP && rc->left)
+    ircd_snprintf(0, why, sizeof why, "the store left, watermark kept");
+  else if (wd == RDX_WM_KEEP && unread)
     ircd_snprintf(0, why, sizeof why, "%d row(s) unread, watermark kept", unread);
   else if (wd == RDX_WM_KEEP && req->cut)
     ircd_snprintf(0, why, sizeof why, "cut, watermark kept");
@@ -5403,6 +5427,11 @@ static void complete_redact_catchup(struct FedRequest *req)
   log_write(LS_SYSTEM, L_NOTICE, 0,
             "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s; %s",
             rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, why);
+
+  /* The store left while this was out: its return started a catch-up of
+   * its own, which owns the next round and any retry. */
+  if (rc->left)
+    return;
 
   {
     int idx = base64toint(rc->store_yxx);
@@ -5427,6 +5456,29 @@ static void complete_redact_catchup(struct FedRequest *req)
       }
     }
   }
+}
+
+/** The REDACT catch-up out to the store @a yxx, or NULL; one that store
+ * left while it was out does not count. */
+static struct RdxCatchup *rdx_catchup_out(const char *yxx)
+{
+  int i;
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i] && fed_requests[i]->completion_cb == complete_redact_catchup) {
+      struct RdxCatchup *rc = (struct RdxCatchup *)fed_requests[i]->cb_data;
+      if (rc && !rc->left && !strcmp(rc->store_yxx, yxx))
+        return rc;
+    }
+  return NULL;
+}
+
+/** The store @a yxx left: a catch-up out to it can only time out, and a
+ * return under the same numeric starts a new one (clear_server_ad). */
+static void rdx_catchup_store_left(const char *yxx)
+{
+  struct RdxCatchup *rc;
+  while ((rc = rdx_catchup_out(yxx)))
+    rc->left = 1;
 }
 
 static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms,
@@ -5498,6 +5550,12 @@ static void redact_catchup_kick(unsigned int store_num)
     return;
   server = FindNServer(inttobase64(yxx, (int)store_num, 2));
   if (!server || server == &me)
+    return;
+  /* One catch-up per store at a time: in a netjoin its ad can reach us
+   * twice (relayed live, and again in a peer's reflood), and each is a
+   * return (ad_store_back).  A store that relinked is not the one still
+   * out: that one was marked as it left. */
+  if (rdx_catchup_out(yxx))
     return;
   wm = history_redact_watermark_get(cli_name(server));   /* its own (H4) */
   if (!start_redact_catchup(yxx,
@@ -9630,8 +9688,9 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
       ad->features = ch_ad_features(ad->letters);
       ad->last_update = CurrentTime;
       /* Back -- but not caught up until the burst that carries its state
-       * here has ended.  A store sends CH A S when OUR end of burst reaches
-       * it, ungated; when it (or any server on the path to it) has gated
+       * here has ended.  A store sends CH A S once both bursts with its
+       * link are done (chathistory_link_ready), but a hop further along
+       * may still be bursting: when any server on the path to it has gated
        * its burst toward its uplink, that burst tail and EB are still held,
        * and the serv_butone lines meanwhile (REDACT, KICK, TOPIC ...) are
        * dropped.

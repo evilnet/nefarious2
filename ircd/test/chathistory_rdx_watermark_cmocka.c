@@ -387,7 +387,16 @@ static void a_continuing_round_and_the_retry_stay_with_their_store(void **state)
   assert_ptr_equal(asks[2].to, &store_c);
   assert_int_equal(asks[2].since, MS(T0 - 5000));
 
-  /* B's retry (its timer came round): asked from B's own mark. */
+  /* While B's round is out a kick asks nothing: one catch-up per store
+   * at a time (redact_catchup_kick). */
+  redact_catchup_kick((unsigned int)base64toint("BB"));
+  assert_int_equal(nasks, 3);
+
+  /* B's round times out (a cut: no mark moves), and its retry comes
+   * round: asked from B's own mark. */
+  request_of(0)->cut = 1;
+  answer(0, 0, 0);
+  assert_int_equal(nsets, 1);
   redact_catchup_kick((unsigned int)base64toint("BB"));
   assert_int_equal(nasks, 4);
   assert_ptr_equal(asks[3].to, &store_b);

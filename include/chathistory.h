@@ -41,9 +41,12 @@ extern int server_retention_covers(struct Client *server, time_t when);
 extern void clear_server_ad(struct Client *server);
 extern void chathistory_report_ads(struct Client *to, const struct StatDesc *sd,
                                    char *param);
-extern void chathistory_reflood_ads(struct Client *newpeer);
+/** Both bursts with @a link are done (its EB with our burst to it out, or
+ * the release of our gated burst): the storage ads go to it, once -- ours
+ * (CH A S with our coverage, and our channel ads) when we store, then
+ * every other store's known here. */
+extern void chathistory_link_ready(struct Client *link);
 extern void chathistory_server_eob(struct Client *server);
-extern int send_channel_advertisements(struct Client *cptr);
 extern void broadcast_channel_advertisement(const char *channel);
 extern void chathistory_init_callbacks(void);
 
