@@ -37,6 +37,18 @@ struct MdSyncEobEntry {
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
+/** M1: the longest resume key a requester takes, NUL included. */
+#define MDSYNC_RESUME_KEYLEN 160
+
+/** M1: the most resumed asks one account's paging makes of a link
+ * (MDSYNC_RESUME_PAGES * 128 rows past the first answer); past it the
+ * rest is left to the next pull. */
+#define MDSYNC_RESUME_PAGES 64
+
+/** M1: size of a link's ring of attach-pull pagings in flight
+ * (MdSyncLink.resume_ask). */
+#define MDSYNC_RESUME_RING 32
+
 struct MdSyncLink {
   struct md_chunk chunk;  /**< reassembly state for a `+`-continued row */
   /** The channel this link is bursting that lost on TS to ours (its
@@ -71,6 +83,42 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
+  /** M1: the accounts the sweep's last answer was cut for, each with the
+   * key to resume after ("" = the first), asked one at a time, under the
+   * sweep's own sequence, before its next batch: the sweep keeps one
+   * request in flight however many of its accounts are cut. */
+  struct {
+    char account[ACCOUNTLEN + 1];
+    char key[MDSYNC_RESUME_KEYLEN];
+    unsigned int pages;            /**< resumed asks made of it so far */
+  } eob_resume[16];
+  unsigned int eob_resume_count;   /**< entries in eob_resume, a stack */
+  /** M1: the resumed ask the sweep has in flight, when eob_resume_seq is
+   * eob_outstanding_seq (0 = a batch is): its answer's mark is taken
+   * only for this account and only past this key. */
+  unsigned long eob_resume_seq;
+  char eob_resume_account[ACCOUNTLEN + 1];   /**< folded */
+  char eob_resume_key[MDSYNC_RESUME_KEYLEN];
+  unsigned int eob_resume_pages;   /**< its count of resumed asks */
+  unsigned int eob_resume_sent;    /**< resumed asks sent this sweep, for
+                                      *   the completion log line */
+
+  /** M1: the attach pulls (sequence 0) this server is paging from this
+   * link, an account at a time: the key it last asked from, how many
+   * resumed asks it made, and when.  A seq-0 answer carries no request
+   * identity, so an entry stays MDSYNC_FRESH_WINDOW after its last ask;
+   * while it does, a mark is taken for the account only past its key,
+   * and a new cut of it starts no second paging.  A ring; the folded
+   * account name ("" = free). */
+  struct {
+    char account[ACCOUNTLEN + 1];
+    char key[MDSYNC_RESUME_KEYLEN];
+    unsigned int pages;
+    time_t at;
+  } resume_ask[MDSYNC_RESUME_RING];
+  unsigned int resume_ask_next;    /**< the ring's next slot to reuse */
+  time_t resume_drop_logged;       /**< CurrentTime of the last log line
+                                      *   for a cut mark dropped (0 = none) */
 
   /** Review b4: the accounts this server pulled back from this link after
    * answering its pull of an account we hold a CLEAR floor for, with when
@@ -203,21 +251,47 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
                                  const char *key, const char *value, int vis);
 
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
- * @a n account names in @a accounts, send every stored version (live row
- * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
- * ...); when @a scope is 'A', also send up to 256 of that account's
- * newest-by-timestamp read markers as "MR account target ts" (the
- * channel's canonical spelling when the target names a live channel).
- * Finishes with "MD . seq" regardless of scope or whether anything else
- * was sent. A no-op when @a link is not IRCv3-aware.
+ * @a n account names in @a accounts, send the newest stored versions
+ * (live row or tombstone, up to 128) via metadata_emit_versioned(&me,
+ * link, NULL, ...); when @a scope is 'A', also send up to 256 of that
+ * account's newest-by-timestamp read markers as "MR account target ts"
+ * (the channel's canonical spelling when the target names a live
+ * channel).  Finishes with "MD . seq", followed (M1) by the accounts
+ * whose rows were cut, comma-separated, when any was.
+ *
+ * With @a resume (one account; M1), the request picks up a cut answer:
+ * rows only, in store-key order after the folded key @a resume ("" from
+ * the first), up to 128; when more remain (or the store failed part
+ * way) the end line is "MD . seq <acct> +<last key walked that can be a
+ * cursor>", for the next ask.
+ * A no-op when @a link is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
  * @param[in] seq The request's sequence number, echoed back in "MD .".
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to answer for.
  * @param[in] n Number of entries in @a accounts.
+ * @param[in] resume NULL, or the key to resume after (n is then 1).
  */
 extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
-                               char scope, char *accounts[], int n);
+                               char scope, char *accounts[], int n,
+                               const char *resume);
+
+/** "MD . <seq> <acct>[,<acct>...] [+<key>]" from @a link (M1): its answer
+ * was cut for these accounts.  Ask @a link for the rest of each, rows
+ * only: "MD ? 0 R <acct> +<key>", from @a resume when given (one
+ * account: a resumed answer cut again), else from the first key.  Every
+ * account of an end-of-burst sweep's answer (@a seq not 0) is paged; of
+ * an attach pull's, only one this server holds no row of (an account
+ * with more rows than an answer holds is cut at every pull).  A mark
+ * with a key is taken only for the account whose resumed ask is in
+ * flight, only when the key sorts after the one asked from, and only
+ * for MDSYNC_RESUME_PAGES asks; any other is dropped and logged, so a
+ * peer that names the same key, or another account, ends the paging.
+ * Only a peer that sends a cut mark is re-asked, so an answerer without
+ * this never sees the resumed form.  Malformed input is ignored.
+ */
+extern void mdsync_on_pull_cut(struct Client *link, unsigned long seq,
+                               char *accounts, const char *resume);
 
 /** Notice an MD write that exceeded this server's METADATA limits for a
  * peer's row (m_metadata.c metadata_check_received(): a UTF-8 value that
@@ -254,6 +328,13 @@ extern void mdsync_session_miss_notice(struct Client *link,
                                        size_t total, size_t qualified);
 extern void mdsync_limit_notice(struct Client *link, const char *target,
                                 const char *key, const char *why);
+
+/** A stamped row of @a account came from a link (M1): if this server
+ * held no row of it until now, the account is noted fresh for
+ * MDSYNC_FRESH_WINDOW, so an attach pull soon after still pages its
+ * answer.  Called before the row is stored.
+ */
+extern void mdsync_note_row(const char *account);
 
 /** Pull an account's rows (and, for a local attach, its read markers)
  * from every other direct fork peer, called at the end of

@@ -1007,6 +1007,22 @@ extern int metadata_account_foreach_version(const char *account,
                        int (*cb)(const char *key, const struct md_version *v, void *arg),
                        void *arg);
 
+/** Visit @a account's stamped rows, live and tombstone, in store-key
+ * order, starting after the (folded) key @a after ("" starts at the
+ * first).  A pull answer resumed where an earlier one was cut (M1):
+ * the walk seeks, so a resumed answer costs the rows it sends, not the
+ * account's whole store.  Live rows, tombstones, and rows stored before
+ * stamps existed (at 0.0.0), as metadata_account_foreach_version visits
+ * them.  The key handed to @a cb is the stored, folded one.
+ * @param[in] cb Called once per row; a nonzero return stops the walk.
+ * @return the number of rows visited, or -1 on error (a store error
+ *         part way too, after @a cb has seen rows: not the end of them).
+ */
+extern int metadata_account_foreach_version_after(const char *account,
+                       const char *after,
+                       int (*cb)(const char *key, const struct md_version *v, void *arg),
+                       void *arg);
+
 /** Apply an account-store change to every IsUser client logged into
  * @a account, local or remote: updates the in-memory MetadataEntry list
  * (metadata_apply_client_memory's per-client half) and the mode-sync
