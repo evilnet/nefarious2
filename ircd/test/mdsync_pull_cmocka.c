@@ -15,7 +15,12 @@
  *  - once the window has passed every link is asked again;
  *  - the CLEAR pull back (mdsync_pullback_due) keeps a window of its own:
  *    an attach pull of the link does not stand in for it (it may have come
- *    before the floor), and it is made once per link per window.
+ *    before the floor), and it is made once per link per window;
+ *  - (M2) an attach, local or remote, and the end-of-burst sweep ask for
+ *    rows and read markers;
+ *  - (M2) the answer's read-marker walk sends the newest markers and
+ *    stops after MDSYNC_MAX_MARKER_VISIT of them, however many the
+ *    account has.
  *
  * metadata_sync.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -44,6 +49,7 @@
 time_t CurrentTime;
 int log_inassert;
 struct Client me;
+struct Client *GlobalClientList;
 
 int metadata_lmdb_is_available(void) { return 1; }
 void db_casefold_bytes(char *out, const char *in, size_t len)
@@ -59,8 +65,9 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   (void)subsys; (void)severity; (void)flags; (void)fmt;
 }
 
-/** The pulls sent: which link, and the line. */
-#define MAX_SENT 16
+/** The pulls sent: which link, and the line.  Room for a pull answer:
+ * MDSYNC_MAX_MARKERS MR lines and its closing line. */
+#define MAX_SENT (MDSYNC_MAX_MARKERS + 16)
 static struct { struct Client *to; char line[128]; } sent[MAX_SENT];
 static int n_sent;
 
@@ -74,6 +81,79 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   vsnprintf(sent[n_sent].line, sizeof(sent[n_sent].line), pattern, ap);
   va_end(ap);
   sent[n_sent++].to = to;
+}
+
+/* The store an answer reads: no rows, no CLEAR floor, and the read
+ * markers the case sets -- n_markers of them, target "#t<i>", at the
+ * timestamp marker_ts(i).  Walked in target order, as the store does,
+ * until the callback asks it to stop. */
+static int n_markers;
+static int marker_ts_of(int i);
+static int markers_visited;
+
+int metadata_account_foreach_version(const char *account,
+    int (*cb)(const char *key, const struct md_version *v, void *arg),
+    void *arg)
+{
+  (void)account; (void)cb; (void)arg;
+  return 0;
+}
+
+int metadata_readmarker_foreach(const char *account,
+    int (*cb)(const char *target, const char *ts, void *arg), void *arg)
+{
+  char target[16], ts[32];
+  int i;
+  (void)account;
+  markers_visited = 0;
+  for (i = 0; i < n_markers; i++) {
+    snprintf(target, sizeof(target), "#t%05d", i);
+    snprintf(ts, sizeof(ts), "%010d.000", marker_ts_of(i));
+    markers_visited++;
+    if (cb(target, ts, arg) != 0)
+      break;
+  }
+  return markers_visited;
+}
+
+int metadata_account_floor_in_force(const char *account)
+{
+  (void)account;
+  return 0;
+}
+
+struct Channel *hSeekChannel(const char *name)
+{
+  (void)name;
+  return NULL;
+}
+
+/* Reached only through a row, and the store above has none. */
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  (void)from; (void)cmd; (void)tok; (void)one; (void)pattern;
+  fail();
+}
+int md_stamp_format(char *buf, size_t len, const struct md_stamp *st)
+{
+  (void)buf; (void)len; (void)st;
+  fail();
+  return 0;
+}
+int md_key_replicable(const char *key)
+{
+  (void)key;
+  fail();
+  return 0;
+}
+int md_topn_insert(struct md_stamp *kept, int *slot, int *count, int cap,
+                   const struct md_stamp *st)
+{
+  (void)kept; (void)slot; (void)count; (void)cap; (void)st;
+  fail();
+  return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,6 +322,170 @@ static void a_pull_back_keeps_its_own_window(void **state)
   assert_int_equal(mdsync_pullback_due(&b.cli, "ann"), 1);
 }
 
+/** M2: a remote attach asks for rows and read markers too ('A'): this
+ * server stores and relays the markers, and in a chain that is how a
+ * split-era marker on the far side reaches the account's own server. */
+static void a_remote_attach_asks_for_markers_too(void **state)
+{
+  static struct Client remote;
+  (void)state;
+  link_up(&b);
+  link_up(&c);
+  memset(&remote, 0, sizeof(remote));
+  cli_connect(&remote) = &c.con;               /* a user behind C */
+  n_sent = 0;
+  mdsync_on_attach(&remote, "Ann");
+  assert_int_equal(pulls_to(&b), 1);            /* "? 0 A Ann" */
+  assert_int_equal(pulls_to(&c), 1);
+}
+
+/** M2: the end-of-burst sweep asks for every account's rows and read
+ * markers ('A'), whether or not a client of it is here.  Ann is on C's
+ * side, with no client here: before M2 the sweep asked her at 'R'. */
+static void the_sweep_asks_for_markers_too(void **state)
+{
+  static struct User u;
+  static struct Client remote;
+  (void)state;
+  link_up(&b);
+  link_up(&c);
+  memset(&u, 0, sizeof(u));
+  memset(&remote, 0, sizeof(remote));
+  strcpy(u.account, "Ann");
+  cli_user(&remote) = &u;
+  cli_status(&remote) = STAT_USER;
+  cli_connect(&remote) = &c.con;                /* a user behind C */
+  SetAccount(&remote);
+  GlobalClientList = &remote;
+  n_sent = 0;
+  mdsync_link_eob(&b.cli);
+  GlobalClientList = NULL;
+  assert_int_equal(n_sent, 1);
+  assert_ptr_equal(sent[0].to, &b.cli);
+  assert_string_equal(sent[0].line, "? 1 A ann");
+  n_sent = 0;
+  mdsync_on_attach(&remote, "Ann");             /* the sweep noted it */
+  assert_int_equal(pulls_to(&b), 0);
+  assert_int_equal(pulls_to(&c), 1);
+}
+
+/** M2 fix round: the sweep asks the accounts with a client here first,
+ * and notes an account as its batch goes.  One still queued behind the
+ * first batch has not been asked: an attach of it asks the link itself;
+ * one in the batch out is not asked twice. */
+static void the_sweep_notes_a_batch_as_it_goes(void **state)
+{
+  static struct User uu[21];
+  static struct Client rc[20];
+  char name[8];
+  const char *queued = NULL;
+  int i;
+  (void)state;
+
+  link_up(&b);
+  memset(uu, 0, sizeof(uu));
+  memset(rc, 0, sizeof(rc));
+  GlobalClientList = NULL;
+  for (i = 0; i < 20; i++) {                    /* remote: on b's side */
+    snprintf(uu[i].account, sizeof(uu[i].account), "r%02d", i);
+    cli_user(&rc[i]) = &uu[i];
+    cli_status(&rc[i]) = STAT_USER;
+    cli_connect(&rc[i]) = &b.con;               /* from b */
+    SetAccount(&rc[i]);
+    cli_next(&rc[i]) = i < 19 ? &rc[i + 1] : &user;
+  }
+  strcpy(uu[20].account, "Ann");                /* ours, listed last */
+  cli_user(&user) = &uu[20];
+  cli_status(&user) = STAT_USER;
+  SetAccount(&user);
+  cli_next(&user) = NULL;
+  GlobalClientList = &rc[0];
+
+  n_sent = 0;
+  mdsync_link_eob(&b.cli);
+  GlobalClientList = NULL;
+  assert_int_equal(n_sent, 1);
+  assert_ptr_equal(sent[0].to, &b.cli);
+  assert_int_equal(strncmp(sent[0].line, "? 1 A ann,", 10), 0);   /* ours first */
+
+  for (i = 0; i < 20 && !queued; i++) {
+    snprintf(name, sizeof(name), ",r%02d", i);
+    if (!strstr(sent[0].line, name))
+      queued = uu[i].account;
+  }
+  assert_non_null(queued);                      /* 21 accounts: 5 wait */
+
+  n_sent = 0;
+  mdsync_on_attach(&user, "Ann");               /* in the batch out */
+  assert_int_equal(n_sent, 0);
+  for (i = 0; i < 20; i++)
+    if (uu[i].account == queued)
+      break;
+  mdsync_on_attach(&rc[i], queued);             /* queued: not asked yet */
+  assert_int_equal(n_sent, 1);
+  assert_ptr_equal(sent[0].to, &b.cli);
+}
+
+/* ------------------------------------------------------------------ */
+/* The answer's read-marker walk                                       */
+/* ------------------------------------------------------------------ */
+
+static int marker_order;   /* 0: rising with the target, 1: shuffled */
+
+static int marker_ts_of(int i)
+{
+  if (marker_order == 0)
+    return 1000000 + i;
+  return 1000000 + (int)(((unsigned int)i * 7919u) % (unsigned int)n_markers);
+}
+
+/** M2 fix round: with every pull asking 'A', an account with very many
+ * markers must not stall each answer.  The walk stops after
+ * MDSYNC_MAX_MARKER_VISIT markers and sends the newest it saw. */
+static void the_marker_walk_stops_at_its_visit_cap(void **state)
+{
+  (void)state;
+  link_up(&b);
+  marker_order = 0;
+  n_markers = MDSYNC_MAX_MARKER_VISIT + 5000;
+  n_sent = 0;
+  mdsync_answer_pull(&b.cli, 7, 'A', (char *[]){ "Ann" }, 1);
+  assert_int_equal(markers_visited, MDSYNC_MAX_MARKER_VISIT + 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  assert_string_equal(sent[0].line, "Ann #t07936 0001007936.000");
+  assert_string_equal(sent[MDSYNC_MAX_MARKERS - 1].line,
+                      "Ann #t08191 0001008191.000");
+  assert_string_equal(sent[MDSYNC_MAX_MARKERS].line, ". 7");
+}
+
+/** The walk keeps the newest MDSYNC_MAX_MARKERS whatever order their
+ * timestamps come in, and sends them oldest first.  Marker i's timestamp
+ * is 1000000 + (i * 7919 % 1000), a permutation of 0..999, so the newest
+ * are those whose permuted value is 744..999. */
+static void the_answer_sends_the_newest_markers(void **state)
+{
+  char line[64];
+  int i, k;
+  (void)state;
+  link_up(&b);
+  marker_order = 1;
+  n_markers = 1000;
+  n_sent = 0;
+  mdsync_answer_pull(&b.cli, 7, 'A', (char *[]){ "Ann" }, 1);
+  assert_int_equal(markers_visited, n_markers);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  for (i = 0; i < MDSYNC_MAX_MARKERS; i++) {
+    for (k = 0; k < n_markers; k++)
+      if (marker_ts_of(k) == 1000000 + 744 + i)
+        break;
+    snprintf(line, sizeof(line), "Ann #t%05d %010d.000", k,
+             marker_ts_of(k));
+    assert_ptr_equal(sent[i].to, &b.cli);
+    assert_string_equal(sent[i].line, line);
+  }
+  assert_string_equal(sent[MDSYNC_MAX_MARKERS].line, ". 7");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -250,6 +494,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_link_that_came_back_is_asked_again, setup, teardown),
     cmocka_unit_test_setup_teardown(past_the_window_every_link_is_asked, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pull_back_keeps_its_own_window, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_remote_attach_asks_for_markers_too, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_sweep_asks_for_markers_too, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_sweep_notes_a_batch_as_it_goes, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_its_visit_cap, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_answer_sends_the_newest_markers, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

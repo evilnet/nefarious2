@@ -20,11 +20,10 @@ struct Client;
 
 /** One account queued in a link's EOB re-pull sweep (Task 10): its
  * folded name (the same casefold every store key and the attach-pull
- * dedup table use) and the scope ('A' or 'R') it will be asked at.
+ * dedup table use).  Every one is asked at scope 'A' (M2).
  */
 struct MdSyncEobEntry {
   char account[ACCOUNTLEN + 1];
-  char scope;
 };
 
 /** Per-link state for the stamped account-metadata sync protocol,
@@ -58,7 +57,7 @@ struct MdSyncLink {
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
-   * 'A'-scope entries first, then 'R'-scope), drained in <=16-account
+   * at scope 'A'), drained in <=16-account
    * batches by mdsync_eob_send_next(), one batch in flight at a time.
    * NULL when no sweep is in progress (also its state right after
    * mdsync_link_free() -- the queue dies with the link). */
@@ -259,16 +258,17 @@ extern void mdsync_session_miss_notice(struct Client *link,
 extern void mdsync_limit_notice(struct Client *link, const char *target,
                                 const char *key, const char *why);
 
-/** Pull an account's rows (and, for a local attach, its read markers)
- * from every other direct fork peer, called at the end of
+/** Pull an account's rows and read markers from every other direct
+ * fork peer, called at the end of
  * metadata_load_account() -- i.e. at every point an account attaches to
  * a client, local or remote (register_user, SVSMODE/server MODE +r,
  * post-reg REGISTER, S2S ACCOUNT R/M/legacy-AC, the pre-reg LOC reply,
  * SASL reauth, and bouncer ghost restore at startup).
  *
- * A no-op when storage is unavailable.  Scope is 'A' (rows + markers)
- * when @a cptr is a local client (MyConnect), else 'R' (rows only) --
- * markers are only useful to notify a client THIS server owns.  Skips a
+ * A no-op when storage is unavailable.  Scope is 'A' (rows + markers),
+ * for a remote @a cptr too (M2): this server stores the markers and
+ * relays them on, and in a chain that is the only way a split-era marker
+ * on the far side reaches the account's own server.  Skips a
  * remote @a cptr still mid-burst from this server's point of view
  * (Task 10's EOB queue re-pulls it once the burst ends instead).
  * Otherwise sends "MD ? 0 <scope> <account>" (seq 0: unqueued, Task 10's
@@ -289,12 +289,13 @@ extern void mdsync_on_attach(struct Client *cptr, const char *account);
  * missed writes, so every account attached anywhere on the network is
  * asked of it, not just the ones it introduced.  Walks GlobalClientList
  * for IsUser && IsAccount clients, dedupes by folded account name, and
- * scopes each one 'A' if any client of it is local (MyConnect; a held
- * ghost counts) or 'R' otherwise.  Queues every one of them regardless
- * of mdsync_on_attach's 60s window (another peer's pull may have
- * already satisfied it; this relinking link still needs asking), 'A'
- * entries first, then 'R', and immediately notes each pulled from
- * @a link so a near-simultaneous attach pull does not also ask it.
+ * asks each at scope 'A' (rows + markers, as mdsync_on_attach).
+ * Queues every one of them regardless of mdsync_on_attach's 60s window
+ * (another peer's pull may have already satisfied it; this relinking
+ * link still needs asking), the accounts with a client here first,
+ * and notes each pulled from @a link as its batch goes, so an attach
+ * pull while that batch is out does not ask it again (one still queued
+ * is asked by the attach: the sweep has not asked it yet).
  * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
  * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no

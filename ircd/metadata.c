@@ -3412,8 +3412,8 @@ void metadata_load_account(struct Client *cptr, const char *account)
   cli_metadata(cptr) = list;
 
   /* W4 Task 9: every caller of this function is a point an account
-   * attaches to a client -- pull its rows (and, for a local attach, its
-   * read markers) from the other fork peers, in case this server missed
+   * attaches to a client -- pull its rows and read markers from the
+   * other fork peers, in case this server missed
    * an update made while split off.  Self-guarded (storage, the 60s
    * dedup table, a mid-burst remote attach); see mdsync_on_attach. */
   mdsync_on_attach(cptr, account);
