@@ -92,27 +92,35 @@ void hm_lend_copy_tags(struct HistoryMessage *kept, const struct HistoryMessage 
     ircd_strncpy(kept->client_tags, copy->client_tags, sizeof(kept->client_tags));
 }
 
+/** Are @a m and @a check the same message (hm_find_dup's test)? */
+static int hm_same_message(const struct HistoryMessage *m,
+                           const struct HistoryMessage *check)
+{
+  const char *mc, *cc;
+
+  /* Exact msgid match */
+  if (strcmp(m->msgid, check->msgid) == 0)
+    return 1;
+  /* Semantic duplicate: same timestamp + sender + type + content.
+   * Catches the same message stored on different servers with
+   * different msgids (e.g. Bj-* on hub vs AC-* on leaf). */
+  if (m->type != check->type
+      || strcmp(m->timestamp, check->timestamp)
+      || strcmp(m->sender, check->sender))
+    return 0;
+  mc = m->dyn_content ? m->dyn_content : m->content;
+  cc = check->dyn_content ? check->dyn_content : check->content;
+  return strcmp(mc, cc) == 0;
+}
+
 struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
                                    const struct HistoryMessage *check)
 {
   struct HistoryMessage *m;
-  const char *check_content = check->dyn_content ? check->dyn_content : check->content;
 
-  for (m = list; m; m = m->next) {
-    /* Exact msgid match */
-    if (strcmp(m->msgid, check->msgid) == 0)
+  for (m = list; m; m = m->next)
+    if (hm_same_message(m, check))
       return m;
-    /* Semantic duplicate: same timestamp + sender + type + content.
-     * Catches the same message stored on different servers with
-     * different msgids (e.g. Bj-* on hub vs AC-* on leaf). */
-    if (m->type == check->type
-        && strcmp(m->timestamp, check->timestamp) == 0
-        && strcmp(m->sender, check->sender) == 0) {
-      const char *m_content = m->dyn_content ? m->dyn_content : m->content;
-      if (strcmp(m_content, check_content) == 0)
-        return m;
-    }
-  }
   return NULL;
 }
 
@@ -143,51 +151,121 @@ int hm_same_copy(const struct HistoryMessage *a, const struct HistoryMessage *b)
   return !a->is_context || strcmp(ra ? ra : rb, a->ctx_parent) == 0;
 }
 
+static int hm_row_cmp(const struct HistoryMessage *a, const struct HistoryMessage *b);
+static int hm_row_qcmp(const void *a, const void *b);
+
+/** The rows of @a list (without its context rows when @a rows_only) as an
+ * array in (time, msgid) order: a peer leg's rows are in arrival order,
+ * each responder's run after the last (H2 fix round).  *@a n its length.
+ * @return The array (MyFree it), NULL when empty. */
+static struct HistoryMessage **hm_rows_vec(struct HistoryMessage *list,
+                                           int rows_only, int *n)
+{
+  struct HistoryMessage *m, **v;
+  int k = 0;
+
+  for (m = list; m; m = m->next)
+    if (!rows_only || !m->is_context)
+      k++;
+  *n = k;
+  if (k == 0)
+    return NULL;
+  v = (struct HistoryMessage **)MyMalloc((size_t)k * sizeof(*v));
+  k = 0;
+  for (m = list; m; m = m->next)
+    if (!rows_only || !m->is_context)
+      v[k++] = m;
+  if (k > 1)
+    qsort(v, (size_t)k, sizeof(*v), hm_row_qcmp);
+  return v;
+}
+
+/** hm_merge's walk, on rows it does not copy: @a a and @a b in (time,
+ * msgid) order, merged into @a out (room for na + nb) with a row that is
+ * the same message as one already kept (hm_same_message) dropped.  Ties
+ * on the millisecond go in msgid order, @a a first on a full tie.  With
+ * @a lend, a kept row takes a dropped copy's client-only tags as
+ * hm_lend_copy_tags lends them.
+ * @return How many rows @a out holds (uncut). */
+static int hm_merge_walk(struct HistoryMessage **a, int na,
+                         struct HistoryMessage **b, int nb, int lend,
+                         struct HistoryMessage **out)
+{
+  int i = 0, j = 0, n = 0, k;
+
+  while (i < na || j < nb) {
+    struct HistoryMessage *pick;
+
+    /* Same-millisecond rows from two legs must land in store-key
+     * order (msgid), or the client's next exact AFTER seek steps past
+     * the sibling the merge emitted first (re-review R10). */
+    if (j >= nb || (i < na && hm_row_cmp(a[i], b[j]) <= 0))
+      pick = a[i++];
+    else
+      pick = b[j++];
+    /* Deduplicate; the kept row takes the dropped one's tags when it has
+     * none (W5 Task 1), and its reply tag only from a copy of the same
+     * message (hm_lend_copy_tags). */
+    for (k = 0; k < n && !hm_same_message(out[k], pick); k++)
+      ;
+    if (k < n) {
+      if (lend)
+        hm_lend_copy_tags(out[k], pick);
+      continue;
+    }
+    out[n++] = pick;
+  }
+  return n;
+}
+
+/** The part of @a n merged rows a page with @a limit keeps: the oldest
+ * when @a keep_oldest, else the newest.  [*@a lo, *@a hi). */
+static void hm_limit_range(int n, int limit, int keep_oldest, int *lo, int *hi)
+{
+  *lo = 0;
+  *hi = n;
+  if (limit < 0)
+    limit = 0;
+  if (n > limit) {
+    if (keep_oldest)
+      *hi = limit;
+    else
+      *lo = n - limit;
+  }
+}
+
 struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
                                 struct HistoryMessage *list2,
                                 int limit, int keep_oldest)
 {
-  struct HistoryMessage *result = NULL, *tail = NULL;
-  struct HistoryMessage *p1 = list1, *p2 = list2;
-  int count = 0;
+  struct HistoryMessage *result = NULL, **tail = &result, **va, **vb, **out;
+  int na, nb, n, lo, hi, i;
 
-  /* Merge-sort both lists by timestamp (both are already chronological).
-   * Collect ALL unique messages first, then truncate to keep the N most
+  /* Collect ALL unique messages first, then truncate to keep the N most
    * recent. The old code greedily filled from list1 first, which meant
    * stale local messages (e.g. typing indicators) could crowd out newer
-   * federated messages. */
+   * federated messages.  Each list is put in order first: a peer leg's
+   * rows come in arrival order (H2 fix round). */
+  va = hm_rows_vec(list1, 0, &na);
+  vb = hm_rows_vec(list2, 0, &nb);
+  if (na + nb == 0)
+    return NULL;
+  out = (struct HistoryMessage **)MyMalloc((size_t)(na + nb) * sizeof(*out));
+  n = hm_merge_walk(va, na, vb, nb, 1, out);
 
-  /* Step 1: Merge both lists into one sorted list (no limit yet) */
-  while (p1 || p2) {
-    struct HistoryMessage *pick, *kept, *copy;
-    if (!p1) {
-      pick = p2; p2 = p2->next;
-    } else if (!p2) {
-      pick = p1; p1 = p1->next;
-    } else {
-      /* Same-millisecond rows from two legs must land in store-key
-       * order (msgid), or the client's next exact AFTER seek steps past
-       * the sibling the merge emitted first (re-review R10). */
-      int c = strcmp(p1->timestamp, p2->timestamp);
-      if (c == 0)
-        c = strcmp(p1->msgid, p2->msgid);
-      if (c <= 0) {
-        pick = p1; p1 = p1->next;
-      } else {
-        pick = p2; p2 = p2->next;
-      }
-    }
+  /* Trim to `limit`.  Direction matters: LATEST/BEFORE and a
+   * descending BETWEEN keep the NEWEST `limit` (drop from the front);
+   * AFTER and an ascending BETWEEN keep the OLDEST `limit` (drop from
+   * the tail) -- keeping the newest for a forward query dropped the
+   * rows right after the anchor, so the client's next AFTER started
+   * past them (audit 2026-09-06 #9).  An AROUND page is not cut here:
+   * its caller merges it uncut and centres it on its reference
+   * (hm_trim_around; W5 Push D -- keeping the newest drifted it off). */
+  hm_limit_range(n, limit, keep_oldest, &lo, &hi);
+  for (i = lo; i < hi; i++) {
+    struct HistoryMessage *pick = out[i];
+    struct HistoryMessage *copy = (struct HistoryMessage *)MyCalloc(1, sizeof(*copy));
 
-    /* Deduplicate; the kept row takes the dropped one's tags when it has
-     * none (W5 Task 1), and its reply tag only from a copy of the same
-     * message (hm_lend_copy_tags). */
-    kept = hm_find_dup(result, pick);
-    if (kept) {
-      hm_lend_copy_tags(kept, pick);
-      continue;
-    }
-
-    copy = (struct HistoryMessage *)MyCalloc(1, sizeof(*copy));
     memcpy(copy, pick, sizeof(*copy));
     copy->next = NULL;
     /* Ownership of the heap content moves to the copy: the merged list
@@ -196,49 +274,20 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
      * free_fed_request afterwards.  Leaving both pointing at the same
      * raw_content/dyn_content was a double free on every federated page
      * with a compressed (>256 B) or multiline local row (2026-09-06).
-     * A dropped duplicate (above) keeps its own: its source frees it. */
+     * A dropped duplicate or a row cut keeps its own: its source frees
+     * it. */
     pick->raw_content = NULL;
     pick->raw_content_len = 0;
     pick->dyn_content = NULL;
     pick->dyn_content_len = 0;
-    if (!result) {
-      result = tail = copy;
-    } else {
-      tail->next = copy;
-      tail = copy;
-    }
-    count++;
+    *tail = copy;
+    tail = &copy->next;
   }
-
-  /* Step 2: trim to `limit`.  Direction matters: LATEST/BEFORE and a
-   * descending BETWEEN keep the NEWEST `limit` (drop from the front);
-   * AFTER and an ascending BETWEEN keep the OLDEST `limit` (drop from
-   * the tail) -- keeping the newest for a forward query dropped the
-   * rows right after the anchor, so the client's next AFTER started
-   * past them (audit 2026-09-06 #9).  An AROUND page is not cut here:
-   * its caller merges it uncut and centres it on its reference
-   * (hm_trim_around; W5 Push D -- keeping the newest drifted it off). */
-  if (count > limit && result) {
-    if (keep_oldest) {
-      struct HistoryMessage *m = result;
-      int i = 1;
-      while (m && i < limit) { m = m->next; i++; }
-      if (m && m->next) {
-        struct HistoryMessage *drop = m->next;
-        m->next = NULL;
-        history_free_messages(drop);
-      }
-    } else {
-      while (count > limit && result) {
-        struct HistoryMessage *old = result;
-        result = result->next;
-        old->next = NULL;
-        history_free_messages(old);
-        count--;
-      }
-    }
-  }
-
+  MyFree(out);
+  if (va)
+    MyFree(va);
+  if (vb)
+    MyFree(vb);
   return result;
 }
 

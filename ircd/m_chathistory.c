@@ -8936,9 +8936,8 @@ static struct HistoryMessage *search_fed_rows(struct FedRequest *req)
     history_free_messages(req->leg.msgs);
     req->leg.msgs = NULL;
   }
-  /* No trim in the merge (its limit is a hard cap, 0 keeps nothing):
-   * the union is sorted and trimmed below.  hm_merge assumes sorted
-   * inputs; responders' rows arrive in reply order, hence the sort. */
+  /* The union, deduplicated and sorted (hm_merge sorts its inputs), then
+   * the newest limit of it. */
   merged = hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0);
   req->local_msgs = NULL;
   req->leg.msgs = NULL;

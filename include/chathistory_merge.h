@@ -42,7 +42,9 @@ extern struct HistoryMessage *hm_find_dup(struct HistoryMessage *list,
 /** Merge two time-ordered row lists into a new one.  Ties on the
  * millisecond go in msgid order; a row that duplicates one already kept
  * (hm_find_dup) is dropped, and the kept row takes the dropped one's
- * client-only tags when it has none of its own.  Each kept row is a copy
+ * client-only tags when it has none of its own.  Either list may be in
+ * any order (a peer leg's is in arrival order): each is sorted by time,
+ * then msgid, first.  Each kept row is a copy
  * that takes over its source's heap content (dyn_content, raw_content):
  * the source rows stay in @a a and @a b for their owner to free.  The
  * result is then cut to @a limit rows: the oldest when @a keep_oldest,

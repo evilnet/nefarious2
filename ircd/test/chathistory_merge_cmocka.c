@@ -602,6 +602,22 @@ static void test_children_wanted_cuts_at_newest_unreceived(void **s)
   history_free_messages(m);
 }
 
+/* LATEST 1 from two responders: B sends the newer q first, C the older p
+ * after it; the page keeps q. */
+static void test_peer_children_wanted_in_arrival_order(void **s)
+{
+  struct HistoryMessage *peer = chain(2, row("q", "3.000", ""), row("p", "1.000", ""));
+  struct HistoryMessage *page;
+
+  (void)s;
+  page = hm_merge(NULL, peer, 1, 0);
+  assert_non_null(page);
+  assert_string_equal(page->msgid, "q");
+  assert_null(page->next);
+  history_free_messages(page);
+  history_free_messages(peer);
+}
+
 /* Every row's context range was received: nothing to ask.  The oldest
  * row passing settles it: one call. */
 static void test_children_wanted_all_received(void **s)
@@ -2537,6 +2553,7 @@ int main(void)
     cmocka_unit_test(test_responder_skip_keeps_redacts),
     cmocka_unit_test(test_idset_duplicates_do_not_overflow),
     cmocka_unit_test(test_children_wanted_cuts_at_newest_unreceived),
+    cmocka_unit_test(test_peer_children_wanted_in_arrival_order),
     cmocka_unit_test(test_children_wanted_all_received),
     cmocka_unit_test(test_children_wanted_none_received_skips_context),
     cmocka_unit_test(test_children_wanted_max),
