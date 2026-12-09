@@ -1711,8 +1711,9 @@ ml_check_channel_text(const char *text, void *v)
  *     limit; +N), then relay_channel_text() line by line (+C, +c; +S
  *     strips the line, and a line +S leaves empty refuses the batch).
  *     A blank line is no message of its own and is not tested.
- *     A user: relay_private_refused() (target limit, SILENCE, +R, +D,
- *     +q), about the target user; its devices are served after.
+ *     A user: relay_private_refused() (target limit, +R, +D, +q, then
+ *     SILENCE, which answers the batch as accepted), about the target
+ *     user; its devices are served after.
  * One refused line refuses the whole batch: nothing of it goes anywhere.
  * The refusal is the numeric (or FAIL) the single-line path sends, once
  * for the batch, carrying the batch's label (the caller arms it,
@@ -1734,12 +1735,14 @@ ml_check_channel_text(const char *text, void *v)
  * @param[out] chptr_p The target channel.
  * @param[out] acptr_p The target user.
  * @param[out] utf8_warn Set when a line was sanitised.
+ * @param[out] silenced Set when the target user silences the sender: the
+ *            batch goes on, but only to the sender (#227).
  * @return 0 when the batch may go on, -1 when it is refused (the caller
  *         clears it).
  */
 static int
 ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
-                 struct Client **acptr_p, int *utf8_warn)
+                 struct Client **acptr_p, int *utf8_warn, int *silenced)
 {
   struct Connection *con = cli_connect(sptr);
   int is_notice = (con_ml_is_notice(con) == 1);
@@ -1836,8 +1839,18 @@ ml_batch_refused(struct Client *sptr, int is_channel, struct Channel **chptr_p,
     ctx.chptr = chptr;
     if (ml_lines_check(con_ml_messages(con), ml_check_channel_text, &ctx) < 0)
       return -1;
-  } else if (relay_private_refused(sptr, *acptr_p, is_notice))
-    return -1;
+  } else {
+    int refused = relay_private_refused(sptr, *acptr_p, is_notice);
+
+    /* The target silences the sender: not refused to the sender's face
+     * (#227).  The caller answers the batch as an accepted one is
+     * answered -- the echo, the copies to the sender's devices -- and
+     * delivers, relays, stores and pushes none of it. */
+    if (refused == RELAY_PRIVATE_SILENCED)
+      *silenced = 1;
+    else if (refused)
+      return -1;
+  }
 
   /* +S may have shrunk lines: the count the echo uses. */
   con_ml_total_bytes(con) = ml_lines_bytes(con_ml_messages(con));
@@ -1983,6 +1996,7 @@ process_multiline_batch(struct Client *sptr)
   int utf8_warn = 0;
   int echo_wanted = 0;      /* the echo goes out with the answer (ml_answer) */
   int away_reply = 0;       /* RPL_AWAY goes out with the answer */
+  int silenced = 0;         /* the target silences the sender: answered, not delivered (#227) */
 
   if (!con_ml_batch_id(con)[0])
     return 0;  /* No active batch */
@@ -1996,7 +2010,7 @@ process_multiline_batch(struct Client *sptr)
   /* The target, and every check its lines would get as single messages
    * (ml_batch_refused): before anything below delivers, echoes, stores,
    * pushes or relays any of it. */
-  if (ml_batch_refused(sptr, is_channel, &chptr, &acptr, &utf8_warn) < 0) {
+  if (ml_batch_refused(sptr, is_channel, &chptr, &acptr, &utf8_warn, &silenced) < 0) {
     ml_batch_closed_unsent(sptr);
     return 0;
   }
@@ -2080,8 +2094,12 @@ process_multiline_batch(struct Client *sptr)
     if (member && IsDelayedJoin(member))
       RevealDelayedJoin(member, batch_base_msgid);
   } else {
+    /* Silenced too (#227): RPL_AWAY as for any batch -- the target's away
+     * state is public, so a missing 301 would tell the sender. */
     away_reply = !is_notice && cli_user(acptr) && cli_user(acptr)->away;
-    if (MyUser(acptr))
+    /* Not silenced: the target never sees a silenced batch, so it gets
+     * no free reply to the sender either. */
+    if (MyUser(acptr) && !silenced)
       add_target(acptr, sptr);
   }
 
@@ -2104,8 +2122,12 @@ process_multiline_batch(struct Client *sptr)
   const char *batch_paste_url = NULL;
   static char batch_paste_url_buf[256];
   {
-    const char *url = generate_paste_url(batch_base_msgid,
-                                         batch_paste_secret, sizeof(batch_paste_secret));
+    /* Silenced: no URL.  Its content is stored with the history row,
+     * which a silenced batch does not have, so a URL given to the
+     * sender's own legacy devices would be a dead link. */
+    const char *url = silenced ? NULL
+        : generate_paste_url(batch_base_msgid,
+                             batch_paste_secret, sizeof(batch_paste_secret));
     if (url) {
       ircd_strncpy(batch_paste_url_buf, url, sizeof(batch_paste_url_buf) - 1);
       batch_paste_url = batch_paste_url_buf;
@@ -2253,10 +2275,18 @@ process_multiline_batch(struct Client *sptr)
      * (BX E) which is single-line today.  Cross-server multiline alias
      * mirroring is future work.
      */
-    fallback_count += deliver_multiline_dm_to_one(sptr, acptr, acptr,
+    if (!silenced)
+      fallback_count += deliver_multiline_dm_to_one(sptr, acptr, acptr,
                                 batch_base_msgid, batch_timebuf,
                                 batch_paste_url, is_notice, cmd_str,
                                 0 /* no label preservation for delivery */);
+    else if (MyConnect(acptr) ? !MultilineInUse(acptr)
+             : (!IsServiceClient(acptr)
+                && !ml_route_carries_multiline(cli_user(acptr)->server)))
+      /* Silenced: the fallback WARN the target would have caused, so its
+       * absence does not tell the sender (#227); its devices are counted
+       * below. */
+      fallback_count++;
 
     /* Forward to acptr's session aliases: the target's other devices.
      * Skip sptr itself: when sender and recipient are aliases of the same
@@ -2286,6 +2316,9 @@ process_multiline_batch(struct Client *sptr)
      *     fallback: the ML start line names its target by nick, and a
      *     numeric there would be dropped by every server built before
      *     this change. */
+    /* Silenced (#227): nothing goes to the devices, but each one counts
+     * toward the fallback WARN as it would have, so the WARN's absence
+     * does not tell the sender. */
     if (IsAccount(acptr) && !IsBouncerAlias(acptr)) {
       struct BouncerSession *acptr_sess = bounce_get_session(acptr);
       if (acptr_sess && acptr_sess->hs_alias_count > 0) {
@@ -2299,6 +2332,14 @@ process_multiline_batch(struct Client *sptr)
 
           if (!alias || alias == acptr || alias == sptr || !IsBouncerAlias(alias))
             continue;
+          if (silenced) {
+            if (MyConnect(alias) ? !MultilineInUse(alias)
+                : !(acptr_sess->hs_aliases[i].ba_caps_known
+                    && (caps & BX_CAP_DRAFT_MULTILINE) && (caps & BX_CAP_BATCH)
+                    && (caps & BX_CAP_ECHO_MESSAGE)))
+              fallback_count++;
+            continue;
+          }
           if (MyConnect(alias)) {
             fallback_count += deliver_multiline_dm_to_one(sptr, alias, alias,
                                         batch_base_msgid, batch_timebuf,
@@ -2469,7 +2510,7 @@ process_multiline_batch(struct Client *sptr)
      * got nothing.  Otherwise this server sends the fallback itself, as
      * single-line DMs every server forwards (ml_send_dm_fallback): the
      * same code for a legacy server next to us and for one further on. */
-    if (!MyConnect(acptr)) {
+    if (!silenced && !MyConnect(acptr)) {
       if (ml_route_carries_multiline(cli_user(acptr)->server)) {
         struct Client *target_server = cli_from(acptr);
         char s2s_batch_id[16];
@@ -2674,7 +2715,8 @@ process_multiline_batch(struct Client *sptr)
   log_write(LS_SYSTEM, L_INFO, 0, "multiline: history_is_available=%d, target=%s, msgid=%s",
             history_is_available(), is_channel ? chptr->chname : cli_name(acptr),
             batch_base_msgid);
-  if (history_is_available()) {
+  /* Not a silenced batch: the row is the conversation both sides read. */
+  if (history_is_available() && !silenced) {
     /* Compute total content size from batch messages for dynamic allocation */
     size_t total_content = 0;
     char *history_content;
@@ -2793,7 +2835,7 @@ process_multiline_batch(struct Client *sptr)
    * per push) to unattended recipients.  Not gated on history, like the
    * single-message triggers in ircd_relay.c.  Skip the list walk and the
    * MyMalloc entirely when the feature is off. */
-  if (feature_bool(FEAT_WEBPUSH_NOTIFY) && webpush_store_available()) {
+  if (feature_bool(FEAT_WEBPUSH_NOTIFY) && webpush_store_available() && !silenced) {
     int n = 0, i = 0;
     struct webpush_batch_line *wl;
     char ml_ts[32];
@@ -3785,7 +3827,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
      * Silenced, the batch is dropped silently, as the single line is,
      * and is_silenced() sends the mask back toward the sender's server so
      * that the next message is refused at the origin. */
-    if (is_silenced(face, acptr, 0))
+    if (is_silenced_private(face, acptr))
       return;
     /* The target may answer without spending a target, as for a single
      * line (server_relay_private_message). */

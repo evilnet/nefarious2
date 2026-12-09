@@ -74,6 +74,8 @@ extern int relay_channel_refused(struct Client *sptr, struct Channel *chptr,
 extern const char *relay_channel_text(struct Client *sptr, struct Channel *chptr,
                                       const char *text, const char *mytext,
                                       int targets, int is_notice);
+/** relay_private_refused(): the target silences the sender. */
+#define RELAY_PRIVATE_SILENCED 2
 extern int relay_private_refused(struct Client *sptr, struct Client *acptr,
                                  int is_notice);
 extern void relay_private_accepted(struct Client *sptr, struct Client *acptr,

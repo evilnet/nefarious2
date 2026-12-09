@@ -264,23 +264,26 @@ const char *relay_channel_text(struct Client *sptr, struct Channel *chptr,
  * (its devices are served after, not checked again).
  *
  * Refused by the target limit (ERR_TARGETTOOFAST, from
- * check_target_limit) or SILENCE (no answer) alike for both commands;
- * by +R, +D or +q, answered ERR_ACCOUNTONLY, ERR_PRIVDEAF or
- * ERR_COMMONCHANSONLY naming @a is_notice's command, as before.
+ * check_target_limit) alike for both commands; by +R, +D or +q, answered
+ * ERR_ACCOUNTONLY, ERR_PRIVDEAF or ERR_COMMONCHANSONLY naming @a
+ * is_notice's command, as before; then by SILENCE (nothing said here: the
+ * caller answers the sender as if the message had gone, see
+ * relay_private_silenced()), checked last so a sender that another rule
+ * refuses is told that rule's refusal either way.
  *
  * @param[in] sptr The local sender.
  * @param[in] acptr The target user.
  * @param[in] is_notice Non-zero for a NOTICE.
- * @return 0 when the message may go on, non-zero when it is refused.
+ * @return 0 when the message may go on, RELAY_PRIVATE_SILENCED when the
+ * target silences the sender, another non-zero value when it is refused.
  */
 int relay_private_refused(struct Client *sptr, struct Client *acptr,
                           int is_notice)
 {
   const char *cmd = is_notice ? "NOTICE" : "PRIVMSG";
 
-  if ((!IsChannelService(acptr) &&
-       check_target_limit(sptr, acptr, cli_name(acptr), 0)) ||
-      is_silenced(sptr, acptr, 0))
+  if (!IsChannelService(acptr) &&
+      check_target_limit(sptr, acptr, cli_name(acptr), 0))
     return 1;
 
   /*
@@ -306,6 +309,12 @@ int relay_private_refused(struct Client *sptr, struct Client *acptr,
     send_reply(sptr, ERR_COMMONCHANSONLY, cli_name(acptr), cmd);
     return 1;
   }
+
+  /* SILENCE last: a sender +R, +D or +q would refuse gets that refusal
+   * whether or not it is also silenced, so the answer never tells it
+   * apart (#227).  A message to oneself is never silenced. */
+  if (is_silenced_private(sptr, acptr))
+    return RELAY_PRIVATE_SILENCED;
   return 0;
 }
 
@@ -1991,7 +2000,7 @@ void relay_directed_message(struct Client* sptr, char* name, char* server, const
     return;
   }
 
-  if (!(is_silenced(sptr, acptr, 0))) {
+  if (!(is_silenced_private(sptr, acptr))) {
     /* Alias source rewrite — same pattern as relay_private_message.
      * acptr is asserted MyUser above, so the !MyConnect guard never
      * fires; from always resolves to the primary, giving the local
@@ -2101,7 +2110,7 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
       return;
   }
 
-  if (!(is_silenced(sptr, acptr, 0))) {
+  if (!(is_silenced_private(sptr, acptr))) {
     /* Alias source rewrite — see relay_directed_message IsMe branch. */
     struct Client *from = sptr;
     if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
@@ -2114,6 +2123,74 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
   }
 }
 
+/** Answer a local user's PRIVMSG or NOTICE to a user who silences them
+ * as if it had been delivered (#227): the sanitiser's WARN, the
+ * echo-message echo with a msgid and time of its own, and the copy to
+ * the sender's other devices -- what an accepted message gets, so that
+ * neither the echo's absence nor a bare ACK tells the sender they are
+ * silenced, and RPL_AWAY to a PRIVMSG to an away target, as for any
+ * other.  Nothing reaches the target or its devices, and nothing is
+ * stored here: the history row is the conversation both sides read back.
+ * So the sender's own CHATHISTORY does not hold the message (a choice:
+ * a row only the sender could read is not something the store has).
+ * Only the sender's server answers this way: a target on another server
+ * whose mask this server does not know yet is sent the message, and its
+ * server drops it there (server_relay_private_message()).
+ * @param[in] sptr The local sender.
+ * @param[in] acptr The target user, who silences @a sptr.
+ * @param[in] is_notice Non-zero for a NOTICE.
+ * @param[in] text The text as the relay would deliver it (sanitised).
+ * @param[in] utf8 relay_utf8_check()'s result for the text. */
+static void relay_private_silenced(struct Client *sptr, struct Client *acptr,
+                                   int is_notice, const char *text, int utf8)
+{
+  const char *msg = is_notice ? MSG_NOTICE : MSG_PRIVATE;
+  const char *tok = is_notice ? TOK_NOTICE : TOK_PRIVATE;
+  int echo = feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG);
+  char cutbuf[BUFSIZE];
+  char pm_msgid[64];
+  char pm_timestamp[32];
+  const char *client_tags = cli_client_tags(sptr);
+
+  /* Answered as an accepted message is: RPL_AWAY to a PRIVMSG to an
+   * away target too -- its away state is public (WHOIS, away-notify), so
+   * a missing 301 would tell the sender it is silenced. */
+  relay_answer_begin(sptr, is_notice ? "NOTICE" : "PRIVMSG", utf8,
+                     !is_notice && cli_user(acptr) && cli_user(acptr)->away,
+                     echo);
+  /* Not add_target(): the target never saw the message, so it gets no
+   * free reply to the sender either (nothing the sender can see). */
+  if (!is_notice && cli_user(acptr) && cli_user(acptr)->away)
+    send_reply(sptr, RPL_AWAY, cli_name(acptr), away_text_for(sptr, cli_user(acptr)->away));
+
+  pm_msgid[0] = '\0';
+  pm_timestamp[0] = '\0';
+  if (feature_bool(FEAT_MSGID)) {
+    generate_msgid(pm_msgid, sizeof(pm_msgid));
+    history_format_ms(pm_timestamp, sizeof(pm_timestamp),
+                      history_event_time_ms(NULL));
+  }
+  if (!IsServiceClient(acptr))
+    text = relay_cut_to(text,
+                        relay_dm_text_budget(sptr, msg, acptr,
+                                             strlen(pm_msgid), 0, 0),
+                        cutbuf, sizeof(cutbuf));
+
+  if (pm_msgid[0])
+    sendcmdto_set_client_event(pm_msgid, history_parse_ms(pm_timestamp));
+  bounce_echo_pm_to_session(sptr, acptr, msg, tok, text, pm_msgid,
+                            history_parse_ms(pm_timestamp), client_tags);
+  if (echo) {
+    if (client_tags && *client_tags && CapOwnHas(sptr, CAP_MSGTAGS))
+      sendcmdto_one_client_tags(sptr, msg, sptr, client_tags,
+                                "%C :%s", acptr, text);
+    else
+      sendcmdto_one_tags_ext(sptr, msg, tok, sptr, pm_msgid,
+                             "%C :%s", acptr, text);
+  }
+  sendcmdto_set_client_msgid(NULL);
+}
+
 /** Relay a private message from a local user.
  * Returns an error if the user does not exist or sending to him would
  * exceed the source's free targets.  Sends an AWAY status message if
@@ -2124,6 +2201,7 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
  */
 void relay_private_message(struct Client* sptr, const char* name, const char* text)
 {
+  int refused;
   struct Client* acptr;
   const char* mytext = text;
   char utf8buf[BUFSIZE];
@@ -2155,8 +2233,11 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
     send_reply(sptr, ERR_NOSUCHNICK, name);
     return;
   }
-  if (relay_private_refused(sptr, acptr, 0))
+  if ((refused = relay_private_refused(sptr, acptr, 0))) {
+    if (refused == RELAY_PRIVATE_SILENCED)
+      relay_private_silenced(sptr, acptr, 0, mytext, utf8);
     return;
+  }
   relay_answer_begin(sptr, "PRIVMSG", utf8,
                      cli_user(acptr) && cli_user(acptr)->away,
                      feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
@@ -2299,6 +2380,7 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
  */
 void relay_private_notice(struct Client* sptr, const char* name, const char* text)
 {
+  int refused;
   struct Client* acptr;
   const char* mytext = text;
   char utf8buf[BUFSIZE];
@@ -2326,8 +2408,11 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
 
   if (0 == (acptr = FindUser(name)))
     return;
-  if (relay_private_refused(sptr, acptr, 1))
+  if ((refused = relay_private_refused(sptr, acptr, 1))) {
+    if (refused == RELAY_PRIVATE_SILENCED)
+      relay_private_silenced(sptr, acptr, 1, mytext, utf8);
     return;
+  }
   relay_answer_begin(sptr, "NOTICE", utf8, 0,
                      feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG));
   relay_private_accepted(sptr, acptr, 1);
@@ -2479,7 +2564,7 @@ void server_relay_private_message(struct Client* sptr, const char* name, const c
                text);
     return;
   }
-  if (is_silenced(from, acptr, 0))
+  if (is_silenced_private(from, acptr))
     return;
 
   if (MyUser(acptr))
@@ -2614,7 +2699,7 @@ void server_relay_private_notice(struct Client* sptr, const char* name, const ch
   if (0 == (acptr = findNUser(name)) || !IsUser(acptr))
     return;
 
-  if (is_silenced(from, acptr, 0))
+  if (is_silenced_private(from, acptr))
     return;
 
   if (MyUser(acptr))
