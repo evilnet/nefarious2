@@ -1206,6 +1206,7 @@ int history_pm_target_has_sessid(const char *p0, const char *p1) { never("histor
 int history_query_between(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4, int p5, struct HistoryMessage **p6, struct HistoryRowFilter *p7) { never("history_query_between"); }
 void history_recv_link_up(void) { never("history_recv_link_up"); }
 void history_recv_peers_linked(int p0) { never("history_recv_peers_linked"); }
+int history_recv_absences_put(const char *p0, time_t p1, const int64_t *p2, int p3) { never("history_recv_absences_put"); }
 int history_redact_index_scan(uint64_t p0, int p1, history_rdx_cb p2, void *p3, int *p4) { never("history_redact_index_scan"); }
 int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
 void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }

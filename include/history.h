@@ -423,13 +423,36 @@ extern void history_recv_peers_linked(int n);
  * it started.  1 before the first storage peer's burst after boot has ended
  * (history_recv_link_up) when the recv_peer meta row says this server had
  * one linked at some time, and that time is still within this store's
- * floor as it is now (history_live_floor_ms(); none: always) -- the absence
- * table lives in memory, so after a restart this is the only sign that a
- * page over a span never received here may be missing a peer's rows.  0
+ * floor as it is now (history_live_floor_ms(); none: always) -- after a
+ * restart, the sign that a page over a span never received here may be
+ * missing the rows of a peer with no absence row (H1 keeps the others).  0
  * for a server that never had a storage peer, once one is back, and once
  * that time is older than the stale-data limit (STALE_AFTER: the peer is
  * forgotten, as an open absence is). */
 extern int history_recv_peer_missing(void);
+
+/** The most absence intervals kept per storage peer (m_chathistory.c). */
+#define HISTORY_ABSENCES_MAX 4
+
+/** H1: store storage peer @a name's absences as they are now -- whether it
+ * is linked and caught up here (@a linked), and @a n intervals in @a iv,
+ * start, end and known in turn (unix seconds; end 0: still away; known:
+ * since when this server, up, knew it away) -- in a meta row
+ * of recv_windows; none at all (not linked, no interval) deletes the row.
+ * @return 0, or -1 when not stored (the caller tries again). */
+extern int history_recv_absences_put(const char *name, time_t linked,
+                                     const int64_t *iv, int n);
+
+/** H1, boot: @a cb for every storage peer's absence row (@a linked: since
+ * when it was linked, 0: it was not), with the last time the last run was
+ * up (@a alive, unix seconds; 0: unknown).  A row that does not decode (a
+ * later build's format, or damaged) is logged and handed over as linked,
+ * since when unknown (@a linked 1, no interval): away from @a alive.
+ * @return The rows handed over, or -1 when not every row could be read
+ * (logged once until a read is whole). */
+extern int history_recv_absences_each(void (*cb)(const char *name, time_t linked,
+                                                 const int64_t *iv, int n,
+                                                 time_t alive));
 
 /** @a chptr took another incarnation's TS -- it lost its TS in a burst
  * (m_burst.c's incarnation prune), arrived new in a burst, or a CREATE,
@@ -486,6 +509,18 @@ extern void history_recv_boot(void);
 /** The receive windows' heartbeat (a meta row in recv_windows): ircd.c's
  * minute timer, and history_shutdown. */
 extern void history_recv_alive_tick(void);
+
+/** The floor the last finished age-out pass of this run deleted under
+ * (epoch ms; 0: none finished yet).  Unlike history_live_floor_ms(), which
+ * follows the retention setting at once, nothing below it can be read
+ * again: a record of a span may be dropped for good only under it (H1). */
+extern uint64_t history_trimmed_floor_ms(void);
+
+/** H1: hold the heartbeat where it is (@a held) or let it move again.
+ * Held while a store's absence is not stored as it is: a restart then
+ * opens a store the disk still has linked at the heartbeat, which must not
+ * have moved past the time it left. */
+extern void history_recv_alive_hold(int held);
 
 /** STATS chathistory: "Federation: started N (unreceived N, short N,
  * absence N, context N), slot misses N, window misses N" (m_chathistory.c;

@@ -1045,7 +1045,7 @@ chathistory_search_job_cmocka: $(CHATHISTORY_SEARCH_JOB_CMOCKA_OBJS)
 # m_chathistory.c, included and garbage-collected; what the table reaches
 # of the rest of the ircd is the test's.
 CHATHISTORY_ABSENCE_CMOCKA_OBJS = chathistory_absence_cmocka.o \
-	../stale.o ../ircd_alloc.o
+	../stale.o ../ircd_alloc.o ../ircd_string.o
 chathistory_absence_cmocka.o: ${srcdir}/chathistory_absence_cmocka.c ../m_chathistory.c
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_absence_cmocka.c
 

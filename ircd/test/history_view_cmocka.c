@@ -53,8 +53,11 @@
 #include <cmocka.h>
 
 #include "channel.h"
+#include "chathistory_recv.h"
 #include "client.h"
 #include "crdt_hlc.h"
+#include "db_env.h"
+#include "db_txn.h"
 #include "hash.h"
 #include "history.h"
 #include "ircd.h"
@@ -580,6 +583,44 @@ static void a_trimmed_redaction_still_hides_in_the_view(void **state)
   history_free_messages(after.rows);
 }
 
+/** The trimmed floor (history_trimmed_floor_ms) moves only when an
+ * age-out pass finishes: a slice of any other phase, or an idle one,
+ * deleted nothing by age, and a gap over rows still readable must be
+ * remembered then. */
+static void the_trimmed_floor_waits_for_an_age_out_pass(void **state)
+{
+  uint64_t now_ms = (uint64_t)time(NULL) * 1000ULL;
+  int i;
+
+  (void)state;
+  store_rows(5);
+  retention_days = 1;
+  history_trim_start();
+  for (i = 0; i < 10; i++)
+    history_trim_tick(0);                  /* the accounting scan, then idle */
+  assert_int_equal(history_trimmed_floor_ms(), 0);
+
+  for (i = 0; i < 10; i++)
+    history_trim_tick(i == 0);             /* a pass, run to its end */
+  retention_days = 0;
+  assert_true(history_trimmed_floor_ms() >= now_ms - 86400000ULL - 1000ULL);
+  assert_true(history_trimmed_floor_ms() <= now_ms);
+
+  /* A row stored below it after all (a late one): the floor goes down to
+   * it (H1 fix round 5). */
+  {
+    char ts[HISTORY_TIMESTAMP_LEN];
+    uint64_t late = now_ms - 2 * 86400000ULL;
+
+    snprintf(ts, sizeof ts, "%llu.%03llu",
+             (unsigned long long)(late / 1000), (unsigned long long)(late % 1000));
+    assert_int_equal(history_store_message("late0000001", ts, TARGET, NULL,
+                                           "nick!user@host", "acct",
+                                           HISTORY_PRIVMSG, "late", NULL, NULL), 0);
+    assert_true(history_trimmed_floor_ms() <= late);
+  }
+}
+
 /** Is the walk at its first row?  (And, while it is, nothing else.) */
 static int meet_inside(struct Meet *meet)
 {
@@ -763,6 +804,134 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** H1: each storage peer's absences outlive a restart, read back by name
+ * as they were put -- whether it was linked, and its intervals -- with the
+ * last time the run was up; none at all deletes the row. */
+static int seen_n, seen_ivn[8];
+static time_t seen_linked[8];
+static char seen_name[8][HOSTLEN + 1];
+static int64_t seen_iv[8][3 * HISTORY_ABSENCES_MAX];
+static time_t seen_alive;
+
+static void seen_store(const char *name, time_t linked, const int64_t *iv, int n, time_t alive)
+{
+  if (seen_n < 8) {
+    ircd_strncpy(seen_name[seen_n], name, sizeof(seen_name[0]));
+    seen_linked[seen_n] = linked;
+    seen_ivn[seen_n] = n;
+    memcpy(seen_iv[seen_n], iv, sizeof(int64_t) * 3 * (size_t)n);
+    seen_n++;
+  }
+  seen_alive = alive;
+}
+
+static int seen_of(const char *name)
+{
+  int i;
+  for (i = 0; i < seen_n; i++)
+    if (!strcmp(seen_name[i], name))
+      return i;
+  return -1;
+}
+
+static void each_storage_peers_absences_outlive_a_restart(void **state)
+{
+  const int64_t c_iv[6] = { 1700000000, 1700003600, 1700000000,
+                            1700007000, 0, 1700007100 };
+  int i;
+
+  (void)state;
+  test_hlc.physical_ms = 1700009000000ULL;
+  CurrentTime = 1700009000;
+  assert_int_equal(history_recv_absences_put("Store.C", 0, c_iv, 2), 0);
+  assert_int_equal(history_recv_absences_put("b.net", 1700008000, NULL, 0), 0);
+  assert_int_equal(history_recv_absences_put("d.net", 1700008500, c_iv, 1), 0);
+  assert_int_equal(history_recv_absences_put("gone.net", 1700008000, NULL, 0), 0);
+  assert_int_equal(history_recv_absences_put("gone.net", 0, NULL, 0), 0);  /* deleted */
+  history_recv_alive_tick();
+  /* Held (an absence not stored), the heartbeat stays put. */
+  history_recv_alive_hold(1);
+  test_hlc.physical_ms = 1700009500000ULL;
+  CurrentTime = 1700009500;
+  history_recv_alive_tick();
+
+  history_shutdown();                      /* still held: its last one too */
+  history_recv_alive_hold(0);
+  assert_int_equal(history_init(store_dir), 0);
+  seen_n = 0;
+  assert_int_equal(history_recv_absences_each(seen_store), 3);
+  assert_int_equal(seen_n, 3);
+  assert_int_equal(seen_alive, 1700009000);
+  i = seen_of("store.c");
+  assert_true(i >= 0);
+  assert_false(seen_linked[i]);
+  assert_int_equal(seen_ivn[i], 2);
+  assert_memory_equal(seen_iv[i], c_iv, sizeof c_iv);
+  i = seen_of("b.net");
+  assert_true(i >= 0);
+  assert_int_equal(seen_linked[i], 1700008000);   /* since when, kept */
+  assert_int_equal(seen_ivn[i], 0);
+  i = seen_of("d.net");
+  assert_true(i >= 0);
+  assert_int_equal(seen_linked[i], 1700008500);
+  assert_int_equal(seen_ivn[i], 1);
+  assert_memory_equal(seen_iv[i], c_iv, 3 * sizeof c_iv[0]);
+
+  /* The boot walk of the windows (history_recv_boot) leaves the rows. */
+  history_recv_boot();
+  seen_n = 0;
+  assert_int_equal(history_recv_absences_each(seen_store), 3);
+  assert_int_equal(seen_n, 3);
+  i = seen_of("store.c");
+  assert_true(i >= 0);
+  assert_int_equal(seen_ivn[i], 2);
+  assert_memory_equal(seen_iv[i], c_iv, sizeof c_iv);
+  i = seen_of("b.net");
+  assert_true(i >= 0);
+  assert_int_equal(seen_linked[i], 1700008000);
+
+  /* A row that does not decode -- a later build's format, a length no
+   * interval makes -- is handed over as linked, since when unknown, with
+   * no interval: away from the last heartbeat (review finding 3). */
+  {
+    static const char key_v[] = "\0recv_absence:later.net";
+    static const char key_l[] = "\0recv_absence:short.net";
+    struct db_env_opts eo;
+    struct db_cf_opts co;
+    struct db_env *env = NULL;
+    struct db_cf *cf = NULL;
+    struct db_writebatch *wb;
+    unsigned char v[1 + 24];
+
+    history_shutdown();
+    memset(&eo, 0, sizeof eo);
+    memset(&co, 0, sizeof co);
+    assert_int_equal(db_env_open(store_dir, &eo, 16, &env), DB_OK);
+    assert_int_equal(db_cf_open(env, "recv_windows", &co, &cf), DB_OK);
+    memset(v, 0, sizeof v);
+    v[0] = 2;                              /* a format this build lacks */
+    rcv_ms_pack(1700000100, v + 1);
+    wb = db_writebatch_new(env);
+    assert_int_equal(db_writebatch_put(wb, cf, key_v, sizeof key_v - 1, v, sizeof v), DB_OK);
+    v[0] = 1;                              /* this one's, cut short */
+    assert_int_equal(db_writebatch_put(wb, cf, key_l, sizeof key_l - 1, v, 1 + 16), DB_OK);
+    assert_int_equal(db_writebatch_commit(wb, 1), DB_OK);
+    db_writebatch_destroy(wb);
+    db_env_close(env);
+    assert_int_equal(history_init(store_dir), 0);
+    seen_n = 0;
+    assert_int_equal(history_recv_absences_each(seen_store), 5);
+    i = seen_of("later.net");
+    assert_true(i >= 0);
+    assert_int_equal(seen_linked[i], 1);
+    assert_int_equal(seen_ivn[i], 0);
+    i = seen_of("short.net");
+    assert_true(i >= 0);
+    assert_int_equal(seen_linked[i], 1);
+    assert_int_equal(seen_ivn[i], 0);
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* A server MODE re-dates a channel: its rows follow                   */
 /* ------------------------------------------------------------------ */
@@ -917,11 +1086,15 @@ int main(void)
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_trimmed_redaction_still_hides_in_the_view,
                                     case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(the_trimmed_floor_waits_for_an_age_out_pass,
+                                    case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_worker_walk_returns_what_the_main_thread_walk_did,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(each_storage_peers_absences_outlive_a_restart,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_restamp_moves_only_that_incarnations_rows,
                                     case_setup, case_teardown),

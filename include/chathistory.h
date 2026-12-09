@@ -43,6 +43,14 @@ extern void chathistory_report_ads(struct Client *to, const struct StatDesc *sd,
                                    char *param);
 extern void chathistory_reflood_ads(struct Client *newpeer);
 extern void chathistory_server_eob(struct Client *server);
+/** Boot, after history_recv_boot (H1): every storage peer's absences as the
+ * last run left them; one linked then is away from the last time that run
+ * was up. */
+extern void chathistory_boot_absences(void);
+/** Each minute and at shutdown (ircd.c): store again the absences a write
+ * failed for.  @return How many are still not stored (the heartbeat is
+ * held while any is: history_recv_alive_hold). */
+extern int chathistory_absences_flush(void);
 extern int send_channel_advertisements(struct Client *cptr);
 extern void broadcast_channel_advertisement(const char *channel);
 extern void chathistory_init_callbacks(void);
