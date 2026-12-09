@@ -18,7 +18,19 @@ These four rules keep that file readable by all of them.
 3. Before pushing a change to the shared file, run the check with one ircd
    binary of each build the network runs:
 
-     tools/conf-compat-check.sh FILE /path/to/fork/ircd /path/to/legacy/ircd
+     tools/conf-compat-check.sh -p PRELUDE FILE /path/to/fork/ircd /path/to/legacy/ircd
+
+   PRELUDE is a file holding what each server defines before the shared
+   part, at least the Class blocks the shared file names.  The shared
+   file's Connect, Operator and Client blocks name classes that each
+   server defines in its own config, and a build refuses a block naming a
+   class it has not seen, so without the prelude such a file fails on
+   every build.  The check first runs each binary on the prelude alone; a
+   prelude that does not parse is reported as "FAIL: prelude:" and the
+   shared file is not checked with that binary.  A shared file whose
+   blocks name no class needs no -p.  The shared file and the prelude must
+   hold no relative include: the check reads them from a temporary
+   directory, where a relative include does not resolve.
 
    Exit 0 means every binary parses the file.  Exit 1 means at least one
    does not (the summary line says which, and why), and blocks the push.
