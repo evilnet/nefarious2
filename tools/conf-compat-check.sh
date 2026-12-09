@@ -76,6 +76,11 @@ $logs"
     why=$(printf '%s\n' "$all" | grep -Ei 'parse error|syntax error|Failed to read' | head -n 1)
     echo "$ircd: FAIL: $why"
     status=1
+  elif ! printf '%s\n' "$all" | grep -q 'Configuration file .* checked okay'; then
+    # Exit 0 alone proves nothing: a wrong binary or a shim that ignores
+    # -k exits 0 without reading the file.  Both builds say this line.
+    echo "$ircd: FAIL: no \"checked okay\" line"
+    status=1
   else
     echo "$ircd: OK"
   fi

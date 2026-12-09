@@ -61,4 +61,17 @@ note fork-feature.conf legacy "$legacy" 1
 note legacy-ok.conf    fork   "$fork"   0
 note legacy-ok.conf    legacy "$legacy" 0
 
+# A binary that exits 0 without parsing (it prints no "checked okay") is a FAIL.
+# /bin/true runs in whichever image this is, so the row is not per build.
+out=$(sh "$check" "$here/empty.conf" /bin/true 2>&1)
+got=$?
+case $out in
+  "/bin/true: FAIL"*) if [ "$got" -eq 1 ]; then
+      echo "PASS empty.conf /bin/true: exit 1, FAIL line"
+    else
+      echo "FAIL empty.conf /bin/true: exit $got, expected 1"; rc=1
+    fi ;;
+  *) echo "FAIL empty.conf /bin/true: no FAIL summary line: $out"; rc=1 ;;
+esac
+
 exit $rc
