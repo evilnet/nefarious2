@@ -733,6 +733,36 @@ int md_pull_parse(int parc, char *parv[], unsigned long *seq, char *scope,
 }
 
 /* ------------------------------------------------------------------ */
+/* PULL parameter parsing: which form                                  */
+/* ------------------------------------------------------------------ */
+
+enum md_pull_form md_pull_form(const char *scope, const char *list)
+{
+  const char *p, *eq = NULL;
+
+  if (!list)
+    return MD_PULL_NAMES;
+  /* The first item: the bytes up to the first ',' or the end. */
+  for (p = list; *p && *p != ','; p++)
+    if (!eq && *p == '=')
+      eq = p;
+  if (!eq)
+    return MD_PULL_NAMES;
+  /* Longer than any name md_pull_parse() takes (15 bytes), and every
+   * fingerprint item is at least 20 ("a=0." and 16 hex digits). */
+  if ((size_t)(p - list) > 15)
+    return MD_PULL_ITEMS;
+  /* As short as a name: the new form only if md_pull_parse_items() takes
+   * it, as a continuation: scope R, '+' right after the first '=', a key
+   * it accepts after that, and an account name before the '=' (not
+   * empty). */
+  if (scope && scope[0] == 'R' && scope[1] == '\0' && eq[1] == '+'
+      && md_wire_key_valid(eq + 2) && eq != list)
+    return MD_PULL_ITEMS;
+  return MD_PULL_NAMES;
+}
+
+/* ------------------------------------------------------------------ */
 /* PULL parameter parsing: the fingerprinted form                      */
 /* ------------------------------------------------------------------ */
 

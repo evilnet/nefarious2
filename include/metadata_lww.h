@@ -535,4 +535,56 @@ extern int md_pull_parse_items(int parc, char *parv[], unsigned long *seq,
                                char *scope, struct md_pull_item items[],
                                int max);
 
+/** The two forms of an "MD ?" request's account list (parv[4]). */
+enum md_pull_form {
+  MD_PULL_NAMES,   /**< bare account names: md_pull_parse() */
+  MD_PULL_ITEMS    /**< "<acct>=<fp>" items or one "<acct>=+<key>":
+                     *   md_pull_parse_items() */
+};
+
+/** Which form an "MD ?" request at scope @a scope with account list
+ * @a list is in.  The first item is the bytes of @a list up to the first
+ * ',' or the end:
+ *  - no '=' in it: the form of bare names;
+ *  - '=' in it and longer than 15 bytes: the fingerprinted form;
+ *  - '=' in it, 15 bytes or shorter, @a scope exactly "R", '+' right after
+ *    the first '=', everything after that "=+" to the end of @a list a key
+ *    md_wire_key_valid() accepts, and before the '=' an account name that
+ *    is not empty: the fingerprinted form (a continuation);
+ *  - anything else: the form of bare names, parsed by md_pull_parse() and
+ *    answered as a server without the fingerprinted form answers it.
+ *
+ * Why this is sound: a fingerprint item is at least 20 bytes ("a=0." and
+ * 16 hex digits), and md_pull_parse() takes no name over 15 bytes, so the
+ * length rule never takes a request the names parser would have answered.
+ * A continuation cannot be told from a name by its length, so a first item
+ * of 15 bytes or fewer is the fingerprinted form only if
+ * md_pull_parse_items() then takes the request (a bad sequence number is
+ * refused by both parsers alike); any other goes to md_pull_parse() and
+ * gets the answer of a server without the fingerprinted form.  That leaves
+ * one request read otherwise than such a server reads it: a scope-R
+ * request for a single account whose name looks like "x=+key" (15 bytes or
+ * fewer, a valid key after "=+", an account name the items parser takes
+ * before it) is read as a continuation for account "x".  It is answered
+ * with x's rows after "key" (none without a store), "MD + <seq> x <last
+ * key>" when more remain, and "MD ."; if x's CLEAR floor is in force, an
+ * old-form pull of x back follows.  A b51f53a8 asker takes x's rows as it
+ * takes any, drops the "MD +" without a word (its nick form refuses the
+ * key, a sequence number, which starts with a digit), and its pull ends
+ * at the "MD ."; the account it named gets no rows.  X3 handles are valid
+ * nicks and cannot have that shape.
+ *
+ * Each form's parser then holds the request to its form: md_pull_parse_items()
+ * refuses a bare name among its items, and a fingerprint item among bare
+ * names is over 15 bytes, which md_pull_parse() refuses.  A short item
+ * holding '=' after the first is a name, as it always was.
+ *
+ * Nothing is written to @a list.
+ * @param[in] scope parv[3] (NULL or empty: not "R").
+ * @param[in] list parv[4], before either parser cuts it (NULL: the form of
+ *   bare names).
+ * @return MD_PULL_ITEMS or MD_PULL_NAMES.
+ */
+extern enum md_pull_form md_pull_form(const char *scope, const char *list);
+
 #endif /* INCLUDED_metadata_lww_h */

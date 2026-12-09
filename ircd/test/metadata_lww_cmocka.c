@@ -922,6 +922,264 @@ static void test_pull_parse_persistence_key(void **state)
 }
 
 /* ------------------------------------------------------------------ */
+/* The two forms of "MD ?" (ship 1): md_pull_form                      */
+/* ------------------------------------------------------------------ */
+
+/* Run md_pull_parse (the form of bare names) over a copy of @a names at
+ * scope @a scopes; the names point into a static copy. */
+static int pn(const char *scopes, const char *names, char *accounts[],
+              int max)
+{
+  static char sb[8], scb[8], nb[256];
+  char cmd[] = "MD", tgt[] = "?";
+  char *parv[5];
+  unsigned long seq;
+  char scope;
+
+  strcpy(sb, "7");
+  strncpy(scb, scopes, sizeof(scb) - 1);
+  strncpy(nb, names, sizeof(nb) - 1);
+  scb[sizeof(scb) - 1] = nb[sizeof(nb) - 1] = '\0';
+  parv[0] = cmd; parv[1] = tgt; parv[2] = sb; parv[3] = scb; parv[4] = nb;
+  return md_pull_parse(5, parv, &seq, &scope, accounts, max);
+}
+
+/* md_pull_form, and that it leaves the list as it found it. */
+static int pf(const char *scope, const char *list)
+{
+  char copy[256];
+  int form;
+
+  snprintf(copy, sizeof(copy), "%s", list);
+  form = md_pull_form(scope, copy);
+  assert_string_equal(copy, list);
+  return form;
+}
+
+/* Bare names: the form before fingerprints, parsed as it always was. */
+static void test_pull_form_names(void **state)
+{
+  char *accounts[16];
+  (void)state;
+
+  assert_int_equal(MD_PULL_NAMES, pf("A", "acct1,acct2"));
+  assert_int_equal(2, pn("A", "acct1,acct2", accounts, 16));
+  assert_string_equal(accounts[0], "acct1");
+  assert_string_equal(accounts[1], "acct2");
+
+  /* no list, an empty list, no scope, an empty scope */
+  assert_int_equal(MD_PULL_NAMES, md_pull_form("A", NULL));
+  assert_int_equal(MD_PULL_NAMES, md_pull_form(NULL, NULL));
+  assert_int_equal(MD_PULL_NAMES, pf("A", ""));
+  assert_int_equal(MD_PULL_NAMES, pf(NULL, "bob=+avatar"));
+  assert_int_equal(MD_PULL_NAMES, pf("", "bob=+avatar"));
+  assert_int_equal(MD_PULL_NAMES, pf("RR", "bob=+avatar"));
+}
+
+/* Fingerprint items: the new form (every one is over 15 bytes). */
+static void test_pull_form_fp_items(void **state)
+{
+  static const char list[] =
+    "acct1=3.0123456789abcdef,acct2=0.0000000000000000";
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(MD_PULL_ITEMS, pf("A", list));
+  assert_int_equal(MD_PULL_ITEMS, pf("R", list));
+  assert_int_equal(2, pp("7", "A", list, it, 8, &seq, &scope));
+  assert_string_equal(it[0].account, "acct1");
+  assert_null(it[0].after);
+  assert_int_equal(it[0].fp.rows, 3);
+  assert_true(it[0].fp.sum == 0x0123456789abcdefULL);
+  assert_string_equal(it[1].account, "acct2");
+  assert_int_equal(it[1].fp.rows, 0);
+  assert_true(it[1].fp.sum == 0);
+  /* the shortest fingerprint item is 20 bytes */
+  assert_int_equal(MD_PULL_ITEMS, pf("A", "a=0.0000000000000000"));
+}
+
+/* A short item holding '=' is a name, as it always was. */
+static void test_pull_form_short_eq_is_a_name(void **state)
+{
+  char *accounts[16];
+  (void)state;
+
+  assert_int_equal(MD_PULL_NAMES, pf("R", "a=b"));
+  assert_int_equal(1, pn("R", "a=b", accounts, 16));
+  assert_string_equal(accounts[0], "a=b");
+  assert_int_equal(MD_PULL_NAMES, pf("A", "a=b"));
+  assert_int_equal(1, pn("A", "a=b", accounts, 16));
+  assert_string_equal(accounts[0], "a=b");
+
+  assert_int_equal(MD_PULL_NAMES, pf("A", "a=b,carol"));
+  assert_int_equal(2, pn("A", "a=b,carol", accounts, 16));
+  assert_string_equal(accounts[0], "a=b");
+  assert_string_equal(accounts[1], "carol");
+
+  /* and after a first name, a short one with '=' is a name too */
+  assert_int_equal(MD_PULL_NAMES, pf("A", "acct1,a=b"));
+  assert_int_equal(2, pn("A", "acct1,a=b", accounts, 16));
+  assert_string_equal(accounts[1], "a=b");
+}
+
+/* 15 bytes is the longest name; a longer first item with '=' is the new
+ * form, and its parser takes it only as a valid item. */
+static void test_pull_form_name_length(void **state)
+{
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(MD_PULL_NAMES, pf("R", "aaaaaaaaaaaaaaa"));
+  assert_int_equal(1, pn("R", "aaaaaaaaaaaaaaa", accounts, 16));
+  assert_int_equal(MD_PULL_NAMES, pf("R", "aaaaaaaaaaaaaaaa"));
+  assert_int_equal(-1, pn("R", "aaaaaaaaaaaaaaaa", accounts, 16));
+
+  /* 15 bytes holding '=': a name */
+  assert_int_equal(MD_PULL_NAMES, pf("A", "aaaaaaa=bbbbbbb"));
+  assert_int_equal(1, pn("A", "aaaaaaa=bbbbbbb", accounts, 16));
+  assert_string_equal(accounts[0], "aaaaaaa=bbbbbbb");
+
+  /* 16 bytes holding '=': the new form, refused unless a valid item */
+  assert_int_equal(MD_PULL_ITEMS, pf("A", "aaaaaaaa=bbbbbbb"));
+  assert_int_equal(-1, pp("7", "A", "aaaaaaaa=bbbbbbb", it, 8, &seq, &scope));
+  assert_int_equal(MD_PULL_ITEMS, pf("A", "aaaa=0.0000000000000000"));
+  assert_int_equal(1, pp("7", "A", "aaaa=0.0000000000000000", it, 8, &seq,
+                         &scope));
+  assert_string_equal(it[0].account, "aaaa");
+}
+
+/* One form per request: a fingerprint item among bare names is refused by
+ * the names parser's length rule, a bare name among items by the items
+ * parser. */
+static void test_pull_form_mixed(void **state)
+{
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(MD_PULL_NAMES, pf("A", "acct1,acct2=1.0000000000000000"));
+  assert_int_equal(-1, pn("A", "acct1,acct2=1.0000000000000000", accounts, 16));
+
+  assert_int_equal(MD_PULL_ITEMS, pf("A", "acct1=1.0000000000000000,acct2"));
+  assert_int_equal(-1, pp("7", "A", "acct1=1.0000000000000000,acct2", it, 8,
+                          &seq, &scope));
+}
+
+/* A continuation as short as a name is told by its shape: scope R, "=+"
+ * after the first '=', a valid key after it, an account name before it. */
+static void test_pull_form_continuation_shape(void **state)
+{
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(MD_PULL_ITEMS, pf("R", "bob=+avatar"));
+  assert_int_equal(1, pp("4", "R", "bob=+avatar", it, 8, &seq, &scope));
+  assert_string_equal(it[0].account, "bob");
+  assert_string_equal(it[0].after, "avatar");
+
+  /* at scope A it is a name */
+  assert_int_equal(MD_PULL_NAMES, pf("A", "bob=+avatar"));
+  assert_int_equal(1, pn("A", "bob=+avatar", accounts, 16));
+  assert_string_equal(accounts[0], "bob=+avatar");
+
+  /* no key, or one md_wire_key_valid refuses: a name */
+  assert_int_equal(MD_PULL_NAMES, pf("R", "bob=+"));
+  assert_int_equal(1, pn("R", "bob=+", accounts, 16));
+  assert_string_equal(accounts[0], "bob=+");
+  assert_int_equal(MD_PULL_NAMES, pf("R", "bob=+9bad"));
+  assert_int_equal(1, pn("R", "bob=+9bad", accounts, 16));
+
+  /* no account before the '=': a name, as on b51f53a8 (the items parser
+   * refuses an empty account) */
+  assert_int_equal(MD_PULL_NAMES, pf("R", "=+avatar"));
+  assert_int_equal(1, pn("R", "=+avatar", accounts, 16));
+  assert_string_equal(accounts[0], "=+avatar");
+
+  /* the documented residual: a name shaped like a continuation */
+  assert_int_equal(MD_PULL_ITEMS, pf("R", "x=+y"));
+  assert_int_equal(1, pp("4", "R", "x=+y", it, 8, &seq, &scope));
+  assert_string_equal(it[0].account, "x");
+  assert_string_equal(it[0].after, "y");
+}
+
+/* A continuation whose first item is over 15 bytes is the new form by its
+ * length; its key runs to the end of the list, commas included (a
+ * draft/persistence/ key may hold one). */
+static void test_pull_form_continuation(void **state)
+{
+  static const char list[] = "acct=+draft/persistence/some/key,with,commas";
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  (void)state;
+
+  assert_int_equal(MD_PULL_ITEMS, pf("R", list));
+  assert_int_equal(1, pp("4", "R", list, it, 8, &seq, &scope));
+  assert_int_equal(scope, 'R');
+  assert_string_equal(it[0].account, "acct");
+  assert_string_equal(it[0].after, "draft/persistence/some/key,with,commas");
+
+  /* An ordinary key holds no ',': this first item (14 bytes) is a name,
+   * and the list three names, as a server without the new form reads it. */
+  assert_int_equal(MD_PULL_NAMES, pf("R", "acct=+some/key,with,commas"));
+  assert_int_equal(3, pn("R", "acct=+some/key,with,commas", accounts, 16));
+  assert_string_equal(accounts[0], "acct=+some/key");
+  assert_string_equal(accounts[2], "commas");
+}
+
+/* The rule behind md_pull_form for a first item of 15 bytes or fewer: it
+ * says "new form" only if md_pull_parse_items() then takes the request;
+ * anything else goes to md_pull_parse(), whose text is b51f53a8's (the
+ * counts are what that parser takes, so the answer is b51f53a8's). */
+static void test_pull_form_short_agrees(void **state)
+{
+  static const struct {
+    const char *list;
+    int form;
+    int n;          /* items the items parser takes, or names md_pull_parse takes */
+  } t[] = {
+    { "bob=+avatar",                MD_PULL_ITEMS, 1 },
+    { "x=+y",                       MD_PULL_ITEMS, 1 },
+    { "=+avatar",                   MD_PULL_NAMES, 1 },
+    { "bob=+",                      MD_PULL_NAMES, 1 },
+    { "bob=+9bad",                  MD_PULL_NAMES, 1 },
+    { "a=b",                        MD_PULL_NAMES, 1 },
+    { "=",                          MD_PULL_NAMES, 1 },
+    { "=+",                         MD_PULL_NAMES, 1 },
+    { "a=b,c=+d",                   MD_PULL_NAMES, 2 },
+    { "acct=+some/key,with,commas", MD_PULL_NAMES, 3 },
+    { "bob=+avatar,carol",          MD_PULL_NAMES, 2 },
+  };
+  char *accounts[16];
+  struct md_pull_item it[8];
+  unsigned long seq;
+  char scope;
+  size_t i;
+  (void)state;
+
+  for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+    int form = pf("R", t[i].list);
+
+    assert_int_equal(t[i].form, form);
+    if (form == MD_PULL_ITEMS)
+      assert_int_equal(t[i].n, pp("7", "R", t[i].list, it, 8, &seq, &scope));
+    else
+      assert_int_equal(t[i].n, pn("R", t[i].list, accounts, 16));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* md_topn_place (fix round 1, 2026-11-02)                             */
 /* ------------------------------------------------------------------ */
 
@@ -1635,6 +1893,14 @@ int main(void)
     cmocka_unit_test(test_pull_parse_items_rejects),
     cmocka_unit_test(test_pull_parse_short_parc),
     cmocka_unit_test(test_pull_parse_persistence_key),
+    cmocka_unit_test(test_pull_form_names),
+    cmocka_unit_test(test_pull_form_fp_items),
+    cmocka_unit_test(test_pull_form_short_eq_is_a_name),
+    cmocka_unit_test(test_pull_form_name_length),
+    cmocka_unit_test(test_pull_form_mixed),
+    cmocka_unit_test(test_pull_form_continuation_shape),
+    cmocka_unit_test(test_pull_form_continuation),
+    cmocka_unit_test(test_pull_form_short_agrees),
     cmocka_unit_test(test_topn_fewer_than_cap),
     cmocka_unit_test(test_topn_exactly_cap),
     cmocka_unit_test(test_topn_more_than_cap_newest_last),
