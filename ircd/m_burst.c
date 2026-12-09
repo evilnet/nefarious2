@@ -447,6 +447,35 @@ static void burst_member_entry(char *ent, char *ento, int first,
   ent[pos] = ento[poso] = '\0';
 }
 
+/* channel.h: next to its Net Rider caller (m_kick's are the others). */
+void channel_kick_hidden(struct Channel *chptr, struct Client *source,
+                         struct Client *victim, const char *comment)
+{
+  struct Membership *m;
+
+  for (m = chptr->members; m; m = m->next_member)
+    if (IsOwnLocalConn(m->user, victim))
+      sendcmdto_one_event(source, CMD_KICK, m->user, 0, "%H %C :%s", chptr,
+                          victim, comment);
+}
+
+/** Show here the Net Rider KICK of @a victim (@a member its membership),
+ * under the event the caller armed: to the channel; or, for a member still
+ * hidden (+D), to the victim's own local connections alone -- the user and
+ * the session's devices (H9).  m_kick tells only the user itself.
+ * @return 1 when the channel saw it (its row is stored), 0 when hidden. */
+int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
+                               struct Client *victim)
+{
+  if (!member || !IsDelayedJoin(member)) {
+    sendcmdto_channel_butserv_butone(&his, CMD_KICK, chptr, NULL, 0,
+                                     "%H %C :Net Rider", chptr, victim);
+    return 1;
+  }
+  channel_kick_hidden(chptr, &his, victim, "Net Rider");
+  return 0;
+}
+
 /*
  * ms_burst - server message handler
  *
@@ -653,6 +682,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
           struct Client *victim = member->user;
           char msgid[64] = "";
           uint64_t ms = 0;
+          int shown;
 
           if (!MyUser(victim) || IsZombie(member) || IsMemberAlias(member)
               || !netride_kicks(victim, check_modes, check_exmodes))
@@ -669,7 +699,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
           sendcmdto_serv_butone(&me, CMD_KICK, NULL, "%H %C :Net Rider", chptr, victim);
           if (msgid[0])
             sendcmdto_set_client_event(msgid, ms);
-          sendcmdto_channel_butserv_butone(&his, CMD_KICK, chptr, NULL, 0, "%H %C :Net Rider", chptr, victim);
+          shown = channel_show_netrider_kick(chptr, member, victim);
           sendcmdto_set_client_msgid(NULL);
           if (nriders == riders_max) {
             riders_max = riders_max ? 2 * riders_max : 8;
@@ -683,7 +713,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
           /* The storage gate as the channel was at this KICK, the rider
            * still counted (its departure can take the channel's last
            * authenticated member); +P is checked again at the store. */
-          riders[nriders].wanted = channel_store_wanted(chptr, 1);
+          riders[nriders].wanted = shown && channel_store_wanted(chptr, 1);
           nriders++;
           /* The victim's presence closes at the KICK's own time. */
           presence_set_event_time(msgid[0] ? presence_event_time(msgid, ms) : 0);
