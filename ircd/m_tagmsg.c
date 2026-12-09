@@ -358,6 +358,27 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return send_reply(sptr, ERR_NOSUCHNICK, target);
     }
 
+    /* A recipient who silences the sender gets nothing from them, as for
+     * PRIVMSG and NOTICE (relay_private_refused()): no delivery, nothing
+     * stored.  The sender is answered as for a delivered TAGMSG -- the
+     * echo, with a msgid of its own -- so that a bare ACK does not tell
+     * them they are silenced (#227).  For a remote target this is the
+     * part of its list this server knows; the target's server checks the
+     * rest.  A TAGMSG to oneself, or between a bouncer session's own
+     * connections, is never silenced (is_silenced_private()). */
+    if (is_silenced_private(sptr, acptr)) {
+      if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
+        char dm_msgid[64];
+
+        generate_msgid(dm_msgid, sizeof(dm_msgid));
+        sendcmdto_set_client_event(dm_msgid, history_event_time_ms(NULL));
+        sendcmdto_one_client_tags(sptr, MSG_TAGMSG, sptr, client_tags,
+                                  "%C", acptr);
+        sendcmdto_set_client_msgid(NULL);
+      }
+      return 0;
+    }
+
     {
       char dm_msgid[64];
       uint64_t dm_ms;
@@ -563,6 +584,14 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     if (!acptr)
       acptr = FindUser(target);
     if (!acptr)
+      return 0;
+
+    /* The recipient's SILENCE list, as server_relay_private_message()
+     * applies it: a device speaks as its session's primary, whose face it
+     * wears at its own server too, so both servers judge one identity.
+     * A session's own traffic is never judged (is_silenced_private()). */
+    if (is_silenced_private((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+                            ? cli_user(sptr)->alias_primary : sptr, acptr))
       return 0;
 
     /* Unified msgid (see the channel arm above): reuse or mint into
