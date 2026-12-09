@@ -521,8 +521,8 @@ static void the_clock_starts_past_every_stored_stamp(void **state)
 }
 
 /** A stamp further ahead than HLC_MAX_FORWARD_MS (a store written under
- * a wrong clock) moves the clock no further than the bound -- the most
- * a peer's reading could move it. */
+ * a wrong clock) leaves the clock where it is, as a peer's reading of it
+ * would (M5 fix round: a write to that row is stamped past it). */
 static void the_seed_is_bounded_like_a_peer(void **state)
 {
   uint64_t before = hlc_wall_clock_ms(), after;
@@ -535,8 +535,39 @@ static void the_seed_is_bounded_like_a_peer(void **state)
   assert_int_equal(metadata_clock_seed(), 0);
   st = metadata_stamp_now();
   after = hlc_wall_clock_ms();
-  assert_true(st.ms >= before + 60000);
-  assert_true(st.ms <= after + 60000);
+  assert_true(st.ms >= before);
+  assert_true(st.ms <= after);
+}
+
+/** A row taken from a peer between one and two bounds ahead
+ * (md_row_from_future()) and stored: a restart while it is still past the
+ * bound leaves the clock at the wall clock, not a full bound ahead; the
+ * newest stamp within the bound still moves it.  A write to the far row
+ * is stamped past it. */
+static void a_restart_does_not_jump_to_a_far_row(void **state)
+{
+  uint64_t before = hlc_wall_clock_ms(), after;
+  struct md_stamp far = { before + 90000, 2, 9 };
+  struct md_stamp near = { before + 20000, 1, 9 };
+  struct md_stamp st;
+
+  max_forward = 60000;
+  hlc_init(5);
+  put_clock_st("cal", "bio", &far, 0);
+  assert_int_equal(metadata_clock_seed(), 0);
+  st = metadata_stamp_now();
+  after = hlc_wall_clock_ms();
+  assert_true(st.ms >= before && st.ms <= after);
+
+  put_clock_st("cal", "url", &near, 0);
+  assert_int_equal(metadata_clock_seed(), 0);
+  st = metadata_stamp_now();
+  assert_true(md_stamp_cmp(&st, &near) > 0);
+  assert_true(st.ms < far.ms);
+
+  st = metadata_stamp_now();
+  assert_int_equal(metadata_account_stamp_past("cal", "bio", &st), 0);
+  assert_true(md_stamp_cmp(&st, &far) > 0);
 }
 
 /** A clock row that does not decode is passed over; the rest still
@@ -855,6 +886,457 @@ static void a_newer_channel_row_wins(void **state)
   v = live_at(ago(40), "c");                   /* newer, same value */
   assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 2);
   drop_chan(c);
+}
+
+/* M5: a row taken from a peer whose clock runs ahead of ours, beyond what
+ * our HLC adopts, does not make a local write lose: the write is stamped
+ * past it, on a channel and on an account. */
+static void a_local_write_beats_a_row_from_a_fast_peer(void **state)
+{
+  struct Channel *c = new_chan("#fast", 0);
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+  uint64_t ahead = hlc_wall_clock_ms() + 110000;
+  struct md_stamp far = { ahead, 4, 9 }, st;
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "peer");
+  v.st = far;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  /* taken, but past what the HLC adopts: the clock stayed put */
+  assert_true(metadata_stamp_now().ms < far.ms);
+  assert_int_equal(metadata_channel_write(c, "k", "mine", 0, &out), 1);
+  assert_string_equal(chan_value(c, "k"), "mine");
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  assert_int_equal(out.st.node, 5);
+  drop_chan(c);
+
+  assert_int_equal(metadata_account_put_versioned("fay", "bio", "peer", 0,
+                                                  &far), 0);
+  /* The caller's one stamp, moved past the row; nothing minted. */
+  st.ms = 1000;
+  st.logical = 0;
+  st.node = 5;
+  assert_int_equal(metadata_account_stamp_past("fay", "bio", &st), 0);
+  assert_true(st.ms == far.ms && st.logical == far.logical + 1
+              && st.node == 5);
+  assert_int_equal(metadata_account_set("fay", "bio", "mine", 0), 0);
+  assert_int_equal(metadata_account_get_version("fay", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  /* a row we have none of: left as it is */
+  st.ms = 1000;
+  st.logical = 0;
+  assert_int_equal(metadata_account_stamp_past("fay", "other", &st), 0);
+  assert_true(st.ms == 1000 && st.logical == 0 && st.node == 5);
+}
+
+/* M5 fix round 6: a clock row that does not decode says nothing a write
+ * must beat.  It no longer leaves the key unwritable for good: a write
+ * replaces it, and so does a wipe.  A failed read still refuses (not
+ * reachable here). */
+static void an_undecodable_clock_does_not_pin_the_key(void **state)
+{
+  struct md_version out;
+  char buf[METADATA_VALUE_LEN];
+  struct md_stamp st = { 1000, 0, 5 };
+
+  (void)state;
+  hlc_init(5);
+  put_raw("metadata_clock", "gus", "bio", "Lx.y.z", 6);
+  assert_int_equal(metadata_account_stamp_past("gus", "bio", &st), 0);
+  assert_true(st.ms == 1000 && st.logical == 0);
+  assert_int_equal(metadata_account_set("gus", "bio", "mine", 0), 0);
+  assert_int_equal(metadata_account_get_version("gus", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_string_equal(out.value, "mine");
+  assert_int_equal(out.st.node, 5);
+
+  put_raw("metadata_clock", "gus", "url", "Lx.y.z", 6);
+  put_value("gus", "url", "T0|*:old");
+  assert_int_equal(metadata_account_clear("gus"), 0);
+  assert_int_equal(metadata_account_get_version("gus", "url", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+}
+
+/* M5 fix round: the deauth / -R wipe stamps each key's tombstone past
+ * that key's own row, not one bare stamp for all: a far row's tombstone
+ * beats it, and a near row's is not lent the far one's time. */
+static void a_wipe_stamps_each_key_past_its_own_row(void **state)
+{
+  struct md_version out;
+  char buf[METADATA_VALUE_LEN];
+  struct md_stamp far = { hlc_wall_clock_ms() + 110000, 4, 9 };
+  struct md_stamp near = { hlc_wall_clock_ms() - 1000, 0, 9 };
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  assert_int_equal(metadata_account_put_versioned("ivy", "bio", "far", 0, &far), 0);
+  assert_int_equal(metadata_account_put_versioned("ivy", "url", "near", 0, &near), 0);
+  assert_int_equal(metadata_account_clear("ivy"), 0);
+  assert_int_equal(metadata_account_get_version("ivy", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  assert_int_equal(metadata_account_get_version("ivy", "url", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_true(md_stamp_cmp(&out.st, &near) > 0);
+  assert_true(out.st.ms < far.ms);
+}
+
+/* M5 fix rounds 2 and 3: a write made after a -R wipe of a far row
+ * survives a later +R -- the wipe's tombstone (at the far row's
+ * successor) stays in the store, and the write is stamped past it
+ * (metadata_channel_write()). */
+static void a_write_after_a_wipe_survives_the_next_registration(void **state)
+{
+  struct Channel *c = new_chan("#rr", 1);
+  struct md_version v, out;
+  struct md_stamp far = { hlc_wall_clock_ms() + 110000, 4, 9 };
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "peer");
+  v.st = far;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  c->mode.mode &= ~MODE_REGISTERED;
+  metadata_channel_memory_del(c, "k");
+  assert_null(c->metadata_dead);           /* nothing a burst would carry */
+  assert_int_equal(metadata_channel_write(c, "k", "mine", 0, &out), 1);
+  c->mode.mode |= MODE_REGISTERED;                       /* +R */
+  metadata_channel_load(c);
+  assert_string_equal(chan_value(c, "k"), "mine");
+  drop_chan(c);
+}
+
+/* M5 fix round 4: the -R tombstone sits at the row's own successor, the
+ * same on every server that held it: a server that missed the -R and
+ * bursts its stale copy at the next +R loses to it. */
+static void a_stale_row_loses_to_the_wipe_at_the_next_registration(void **state)
+{
+  struct Channel *c = new_chan("#rs", 1);
+  struct md_version v, out;
+  struct md_stamp row = { hlc_wall_clock_ms() - 5000, 3, 9 };
+  char buf[METADATA_VALUE_LEN];
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "old");
+  v.st = row;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  assert_int_equal(metadata_account_get_version("#rs", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_true(out.st.ms == row.ms && out.st.logical == row.logical + 1
+              && out.st.node == 0);
+  c->mode.mode &= ~MODE_REGISTERED;
+  metadata_channel_memory_del(c, "k");
+  c->mode.mode |= MODE_REGISTERED;                       /* +R */
+  metadata_channel_load(c);
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 0);  /* stale */
+  assert_null(chan_value(c, "k"));
+  drop_chan(c);
+}
+
+/* M5 fix round 5: the -R tombstone of a row older than the tombstones'
+ * lifetime is stamped near now, so it is not purged at once and still
+ * meets the stale copy at the next +R; a write made after it within the
+ * accepted skew still beats it. */
+static void an_old_rows_wipe_lives_out_the_lifetime(void **state)
+{
+  struct Channel *c = new_chan("#ro", 1);
+  struct md_version v, out;
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp row = { wall - 60ULL * 86400 * 1000, 3, 9 };
+  char buf[METADATA_VALUE_LEN];
+  time_t saved = CurrentTime;
+  int ov;
+
+  (void)state;
+  CurrentTime = (time_t)(wall / 1000);      /* the purge's clock, the HLC's */
+  tombstone_ttl = 30 * 86400;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "old");
+  v.st = row;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  assert_true(metadata_account_purge_expired() >= 0);
+  assert_int_equal(metadata_account_get_version("#ro", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_int_equal(out.st.node, 0);
+  assert_true(out.st.ms + MD_FLOOR_MARGIN_MS >= wall);
+  assert_true(out.st.ms < wall);
+  c->mode.mode &= ~MODE_REGISTERED;
+  metadata_channel_memory_del(c, "k");
+  c->mode.mode |= MODE_REGISTERED;                       /* +R */
+  metadata_channel_load(c);
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 0);  /* stale */
+  v = live_at(0, "new");                    /* a slower server's, after */
+  v.st.ms = wall - MD_FLOOR_MARGIN_MS / 2;
+  v.st.node = 7;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  drop_chan(c);
+  CurrentTime = saved;
+}
+
+/* M5 follow-up: with a forward bound wider than the floor's margin the
+ * -R tombstone sits that far back, so a write made after the -R on a
+ * server up to that much slower still beats it. */
+static void a_wide_forward_bound_widens_the_wipes_skew(void **state)
+{
+  struct Channel *c = new_chan("#rw", 1);
+  struct md_version v, out;
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp row = { wall - 60ULL * 86400 * 1000, 3, 9 };
+  char buf[METADATA_VALUE_LEN];
+  int ov;
+
+  (void)state;
+  max_forward = 3 * MD_FLOOR_MARGIN_MS;
+  hlc_init(5);
+  v = live_at(0, "old");
+  v.st = row;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  assert_int_equal(metadata_account_get_version("#rw", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_true(out.st.ms + 3 * MD_FLOOR_MARGIN_MS <= wall + 1000);
+  assert_true(out.st.ms + 3 * MD_FLOOR_MARGIN_MS + 5000 >= wall);
+  c->mode.mode &= ~MODE_REGISTERED;
+  metadata_channel_memory_del(c, "k");
+  c->mode.mode |= MODE_REGISTERED;                       /* +R */
+  metadata_channel_load(c);
+  v = live_at(0, "new");                  /* two margins slower, after */
+  v.st.ms = wall - 2 * MD_FLOOR_MARGIN_MS;
+  v.st.node = 7;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  drop_chan(c);
+}
+
+/* M5 follow-up 2: a forward bound past the tombstones' lifetime is cut
+ * to the lifetime less the stale-data limit, so the -R tombstone of an old
+ * row is not purged at once; with the bound 0 (unbounded) the skew is the
+ * margin. */
+static void the_wipes_skew_leaves_the_lifetime(void **state)
+{
+  struct Channel *c = new_chan("#rl", 1);
+  struct md_version v, out;
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp row = { wall - 60ULL * 86400 * 1000, 3, 9 };
+  char buf[METADATA_VALUE_LEN];
+  time_t saved = CurrentTime;
+  int ov;
+
+  (void)state;
+  CurrentTime = (time_t)(wall / 1000);
+  tombstone_ttl = 86400;
+  stale_after = 3600;
+  max_forward = 2 * 86400 * 1000;           /* past the lifetime */
+  hlc_init(5);
+  v = live_at(0, "old");
+  v.st = row;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  assert_true(metadata_account_purge_expired() >= 0);
+  assert_int_equal(metadata_account_get_version("#rl", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_true(out.st.ms + (86400ULL - 3600) * 1000 <= wall + 1000);
+  assert_true(out.st.ms + (86400ULL - 3600) * 1000 + 5000 >= wall);
+
+  max_forward = 0;                                       /* unbounded */
+  v.st = row;
+  assert_int_equal(metadata_channel_merge(c, "j", &v, &ov), 1);
+  assert_int_equal(metadata_channel_wipe(c), 0);
+  assert_int_equal(metadata_account_get_version("#rl", "j", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_true(out.st.ms + MD_FLOOR_MARGIN_MS <= wall + 1000);
+  assert_true(out.st.ms + MD_FLOOR_MARGIN_MS + 5000 >= wall);
+  drop_chan(c);
+  CurrentTime = saved;
+}
+
+/* M5 Codex v5: a row stored before stamps (no clock) gets its -R
+ * tombstone too, so a server that missed the -R cannot bring it back at
+ * the next +R. */
+static void a_row_with_no_clock_is_wiped_with_a_tombstone(void **state)
+{
+  struct Channel *c = new_chan("#rn", 1);
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  put_value("#rn", "k", "T0|P:old");
+  assert_int_equal(metadata_channel_wipe(c), 0);         /* -R */
+  assert_int_equal(metadata_account_get_version("#rn", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  c->mode.mode &= ~MODE_REGISTERED;
+  c->mode.mode |= MODE_REGISTERED;                       /* +R */
+  metadata_channel_load(c);
+  assert_int_equal(out.st.node, 0);
+  assert_true(out.st.ms > 0);
+  assert_non_null(c->metadata_dead);        /* loaded, so a burst carries it */
+  assert_string_equal(c->metadata_dead->key, "k");
+  memset(&v, 0, sizeof(v));                 /* the stale copy, at 0.0.0 */
+  v.value = "old";
+  v.vlen = 3;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 0);
+  assert_null(chan_value(c, "k"));
+  drop_chan(c);
+}
+
+/* M5 Codex v5, then fix round 6: a write to a channel no longer
+ * registered is stamped past its store clock, and one whose clock cannot
+ * be read (a failed read, not reachable here) is refused.  A clock row
+ * that does not decode says nothing to beat: refusing would leave the key
+ * unwritable for good, so the write goes ahead under its own stamp. */
+static void a_write_over_an_undecodable_clock_goes_ahead(void **state)
+{
+  struct Channel *c = new_chan("#ru", 0);
+  struct md_version out;
+
+  (void)state;
+  hlc_init(5);
+  put_raw("metadata_clock", "#ru", "k", "garbage", 7);
+  assert_int_equal(metadata_channel_write(c, "k", "new", 0, &out), 1);
+  assert_string_equal(chan_value(c, "k"), "new");
+  assert_int_equal(out.st.node, 5);
+  assert_int_equal(metadata_channel_write(c, "j", "new", 0, &out), 1);
+  drop_chan(c);
+}
+
+/* M5 fix round 2: with the forward bound 0 a row at the edge is taken,
+ * but the clock stops short of it, so the next stamp made here is still
+ * one every peer takes; a write to that row is stamped past it. */
+static void a_row_at_the_edge_does_not_take_the_clock_past_it(void **state)
+{
+  struct Channel *c = new_chan("#edge", 1);
+  struct md_version v, out;
+  struct md_stamp edge = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 9 }, now;
+  int ov;
+
+  (void)state;
+  max_forward = 0;
+  hlc_init(5);
+  v = live_at(0, "peer");
+  v.st = edge;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  now = metadata_stamp_now();
+  assert_true(now.ms < MD_STAMP_MS_MAX);
+  assert_int_equal(metadata_channel_write(c, "k", "mine", 0, &out), 1);
+  assert_int_equal(out.st.ms, MD_STAMP_MS_MAX);
+  assert_int_equal(out.st.logical, UINT16_MAX);
+  drop_chan(c);
+
+  assert_int_equal(metadata_account_merge("kim", "bio", &v), 1);
+  now = metadata_stamp_now();
+  assert_true(now.ms < MD_STAMP_MS_MAX);
+}
+
+/* M5 fix round 2: a write to a logged-in client the store refuses (its
+ * row at the last stamp) leaves its memory as it was.  (Memory itself is
+ * not reached: the harness's bounce_get_session() stub fails a test that
+ * gets there.) */
+static void a_refused_client_write_is_not_applied(void **state)
+{
+  struct Client cli;
+  struct User user;
+  struct md_stamp last = { MD_STAMP_MS_MAX, UINT16_MAX, 9 };
+
+  (void)state;
+  hlc_init(5);
+  memset(&cli, 0, sizeof(cli));
+  memset(&user, 0, sizeof(user));
+  cli_user(&cli) = &user;
+  ircd_strncpy(user.account, "lou", sizeof(user.account));
+  SetAccount(&cli);
+  assert_int_equal(metadata_account_put_versioned("lou", "bio", "last", 0, &last), 0);
+  assert_int_equal(metadata_set_client(&cli, "bio", "new", 0), -1);
+  assert_null(cli_metadata(&cli));
+}
+
+/* M5 fix round 2: a key no tombstone can beat (its clock at the last
+ * stamp) is left by the wipe, not deleted under a tombstone below it. */
+static void a_wipe_leaves_a_key_it_cannot_beat(void **state)
+{
+  struct md_version out;
+  char buf[METADATA_VALUE_LEN];
+  struct md_stamp last = { MD_STAMP_MS_MAX, UINT16_MAX, 9 };
+  struct md_stamp near = { hlc_wall_clock_ms() - 1000, 0, 9 };
+
+  (void)state;
+  hlc_init(5);
+  assert_int_equal(metadata_account_put_versioned("jo", "bio", "last", 0, &last), 0);
+  assert_int_equal(metadata_account_put_versioned("jo", "url", "near", 0, &near), 0);
+  assert_int_equal(metadata_account_clear("jo"), -1);    /* not all wiped */
+  assert_int_equal(metadata_account_get_version("jo", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 0);
+  assert_string_equal(buf, "last");
+  assert_int_equal(md_stamp_cmp(&out.st, &last), 0);
+  assert_int_equal(metadata_account_get_version("jo", "url", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+}
+
+/* M5: a delete over a far live row, and a write over a far tombstone,
+ * win too. */
+static void a_delete_or_rewrite_beats_a_far_row(void **state)
+{
+  struct Channel *c = new_chan("#far", 0);
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+  struct md_stamp far = { hlc_wall_clock_ms() + 110000, 4, 9 };
+  int ov;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "peer");
+  v.st = far;
+  assert_int_equal(metadata_channel_merge(c, "k", &v, &ov), 1);
+  assert_int_equal(metadata_channel_write(c, "k", NULL, 0, &out), 1);
+  assert_null(chan_value(c, "k"));
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  v = dead_at(0);
+  v.st = far;
+  assert_int_equal(metadata_channel_merge(c, "j", &v, &ov), 2);  /* unseen */
+  assert_int_equal(metadata_channel_write(c, "j", "back", 0, &out), 1);
+  assert_string_equal(chan_value(c, "j"), "back");
+  drop_chan(c);
+
+  assert_int_equal(metadata_account_put_versioned("hal", "bio", "peer", 0,
+                                                  &far), 0);
+  assert_int_equal(metadata_account_set("hal", "bio", NULL, 0), 0);
+  assert_int_equal(metadata_account_get_version("hal", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 1);
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
+  assert_int_equal(metadata_account_put_versioned("hal", "url", NULL, 0,
+                                                  &far), 0);
+  assert_int_equal(metadata_account_set("hal", "url", "back", 0), 0);
+  assert_int_equal(metadata_account_get_version("hal", "url", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_string_equal(buf, "back");
+  assert_true(md_stamp_cmp(&out.st, &far) > 0);
 }
 
 static void a_channel_tombstone_blocks_an_older_row(void **state)
@@ -1740,6 +2222,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_clear_floor_lives_at_least_the_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(the_clock_starts_past_every_stored_stamp, setup, teardown),
     cmocka_unit_test_setup_teardown(the_seed_is_bounded_like_a_peer, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_restart_does_not_jump_to_a_far_row, setup, teardown),
     cmocka_unit_test_setup_teardown(bad_rows_are_passed_over, setup, teardown),
     cmocka_unit_test_setup_teardown(old_rows_leave_the_clock_be, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_store_the_seed_does_nothing, setup, teardown),
@@ -1752,6 +2235,20 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_notes_kept_are_bounded_by_the_connections_cap_now, setup, teardown),
     cmocka_unit_test_setup_teardown(each_holders_ceiling_is_four_times_its_cap_never_under_80, setup, teardown),
     cmocka_unit_test_setup_teardown(a_newer_channel_row_wins, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_local_write_beats_a_row_from_a_fast_peer, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wipe_stamps_each_key_past_its_own_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_undecodable_clock_does_not_pin_the_key, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stale_row_loses_to_the_wipe_at_the_next_registration, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_old_rows_wipe_lives_out_the_lifetime, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wide_forward_bound_widens_the_wipes_skew, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_wipes_skew_leaves_the_lifetime, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_with_no_clock_is_wiped_with_a_tombstone, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_write_over_an_undecodable_clock_goes_ahead, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_write_after_a_wipe_survives_the_next_registration, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wipe_leaves_a_key_it_cannot_beat, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_refused_client_write_is_not_applied, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_at_the_edge_does_not_take_the_clock_past_it, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_delete_or_rewrite_beats_a_far_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_tombstone_blocks_an_older_row, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unstamped_channel_row_loses, setup, teardown),
     cmocka_unit_test_setup_teardown(a_registered_channel_stores_the_rows_stamp, setup, teardown),

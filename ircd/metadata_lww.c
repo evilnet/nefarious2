@@ -176,11 +176,38 @@ int md_stamp_ahead(const struct md_stamp *s, uint64_t now_ms,
 {
   uint64_t diff;
 
-  if (!s || s->ms <= now_ms)
-    return 0;
+  if (!s || s->ms <= now_ms || !max_forward_ms)
+    return 0;   /* 0: unbounded, as the HLC reads it */
 
   diff = s->ms - now_ms;
   return diff > max_forward_ms ? 1 : 0;
+}
+
+int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                       uint64_t max_forward_ms)
+{
+  if (s && (s->ms > MD_STAMP_MS_MAX
+            || (s->ms == MD_STAMP_MS_MAX && s->logical == UINT16_MAX)))
+    return 1;   /* no successor (md_stamp_beat() fails on it), whatever the
+                 * bound: nothing could ever beat it */
+  return md_stamp_ahead(s, wall_ms, 2 * max_forward_ms);
+}
+
+int md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev)
+{
+  if (!st || !prev || md_stamp_cmp(st, prev) > 0)
+    return 0;
+  if (prev->ms > MD_STAMP_MS_MAX
+      || (prev->ms == MD_STAMP_MS_MAX && prev->logical == UINT16_MAX))
+    return -1;   /* its successor is past what any peer takes: a clock gone
+                  * wrong, not ours */
+  st->ms = prev->ms;
+  if (prev->logical == UINT16_MAX) {
+    st->ms++;
+    st->logical = 0;
+  } else
+    st->logical = prev->logical + 1;
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */

@@ -250,6 +250,16 @@ extern int metadata_readmarker_foreach(const char *account,
  */
 extern int metadata_account_clear(const char *account);
 
+/** The -R wipe of @a chptr's store rows: each live row becomes a
+ * tombstone (node 0) at the later of its own stamp's successor and now
+ * less the accepted skew (MD_FLOOR_MARGIN_MS, or a forward bound set
+ * wider, short of the lifetime less the stale-data limit), so a stale copy from a
+ * server that missed the -R loses to it at the next +R, it lives out
+ * the tombstones' lifetime, and a write made after the -R (stamped past
+ * it here, metadata_channel_write()) does not lose to it.
+ * @return 0 on success, -1 on error, with no store, or with a key left. */
+extern int metadata_channel_wipe(struct Channel *chptr);
+
 /** Purge expired metadata entries from LMDB.
  * Called periodically to enforce METADATA_CACHE_TTL.
  * @return Number of entries purged, or -1 on error.
@@ -557,9 +567,12 @@ extern int metadata_channel_merge(struct Channel *chptr, const char *key,
                                   const struct md_version *in, int *old_vis);
 
 /** A write made here (a client's SET or delete, HISTORY SET): stamped now
- * (after every stamp this server has seen) and merged.  @a out (may be
- * NULL) gets the version written, for the wire; its value is @a value.
- * @return as metadata_channel_merge(). */
+ * (after every stamp this server has seen), past the row it replaces --
+ * for a channel no longer registered, past the store's clock too (the
+ * -R's tombstones) -- and merged.  @a out (may be NULL) gets the version
+ * written, for the wire; its value is @a value.
+ * @return as metadata_channel_merge(); -1 also when no stamp beats the
+ * row, or the store's clock for it cannot be read (nothing written). */
 extern int metadata_channel_write(struct Channel *chptr, const char *key,
                                   const char *value, int vis,
                                   struct md_version *out);
@@ -935,12 +948,28 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  */
 extern struct md_stamp metadata_stamp_now(void);
 
+/** Move the caller's stamp *@a st for a local write of @a account's (or a
+ * channel's) @a key past the stored row's stamp (md_stamp_beat()), so the
+ * write wins over a row taken from a peer whose clock runs ahead of ours.
+ * Mints nothing: *@a st is the one stamp the caller already holds, left
+ * as it is with no store, no row, or a clock row that does not decode
+ * (logged: it says nothing to beat, and refusing would leave the key
+ * unwritable for good).
+ * @return 0; -1 when the row's clock could not be read, or nothing sorts
+ * after it: the caller does not write (its stamp could land below the
+ * row it means to replace). */
+extern int metadata_account_stamp_past(const char *account, const char *key,
+                                       struct md_stamp *st);
+
 /** At start-up, once the store is open: move this server's clock past the
  * newest stamp the store holds (account and channel rows, live or
  * tombstone), so a write made right after a restart is never stamped
  * below the row it replaces.  A stored stamp further ahead of the wall
- * clock than HLC_MAX_FORWARD_MS moves the clock only as far as that bound
- * (the most a peer's reading may move it), with a warning.
+ * clock than HLC_MAX_FORWARD_MS (a row taken from a peer up to twice
+ * that ahead, or a store written under a wrong clock) does not move it,
+ * as a peer's would not, with a warning: a write to such a row is
+ * stamped past it (metadata_account_stamp_past()), and the newest stamp
+ * within the bound still moves the clock.
  * @return 0 when the store was read, -1 when there is no store.
  */
 extern int metadata_clock_seed(void);

@@ -80,8 +80,45 @@ extern int md_stamp_format(char *buf, size_t len, const struct md_stamp *s);
  */
 extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
 
+/** The latest time a stamp may carry (ms; 2100-01-01, the msgid decoder's
+ * own bound): a row past it, or at it with the last logical count, is
+ * refused whatever the forward bound (md_row_from_future), so every row
+ * taken from a peer has a successor
+ * (md_stamp_beat) and the HLC never adopts a time it cannot step past. */
+#define MD_STAMP_MS_MAX 4102444800000ULL
+
+/** Is a peer's stamped row too far ahead to take (M5)?  Judged against
+ * this server's wall clock @a wall_ms with twice the bound
+ * @a max_forward_ms (0: unbounded): the writer's HLC may sit the bound
+ * ahead of its own wall clock, and its wall clock up to the bound ahead
+ * of ours.  A row past that is a clock gone wrong.  A row taken here may
+ * be ahead of what our HLC adopts (wall + bound); a local write to it is
+ * stamped past it (md_stamp_beat()), so it still wins.  @a max_forward_ms
+ * is hlc_max_forward_ms(), an int feature, so doubling it cannot wrap.
+ * A row with no successor -- past MD_STAMP_MS_MAX, or at it with the last
+ * logical count, what md_stamp_beat() cannot step past -- is dropped
+ * whatever the bound, so every row taken can be beaten.  At the edge:
+ * a beat of a row at logical 65535 carries into the next millisecond, so
+ * it can land 1 ms past what a replica that took that row would take now;
+ * that replica drops it (and does not relay it) until its clock has moved
+ * on, and takes it at a later delivery -- a beat is not promised to reach
+ * every replica that took its predecessor at once.
+ * @return 1 to drop it, 0 to take it. */
+extern int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                              uint64_t max_forward_ms);
+
+/** Move a local write's stamp @a st past @a prev, the stamp of the row it
+ * replaces, when it is not already later: @a prev's time with the next
+ * logical count, keeping @a st's node.  A row taken from a peer whose
+ * clock runs ahead of ours stays ahead of our HLC; a write here, made
+ * after it, must still win.  @a prev NULL: left as it is.
+ * @return 0; -1 when @a prev's successor would be past MD_STAMP_MS_MAX
+ * (only a row stored before that bound was enforced), @a st left as it
+ * was -- the caller does not write. */
+extern int md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev);
+
 /** Whether @a s claims to be more than @a max_forward_ms ahead of
- * @a now_ms. Compares by subtraction (never by adding @a max_forward_ms
+ * @a now_ms (0: no bound, never ahead). Compares by subtraction (never by adding @a max_forward_ms
  * to @a s, which could overflow); a stamp at or behind @a now_ms is
  * never "ahead". @a max_forward_ms is the already-normalised allowed
  * clock-skew forward slack -- computing or clamping that normalised
@@ -166,18 +203,29 @@ extern int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
                              uint64_t ttl_s);
 
 /** How much older than the floor a row must be before the floor converts
- * it (review c1): the clock skew the tree accepts between servers.  A
- * stamp more than FEAT_HLC_MAX_FORWARD_MS (default 60000) ahead of a
- * receiver's clock is refused (md_stamp_ahead(), ms_metadata_stamped()),
- * so servers that exchange rows run within that of each other; a server
- * whose clock lags by up to that much, and has seen no newer stamp, can
- * stamp a write made just AFTER the CLEAR below the CLEAR's stamp.  Rows
- * from a split -- what the floor is for -- are far older.  What it gives
- * up: a key this server never held, written on another server within
- * this margin BEFORE the CLEAR, survives the CLEAR (a key this server
- * held is deleted by the CLEAR's own tombstone, which any older row
- * loses to).  A constant, not the feature: the floor's decision must not
- * move with a REHASH. */
+ * it (review c1): a writer whose clock lags the CLEAR's by up to this
+ * much, and has seen no newer stamp, can stamp a write made just AFTER
+ * the CLEAR below the CLEAR's stamp, and that write still stands.  Rows
+ * from a split -- what the floor is for -- are far older.
+ *
+ * It does not cover every lag the tree admits.  A CLEAR raises its floor
+ * from the HLC, never from a row it replaces, and the HLC may sit
+ * FEAT_HLC_MAX_FORWARD_MS (default 60000) ahead of the clearing server's
+ * wall clock (it adopts a peer within that bound); a writer within the
+ * bound behind that wall clock stamps from its own, and rows are taken
+ * up to twice the bound ahead (md_row_from_future()).  So two servers
+ * that exchange rows can have clocks up to twice the bound apart, and a
+ * write made after the CLEAR by a server lagging it by more than this
+ * margin is turned into a tombstone at the floor -- on every server,
+ * since the writer takes the tombstone too.  The window is that lag less
+ * the margin: up to 60 s after the CLEAR at the 2x edge.  Not decided:
+ * a wider margin, or a floor raised from the wall clock.
+ *
+ * What the margin gives up: a key this server never held, written on
+ * another server within this margin BEFORE the CLEAR, survives the CLEAR
+ * (a key this server held is deleted by the CLEAR's own tombstone, which
+ * any older row loses to).  A constant, not the feature: the floor's
+ * decision must not move with a REHASH. */
 #define MD_FLOOR_MARGIN_MS 60000
 
 /** Does the floor turn @a in into a tombstone at the floor's stamp?  Only

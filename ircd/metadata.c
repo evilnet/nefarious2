@@ -99,6 +99,31 @@ struct md_stamp metadata_stamp_now(void)
   return st;
 }
 
+/** How far short of MD_STAMP_MS_MAX this server's HLC stops when it
+ * adopts a row's time: a day, so no run of local events (65536 a
+ * millisecond) can step it past what a peer takes. */
+#define MD_HLC_ADOPT_MARGIN_MS (86400ULL * 1000)
+
+/** Move this server's HLC to a stored or received row's stamp @a st
+ * (hlc_global_receive(), within @a bound), but no nearer MD_STAMP_MS_MAX
+ * than MD_HLC_ADOPT_MARGIN_MS: with the forward bound 0 (unbounded) a row
+ * at the last stamp would otherwise step the clock past it, and every
+ * later local stamp would be one each peer drops (md_row_from_future()).
+ * A local write to such a row is still stamped past it (md_stamp_beat()). */
+static void md_hlc_adopt(const struct md_stamp *st, uint64_t bound)
+{
+  struct HLC r;
+
+  r.physical_ms = st->ms;
+  r.logical = st->logical;
+  r.node_id = st->node;
+  if (r.physical_ms > MD_STAMP_MS_MAX - MD_HLC_ADOPT_MARGIN_MS) {
+    r.physical_ms = MD_STAMP_MS_MAX - MD_HLC_ADOPT_MARGIN_MS;
+    r.logical = 0;
+  }
+  hlc_global_receive(&r, bound, NULL);
+}
+
 #ifdef USE_ROCKSDB
 #include "db_cursor.h"
 #include "db_env.h"
@@ -712,9 +737,8 @@ int metadata_clock_seed(void)
 {
   struct db_iter *it;
   struct md_stamp newest = { 0, 0, 0 };
-  struct HLC seed;
-  uint64_t now, bound;
-  int found = 0;
+  uint64_t now, bound, far_ms = 0;
+  int found = 0, far = 0;
   int rc;
 
   if (!metadata_lmdb_available)
@@ -726,7 +750,17 @@ int metadata_clock_seed(void)
    * stopped -- a peer's clock it adopted, up to HLC_MAX_FORWARD_MS ahead,
    * or its own before a wall clock step back -- can sit ahead of that.  A
    * write stamped below the row it replaces is kept here and lost at
-   * every peer (their row wins), and the next pull undoes it here too. */
+   * every peer (their row wins), and the next pull undoes it here too.
+   *
+   * Only a stamp within HLC_MAX_FORWARD_MS of the wall clock moves it, as
+   * a peer's would.  One further ahead -- a row taken from a peer up to
+   * twice that ahead (md_row_from_future()), or a store written under a
+   * wrong clock -- leaves the clock where it is: the live path refuses
+   * the same time for the HLC, a jump would put this server's stamps and
+   * message times ahead for every peer within the bound to adopt, and a
+   * write to such a row is stamped past it anyway (md_stamp_beat()). */
+  now = hlc_wall_clock_ms();
+  bound = hlc_max_forward_ms();
   it = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
   if (!it)
     return -1;
@@ -740,34 +774,29 @@ int metadata_clock_seed(void)
 
     if (md_clock_decode((const char *)vbuf, vlen, &st, &tombstone) != 0)
       continue;
+    if (md_stamp_ahead(&st, now, bound)) {
+      if (!far || st.ms > far_ms)
+        far_ms = st.ms;
+      far++;
+      continue;
+    }
     if (!found || md_stamp_cmp(&st, &newest) > 0) {
       newest = st;
       found = 1;
     }
   }
   db_iter_close(it);
+  if (far)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the store holds %d stamp(s) more than "
+              "HLC_MAX_FORWARD_MS (%llu ms) ahead of the clock, the "
+              "furthest %llu ms; the clock is not moved to them (a write "
+              "to such a row is stamped past it)", far,
+              (unsigned long long)bound,
+              (unsigned long long)(far_ms - now));
   if (!found)
     return 0;
-
-  /* No further than a peer's reading may move it: a store written under
-   * a wrong clock (days ahead) must not pin every stamp and message time
-   * of this server there. */
-  now = hlc_wall_clock_ms();
-  bound = hlc_max_forward_ms();
-  if (bound > 0 && newest.ms > now && newest.ms - now > bound) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "metadata: the store holds a stamp %llu ms ahead of the "
-              "clock; the clock is moved only HLC_MAX_FORWARD_MS (%llu ms) "
-              "ahead, and writes to rows stamped beyond that lose to them",
-              (unsigned long long)(newest.ms - now),
-              (unsigned long long)bound);
-    newest.ms = now + bound;
-    newest.logical = 0;
-  }
-  seed.physical_ms = newest.ms;
-  seed.logical = newest.logical;
-  seed.node_id = newest.node;
-  hlc_global_receive(&seed, bound, NULL);
+  md_hlc_adopt(&newest, bound);
   return 0;
 }
 
@@ -783,6 +812,8 @@ static int metadata_account_set_ts(const char *account, const char *key,
 {
   struct md_stamp st = metadata_stamp_now();
 
+  if (metadata_account_stamp_past(account, key, &st) < 0)
+    return -1;   /* no stamp that beats the row: not written (M5) */
   return metadata_write_versioned(account, key, value, timestamp, visibility, &st);
 }
 
@@ -821,7 +852,8 @@ int metadata_account_put_versioned(const char *account, const char *key,
 /** Look up a key's clock row only (metadata_clock_cf): the stamp and
  * tombstone bit, with no value decode.  Internal to
  * metadata_account_get_version/merge/foreach_version.
- * @return 0 (found), 1 (absent), -1 (error).
+ * @return 0 (found), 1 (absent), -1 (error: the read failed), -2 (a
+ * clock row that does not decode).
  */
 static int metadata_clock_get(const char *account, const char *key,
                               struct md_stamp *st, int *tombstone)
@@ -847,7 +879,33 @@ static int metadata_clock_get(const char *account, const char *key,
 
   rc = md_clock_decode((const char *)val.base, val.len, st, tombstone);
   db_val_free(&val);
-  return (rc == 0) ? 0 : -1;
+  return (rc == 0) ? 0 : -2;
+}
+
+/** See include/metadata.h. */
+int metadata_account_stamp_past(const char *account, const char *key,
+                                struct md_stamp *st)
+{
+  struct md_stamp prev;
+  int tombstone, rc;
+
+  if (!metadata_lmdb_available)
+    return 0;          /* no store: nothing to beat */
+  rc = metadata_clock_get(account, key, &prev, &tombstone);
+  if (rc == 1)
+    return 0;          /* no row */
+  if (rc == -2) {
+    /* A clock row that does not decode says nothing a write must beat;
+     * refusing would leave the key unwritable for good (the merge and
+     * the purge both pass it over), so the write replaces it. */
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the clock of %s/%s does not decode; a write "
+              "replaces it", account, key);
+    return 0;
+  }
+  if (rc != 0)
+    return -1;         /* the read failed: a stamp could land below it */
+  return md_stamp_beat(st, &prev);
 }
 
 /** Read one account-metadata row's current version: the clock row,
@@ -910,7 +968,6 @@ int metadata_account_merge(const char *account, const char *key,
   struct md_version local;
   char valbuf[METADATA_VALUE_LEN];
   int local_rc;
-  struct HLC remote_hlc;
   int put_rc;
   int same;
 
@@ -925,10 +982,7 @@ int metadata_account_merge(const char *account, const char *key,
     return 0;
   same = md_row_unchanged(local_rc == 1 ? NULL : &local, in);
 
-  remote_hlc.physical_ms = in->st.ms;
-  remote_hlc.logical = in->st.logical;
-  remote_hlc.node_id = in->st.node;
-  hlc_global_receive(&remote_hlc, hlc_max_forward_ms(), NULL);
+  md_hlc_adopt(&in->st, hlc_max_forward_ms());
 
   put_rc = metadata_account_put_versioned(account, key,
                                           in->tombstone ? NULL : in->value,
@@ -1456,11 +1510,15 @@ struct MetadataEntry *metadata_account_list(const char *account)
   return head;
 }
 
-/** Clear all metadata for an account in LMDB.
- * @param[in] account Account name.
- * @return 0 on success, -1 on error.
- */
-int metadata_account_clear(const char *account)
+static time_t tombstone_lifetime(void);
+
+/** metadata_account_clear() and metadata_channel_wipe(): every live row
+ * of @a account becomes a tombstone.  @a at_rows stamps each, node 0, at
+ * the later of the row's own successor and now less the accepted skew
+ * (MD_FLOOR_MARGIN_MS, or a forward bound set wider, short of the
+ * lifetime less the stale-data limit).  Otherwise each is stamped from
+ * now, past its row. */
+static int md_store_clear(const char *account, int at_rows)
 {
   struct db_iter *it;
   struct db_writebatch *wb;
@@ -1470,9 +1528,10 @@ int metadata_account_clear(const char *account)
   char prefix[CHANNELLEN + 2];
   int prefixlen;
   int rc;
-  struct md_stamp st;
+  struct md_stamp st, base;
   char clockbuf[MD_STAMP_BUFSIZE + 1];
   int clocklen;
+  int skipped = 0, bad = 0;
 
   if (!metadata_lmdb_available || !account)
     return -1;
@@ -1485,14 +1544,39 @@ int metadata_account_clear(const char *account)
   db_casefold_bytes(prefix, account, prefixlen);   /* folded, like the keys */
   prefix[prefixlen++] = KEY_SEP;
 
-  /* One stamp, reused for every key this clear deletes: they all
-   * become tombstones in the same logical event (W4: a CLEAR during a
-   * split must stay cleared after relink -- a later merge needs a
-   * clock row to win over a stale re-sync of the deleted value). */
-  st = metadata_stamp_now();
-  clocklen = md_clock_encode(clockbuf, sizeof(clockbuf), &st, /*tombstone=*/1);
-  if (clocklen < 0)
-    return -1;
+  /* One event: every key this clear deletes becomes a tombstone (W4: a
+   * CLEAR during a split must stay cleared after relink -- a later merge
+   * needs a clock row to win over a stale re-sync of the deleted value).
+   * Each stamped from now, moved past that key's own stored stamp (M5 fix
+   * round): a row taken from a peer whose clock runs ahead of ours stays
+   * ahead of our HLC, and a bare tombstone below it would lose to a stale
+   * copy of the very row it deletes.  One reading of the clock for the
+   * whole wipe: the HLC minted once for a clear, the wall clock read once
+   * for a -R. */
+  memset(&base, 0, sizeof(base));
+  if (at_rows) {
+    /* The accepted skew before now -- the floor's margin, or a forward
+     * bound set wider (0, unbounded, keeps the margin): beaten to the
+     * row's successor if the row is newer, else old enough that a write
+     * made after the -R on a server up to that much slower still beats
+     * it.  Never so far back that the tombstone lives less than the
+     * stale-data limit after the -R (the margin at least): a server back
+     * within the limit is still told of the delete.  Node 0. */
+    uint64_t wall = hlc_wall_clock_ms();
+    uint64_t skew = hlc_max_forward_ms();
+    time_t life = tombstone_lifetime(), limit = stale_limit();
+
+    if (skew < MD_FLOOR_MARGIN_MS)
+      skew = MD_FLOOR_MARGIN_MS;
+    if (life > 0) {
+      uint64_t room = life > limit ? (uint64_t)(life - limit) * 1000 : 0;
+
+      if (skew > room)
+        skew = room > MD_FLOOR_MARGIN_MS ? room : MD_FLOOR_MARGIN_MS;
+    }
+    base.ms = wall > skew ? wall - skew : 0;
+  } else
+    base = metadata_stamp_now();
 
   /* Two-pass: iterate to collect matching keys, then delete via a
    * single writebatch.  Mirrors the libmdbx cursor_del-during-scan
@@ -1513,17 +1597,84 @@ int metadata_account_clear(const char *account)
     if (klen < (size_t)prefixlen ||
         memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
       break;
-    db_writebatch_del(wb, metadata_cf, kbuf, klen);
     /* Same key, metadata_clock_cf: a tombstone for every key this
      * batch deletes, so a later merge from a stale peer sees a clock
-     * row to compare against instead of silently resurrecting the row. */
+     * row to compare against instead of silently resurrecting the row.
+     * The stamp first: a key no tombstone can beat (its clock at the
+     * last stamp) or whose tombstone cannot be encoded is left as it is,
+     * not deleted under a tombstone that loses to the row (M5). */
+    st = base;
+    {
+      struct db_val cv = { NULL, 0 };
+      struct md_stamp prev;
+      int ptomb, beat = 0;
+
+      int grc = db_get(metadata_db_env, metadata_clock_cf, kbuf, klen, NULL, &cv);
+
+      if (grc == DB_OK) {
+        if (md_clock_decode((const char *)cv.base, cv.len, &prev, &ptomb) == 0)
+          beat = md_stamp_beat(&st, &prev);
+        else
+          bad++;       /* says nothing to beat: as no clock, replaced */
+        db_val_free(&cv);
+      } else if (grc != DB_NOTFOUND)
+        beat = -1;     /* the read failed: no stamp known to beat it */
+      /* No clock (a row stored before stamps, read as 0.0.0), or one
+       * that does not decode: the wipe's stamp is past it already, so it
+       * gets its tombstone too, or a server that missed the -R could
+       * bring it back at the next +R. */
+      if (beat < 0) {
+        skipped++;
+        continue;
+      }
+    }
+    clocklen = md_clock_encode(clockbuf, sizeof(clockbuf), &st, /*tombstone=*/1);
+    if (clocklen < 0) {
+      skipped++;
+      continue;
+    }
+    db_writebatch_del(wb, metadata_cf, kbuf, klen);
     db_writebatch_put(wb, metadata_clock_cf, kbuf, klen, clockbuf, (size_t)clocklen);
   }
   db_iter_close(it);
 
   rc = db_writebatch_commit(wb, /*sync_durably=*/0);
   db_writebatch_destroy(wb);
-  return (rc == DB_OK) ? 0 : -1;
+  if (bad)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the wipe of %s replaced %d clock row(s) that did "
+              "not decode", account, bad);
+  if (skipped)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the wipe of %s left %d key(s) it could not stamp "
+              "past their stored clock", account, skipped);
+  return (rc == DB_OK && !skipped) ? 0 : -1;
+}
+
+/** Clear all metadata for an account in LMDB.
+ * @param[in] account Account name.
+ * @return 0 on success, -1 on error.
+ */
+int metadata_account_clear(const char *account)
+{
+  return md_store_clear(account, 0);
+}
+
+/** See include/metadata.h. */
+int metadata_channel_wipe(struct Channel *chptr)
+{
+  if (!chptr || !metadata_lmdb_available)
+    return -1;
+  /* Not from now (M5 fix rounds 4 and 5): a tombstone from our clock
+   * would outlive the registration and beat a write made after the -R
+   * on a slower server at the next +R, but none at all lets a server
+   * that missed the -R bring the old rows back at the next +R.  Each is
+   * stamped at the row's successor or, for an older row, at now less the
+   * accepted skew: it beats a stale copy of the row, lives out the
+   * tombstones' lifetime from the -R, and loses to a write made after
+   * the -R on a server within that skew.  A write made here after the
+   * -R is stamped past it (metadata_channel_write()). */
+  return md_store_clear(chptr->chname, 1);
 }
 
 /** Count persisted metadata keys for an account (or a +R channel), only
@@ -1807,9 +1958,11 @@ struct MetadataEntry *metadata_account_list(const char *account) { return NULL; 
 int metadata_account_has_rows(struct Client *viewer, const char *account) { (void)viewer; (void)account; return 0; }
 int metadata_account_clear(const char *account) { return -1; }
 int metadata_account_forget(const char *name) { (void)name; return -1; }
+int metadata_channel_wipe(struct Channel *chptr) { (void)chptr; return -1; }
 int metadata_account_count_keys(const char *account, int limit) { return 0; }
 int metadata_account_purge_expired(void) { return -1; }
 int metadata_account_foreach_key(void (*cb)(const void *key, size_t klen, void *arg), void *arg) { (void)cb; (void)arg; return -1; }
+int metadata_account_stamp_past(const char *account, const char *key, struct md_stamp *st) { (void)account; (void)key; (void)st; return 0; }
 int metadata_account_put_versioned(const char *account, const char *key, const char *value, int vis, const struct md_stamp *st) { (void)account; (void)key; (void)value; (void)vis; (void)st; return -1; }
 int metadata_account_get_version(const char *account, const char *key, struct md_version *out, char *valbuf, size_t vlen) { (void)account; (void)key; (void)out; (void)valbuf; (void)vlen; return -1; }
 int metadata_account_merge(const char *account, const char *key, const struct md_version *in) { (void)account; (void)key; (void)in; return -1; }
@@ -2480,22 +2633,19 @@ int metadata_set_client(struct Client *cptr, const char *key, const char *value,
   if (cli_user(cptr) && cli_user(cptr)->account[0])
     account = cli_user(cptr)->account;
 
-  metadata_apply_client_memory(cptr, key, value, visibility);
-
-  if (value) {
-    /* Persist to LMDB for logged-in users — store permanently (no TTL).
-     * Values set via metadata_set_client are user preferences, not cache
+  /* Store first, and memory untouched when the store does not take it
+   * (M5 fix round 2: no stamp past the stored row): the client would
+   * show a value the store, and so the next pull, does not hold. */
+  if (account && metadata_lmdb_is_available()) {
+    /* Persist for logged-in users -- a value permanently (no TTL): values
+     * set via metadata_set_client are user preferences, not cache
      * entries, and should not expire after METADATA_CACHE_TTL. */
-    if (account && metadata_lmdb_is_available()) {
-      metadata_account_set_permanent(account, key, value, visibility);
-    }
-  } else {
-    /* Delete from LMDB for logged-in users (visibility ignored — no value to encode) */
-    if (account && metadata_lmdb_is_available()) {
-      metadata_account_set(account, key, NULL, visibility);
-    }
+    if ((value ? metadata_account_set_permanent(account, key, value, visibility)
+               : metadata_account_set(account, key, NULL, visibility)) < 0)
+      return -1;
   }
 
+  metadata_apply_client_memory(cptr, key, value, visibility);
   return 0;
 }
 
@@ -3625,7 +3775,6 @@ int metadata_channel_merge(struct Channel *chptr, const char *key,
   struct md_version cur;
   char curbuf[METADATA_VALUE_LEN];
   char value[METADATA_VALUE_LEN];
-  struct HLC remote;
   int rc, same;
 
   if (!chptr || !key || !in || strlen(key) >= METADATA_KEY_LEN)
@@ -3647,10 +3796,7 @@ int metadata_channel_merge(struct Channel *chptr, const char *key,
   if (old_vis)
     *old_vis = (rc == 0 && !cur.tombstone) ? cur.vis : in->vis;
 
-  remote.physical_ms = in->st.ms;
-  remote.logical = in->st.logical;
-  remote.node_id = in->st.node;
-  hlc_global_receive(&remote, hlc_max_forward_ms(), NULL);
+  md_hlc_adopt(&in->st, hlc_max_forward_ms());
 
   if (chan_stored(chptr)
       && metadata_account_put_versioned(chptr->chname, key,
@@ -3666,10 +3812,23 @@ int metadata_channel_merge(struct Channel *chptr, const char *key,
 int metadata_channel_write(struct Channel *chptr, const char *key,
                            const char *value, int vis, struct md_version *out)
 {
-  struct md_version v;
+  struct md_version v, cur;
+  char curbuf[METADATA_VALUE_LEN];
 
   memset(&v, 0, sizeof(v));
   v.st = metadata_stamp_now();
+  if (metadata_channel_get_version(chptr, key, &cur, curbuf,
+                                   sizeof(curbuf)) == 0
+      && md_stamp_beat(&v.st, &cur.st) < 0)
+    return -1;   /* no stamp that beats the row: not written (M5) */
+  /* Past what the store keeps of a channel no longer registered too: the
+   * -R's tombstones, which come back at the next +R (M5 fix round 4).
+   * The clock alone, and a clock that cannot be read refuses the write:
+   * stamped near now it could land below a -R tombstone and be erased at
+   * the next +R. */
+  if (!chan_stored(chptr) && metadata_lmdb_is_available()
+      && metadata_account_stamp_past(chptr->chname, key, &v.st) < 0)
+    return -1;
   v.tombstone = (value == NULL);
   v.vis = vis;
   v.value = value;

@@ -256,6 +256,7 @@ int bounce_hold_mark_valid(char mark) { return 0; }
 void bounce_mark_dirty(struct Client *cptr) {}
 void bounce_sync_alias_chanmodes(struct Channel *chptr, struct Client *primary) {}
 int metadata_account_clear(const char *account) { return 0; }
+int metadata_channel_wipe(struct Channel *chptr) { (void)chptr; return 0; }
 int metadata_account_set_permanent(const char *account, const char *key,
                                    const char *value, int visibility) { return 0; }
 void metadata_channel_load(struct Channel *chptr) {}

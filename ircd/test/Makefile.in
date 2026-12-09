@@ -143,6 +143,7 @@ CMOCKA_TESTPROGS = \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
+	md_receive_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -281,6 +282,7 @@ DEP_SRC = \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
 	md_batch_fail_cmocka.c \
+	md_receive_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
@@ -1323,6 +1325,17 @@ md_batch_fail_cmocka.o: ${srcdir}/md_batch_fail_cmocka.c ../m_metadata.c
 MD_BATCH_FAIL_CMOCKA_OBJS = md_batch_fail_cmocka.o metadata_batch_test.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 md_batch_fail_cmocka: $(MD_BATCH_FAIL_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_BATCH_FAIL_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_receive tests - the stamped account receiver (ms_metadata_stamped())
+# against a peer's clock: a row up to twice the forward bound ahead is
+# taken and relayed, one past it or with no successor is dropped.
+# Includes ../m_metadata.c, compiled and linked as md_batch_fail_cmocka.
+md_receive_cmocka.o: ${srcdir}/md_receive_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_receive_cmocka.c
+
+MD_RECEIVE_CMOCKA_OBJS = md_receive_cmocka.o metadata_lww_test.o ../ircd_string.o ../ircd_snprintf.o
+md_receive_cmocka: $(MD_RECEIVE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_RECEIVE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor
