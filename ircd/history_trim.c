@@ -348,6 +348,7 @@ static struct {
   /* Age-out: one pass per htrim_pass_start, in memory only (every start
    * opens a pass at its first maintenance tick, from the first key). */
   int                ao_pending;      /* a pass is open */
+  unsigned long      ao_finished;     /* passes finished (htrim_ageout_finished) */
   char              *ao_lower;        /* where the walk resumes (inclusive), */
   size_t             ao_lower_len, ao_lower_cap;   /* 0 = the first key */
   char              *ao_late;         /* the smallest by_time key indexed behind */
@@ -2364,8 +2365,10 @@ static void ageout_apply(struct htrim_slice *s)
     if (!s->due_done[i])
       g.due[o++] = g.due[i];
   g.ndue = o;
-  if (s->ao_finished)
+  if (s->ao_finished) {
     g.ao_pending = 0;
+    g.ao_finished++;
+  }
 }
 
 static void evict_apply(struct htrim_slice *s);
@@ -3730,6 +3733,16 @@ void htrim_pass_start(const struct htrim_params *p)
 int htrim_ageout_pending(void)
 {
   return g.ao_pending;
+}
+
+unsigned long htrim_ageout_finished(void)
+{
+  return g.ao_finished;
+}
+
+int htrim_ageout_late_pending(void)
+{
+  return g.ao_late_len != 0;
 }
 
 const char *htrim_last_error(void)

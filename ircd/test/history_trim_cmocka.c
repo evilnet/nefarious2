@@ -2371,6 +2371,40 @@ static void test_ageout_pass_start_catches_late_row(void **state)
   assert_acct_matches_cf();
 }
 
+/** A row indexed behind the walk during a pass is still there when that
+ * pass finishes: htrim_ageout_late_pending says so until a pass deletes
+ * it (history.c keeps the trimmed floor where it is meanwhile, H1). */
+static void test_ageout_late_row_pending_past_the_pass_end(void **state)
+{
+  struct htrim_params p = bf_params(0);
+  struct htrim_params pb = bf_params(3);
+  char ts[32], mid[16];
+  unsigned long passes;
+  int i;
+  (void)state;
+
+  ageout_ready();
+  for (i = 0; i < 10; i++) {
+    snprintf(mid, sizeof mid, "M%d", i);
+    seed_plain("#t", ts_ago(ts, sizeof ts, 8, 100 - i), mid, "a:bob", NULL);
+  }
+  step_us = 1000;                      /* 1 ms per clock read; 3 ms slices */
+  passes = htrim_ageout_finished();
+  htrim_pass_start(&pb);
+  assert_int_equal(1, htrim_run_slice(&pb));
+  assert_int_equal(0, htrim_ageout_late_pending());
+  seed_plain("#u", ts_ago(ts, sizeof ts, 8, 500), "LATE", "a:bob", NULL);
+  assert_int_equal(1, htrim_ageout_late_pending());
+  step_us = 0;
+  while (htrim_ageout_finished() == passes)
+    (void)htrim_run_slice(&p);         /* the pass runs to its end */
+  assert_int_equal(1, key_exists(st.msgid, "LATE", 4));
+  assert_int_equal(1, htrim_ageout_late_pending());
+  ageout_pass(&p);                     /* the next pass deletes it */
+  assert_int_equal(0, key_exists(st.msgid, "LATE", 4));
+  assert_int_equal(0, htrim_ageout_late_pending());
+}
+
 /** Assert the most recent bounded by_time iterator opened at exactly
  * @a k (@a kl bytes; NULL = no lower bound). */
 static void assert_bt_lower(const void *k, size_t kl)
@@ -5876,6 +5910,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_ageout_budget, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_failed_commit_is_whole_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_single_target_one_emptiness_check, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_ageout_late_row_pending_past_the_pass_end, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_pass_start_catches_late_row, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_redact_takes_its_index_row, setup, teardown),
     cmocka_unit_test_setup_teardown(test_ageout_pass_start_resumes_past_drained_head, setup, teardown),

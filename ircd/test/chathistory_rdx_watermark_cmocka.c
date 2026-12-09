@@ -110,6 +110,12 @@ void timer_del(struct Timer *t) { (void)t; }
 /* What the receive windows and ISUPPORT are told is not these cases'. */
 void history_recv_link_up(void) { }
 void history_recv_peers_linked(int n) { (void)n; }
+/* Nor is the absence table's disk: every write of a store's row succeeds. */
+int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv, int n)
+{
+  (void)name; (void)linked; (void)iv; (void)n;
+  return 0;
+}
 void add_isupport_i(const char *name, int value) { (void)name; (void)value; }
 void del_isupport(const char *name) { (void)name; }
 void send_isupport_update(void) { }
@@ -236,7 +242,7 @@ static void advertise(struct Client *server, int back)
   ad->is_storage_server = 1;
   ad->eob_pending = !back;
   if (back)
-    ad_store_back(server_ad_index(server));
+    ad_store_back(server);
 }
 
 /** The outstanding catch-up asked by ask @a n. */
@@ -299,11 +305,12 @@ static int teardown(void **state)
     }
   clear_server_ad(&store_b);
   clear_server_ad(&store_c);
-  for (i = 0; i < MAX_AD_SERVERS; i++)
-    if (absences[i]) {
-      MyFree(absences[i]);
-      absences[i] = NULL;
-    }
+  while (store_absences) {
+    struct StoreAbsences *sa = store_absences;
+
+    store_absences = sa->next;
+    MyFree(sa);
+  }
   return 0;
 }
 

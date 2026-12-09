@@ -979,6 +979,7 @@ void history_free_targets(struct HistoryTarget *p0) { never("history_free_target
 void history_pm_identity(struct Client *p0, char *p1, size_t p2) { never("history_pm_identity"); }
 void history_recv_link_up(void) { never("history_recv_link_up"); }
 void history_recv_peers_linked(int p0) { never("history_recv_peers_linked"); }
+int history_recv_absences_put(const char *p0, time_t p1, const int64_t *p2, int p3) { never("history_recv_absences_put"); }
 void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
 void history_view_close(struct HistoryView *p0) { never("history_view_close"); }
 void presence_query_filter_close(struct PresenceQueryFilter *p0) { never("presence_query_filter_close"); }
