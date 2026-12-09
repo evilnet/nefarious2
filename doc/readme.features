@@ -3255,10 +3255,16 @@ keys written with no client of it online are held to it too.  Set it
 together with METADATA_MAX_KEYS_CHANNEL and METADATA_MAX_KEYS_UNAUTH:
 both of those follow this setting when unset, so raising it alone raises
 the cap of channels and of unauthenticated users with it.  Do not raise
-it to hundreds of keys until every fork server on the network carries
-the server-to-server metadata catch-up that pages and fingerprints an
-account's rows; the catch-up of earlier builds carries only the newest
-128 rows of an account.
+it to hundreds of keys until every fork server on the network runs ship 2
+of the paged catch-up (see "How fork servers catch up on an account's
+metadata" under METADATA_TOMBSTONE_TTL): until then the catch-up carries
+only the newest 128 rows of an account.  Give every fork server the same
+METADATA_MAX_KEYS before any one of them raises it.  A server refuses a
+row from another server that would take an account past its ceiling
+(four times its own cap, never under 80), so when a server's ceiling is
+below another server's cap the two never hold the same rows for such an
+account; their fingerprints never match, and from ship 2 on every
+catch-up of that account sends all of its rows again.
 
 METADATA_MAX_KEYS_CHANNEL
  * Type: integer
@@ -3319,6 +3325,72 @@ when it relinks.  The lifetime used is never shorter than STALE_AFTER: a
 shorter value here is read as STALE_AFTER, so a server back within that
 limit can still be told of every deletion it missed.  0 keeps the
 records for ever.
+
+How fork servers catch up on an account's metadata: when a direct link
+ends its burst, a fork server asks that link about every account it
+knows a user of, its own users' and the other side's; when a client logs
+in, here or elsewhere, it asks its links about that account (at most
+once a minute per account).  The answer each server gives today is the
+newest 128 rows of the account, by time of writing.
+
+A paged catch-up replaces it.  The asker sends a fingerprint of what it
+holds for each account; an account the answering server holds the same
+is answered with nothing, any other with all of its rows, 128 at a time.
+It reaches the fork servers in three ships.  Fork servers are upgraded
+one at a time, so each ship works beside a neighbour one ship behind it,
+and each needs every fork server to run the one before it:
+
+ 1. Ship 1 (this build) answers both forms of the request: the old one
+    (bare account names) exactly as before, the new one (from a ship-2
+    server) a page at a time.  It still asks in the old form and still
+    sends every key in the link burst.  Toward a server without ship 1
+    nothing changes.
+ 2. Ship 2, once every fork server runs ship 1: a server asks with
+    fingerprints and follows the pages.  It still sends every key in the
+    link burst, and still answers the old form.
+ 3. Ship 3, once every fork server runs ship 2: the link burst leaves out
+    a logged-in user's keys that count against METADATA_MAX_KEYS, and
+    the catch-up brings them; the old form is removed.
+
+Which form a request is in is told from its first item (up to the
+first comma) and its scope.  A first item without '=' is the old form.
+One with '=' that is longer than 15 bytes is the new form: no account
+name the old form carries is that long, and every fingerprinted item is
+at least 20 bytes.  One with '=' that is 15 bytes or shorter is the new
+form only when the new form's parser takes it as a continuation: scope
+R, '=+' right after the first '=', a valid key after it, and before it
+an account name the new form can carry.  Anything else is the old form
+and is answered as before.  That leaves one request a ship-1 server
+reads otherwise than an older one: a scope-R request for a single
+account whose name looks like "x=+key" (15 bytes or fewer) is read as a
+continuation for account "x".  It is answered with x's rows after "key"
+(none without a store), "MD + <seq> x <last key>" when more remain, and
+"MD ."; if x's CLEAR floor is in force, an old-form pull of x back
+follows.  An older asker takes x's rows as it takes any, drops the
+"MD +" without a word (it reads it as a line of the nick form whose key,
+a sequence number, is not a valid key), and its pull ends at the "MD .";
+the account it named gets no rows.  X3 account names are valid nicks and
+cannot have that shape.  A request is then held to its form: a bare
+name among fingerprinted items, or a fingerprinted item among bare
+names (over 15 bytes), makes it malformed.  A request this server
+cannot read gets no answer and is logged as "ms_metadata: malformed
+pull request from <server> ... - dropped (<n> more not logged)", at
+most once per link every 30 seconds.  An account whose stored rows
+(live keys and deletion records together) number more than 4096 has no
+fingerprint: it is never found the same on both sides, and every paged
+catch-up of it sends all of its rows.
+
+From ship 2 on, use the same METADATA_TOMBSTONE_TTL on every fork
+server, and the same STALE_AFTER on every fork server (the two settings
+need not be equal to each other).  The fingerprint counts deletion
+records.  A deletion record past its lifetime still counts, and is still
+sent to a server that asks, until the periodic purge (hourly by default,
+METADATA_PURGE_FREQUENCY) removes it, and a server that has already
+purged it takes it back from a server that still holds it.  Servers with
+different settings disagree about such an account for as long as the
+settings differ, and even with equal settings they can disagree between
+their purges.  The cost is extra catch-up traffic; no value comes out
+wrong.
 
 STALE_AFTER
  * Type: integer
