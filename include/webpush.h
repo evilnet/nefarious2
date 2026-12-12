@@ -131,6 +131,8 @@ int webpush_encrypt(const struct webpush_subscription *sub,
  * encrypted: encrypted payload from webpush_encrypt()
  * encrypted_len: payload length
  * ttl: TTL in seconds (0 for default 86400)
+ * urgent: a message the user should see now: the Urgency header
+ *   webpush_urgency_header() gives for the endpoint (none for a read relay)
  * cb: completion callback (may be NULL for fire-and-forget)
  * cb_data: opaque data for callback
  *
@@ -138,7 +140,7 @@ int webpush_encrypt(const struct webpush_subscription *sub,
  */
 int webpush_send_async(const struct webpush_subscription *sub,
                        const unsigned char *encrypted, size_t encrypted_len,
-                       unsigned long ttl,
+                       unsigned long ttl, int urgent,
                        webpush_send_cb cb, void *cb_data);
 
 /*
@@ -148,7 +150,7 @@ int webpush_send_async(const struct webpush_subscription *sub,
  * Returns 0 if request was submitted, -1 on error.
  */
 int webpush_notify(const struct webpush_subscription *sub,
-                   const char *message, size_t message_len,
+                   const char *message, size_t message_len, int urgent,
                    webpush_send_cb cb, void *cb_data);
 
 /*
@@ -291,6 +293,6 @@ void webpush_notify_read(const char *account, const char *target,
 void webpush_forget_account(const char *account);
 
 void webpush_notify_account(const char *account, const char *message,
-                            size_t message_len);
+                            size_t message_len, int urgent);
 
 #endif /* INCLUDED_webpush_h */

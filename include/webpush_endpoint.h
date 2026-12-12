@@ -23,4 +23,15 @@ int webpush_endpoint_url_ok(const char *url);
  * or sockaddr_in6), else 0. */
 int webpush_endpoint_address_ok(const struct sockaddr *addr, size_t len);
 
+/** The Urgency header line (RFC 8030 section 5.3) for a push to \a url, or
+ * NULL to send none (the service's default, "normal").  \a urgent: a push
+ * the user should see now (a message).  "high" asks the push service to
+ * deliver at once: a normal-priority message may be held while an Android
+ * device dozes (FCM, Chrome on Android), which delivered notifications
+ * late.  Apple's service (web.push.apple.com) is left exactly as it was.  A
+ * push that shows nothing new (a read relay) is never urgent: FCM may
+ * deprioritize a sender whose high-priority messages end in no
+ * notification. */
+const char *webpush_urgency_header(const char *url, int urgent);
+
 #endif /* INCLUDED_webpush_endpoint_h */
