@@ -988,8 +988,7 @@ feature_set(struct Client* from, const char* const* fields, int count)
 
       if (t_str == feat->def_str ||
 	  (t_str && feat->def_str &&
-	   !(feat->flags & FEAT_CASE ? strcmp(t_str, feat->def_str) :
-	     ircd_strcmp(t_str, feat->def_str)))) { /* resetting to default */
+	   !strcmp(t_str, feat->def_str))) { /* resetting to default */
 	if (feat->v_str != feat->def_str) {
 	  change++; /* change from previous value */
 
@@ -1012,8 +1011,7 @@ feature_set(struct Client* from, const char* const* fields, int count)
 
 	feat->flags |= FEAT_MARK;
       } else if (!feat->v_str ||
-		 (feat->flags & FEAT_CASE ? strcmp(t_str, feat->v_str) :
-		  ircd_strcmp(t_str, feat->v_str))) { /* new value */
+		 strcmp(t_str, feat->v_str)) { /* new value */
 	change++; /* change from previous value */
 
 	if (feat->v_str && feat->v_str != feat->def_str)
