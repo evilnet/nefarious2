@@ -488,7 +488,7 @@ struct ForwardedLabel *fwd_label_find(struct Client *acptr, const char *msgid)
      * without a msgid is matched by fwd_label_match() instead, by the
      * family and subject it names. */
     if (msgid && msgid[0] && fl->fl_msgid[0]
-        && ircd_strcmp(fl->fl_msgid, msgid) == 0) {
+        && strcmp(fl->fl_msgid, msgid) == 0) {
       /* labeled-response is inert now (LabeledResponseInUse: the client
        * dropped batch or labeled-response): the entry is forgotten and
        * the answer goes out as it would to a client without

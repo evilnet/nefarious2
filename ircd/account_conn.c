@@ -191,7 +191,7 @@ static int compute_effective_presence(struct AccountEntry *entry)
 
   /* Update effective message */
   if (new_state == CONN_AWAY && best_msg) {
-    if (ircd_strcmp(entry->effective_away_msg, best_msg) != 0) {
+    if (strcmp(entry->effective_away_msg, best_msg) != 0) {
       changed = 1;
       ircd_strncpy(entry->effective_away_msg, best_msg, AWAYLEN + 1);
     }
