@@ -170,7 +170,7 @@ int ms_bouncer_transfer(struct Client *cptr, struct Client *sptr,
         goto relay;
 
       /* Same numeric = no-op (SQUIT independent promotion) */
-      if (0 == ircd_strcmp(parv[2], parv[3]))
+      if (0 == strcmp(parv[2], parv[3]))
         goto relay;
 
       /* Defensive: verify target slot is empty.  SetRemoteNumNick would
