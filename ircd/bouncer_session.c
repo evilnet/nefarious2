@@ -8665,7 +8665,7 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
     if (!candidate || !IsBouncerAlias(candidate))
       continue;
     if (local_only
-        && 0 != ircd_strcmp(session->hs_aliases[j].ba_server, me_yxx))
+        && 0 != strcmp(session->hs_aliases[j].ba_server, me_yxx))
       continue;
     /* Never another copy's device: it follows that copy's primary, whose
      * holder decides for it.  Made our primary, it would carry the
