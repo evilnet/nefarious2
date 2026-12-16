@@ -365,7 +365,8 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * them they are silenced (#227).  For a remote target this is the
      * part of its list this server knows; the target's server checks the
      * rest.  A TAGMSG to oneself, or between a bouncer session's own
-     * connections, is never silenced (is_silenced_private()). */
+     * connections, is never silenced (is_silenced_private()), and a
+     * device that sends is matched as its primary (is_silenced()). */
     if (is_silenced_private(sptr, acptr)) {
       if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
         char dm_msgid[64];
@@ -587,9 +588,11 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return 0;
 
     /* The recipient's SILENCE list, as server_relay_private_message()
-     * applies it: a device speaks as its session's primary, whose face it
-     * wears at its own server too, so both servers judge one identity.
-     * A session's own traffic is never judged (is_silenced_private()). */
+     * applies it: another server's device is handed in as its session's
+     * primary.  Its own server matches it as the primary too
+     * (is_silenced()), so both servers judge one face; a mask this
+     * server sends back goes toward the primary.  A session's own
+     * traffic is never judged (is_silenced_private()). */
     if (is_silenced_private((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
                             ? cli_user(sptr)->alias_primary : sptr, acptr))
       return 0;

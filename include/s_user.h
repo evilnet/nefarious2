@@ -177,13 +177,18 @@ extern void away_notify_common(struct Client *sptr, struct Client *one,
 extern void away_notify_channel(struct Client *sptr, struct Channel *chptr,
                                 const char *text);
 extern int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg);
-/** Whether a private message (PRIVMSG, NOTICE, TAGMSG, INVITE, CPRIVMSG)
- * from @a sptr to @a acptr is refused by @a acptr's SILENCE list.  One
- * user never silences itself: a message to oneself, or between a bouncer
- * session's own connections (its primary and its devices, by either one's
- * face), is never judged, whatever mask the list holds (*!*@*, or the
- * user's own host).  Every local and remote handler of a private message
- * asks this, so all of them judge the same two clients.
+/** Whether a private message from @a sptr to @a acptr is refused by
+ * @a acptr's SILENCE list.  One user never silences itself: a message to
+ * oneself, or between a bouncer session's own connections (its primary
+ * and its devices, by either one's face), is never judged, whatever mask
+ * the list holds (*!*@*, or the user's own host), and no list is read.
+ * Anything else is is_silenced()'s to judge, with the client handed in:
+ * a device that sends is matched as its session's primary there, so the
+ * sender's server and the target's judge one face.  A handler on the
+ * receiving server hands in the primary for another server's device (a
+ * mask is then sent back toward the primary); the sender's server hands
+ * in the device, and nothing is sent back for it.  TAGMSG to a user asks
+ * this (m_tagmsg(), ms_tagmsg()).
  * @param[in] sptr The sender.
  * @param[in] acptr The target user.
  * @return Non-zero when the message is silenced. */
