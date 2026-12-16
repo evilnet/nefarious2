@@ -3142,6 +3142,18 @@ The limits:
    the registration is undone wherever it had reached.  The client is
    told nothing and has to register again.  The removal wins when the
    age is unknown.
+ - A removal wins over a registration of the same subscription that it
+   cannot be told from a later one.  A REGISTER on one server that
+   crosses an UNREGISTER made on another in the same second is removed
+   on every server, though its client was told it had registered.  So is
+   a REGISTER made on a fork server one release older just after an
+   UNREGISTER on a current server, when the older server's clock has not
+   passed the removal's second (the same second, or its clock behind the
+   other's by any amount): the older server does not time a registration
+   after the removal it follows, the current servers refuse it and tell
+   the older server, and it obeys.  In both cases the next REGISTER
+   stands.  (A current server that has the removal times a REGISTER one
+   second after it, as said above, so there the order holds.)
  - A removal made while a link is held in its burst (the bouncer's burst
    gate) is not sent to that link; the server behind it keeps its copy,
    and pushes to it, until it next links, when its copy is refused as
