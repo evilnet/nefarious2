@@ -92,6 +92,7 @@ CMOCKA_TESTPROGS = \
 	chathistory_absence_cmocka \
 	chathistory_chunk_cmocka \
 	chathistory_rdx_watermark_cmocka \
+	chathistory_fed_timer_cmocka \
 	mdsync_pull_cmocka \
 	mdsync_sweep_cmocka \
 	md_nostore_cmocka \
@@ -236,6 +237,7 @@ DEP_SRC = \
 	chathistory_absence_cmocka.c \
 	chathistory_chunk_cmocka.c \
 	chathistory_rdx_watermark_cmocka.c \
+	chathistory_fed_timer_cmocka.c \
 	mdsync_pull_cmocka.c \
 	mdsync_sweep_cmocka.c \
 	md_nostore_cmocka.c \
@@ -1149,6 +1151,22 @@ chathistory_rdx_watermark_cmocka.o: ${srcdir}/chathistory_rdx_watermark_cmocka.c
 
 chathistory_rdx_watermark_cmocka: $(CHATHISTORY_RDX_WATERMARK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_RDX_WATERMARK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# chathistory_fed_timer tests - a federated request ends once, from its
+# timer: at its last CH E, at its deadline, or when the last store it
+# waits for leaves (H6), and after the second children request the
+# timer's own expiry may have made (H2).  Built as chathistory_chunk is,
+# the real m_chathistory.c included and garbage-collected, here with the
+# real ../ircd_events.c included too (the timer queue, as gitsync_timer
+# has it); the stores, the wire and the rest of the ircd are the test's.
+CHATHISTORY_FED_TIMER_CMOCKA_OBJS = chathistory_fed_timer_cmocka.o \
+	../chathistory_merge.o ../chathistory_ref.o ../ircd_string.o \
+	../ircd_snprintf.o ../ircd_alloc.o ../stale.o
+chathistory_fed_timer_cmocka.o: ${srcdir}/chathistory_fed_timer_cmocka.c ../m_chathistory.c ../ircd_events.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_fed_timer_cmocka.c
+
+chathistory_fed_timer_cmocka: $(CHATHISTORY_FED_TIMER_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_FED_TIMER_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
 # mdsync_pull tests - the attach pull's de-duplication window is per
 # link (M7).  Built as chathistory_absence is: the real metadata_sync.c,
