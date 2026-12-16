@@ -1305,8 +1305,11 @@ static void join_plus_z_is_per_connection(void **state)
 /** +Z going on (#165): a plaintext device's alias membership leaves, and
  * only that.  A TLS device stays; a primary stays, plaintext or not, as
  * does a client in no session; a zombie membership is already out; a
- * device whose primary is not a live member here leaves with its primary
- * instead; a membership that is not an alias one is no device's. */
+ * membership that is not an alias one is no device's.  The device leaves
+ * whatever its primary's membership here -- a zombie, absent, or none at
+ * all -- as long as a member that is neither a device nor a zombie keeps
+ * the channel in being; with none, it stays (its removal could destroy
+ * the channel under the code changing the mode). */
 static void sslonly_drops_plaintext_devices_only(void **state)
 {
   struct fake_client prim, tls, plain, sprim, stranger, solo;
@@ -1354,20 +1357,32 @@ static void sslonly_drops_plaintext_devices_only(void **state)
     dm->status &= ~CHFL_ALIAS;
     assert_int_equal(sslonly_drops_member(ch, dm), 0);
     dm->status |= CHFL_ALIAS;
-    /* Its primary a zombie: it leaves with the primary instead. */
+    /* Its primary a zombie: it leaves all the same (it would read the
+     * channel until the zombie went), while sprim and solo keep the
+     * channel. */
     pm->status |= CHFL_ZOMBIE;
+    assert_int_equal(sslonly_drops_member(ch, dm), 1);
+    /* ... but not once every member that is no device is a zombie: the
+     * channel would go with the last device. */
+    sm->status |= CHFL_ZOMBIE;
+    om->status |= CHFL_ZOMBIE;
     assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    assert_int_equal(sslonly_drops_member(ch, xm), 0);
     pm->status &= ~CHFL_ZOMBIE;
-    /* An orphan (no primary): its input is held and the promote or the
-     * session's end settles it. */
+    sm->status &= ~CHFL_ZOMBIE;
+    om->status &= ~CHFL_ZOMBIE;
+    /* An orphan (no primary) leaves too. */
     plain.user.alias_primary = NULL;
-    assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    assert_int_equal(sslonly_drops_member(ch, dm), 1);
     plain.user.alias_primary = &prim.cli;
-    /* Its primary not a member here. */
+    /* Its primary not a member here: alone, it stays (nothing keeps the
+     * channel); with a member that is no device, it leaves. */
     ch->members = NULL;
-    prim.user.channel = plain.user.channel = NULL;
+    prim.user.channel = plain.user.channel = solo.user.channel = NULL;
     dm = join(ch, &plain, CHFL_ALIAS);
     assert_int_equal(sslonly_drops_member(ch, dm), 0);
+    om = join(ch, &solo, 0);
+    assert_int_equal(sslonly_drops_member(ch, dm), 1);
   }
 }
 

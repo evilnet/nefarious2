@@ -659,7 +659,8 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         mode_invite_clear(chptr);
         /* The winning +Z takes our plaintext devices out first, alone
          * (#165): it does not take their primaries.  No channel goes: a
-         * device leaves only while its primary is a live member. */
+         * device leaves only while a member that is neither a device
+         * nor a zombie is in the channel. */
         if (check_exmodes & EXMODE_SSLONLY)
           sslonly_drop_plaintext_devices(chptr);
         /* Kick as netrider each local user the winning modes shut out

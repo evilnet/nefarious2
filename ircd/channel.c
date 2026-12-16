@@ -1493,32 +1493,58 @@ int join_sslonly_refused(const struct Channel *chptr, struct Client *member,
   return !IsSSL(member) || (asker && !IsSSL(asker));
 }
 
+/** Is there a member of @a chptr that keeps the channel in being while
+ * devices are taken out of it: one that is neither a device nor a zombie.
+ * A device's removal destroys the channel when no user and no device is
+ * left, or when only zombies are (remove_user_from_channel()); with such
+ * a member neither can happen, however many devices go. */
+static int sslonly_channel_kept(const struct Channel *chptr)
+{
+  const struct Membership *m;
+
+  for (m = chptr->members; m; m = m->next_member)
+    if (!IsMemberAlias(m) && !IsZombie(m))
+      return 1;
+  return 0;
+}
+
+/** Is @a m a plaintext device's membership: the one +Z takes out. */
+static int sslonly_plaintext_device(const struct Membership *m)
+{
+  return IsMemberAlias(m) && !IsZombie(m) && !IsSSL(m->user);
+}
+
 /** Does +Z going on in @a chptr take @a m out of it?  A plaintext device's
  * alias membership leaves a channel that turns +Z (#165): the mirror keeps
  * a plaintext device out of a +Z channel (bounce_sync_alias_join()), and
  * this keeps it out when +Z comes later, from any source (a local or
- * remote MODE, OPMODE, a service's MLOCK, a BURST).  Only a membership
- * whose primary is a live member here: a device of a primary that is a
- * zombie leaves with its primary (bounce_sync_alias_part()), and while
- * one is a live member the channel outlives the removal.  The primary
- * itself is never taken out, plaintext or not: a member that is no
- * device keeps the stock +Z rules (it cannot speak, and a Net Rider pass
- * judges it).  Read by FLAG_SSL, as join_sslonly_refused() reads it.
+ * remote MODE, OPMODE, a service's MLOCK, a BURST).
+ *
+ * Every plaintext device, whatever its primary's membership on this
+ * server: one whose primary is a live member, one whose primary is a
+ * zombie here (it would leave with that zombie, but reads the channel
+ * until then), one whose primary is not in the channel at all (a device
+ * left in a local channel when its face moved to another server; one a
+ * BX V + filed after its primary's PART had crossed it), and one with no
+ * primary.  A plaintext connection has no place in a +Z channel, and
+ * since CHMODE_Z_STRICT no longer refuses the mode for a device, nothing
+ * else takes these out.
+ *
+ * One limit, for the channel's lifetime: the membership goes only while
+ * some member that is neither a device nor a zombie is in the channel
+ * (sslonly_channel_kept()).  Without one the removal could destroy the
+ * channel under the code that is changing its mode; those devices stay
+ * until they leave with their primary or the channel goes.
+ *
+ * The primary itself is never taken out, plaintext or not: a member that
+ * is no device keeps the stock +Z rules (it cannot speak, and a Net Rider
+ * pass judges it).  Read by FLAG_SSL, as join_sslonly_refused() reads it.
  * @param[in] chptr The channel.
  * @param[in] m A membership of @a chptr.
  * @return Non-zero when @a m leaves the channel. */
 int sslonly_drops_member(struct Channel *chptr, const struct Membership *m)
 {
-  struct Client *primary;
-  struct Membership *pm;
-
-  if (!IsMemberAlias(m) || IsZombie(m) || IsSSL(m->user))
-    return 0;
-  primary = cli_alias_primary(m->user);
-  if (!primary || primary == m->user)
-    return 0;
-  pm = find_member_link(chptr, primary);
-  return pm && !IsZombie(pm) && !IsMemberAlias(pm);
+  return sslonly_plaintext_device(m) && sslonly_channel_kept(chptr);
 }
 
 /** One plaintext device's membership of a +Z channel goes, as
@@ -1561,9 +1587,13 @@ void sslonly_drop_plaintext_devices(struct Channel *chptr)
 {
   struct Membership *m, *next;
 
+  /* Asked once: the walk removes devices only, so the member that keeps
+   * the channel is there to its end. */
+  if (!sslonly_channel_kept(chptr))
+    return;
   for (m = chptr->members; m; m = next) {
     next = m->next_member;
-    if (sslonly_drops_member(chptr, m))
+    if (sslonly_plaintext_device(m))
       sslonly_drop_device(chptr, m->user);
   }
 }

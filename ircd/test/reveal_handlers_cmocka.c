@@ -2318,22 +2318,29 @@ static void plus_z_drops_a_plaintext_device_alone(void **state)
 }
 
 /** A device that has just become one (a demoted face, another server's
- * client a BX C made a device) leaves each +Z channel it may not be in
- * as a plaintext device, and no other. */
+ * client a BX C made a device) leaves each +Z channel it is in as a
+ * plaintext device -- its primary a member there or not -- and no other
+ * channel.  It stays only where the channel would not outlive its
+ * removal: no member that is neither a device nor a zombie is left to
+ * keep it. */
 static void new_plaintext_device_leaves_its_plus_z_channels_only(void **state)
 {
   struct Channel *z = chan_new("#z", 0, EXMODE_SSLONLY);
   struct Channel *p = chan_new("#p", 0, 0);
   struct Channel *o = chan_new("#o", 0, EXMODE_SSLONLY);
+  struct Channel *e = chan_new("#e", 0, EXMODE_SSLONLY);
 
   session_world();
   really_join(z, &prim, 0);
   really_join(p, &prim, 0);
   really_join(z, &dev, CHFL_ALIAS);
   really_join(p, &dev, CHFL_ALIAS);
-  /* +Z, and its primary not in it: not this rule's to remove */
+  /* +Z, and its primary not in it: it leaves this one too */
   really_join(o, &watcher, 0);
   really_join(o, &dev, CHFL_ALIAS);
+  /* +Z, and nobody but a zombie beside it: the channel would go with it */
+  really_join(e, &prim, CHFL_ZOMBIE);
+  really_join(e, &dev, CHFL_ALIAS);
   really_join(z, &tdev, CHFL_ALIAS);
 
   sslonly_drop_device_memberships(&dev.cli);
@@ -2341,11 +2348,79 @@ static void new_plaintext_device_leaves_its_plus_z_channels_only(void **state)
 
   assert_null(find_member_link(z, &dev.cli));
   assert_non_null(find_member_link(p, &dev.cli));
-  assert_non_null(find_member_link(o, &dev.cli));
+  assert_null(find_member_link(o, &dev.cli));
+  assert_non_null(find_member_link(e, &dev.cli));
+  assert_non_null(find_member_link(e, &prim.cli));
   assert_non_null(find_member_link(z, &tdev.cli));
   assert_non_null(find_member_link(z, &prim.cli));
   assert_int_equal(lines_for(&dev, " PART #z :"), 1);
-  assert_int_equal(lines_having(" PART #"), 1);
+  assert_int_equal(lines_for(&dev, " PART #o :"), 1);
+  assert_int_equal(lines_having(" PART #"), 2);
+}
+
+/** +Z takes every plaintext device out of the channel, whatever its
+ * primary's membership on this server: a device whose primary is not in
+ * the channel here (left in a `&` channel when its face moved, or filed
+ * by a BX V + that crossed its primary's PART), and one whose primary is
+ * a zombie here.  Either would otherwise stay in the +Z channel, reading
+ * it. */
+static void plus_z_drops_a_plaintext_device_whatever_its_primary(void **state)
+{
+  struct Channel *z = chan_new("#z", 0, 0);
+  struct Channel *y = chan_new("#y", 0, 0);
+  char zname[] = "#z", yname[] = "#y", modes[] = "+Z";
+  char *zv[] = { "", zname, modes, NULL };
+  char *yv[] = { "", yname, modes, NULL };
+
+  session_world();
+  /* #z: the device's primary is not a member */
+  really_join(z, &watcher, CHFL_CHANOP);
+  really_join(z, &dev, CHFL_ALIAS);
+  really_join(z, &rdev, CHFL_ALIAS);
+  /* #y: the device's primary is a zombie */
+  really_join(y, &watcher, CHFL_CHANOP);
+  really_join(y, &prim, CHFL_ZOMBIE);
+  really_join(y, &dev, CHFL_ALIAS);
+  really_join(y, &tdev, CHFL_ALIAS);
+  chmode_z = 1;
+
+  m_mode(&watcher.cli, &watcher.cli, 3, zv);
+  sendcmdto_reset_s2s_overrides();
+  m_mode(&watcher.cli, &watcher.cli, 3, yv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_true(z->mode.exmode & EXMODE_SSLONLY);
+  assert_true(y->mode.exmode & EXMODE_SSLONLY);
+  assert_null(find_member_link(z, &dev.cli));
+  assert_null(find_member_link(z, &rdev.cli));
+  assert_non_null(find_member_link(z, &watcher.cli));
+  assert_null(find_member_link(y, &dev.cli));
+  assert_non_null(find_member_link(y, &tdev.cli));   /* on TLS: stays */
+  assert_non_null(find_member_link(y, &prim.cli));
+  assert_non_null(find_member_link(y, &watcher.cli));
+  assert_int_equal(lines_for(&dev, "user!user@host.test PART #z :"), 1);
+  assert_int_equal(lines_for(&dev, "user!user@host.test PART #y :"), 1);
+  assert_int_equal(lines_for(&dev, " NOTICE user :Left #"), 2);
+}
+
+/** Where no member that is neither a device nor a zombie is left, the
+ * devices stay: taking the last of them out would destroy the channel
+ * under the code that is setting its mode. */
+static void plus_z_leaves_the_devices_of_a_channel_nobody_else_keeps(void **state)
+{
+  struct Channel *e = chan_new("#e", 0, 0);
+
+  session_world();
+  really_join(e, &prim, CHFL_ZOMBIE);
+  really_join(e, &dev, CHFL_ALIAS);
+
+  e->mode.exmode |= EXMODE_SSLONLY;
+  sslonly_mode_changed(e, 0, NULL, 0);
+
+  assert_non_null(find_member_link(e, &dev.cli));
+  assert_non_null(find_member_link(e, &prim.cli));
+  assert_int_equal(lines_having(" PART #e"), 0);
 }
 
 /** CHMODE_Z_STRICT and a plaintext device nobody can see: +Z is set, and
@@ -2657,6 +2732,8 @@ int main(void)
     cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
     cmocka_unit_test_setup(plus_z_drops_a_plaintext_device_alone, setup),
     cmocka_unit_test_setup(new_plaintext_device_leaves_its_plus_z_channels_only, setup),
+    cmocka_unit_test_setup(plus_z_drops_a_plaintext_device_whatever_its_primary, setup),
+    cmocka_unit_test_setup(plus_z_leaves_the_devices_of_a_channel_nobody_else_keeps, setup),
     cmocka_unit_test_setup(strict_plus_z_takes_a_hidden_plaintext_device_out, setup),
     cmocka_unit_test_setup(strict_plus_z_refused_for_a_plaintext_member, setup),
     cmocka_unit_test_setup(minus_z_returns_a_device_under_a_join_of_its_own, setup),
