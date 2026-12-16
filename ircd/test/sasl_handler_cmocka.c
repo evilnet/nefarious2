@@ -880,7 +880,8 @@ struct BouncerSession *bounce_get_session(struct Client *cptr)
 /* bounce_client_in_session(): every session, whatever its account -- the
  * fake session's members, and a client a case files in a session that
  * bounce_get_session() cannot find through the client's account (a
- * primary services renamed: the session stays under the old name). */
+ * device whose primary services renamed, where the primary's server did
+ * not end the session: the session stays under the old name). */
 static struct Client *in_session_too;
 int bounce_client_in_session(struct Client *cptr)
 {
@@ -5380,12 +5381,16 @@ static void reauth_setting_bouncer_member(void **state)
   }
 }
 
-/** A session's primary that services renamed (AC M from X3): its session
- * stays filed under the old name, so bounce_get_session() -- which looks
- * through the client's CURRENT account -- does not find it.  It is a
- * session's connection all the same (bounce_client_in_session() walks
- * every session): under any its re-authentication to another account is
- * refused (907, the bouncer-session reason), nothing changes. */
+/** A session's connection that carries another account than the one its
+ * session is filed under: a device whose primary services renamed (AC M
+ * from X3) where the primary's server did not end the session (the line
+ * did not reach it, or it runs an older build; a server that sees its own
+ * primary renamed ends the session, bounce_account_renamed()).
+ * bounce_get_session() -- which looks through the client's CURRENT
+ * account -- does not find the session.  It is a session's connection
+ * all the same (bounce_client_in_session() walks every session): under
+ * any its re-authentication to another account is refused (907, the
+ * bouncer-session reason), nothing changes. */
 static void reauth_setting_renamed_primary(void **state)
 {
   struct Client *c;

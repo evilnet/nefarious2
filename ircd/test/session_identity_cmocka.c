@@ -1,0 +1,824 @@
+/*
+ * session_identity_cmocka.c - what a bouncer session does when the
+ * identity it is filed under changes: its account name (a services
+ * rename).
+ *
+ * A services rename (X3's RENAME, "AC <user> M <new>" from a server that
+ * is not the user's own) ends the session of the renamed primary on the
+ * primary's server: the devices leave, every server is told by the usual
+ * "BS X <account> <sessid>" under the name the session was filed under,
+ * the record goes, and the primary carries on under the new name outside
+ * any session.  A held ghost has no connection to carry on with: its
+ * session ends the same way and the caller exits the ghost once it has
+ * relayed the change.
+ *
+ * This includes the REAL bouncer_session.c, compiled with
+ * -ffunction-sections and linked with --gc-sections, so the program keeps
+ * what the cases reach; the pure rule files, the numeric tables and the
+ * ircd's printf are the real objects.  The send layer, the store, the
+ * timers and exit_client() are stubbed below and record what they were
+ * asked; what is linked but never reached is in session_identity_stubs.c,
+ * each entry failing the case if called.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "../bouncer_session.c"
+
+/* ------------------------------------------------------------------ */
+/* The ircd around the session                                         */
+/* ------------------------------------------------------------------ */
+
+struct Client me, his;
+struct Client *GlobalClientList;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+int HighestFd = -1;
+struct UserStatistics UserStats;
+time_t CurrentTime, TSoffset;
+int log_inassert;
+
+static struct Connection me_con;
+static struct Server me_serv;
+
+#define MAXOBJ 32
+static struct Client *made[MAXOBJ];
+static int nmade;
+
+/* --- what the code under test did --- */
+
+#define MAXLINES 32
+#define LINELEN 512
+/** Every server-to-server line, as "<how> <token> <text>": how is "v3"
+ * (every IRCv3-aware link), "all" (every link) or "one:<name>". */
+static char lines[MAXLINES][LINELEN];
+static int nlines;
+
+/** Every exit_client(): whom, and with what comment. */
+static struct Client *exited[MAXOBJ];
+static char exit_comment[MAXOBJ][128];
+static int nexits;
+
+/** Every log line at INFO or above, formatted. */
+static char logged[MAXLINES][LINELEN];
+static int nlogged;
+
+static int mode_changes;        /* set_user_mode() calls */
+
+static void record_line(const char *how, const char *tok, const char *pattern,
+                        va_list vl)
+{
+  char text[LINELEN - HOSTLEN - 16];
+
+  assert_true(nlines < MAXLINES);
+  ircd_vsnprintf(0, text, sizeof(text), pattern, vl);
+  snprintf(lines[nlines++], LINELEN, "%.*s %.4s %s", HOSTLEN + 4, how, tok,
+           text);
+}
+
+static int line_count(const char *exact)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (0 == strcmp(lines[i], exact))
+      n++;
+  return n;
+}
+
+static int was_exited(struct Client *c)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nexits; i++)
+    if (exited[i] == c)
+      n++;
+  return n;
+}
+
+static const char *exit_comment_of(struct Client *c)
+{
+  int i;
+
+  for (i = 0; i < nexits; i++)
+    if (exited[i] == c)
+      return exit_comment[i];
+  return "";
+}
+
+static int was_logged(const char *part)
+{
+  int i;
+
+  for (i = 0; i < nlogged; i++)
+    if (strstr(logged[i], part))
+      return 1;
+  return 0;
+}
+
+/* --- the send layer --- */
+
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  record_line("v3", tok, pattern, vl);
+  va_end(vl);
+}
+
+void sendcmdto_serv_butone(struct Client *from, const char *cmd,
+                           const char *tok, struct Client *one,
+                           const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  record_line("all", tok, pattern, vl);
+  va_end(vl);
+}
+
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  char how[HOSTLEN + 8];
+  va_list vl;
+
+  snprintf(how, sizeof(how), "one:%s", cli_name(to));
+  va_start(vl, pattern);
+  record_line(how, tok, pattern, vl);
+  va_end(vl);
+}
+
+static struct Client *inbound;
+struct Client *sendcmdto_inbound_link(void) { return inbound; }
+
+int exit_client(struct Client *cptr, struct Client *victim,
+                struct Client *killer, const char *comment)
+{
+  assert_true(nexits < MAXOBJ);
+  exited[nexits] = victim;
+  ircd_strncpy(exit_comment[nexits], comment ? comment : "",
+               sizeof(exit_comment[0]));
+  nexits++;
+  return 0;
+}
+
+int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
+                  char *parv[], int allow_modes)
+{
+  mode_changes++;
+  return 0;
+}
+
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{
+  va_list vl;
+
+  if (severity > L_INFO || nlogged >= MAXLINES)
+    return;
+  va_start(vl, fmt);
+  ircd_vsnprintf(0, logged[nlogged++], LINELEN, fmt, vl);
+  va_end(vl);
+}
+
+void debug(int level, const char *form, ...) {}
+
+void sendto_opmask_butone(struct Client *one, unsigned int mask,
+                          const char *pattern, ...) {}
+
+/* --- features: the bouncer on, persistence on --- */
+
+int feature_bool(enum Feature feat)
+{
+  return feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_PERSIST
+         || feat == FEAT_EXTENDED_ACCOUNTS;
+}
+
+int feature_int(enum Feature feat)
+{
+  switch (feat) {
+  case FEAT_BOUNCER_MAX_SESSIONS:
+    return 5;
+  case FEAT_BOUNCER_MAX_ALIASES:
+    return 8;
+  case FEAT_BOUNCER_SESSION_HOLD:
+  case FEAT_BOUNCER_MAX_HOLD:
+    return 3600;
+  default:
+    return 0;
+  }
+}
+
+const char *feature_str(enum Feature feat) { return ""; }
+
+/* --- the store: one record per session id, as last written --- */
+
+struct db_writebatch {
+  int is_del;
+  char key[BOUNCER_SESSID_LEN + 1];
+  struct BounceSessionRecord rec;
+  int staged;
+};
+
+#define MAXROWS 8
+static struct stored_row {
+  char key[BOUNCER_SESSID_LEN + 1];
+  struct BounceSessionRecord rec;
+  int durable;                  /* its last write was synced */
+  int writes;
+} rows[MAXROWS];
+static int nrows;
+static int store_dels;
+
+static struct stored_row *row_of(const char *key)
+{
+  int i;
+
+  for (i = 0; i < nrows; i++)
+    if (0 == strcmp(rows[i].key, key))
+      return &rows[i];
+  return NULL;
+}
+
+int metadata_lmdb_is_available(void) { return 1; }
+/* No account has a hold preference row: the class and feature defaults
+ * decide. */
+int metadata_account_get(const char *account, const char *key, char *value)
+{
+  return 1;
+}
+int db_exists(struct db_env *env, struct db_cf *cf, const void *key,
+              size_t klen, struct db_snapshot *snap)
+{
+  char k[BOUNCER_SESSID_LEN + 1];
+
+  if (klen > BOUNCER_SESSID_LEN)
+    return DB_NOTFOUND;
+  memcpy(k, key, klen);
+  k[klen] = '\0';
+  return row_of(k) ? DB_OK : DB_NOTFOUND;
+}
+struct db_env *metadata_get_env(void) { return (struct db_env *)rows; }
+struct db_cf *metadata_get_bouncer_cf(void) { return (struct db_cf *)&nrows; }
+const char *db_strerror(int rc) { return "store error"; }
+
+struct db_writebatch *db_writebatch_new(struct db_env *env)
+{
+  return calloc(1, sizeof(struct db_writebatch));
+}
+
+void db_writebatch_destroy(struct db_writebatch *wb) { free(wb); }
+
+int db_writebatch_put(struct db_writebatch *wb, struct db_cf *cf,
+                      const void *key, size_t klen,
+                      const void *val, size_t vlen)
+{
+  assert_true(klen <= BOUNCER_SESSID_LEN);
+  assert_int_equal(vlen, sizeof(wb->rec));
+  memcpy(wb->key, key, klen);
+  wb->key[klen] = '\0';
+  memcpy(&wb->rec, val, vlen);
+  wb->is_del = 0;
+  wb->staged = 1;
+  return DB_OK;
+}
+
+int db_writebatch_del(struct db_writebatch *wb, struct db_cf *cf,
+                      const void *key, size_t klen)
+{
+  assert_true(klen <= BOUNCER_SESSID_LEN);
+  memcpy(wb->key, key, klen);
+  wb->key[klen] = '\0';
+  wb->is_del = 1;
+  wb->staged = 1;
+  return DB_OK;
+}
+
+int db_writebatch_commit(struct db_writebatch *wb, int sync_durably)
+{
+  struct stored_row *r;
+
+  if (!wb->staged)
+    return DB_OK;
+  r = row_of(wb->key);
+  if (wb->is_del) {
+    store_dels++;
+    if (r)
+      *r = rows[--nrows];
+    return DB_OK;
+  }
+  if (!r) {
+    assert_true(nrows < MAXROWS);
+    r = &rows[nrows++];
+    memset(r, 0, sizeof(*r));
+    ircd_strncpy(r->key, wb->key, sizeof(r->key));
+  }
+  r->rec = wb->rec;
+  r->durable = sync_durably;
+  r->writes++;
+  return DB_OK;
+}
+
+/* --- timers: none runs --- */
+
+struct Timer *timer_init(struct Timer *timer) { return timer; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value) {}
+void timer_del(struct Timer *timer) {}
+void timer_chg(struct Timer *timer, enum TimerType type, time_t value) {}
+
+/* --- a client's own state --- */
+
+void client_set_session_id(struct Client *cptr, const char *sessid)
+{
+  ircd_strncpy(cli_session_id(cptr), sessid ? sessid : "",
+               S2S_SESSID_BUFSIZE);
+}
+
+/** The users that carry @a sessid, counted over the clients a case made
+ * (list.c keeps an index). */
+size_t client_find_by_session_id(const char *sessid, struct Client **out,
+                                 size_t max)
+{
+  size_t n = 0;
+  int i;
+
+  for (i = 0; i < nmade; i++)
+    if (IsUser(made[i]) && sessid && sessid[0]
+        && 0 == strcmp(cli_session_id(made[i]), sessid)) {
+      if (out && n < max)
+        out[n] = made[i];
+      n++;
+    }
+  return n;
+}
+
+void presence_purge_session(const char *session_id) {}
+struct ConnectionClass *get_client_class_conf(struct Client *acptr) { return NULL; }
+void userstats_count_sync(struct Client *cptr) {}
+
+static unsigned int random_state;
+unsigned int ircrandom(void) { return ++random_state * 2654435761u; }
+
+/* ------------------------------------------------------------------ */
+/* The fake network                                                    */
+/* ------------------------------------------------------------------ */
+
+static struct Client *fake_client(const char *name, int status,
+                                  struct Client *link)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+
+  assert_non_null(c);
+  assert_true(nmade < MAXOBJ);
+  made[nmade++] = c;
+  ircd_strncpy(cli_name(c), name, sizeof(c->cli_name));
+  cli_status(c) = status;
+  if (link)
+    cli_connect(c) = cli_connect(link);     /* behind that link */
+  else {
+    cli_connect(c) = calloc(1, sizeof(struct Connection));
+    assert_non_null(cli_connect(c));
+    con_client(cli_connect(c)) = c;
+    cli_fd(c) = -1;
+  }
+  return c;
+}
+
+/** Another fork server, linked to this one. */
+static struct Client *server_link(const char *name, const char *yxx)
+{
+  struct Client *c = fake_client(name, STAT_SERVER, NULL);
+
+  cli_serv(c) = calloc(1, sizeof(struct Server));
+  assert_non_null(cli_serv(c));
+  SetServerYXX(c, c, yxx);
+  cli_serv(c)->up = &me;
+  return c;
+}
+
+static void log_in(struct Client *c, const char *account)
+{
+  ircd_strncpy(cli_user(c)->account, account, ACCOUNTLEN + 1);
+  SetAccount(c);
+}
+
+/** A registered user of ours on @a fd, logged in to @a account. */
+static struct Client *local_user(const char *nick, int fd, const char *account)
+{
+  struct Client *c = fake_client(nick, STAT_USER, NULL);
+
+  cli_user(c) = calloc(1, sizeof(struct User));
+  assert_non_null(cli_user(c));
+  cli_user(c)->server = &me;
+  cli_fd(c) = fd;
+  LocalClientArray[fd] = c;
+  if (fd > HighestFd)
+    HighestFd = fd;
+  assert_true(SetLocalNumNick(c));
+  log_in(c, account);
+  return c;
+}
+
+/** A user on @a server, numeric @a yxx, logged in to @a account. */
+static struct Client *remote_user(const char *nick, struct Client *server,
+                                  const char *yxx, const char *account)
+{
+  struct Client *c = fake_client(nick, STAT_USER, server);
+
+  cli_user(c) = calloc(1, sizeof(struct User));
+  assert_non_null(cli_user(c));
+  cli_user(c)->server = server;
+  SetRemoteNumNick(c, yxx);
+  log_in(c, account);
+  return c;
+}
+
+/** @a c's full numeric, in a static buffer. */
+static const char *numeric_of(struct Client *c)
+{
+  static char full[8];
+
+  ircd_snprintf(0, full, sizeof(full), "%s%s",
+                cli_yxx(cli_user(c)->server), cli_yxx(c));
+  return full;
+}
+
+/** Make @a c a device of @a primary's session @a s: an alias that follows
+ * the primary, carries the session's id and is on its roster. */
+static void make_device(struct BouncerSession *s, struct Client *c,
+                        struct Client *primary)
+{
+  SetBouncerAlias(c);
+  cli_user(c)->alias_primary = primary;
+  client_set_session_id(c, s->hs_sessid);
+  session_roster_add(s, numeric_of(c), NULL, 0);
+}
+
+/** A live session of @a primary, made the way a login makes one. */
+static struct BouncerSession *session_of(struct Client *primary)
+{
+  struct BouncerSession *s = NULL;
+
+  assert_int_equal(bounce_create(primary, &s), 0);
+  assert_non_null(s);
+  assert_string_equal(cli_session_id(primary), s->hs_sessid);
+  return s;
+}
+
+/** Our record of a session whose primary @a primary is another server's
+ * user: what that server's BS C and BS A leave here. */
+static struct BouncerSession *replica_of(struct Client *primary,
+                                         const char *sessid)
+{
+  struct BouncerSession *s = MyCalloc(1, sizeof(*s));
+
+  ircd_strncpy(s->hs_account, cli_account(primary), ACCOUNTLEN + 1);
+  ircd_strncpy(s->hs_sessid, sessid, BOUNCER_SESSID_LEN);
+  generate_token(s->hs_token);
+  s->hs_state = BOUNCE_ACTIVE;
+  s->hs_client = primary;
+  ircd_strncpy(s->hs_origin, cli_yxx(cli_user(primary)->server),
+               sizeof(s->hs_origin));
+  s->hs_hold_override = -1;
+  s->hs_created = s->hs_last_active = CurrentTime;
+  client_set_session_id(primary, sessid);
+  token_hash_add(s);
+  account_add_session(account_sessions_get(s->hs_account, 1), s);
+  return s;
+}
+
+/** The sessions filed under @a account here. */
+static int sessions_under(const char *account)
+{
+  struct AccountSessions *as = bounce_find_by_account(account);
+
+  return as ? as->as_count : 0;
+}
+
+static struct Channel *chan;
+static struct Membership chan_member;
+
+/** Put @a c in #room: the one membership it has. */
+static void join_room(struct Client *c)
+{
+  memset(&chan_member, 0, sizeof(chan_member));
+  chan_member.user = c;
+  chan_member.channel = chan;
+  cli_user(c)->channel = &chan_member;
+  cli_user(c)->joined = 1;
+}
+
+/** Deliver a server line to the BS handler, split as parse_server()
+ * splits it. */
+static int deliver_bs(struct Client *link, const char *fmt, ...)
+{
+  static char buf[LINELEN];
+  char *parv[MAXPARA + 2], *line = buf;
+  va_list vl;
+  int parc = 1;
+
+  va_start(vl, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, vl);
+  va_end(vl);
+  parv[0] = cli_name(link);
+  while (*line && parc < MAXPARA) {
+    while (*line == ' ')
+      line++;
+    if (!*line)
+      break;
+    if (*line == ':') {
+      parv[parc++] = line + 1;
+      break;
+    }
+    parv[parc++] = line;
+    while (*line && *line != ' ')
+      line++;
+    if (*line)
+      *line++ = '\0';
+  }
+  parv[parc] = NULL;
+  inbound = link;
+  return bounce_handle_bs(link, link, parc, parv);
+}
+
+static struct Client *far;        /* the other fork server, "AC" */
+
+static int world_setup(void **state)
+{
+  nmade = nlines = nexits = nlogged = mode_changes = 0;
+  nrows = store_dels = 0;
+  random_state = 0;
+  inbound = NULL;
+  HighestFd = -1;
+  GlobalClientList = NULL;
+  memset(LocalClientArray, 0, sizeof(LocalClientArray));
+  memset(accountHash, 0, sizeof(accountHash));
+  memset(tokenHash, 0, sizeof(tokenHash));
+  unmirrored_list = NULL;
+
+  memset(&me, 0, sizeof(me));
+  memset(&me_con, 0, sizeof(me_con));
+  memset(&me_serv, 0, sizeof(me_serv));
+  ircd_strncpy(cli_name(&me), "hub.test", sizeof(me.cli_name));
+  cli_status(&me) = STAT_ME;
+  cli_connect(&me) = &me_con;
+  con_client(&me_con) = &me;
+  cli_serv(&me) = &me_serv;
+  SetServerYXX(&me, &me, "AB]]]");
+  his = me;
+  CurrentTime = 1794500000;
+
+  far = server_link("leaf.test", "AC]]]");
+
+  chan = calloc(1, sizeof(*chan) + sizeof("#room"));
+  assert_non_null(chan);
+  strcpy(chan->chname, "#room");
+  return 0;
+}
+
+static int world_teardown(void **state)
+{
+  int i;
+
+  for (i = 0; i < nmade; i++)
+    if (cli_serv(made[i]))
+      ClearServerYXX(made[i]);
+  ClearServerYXX(&me);
+  free(chan);
+  chan = NULL;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* A services rename ends the session                                  */
+/* ------------------------------------------------------------------ */
+
+/** What ms_account() has done to @a c before it asks the bouncer: the
+ * client carries the new name. */
+static int services_rename(struct Client *c, const char *to)
+{
+  char from[ACCOUNTLEN + 1];
+
+  ircd_strncpy(from, cli_user(c)->account, sizeof(from));
+  ircd_strncpy(cli_user(c)->account, to, ACCOUNTLEN + 1);
+  return bounce_account_renamed(c, from);
+}
+
+/** The primary's server ends the session: its device here leaves, every
+ * server is told by the BS X a server one release older reads as any
+ * session end -- under the name the session was filed under, and nothing
+ * else on the wire -- the record goes from memory and from the store, and
+ * the primary carries on: its connection, its nick, its channels, the new
+ * name, in no session. */
+static void a_rename_ends_the_session_and_the_primary_carries_on(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *phone = local_user("dave", 5, "xavier");
+  struct Client *tablet = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char ended[BOUNCER_SESSID_LEN + 1], bsx[LINELEN];
+
+  make_device(s, phone, dave);
+  make_device(s, tablet, dave);
+  join_room(dave);
+  ircd_strncpy(ended, s->hs_sessid, sizeof(ended));
+  assert_non_null(row_of(ended));               /* the holder's record */
+  nlines = 0;
+
+  assert_int_equal(services_rename(dave, "yvonne"), 0);
+
+  /* The session is gone, under either name. */
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(sessions_under("yvonne"), 0);
+  assert_null(bounce_get_session(dave));
+  assert_null(row_of(ended));
+  assert_true(store_dels >= 1);
+
+  /* Told the usual way, and only that way. */
+  snprintf(bsx, sizeof(bsx), "v3 BS X xavier %s", ended);
+  assert_int_equal(line_count(bsx), 1);
+  assert_int_equal(nlines, 1);
+
+  /* The device of ours leaves as at any session end; the one on the other
+   * server is that server's to end, at the BS X. */
+  assert_int_equal(was_exited(phone), 1);
+  assert_string_equal(exit_comment_of(phone), "Bouncer session ended");
+  assert_int_equal(was_exited(tablet), 0);
+
+  /* The primary carries on. */
+  assert_int_equal(was_exited(dave), 0);
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(LocalClientArray[4], dave);
+  assert_string_equal(cli_name(dave), "dave");
+  assert_ptr_equal(cli_user(dave)->channel, &chan_member);
+  assert_int_equal(cli_user(dave)->joined, 1);
+  assert_string_equal(cli_account(dave), "yvonne");
+  assert_false(IsBouncerAlias(dave));
+  /* Its own session id from now on, not the ended one. */
+  assert_true(cli_session_id(dave)[0] != '\0');
+  assert_string_not_equal(cli_session_id(dave), ended);
+
+  /* Said once, without debug logs. */
+  assert_true(was_logged("services renamed xavier to yvonne"));
+}
+
+/** After the end nothing is left to resume or attach to: a login under
+ * the new name makes a session of its own, with its own id, and the
+ * renamed connection stays outside it. */
+static void a_later_login_under_the_new_name_starts_a_fresh_session(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave), *fresh;
+  struct Client *again;
+  char ended[BOUNCER_SESSID_LEN + 1];
+
+  ircd_strncpy(ended, s->hs_sessid, sizeof(ended));
+  assert_int_equal(services_rename(dave, "yvonne"), 0);
+
+  assert_null(bounce_find_any_session("yvonne"));
+  assert_null(bounce_find_any_session("xavier"));
+  assert_null(bounce_find_best_held("yvonne"));
+
+  again = local_user("dave2", 6, "yvonne");
+  fresh = session_of(again);
+  assert_string_equal(fresh->hs_account, "yvonne");
+  assert_string_not_equal(fresh->hs_sessid, ended);
+  assert_ptr_equal(fresh->hs_client, again);
+  assert_int_equal(sessions_under("yvonne"), 1);
+  assert_ptr_equal(bounce_get_session(again), fresh);
+  /* The renamed connection is no connection of it. */
+  assert_null(bounce_get_session(dave));
+  assert_false(session_roster_has(fresh, dave));
+}
+
+/** A held ghost has no connection to carry on with.  Its session ends the
+ * same way; the ghost is the caller's to exit, after it has relayed the
+ * change that names it (the return value says so). */
+static void a_renamed_held_ghost_leaves_with_its_session(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  char ended[BOUNCER_SESSID_LEN + 1], bsx[LINELEN];
+
+  /* Held: no socket, the session HOLDING. */
+  LocalClientArray[4] = NULL;
+  cli_fd(ghost) = -1;
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime - 60;
+  ircd_strncpy(ended, s->hs_sessid, sizeof(ended));
+  nlines = 0;
+
+  assert_int_equal(services_rename(ghost, "yvonne"), 1);
+
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(sessions_under("yvonne"), 0);
+  assert_null(row_of(ended));
+  snprintf(bsx, sizeof(bsx), "v3 BS X xavier %s", ended);
+  assert_int_equal(line_count(bsx), 1);
+  assert_int_equal(nlines, 1);
+  /* Not exited here: the caller still reads it. */
+  assert_int_equal(was_exited(ghost), 0);
+  assert_true(IsBouncerHold(ghost));
+}
+
+/** Only the primary's server ends a session.  A server that holds a copy
+ * of another server's session does nothing at the rename, whichever name
+ * the primary carries when the holder's BS X arrives: that line names the
+ * account the session was filed under, finds the copy and ends it, and
+ * the device here leaves. */
+static void another_servers_session_ends_at_its_holders_word(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("dave", 5, "xavier");
+  struct BouncerSession *s = replica_of(dave, "0193a5b7c2d17e4f8a6b3c");
+
+  make_device(s, phone, dave);
+  nlines = 0;
+
+  assert_int_equal(services_rename(dave, "yvonne"), 0);
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_int_equal(sessions_under("yvonne"), 0);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+
+  /* The holder ended it: the line a server one release older sends and
+   * reads. */
+  deliver_bs(far, "X xavier 0193a5b7c2d17e4f8a6b3c");
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(sessions_under("yvonne"), 0);
+  assert_int_equal(was_exited(phone), 1);
+  assert_string_equal(exit_comment_of(phone), "Bouncer session ended");
+  assert_int_equal(was_exited(dave), 0);
+}
+
+/** Services send one line per logged-in user: each ends the session of
+ * the primary it names, and no other session of the account. */
+static void only_the_renamed_primarys_session_ends(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *work = local_user("dwork", 6, "xavier");
+  struct BouncerSession *s1 = session_of(dave);
+  struct BouncerSession *s2 = session_of(work);
+  char second[BOUNCER_SESSID_LEN + 1];
+
+  assert_ptr_not_equal(s1, s2);
+  ircd_strncpy(second, s2->hs_sessid, sizeof(second));
+
+  assert_int_equal(services_rename(dave, "yvonne"), 0);
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_ptr_equal(bounce_get_session(work), s2);
+  assert_non_null(row_of(second));
+
+  assert_int_equal(services_rename(work, "yvonne"), 0);
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(sessions_under("yvonne"), 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** A client that is no session's primary ends nothing: a device (services
+ * never name one), and a user in no session. */
+static void a_rename_of_no_primary_ends_nothing(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *phone = local_user("dave", 5, "xavier");
+  struct Client *erin = local_user("erin", 7, "xavier");
+  struct BouncerSession *s = session_of(dave);
+
+  make_device(s, phone, dave);
+  nlines = 0;
+
+  assert_int_equal(services_rename(phone, "yvonne"), 0);
+  assert_int_equal(services_rename(erin, "yvonne"), 0);
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_ptr_equal(s->hs_client, dave);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+}
+
+int main(void)
+{
+#define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
+  const struct CMUnitTest tests[] = {
+    T(a_rename_ends_the_session_and_the_primary_carries_on),
+    T(a_later_login_under_the_new_name_starts_a_fresh_session),
+    T(a_renamed_held_ghost_leaves_with_its_session),
+    T(another_servers_session_ends_at_its_holders_word),
+    T(only_the_renamed_primarys_session_ends),
+    T(a_rename_of_no_primary_ends_nothing),
+  };
+#undef T
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

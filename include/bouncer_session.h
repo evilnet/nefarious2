@@ -1397,19 +1397,40 @@ extern const char *bounce_held_elsewhere(struct BouncerSession *session);
  */
 extern int bounce_client_in_session(struct Client *c);
 
-/** Services renamed @a c's account (an AC M from a services server, X3's
- * RENAME): @a c already carries the new name, @a old_account is the one
- * it had.  Every session here filed under @a old_account that @a c is the
- * primary of (or a device of, when the primary already follows:
- * bounce_rename_moves_session()) is re-filed under the new name -- its
- * hs_account, its account list -- and, when we hold it, persisted again,
- * so the record (keyed by session id) comes back under the new name after
- * a restart.  The marks of another server's sessions BS C left unmirrored
- * under @a old_account move too.  Each server does this on its own line:
- * services send the rename to the whole network (#280).
+/** The quit reason of a session a services rename ended: a held ghost's,
+ * and its devices'. */
+#define BOUNCE_RENAME_END_REASON "Session ended: its account was renamed"
+
+/** Services renamed @a c's account (an "AC <user> M <new>" from a server
+ * that is not the user's own: X3's RENAME): @a c already carries the new
+ * name, @a old_account is the one it had.  A session is filed under the
+ * account it was made with and found through its members' current
+ * account, so a renamed primary is lost to its own session (#280); and
+ * account names are not reused and renames not offered to users.  So the
+ * session does not follow the name: it ends.
+ *
+ * Only on the primary's server, and only for a primary (services never
+ * name a device): every session filed under @a old_account whose primary
+ * is @a c ends here the way BOUNCER DISCONNECT ends one -- its devices
+ * leave, "BS X <old account> <sessid>" tells every server (which ends its
+ * copy and its devices there), the record goes -- and a live @a c carries
+ * on under the new name, in no session, with a session id of its own.  A
+ * held ghost has no connection to carry on with: its session ends and the
+ * caller exits the ghost once it has relayed the change (as after an AC
+ * U).  Nothing new goes on the wire.  A later login under the new name
+ * finds no session and starts one.
+ *
+ * Not covered: a rename the holder never sees.  A holder on an older
+ * build applies it and ends nothing: the session stays filed under the
+ * former name with a primary that no longer finds it, as before.  A
+ * holder the line does not reach (a split, the burst gate) keeps its
+ * session whole under the former name, while the servers the line did
+ * reach know the user under the new one and no longer find their copy of
+ * the session through it.  Services that send no line rename nothing.
  * @param[in] c           The renamed client.
  * @param[in] old_account Its former account.
- * @return The number of sessions re-filed. */
+ * @return 1 when @a c is a held ghost of ours whose session ended: the
+ *         caller exits it (ClearBouncerHold() first).  Else 0. */
 extern int bounce_account_renamed(struct Client *c, const char *old_account);
 
 /** Detach a client from its session (disconnect, entering HOLDING).

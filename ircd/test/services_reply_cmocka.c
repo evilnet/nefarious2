@@ -107,14 +107,23 @@ static int notices_tried, notices_sent; /* rate-limited oper notices */
 static struct Client *session_member;   /* bounce_client_in_session() */
 /* bounce_account_renamed() calls: the client, the former account it was
  * passed, the account the client carried then, and the order of the call
- * among it and bounce_emit_alias_update(). */
+ * among it, bounce_emit_alias_update(), the relay and an exit. */
 static struct Client *renamed[MAXREC];
 static char renamed_from[MAXREC][ACCOUNTLEN + 1];
 static char renamed_now[MAXREC][ACCOUNTLEN + 1];
 static int renamed_at[MAXREC];
 static int nrenamed;
+static int rename_ends_ghost;           /* what bounce_account_renamed() returns */
 static int alias_update_at;             /* last bounce_emit_alias_update() */
+static int relay_at;                    /* last sendcmdto_serv_butone() */
 static int bouncer_calls;               /* the order counter */
+/* exit_client(): only a case that expects one allows it. */
+static int exits_allowed;
+static struct Client *exited;
+static char exit_reason[128];
+static int exited_held;                 /* it was still a held ghost then */
+static int exited_at;
+static int nexits;
 static struct Client *ban_cleared[MAXREC];  /* member_ban_cache_clear() */
 static int nban_clears;
 static int sasl_failures_counted;       /* sasl_failure_count() calls */
@@ -277,7 +286,10 @@ static int world_setup(void **state)
   nban_clears = 0;
   sasl_failures_counted = 0;
   session_member = NULL;
-  nrenamed = alias_update_at = bouncer_calls = 0;
+  nrenamed = alias_update_at = relay_at = bouncer_calls = 0;
+  rename_ends_ghost = exits_allowed = nexits = exited_held = exited_at = 0;
+  exited = NULL;
+  exit_reason[0] = '\0';
   auth_result = 0;
   memset(LocalClientArray, 0, sizeof(LocalClientArray));
 
@@ -347,8 +359,14 @@ void debug(int level, const char *form, ...)
 int exit_client(struct Client *cptr, struct Client *victim,
                 struct Client *killer, const char *comment)
 {
-  (void)cptr; (void)victim; (void)killer; (void)comment;
-  fail_msg("exit_client() called");
+  (void)cptr; (void)killer;
+  if (!exits_allowed)
+    fail_msg("exit_client() called");
+  exited = victim;
+  ircd_strncpy(exit_reason, comment ? comment : "", sizeof(exit_reason));
+  exited_held = IsBouncerHold(victim) ? 1 : 0;
+  exited_at = ++bouncer_calls;
+  nexits++;
   return 0;
 }
 
@@ -394,6 +412,7 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
 {
   (void)from; (void)cmd; (void)tok; (void)one; (void)pattern;
   relay_calls++;
+  relay_at = ++bouncer_calls;
 }
 
 void sasl_mechanisms_announced(const char *source, const char *m)
@@ -579,7 +598,7 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
   ircd_strncpy(renamed_now[nrenamed], cli_user(c)->account, ACCOUNTLEN + 1);
   renamed_at[nrenamed] = ++bouncer_calls;
   nrenamed++;
-  return 1;
+  return rename_ends_ghost;
 }
 
 void bounce_sync_alias_identity(struct Client *primary)
@@ -1634,14 +1653,17 @@ static void test_account_m_switch_of_a_member_is_told(void **state)
   assert_int_equal(nlogged, 2);
 }
 
-/* A services rename re-files the user's bouncer session under the new
- * name on every server (#280): left under the old one, the two halves of a
- * split burst different accounts at the heal and both copies of the nick
- * were killed.  The move is asked for with the client already on the new
- * name and its former one, before the aliases are told (they find the
- * session through the new name).  The user's own server's switch, a
- * first login and a logout move nothing. */
-static void test_account_m_rename_refiles_the_session(void **state)
+/* A services rename ends the bouncer session of the renamed primary
+ * (#280): left filed under the old name, the session was lost to its own
+ * primary, and after a split the two halves burst different accounts and
+ * both copies of the nick were killed.  The bouncer is asked with the
+ * client already on the new name and its former one, before the aliases
+ * would be told the new name.  A rename is an M, for a user that has an
+ * account, from a server that is not the user's own -- ONE rule, which the
+ * metadata memory (kept at a rename, emptied at a switch) and the presence
+ * window (carried at a rename) read too: the three always agree.  The
+ * user's own server's switch, a first login and a logout end nothing. */
+static void test_account_m_rename_ends_the_session(void **state)
 {
   struct Client *svs, *leaf, *hub2, *c, *r;
   (void)state;
@@ -1651,6 +1673,8 @@ static void test_account_m_rename_refiles_the_session(void **state)
   deliver(ms_account, svs, svs, "%s%s R xavier 1700000000", NumNick(c));
   assert_int_equal(nrenamed, 0);                       /* R: no former name */
 
+  nmoved = 0;
+  load_scrub = -1;
   deliver(ms_account, svs, svs, "%s%s M yvonne", NumNick(c));
   assert_string_equal(cli_user(c)->account, "yvonne");
   assert_int_equal(nrenamed, 1);
@@ -1658,8 +1682,12 @@ static void test_account_m_rename_refiles_the_session(void **state)
   assert_string_equal(renamed_from[0], "xavier");
   assert_string_equal(renamed_now[0], "yvonne");
   assert_true(alias_update_at > renamed_at[0]);        /* aliases after */
+  assert_int_equal(load_scrub, 0);                     /* the same rule */
+  assert_int_equal(moved_carry[0], 1);
+  assert_int_equal(nexits, 0);                         /* it carries on */
 
-  /* Another server's primary, the rename relayed by its server. */
+  /* Another server's primary, the rename relayed by its server: asked
+   * here too (the bouncer ends only a session this server holds). */
   leaf = leaf_link("leaf.test", "AC]]]");
   hub2 = leaf_link("hub2.test", "AD]]]");
   r = remote_user("rem", leaf, "ACAAB", "zed");
@@ -1673,19 +1701,59 @@ static void test_account_m_rename_refiles_the_session(void **state)
   deliver(ms_account, svs, svs, "ACAAB M ZED2");
   assert_int_equal(nrenamed, 2);
 
-  /* The user's own server's switch, direct or relayed: no move. */
+  /* The user's own server's switch, direct or relayed: nothing ends, the
+   * memory is emptied and the presence window starts at the change. */
+  nmoved = 0;
+  load_scrub = -1;
   deliver(ms_account, leaf, leaf, "ACAAB M quinn 0");
+  assert_int_equal(load_scrub, 1);
+  assert_int_equal(moved_carry[0], 0);
   deliver(ms_account, hub2, leaf, "ACAAB M rhea 0");
   assert_string_equal(cli_user(r)->account, "rhea");
+  assert_int_equal(moved_carry[1], 0);
   assert_int_equal(nrenamed, 2);
 
-  /* A server that is not services, not the user's: no move either. */
+  /* Any other server -- services or not, no SERVER flag is asked for --
+   * is not the user's own: a rename, by the same one rule, for all
+   * three. */
+  nmoved = 0;
+  load_scrub = -1;
   deliver(ms_account, hub2, hub2, "ACAAB M sam 0");
-  assert_int_equal(nrenamed, 2);
+  assert_int_equal(nrenamed, 3);
+  assert_string_equal(renamed_from[2], "rhea");
+  assert_string_equal(renamed_now[2], "sam");
+  assert_int_equal(load_scrub, 0);
+  assert_int_equal(moved_carry[0], 1);
 
   /* A logout leaves the session to the deauth. */
   deliver(ms_account, svs, svs, "ACAAB U");
-  assert_int_equal(nrenamed, 2);
+  assert_int_equal(nrenamed, 3);
+}
+
+/* A held ghost of ours whose session the rename ended has no connection
+ * to carry on with: it leaves, as a user does (no longer held), with the
+ * rename's reason -- after the change was relayed, so the relay names a
+ * client that still exists. */
+static void test_account_m_rename_of_a_held_ghost_exits_it(void **state)
+{
+  struct Client *svs, *g;
+  (void)state;
+
+  svs = services_link();
+  g = registered_user("ghost", 9);
+  deliver(ms_account, svs, svs, "%s%s R xavier 1700000000", NumNick(g));
+  SetBouncerHold(g);
+  rename_ends_ghost = 1;
+  exits_allowed = 1;
+
+  deliver(ms_account, svs, svs, "%s%s M yvonne", NumNick(g));
+  assert_int_equal(nrenamed, 1);
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited, g);
+  assert_string_equal(exit_reason, "Session ended: its account was renamed");
+  assert_int_equal(exited_held, 0);
+  assert_true(relay_at > renamed_at[0]);
+  assert_true(exited_at > relay_at);
 }
 
 /* Account bans (~a:) match by account: a LOCAL member's cached ban
@@ -1952,7 +2020,8 @@ int main(void)
     T(test_account_change_of_a_remote_user_scrubs),
     T(test_account_r_carries_presence),
     T(test_account_m_switch_of_a_member_is_told),
-    T(test_account_m_rename_refiles_the_session),
+    T(test_account_m_rename_ends_the_session),
+    T(test_account_m_rename_of_a_held_ghost_exits_it),
     T(test_account_change_forgets_cached_bans),
     T(test_mech_list_broadcast_is_stored_and_relayed),
     T(test_mech_list_source_is_announcing_server),

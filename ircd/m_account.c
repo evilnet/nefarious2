@@ -82,7 +82,6 @@
 
 #include "account_id.h"
 #include "bouncer_session.h"
-#include "bouncer_wire.h"
 #include "client.h"
 #include "history.h"
 #include "ircd.h"
@@ -152,6 +151,7 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
   struct Client *acptr;
   char type;
   int exit_ghost = 0;
+  int services_rename = 0;      /* an M that renames the account (below) */
 
   if (parc < 3)
     return need_more_params(sptr, "ACCOUNT");
@@ -263,16 +263,26 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
         if (ircd_strncmp(cli_user(acptr)->account, parv[3], ACCOUNTLEN) == 0)
           return 0;
 
+        /* An M for a user that has an account is one of two things, told
+         * apart by the line's SOURCE, which every relay keeps (this
+         * function's and stock master's both relay with sptr): services
+         * RENAMING the account (X3's RENAME, irc_rename(), from its own
+         * server) -- the same owner under a new name -- or the user's OWN
+         * server announcing that the user re-authenticated to a DIFFERENT
+         * account (sasl_broadcast_account()).  Only the user's server can
+         * announce its re-authentication, and a services server is never a
+         * user's server (but its own clients').  This is the one rule:
+         * everything below that treats the two differently reads it. */
+        services_rename = type == 'M' && IsAccount(acptr)
+                          && sptr != cli_user(acptr)->server;
+
         /* Load account-linked metadata BEFORE setting account flag.  A
          * login or a switch, of a client of ours or a remote one, empties
          * a storeless server's memory of the client (a remote one keeps
          * what its mode letters noted, metadata_load_account_ex()); a
-         * services rename (an M from other than the user's own server,
-         * below) is the same account under a new name, and keeps it (M8
-         * fix round). */
-        metadata_load_account_ex(acptr, parv[3],
-                                 !(type == 'M' && IsAccount(acptr)
-                                   && sptr != cli_user(acptr)->server));
+         * services rename is the same account under a new name, and keeps
+         * it (M8 fix round). */
+        metadata_load_account_ex(acptr, parv[3], !services_rename);
 
         {
           int was_account = IsAccount(acptr) ? 1 : 0;   /* flag beyond bit 31: never store the mask in an int */
@@ -297,36 +307,34 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
             channel_account_adjust(acptr, +1);
 
           /* Strict-presence anchor transfer: R = session->account, with
-           * the open interval's start.  An M is one of two things, told
-           * apart by the line's SOURCE, which every relay keeps (this
-           * function's and stock master's both relay with sptr): services
-           * RENAMING the account (X3's RENAME, irc_rename(), from its own
-           * server) -- the same owner, so the start carries over -- or the
-           * user's OWN server announcing that the user re-authenticated to
-           * a DIFFERENT account (sasl_broadcast_account()) -- the new
-           * account was not there before, so it is present from now on,
-           * never earlier.  Only the user's server can announce its
-           * re-authentication; a services server is never a user's
-           * server. */
+           * the open interval's start.  An M: a services rename is the
+           * same owner, so the start carries over; a switch is to an
+           * account that was not there before, so it is present from now
+           * on, never earlier. */
           if (!was_account)
             presence_anchor_transfer(acptr, cli_session_id(acptr), 1,
                                      cli_user(acptr)->account, 0);
           else
             presence_anchor_move(acptr, presence_old_acct, 0,
                                  cli_user(acptr)->account, 0,
-                                 sptr != cli_user(acptr)->server);
+                                 services_rename);
 
-          /* A services rename moves the user's bouncer session with it:
-           * the session stays the same owner's, under the new name, so the
-           * aliases below find it, a promotion here keeps the new name and
-           * the next burst sends BS C/BS A under it.  Left under the old
-           * name, the two halves of a split burst different accounts at
-           * the heal and the nick collision killed both (#280).  Services
-           * send the rename to every server; each moves its own copy. */
-          if (bounce_account_change_refiles(IsService(sptr),
-                                            sptr == cli_user(acptr)->server,
-                                            was_account))
-            bounce_account_renamed(acptr, presence_old_acct);
+          /* A services rename ends the bouncer session of a primary of
+           * ours.  A session is filed under the account it was made with
+           * and found through its members' current account: left alone,
+           * this server no longer found the session of the primary it
+           * holds, its devices kept the old name, and after a split the
+           * two halves burst the session under different accounts and the
+           * nick collision killed both (#280).  Account names are not
+           * reused and renames are not offered to users, so the session
+           * does not follow the name: it ends here, under the name it was
+           * filed under, before the devices would be told the new one --
+           * they leave, every server hears the usual BS X -- and the
+           * primary carries on under the new name outside any session.
+           * A held ghost has no connection to carry on with: it leaves
+           * below, once the change is relayed. */
+          if (services_rename)
+            exit_ghost = bounce_account_renamed(acptr, presence_old_acct);
 
           /* A switch announced for a client this server holds as a
            * connection of a bouncer session: the user's own server refuses
@@ -335,7 +343,7 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
            * account would differ here from everywhere else -- and told:
            * the session and its devices stay on the old account.  No
            * repair is attempted. */
-          if (was_account && sptr == cli_user(acptr)->server
+          if (was_account && !services_rename
               && (bounce_client_in_session(acptr) || IsBouncerHold(acptr))) {
             static time_t member_switch_rate;
 
@@ -422,6 +430,16 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
           sendcmdto_serv_butone(sptr, CMD_ACCOUNT, cptr, "%C %c %s",
                                 acptr, type, parv[3]);
         sendcmdto_set_client_msgid(NULL);   /* the time set_s2s_tags() armed */
+
+        /* A held ghost whose session the rename ended has nothing left to
+         * revive into, and no timer to end it: it leaves as a user does,
+         * now that the change has been relayed (exit first and the relay
+         * would name a client that no longer exists). */
+        if (exit_ghost) {
+          ClearBouncerHold(acptr);
+          exit_client(acptr, acptr, &me, BOUNCE_RENAME_END_REASON);
+          return 0;
+        }
       }
 
       if (((feature_int(FEAT_HOST_HIDING_STYLE) == 1) ||
