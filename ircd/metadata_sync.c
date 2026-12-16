@@ -744,10 +744,13 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 /** Minimum gap between two attach-triggered pulls for the SAME account
  * (W4 plan Bounds: "MDSYNC_PULL_INTERVAL"). */
 #define MDSYNC_PULL_INTERVAL 60
-/* A request passed over is past the window this sweep's own note of its
- * accounts opened, so an attach of one may pull it -- unless another
- * pull of the account (another link's sweep, an attach) noted it since:
- * nothing retries a passed-over batch by itself (M6 fix round). */
+/* A request passed over, and a sweep that starts to wait on a link that
+ * has answered nothing, are past the window this sweep's own note of its
+ * accounts opened on the link, so an attach of one may pull it from the
+ * link -- unless an attach pull of the account from it noted it since:
+ * nothing retries a passed-over batch by itself (M6 fix round).  This is
+ * the one tie between two durations here: a waiting sweep has no
+ * duration of its own. */
 #if MDSYNC_PULL_DEADLINE < MDSYNC_PULL_INTERVAL
 #error "a re-pull given up on must be out of the pull window (M6)"
 #endif
@@ -1378,7 +1381,9 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
 
 static void mdsync_sweep_timer_arm(void);
 
-/** End @a st's sweep: free its queue, nothing outstanding. */
+/** End @a st's sweep, its queue drained: free it, nothing outstanding.
+ * Only a sweep that is complete ends; one that waits on a silent link
+ * keeps its queue until the link goes (mdsync_link_free). */
 static void mdsync_eob_end(struct MdSyncLink *st)
 {
   MyFree(st->eob_queue);
@@ -1417,7 +1422,7 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
      * has fully drained, so eob_queue_count here is never 0. */
     log_write(LS_SYSTEM, L_INFO, 0,
               "metadata sync with %C: %u accounts in %u requests "
-              "(%u passed over at their deadline)", link,
+              "(%u passed over, unanswered at their deadline)", link,
               st->eob_queue_count, st->eob_requests_sent,
               st->eob_unanswered);
     mdsync_eob_end(st);
@@ -1527,10 +1532,10 @@ void mdsync_link_eob(struct Client *link)
     return;
   }
 
-  /* A fresh queue replaces anything left over from an earlier sweep.
-   * Should never still be non-NULL here -- a queue always drains to
-   * NULL (mdsync_eob_send_next) long before this same link could end
-   * another burst -- but freed defensively rather than assumed. */
+  /* A fresh queue replaces anything left over from an earlier sweep:
+   * one still draining, or one waiting on a link that has answered
+   * nothing (it holds its queue for as long as that lasts), should this
+   * same link end another burst. */
   MyFree(st->eob_queue);
 
   st->eob_queue =
@@ -1606,13 +1611,23 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
   /* Any "MD ." -- a late answer, a stale or stray sequence number, the
    * 0 that closes an attach pull -- shows the link serves pulls, so its
    * sweep passes an unanswered first request over as it would any other
-   * (M6 fix round).  One already in its grace is passed over at the
-   * next check, its own deadline being long gone. */
+   * (M6 fix round).  A sweep that was waiting for the link's first sign
+   * goes on from where it stood, however long it waited: the answer to
+   * its first request sends the next batch below; after any other
+   * "MD ." that request, its deadline long gone, is passed over at the
+   * next check.  Logged once, as the wait was (eob_waiting is set once
+   * per sweep), with how long the link took: the request went out one
+   * deadline before eob_deadline, which a wait leaves as it was. */
   if (st) {
     st->eob_heard = 1;
     if (st->eob_waiting) {
       st->eob_waiting = 0;
-      st->eob_deadline = CurrentTime;
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "metadata sync with %C: an answer came %ld s after its "
+                "sweep's first request - the sweep of %u accounts goes on",
+                link,
+                (long)(CurrentTime - st->eob_deadline) + MDSYNC_PULL_DEADLINE,
+                st->eob_queue_count);
     }
   }
 
@@ -1637,12 +1652,17 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
  * answer still brings its rows, and otherwise its accounts wait for a
  * later pull (an attach, the link's next end of burst, a write).  One
  * that has sent none may not be taking part (a pre-W4 peer, which
- * answers no pull) or may only be slow: its sweep waits
- * MDSYNC_PULL_GRACE more, sending nothing, and goes on if that
- * request's answer comes (mdsync_on_pull_end); past that it ends, its
- * queue freed (M6 fix round: a silent link held it for its life).  Each
- * is logged.  Timed by CurrentTime, the wall clock, as every ircd timer
- * is: a step of the clock moves a deadline with it. */
+ * answers no pull) or may only be slow, and nothing here can tell which:
+ * its sweep waits, sending nothing more and keeping its queue, until an
+ * "MD ." comes from it (mdsync_on_pull_end takes the sweep on from
+ * where it stood) or the link goes (mdsync_link_free frees the queue,
+ * at most 4096 entries of 17 bytes).  No duration ends that wait: a
+ * guess at how slow a linked peer may be cost the rest of the sweep
+ * when it was wrong.  The wait is said once per sweep, in the log and
+ * to opers on SNO_NETWORK -- eob_waiting is that "said" mark, and a
+ * link once heard from never waits again -- and each request passed
+ * over is logged.  Timed by CurrentTime, the wall clock, as every ircd
+ * timer is: a step of the clock moves a deadline with it. */
 static void mdsync_sweep_check(void)
 {
   struct DLink *lp;
@@ -1655,20 +1675,17 @@ static void mdsync_sweep_check(void)
       continue;
     if (!st->eob_heard) {
       if (!st->eob_waiting) {
+        st->eob_waiting = 1;
         log_write(LS_SYSTEM, L_WARNING, 0,
                   "metadata sync with %C: no answer to its first request in "
-                  "%d s - the sweep of %u accounts waits %d s more for it",
-                  link, MDSYNC_PULL_DEADLINE, st->eob_queue_count,
-                  MDSYNC_PULL_GRACE);
-        st->eob_waiting = 1;
-        st->eob_deadline = CurrentTime + MDSYNC_PULL_GRACE;
-        continue;
+                  "%d s - the sweep of %u accounts waits for it",
+                  link, MDSYNC_PULL_DEADLINE, st->eob_queue_count);
+        sendto_opmask_butone(0, SNO_NETWORK,
+                             "Metadata sync with %C: no answer to its first "
+                             "request in %d s; the sweep of %u accounts "
+                             "waits for it",
+                             link, MDSYNC_PULL_DEADLINE, st->eob_queue_count);
       }
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "metadata sync with %C: no answer to its first request in "
-                "%d s - the sweep of %u accounts ends", link,
-                MDSYNC_PULL_DEADLINE + MDSYNC_PULL_GRACE, st->eob_queue_count);
-      mdsync_eob_end(st);
       continue;
     }
     st->eob_unanswered++;

@@ -12,11 +12,16 @@
  *    one goes unanswered past the deadline;
  *  - by then every account of the sweep is out of the pull window, so
  *    its next attach pulls it;
- *  - a link that answered none waits, and goes on if the answer still
- *    comes;
+ *  - a link that has answered nothing is sent nothing after its first
+ *    request and keeps its queue, however long it stays silent; its
+ *    first answer, however late, sends the next batch and the rest of
+ *    the queue is asked;
+ *  - the link's end frees a waiting sweep's queue;
+ *  - a sweep that starts to wait says so once, in the log and to opers;
+ *    when it goes on that is logged once, and opers are told no more;
  *  - any "MD ." from the link (a stale sequence number, or the 0 that
  *    closes an attach pull) shows it serves pulls, so its first request
- *    is passed over like any other, in the grace too;
+ *    is passed over like any other, also once its sweep waits;
  *  - a last batch passed over completes the sweep and frees its queue;
  *  - a new sweep (mdsync_link_eob) starts its counts from zero;
  *  - the periodic check is started once, with the first request.
@@ -37,7 +42,20 @@
 #include <string.h>
 #include <cmocka.h>
 
+/** What metadata_sync.c frees, in order: a case can then tell that a
+ * link's end gave a waiting sweep's queue back. */
+#define MAX_FREED 8
+static uintptr_t freed[MAX_FREED];
+static int n_freed;
+static void counted_free(void *p)
+{
+  if (n_freed < MAX_FREED)
+    freed[n_freed++] = (uintptr_t)p;
+  free(p);
+}
+#define free(p) counted_free(p)
 #include "../metadata_sync.c"
+#undef free
 
 #define T0    ((time_t)1700000000)
 
@@ -59,12 +77,27 @@ void db_casefold_bytes(char *out, const char *in, size_t len)
     out[i] = (in[i] >= 'A' && in[i] <= 'Z') ? in[i] - 'A' + 'a' : in[i];
 }
 static int warnings;
+static int resume_lines;    /* "... goes on", at any level */
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  (void)subsys; (void)flags; (void)fmt;
+  (void)subsys; (void)flags;
   if (severity == L_WARNING)
     warnings++;
+  if (strstr(fmt, "goes on"))
+    resume_lines++;
+}
+
+/** The oper notices: the sweep has one, to SNO_NETWORK. */
+static int wait_notices;
+void sendto_opmask_butone(struct Client *one, unsigned int mask,
+                          const char *pattern, ...)
+{
+  assert_null(one);
+  assert_int_equal(mask, SNO_NETWORK);
+  if (!strstr(pattern, "waits for it"))
+    fail_msg("an oper notice the sweep does not have: %s", pattern);
+  wait_notices++;
 }
 
 static int timers_added;
@@ -130,7 +163,8 @@ static int setup(void **state)
   memset(&link_dl, 0, sizeof(link_dl));
   link_dl.value.cptr = &link_cli;
   me_serv.down = &link_dl;
-  n_sent = warnings = 0;
+  n_sent = warnings = resume_lines = 0;
+  wait_notices = 0;
 
   st = mdsync_link_state(&link_cli);
   assert_non_null(st);
@@ -202,14 +236,15 @@ static void an_unanswered_request_moves_on(void **state)
   assert_int_equal(st->eob_deadline, 0);
 }
 
-/** A link that answers nothing waits (MDSYNC_PULL_GRACE), and goes on if
- * the answer still comes. */
+/** A link that has answered nothing waits: it is sent nothing more, it
+ * is said once, and the sweep goes on if the answer still comes. */
 static void a_link_that_never_answers_waits(void **state)
 {
   (void)state;
   CurrentTime += MDSYNC_PULL_DEADLINE;
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
   assert_int_equal(n_sent, 1);
   assert_false(mdsync_pull_recent(&link_cli, "acct00", 'R'));
   assert_false(mdsync_pull_recent(&link_cli, "acct39", 'R'));
@@ -217,42 +252,143 @@ static void a_link_that_never_answers_waits(void **state)
   CurrentTime += MDSYNC_PULL_DEADLINE;             /* nothing more sent */
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
   assert_int_equal(n_sent, 1);
 
   mdsync_on_pull_end(&link_cli, sent[0].seq);      /* only slow, after all */
   assert_int_equal(n_sent, 2);
   assert_string_equal(sent[1].first, "acct16");
+  assert_int_equal(resume_lines, 1);
+  assert_int_equal(st->eob_unanswered, 0);         /* answered, not passed */
 }
 
-/** M6 fix round: a link that answers nothing within the deadline and the
- * grace after it ends its sweep, the queue given back; an answer after
- * that is ignored. */
-static void a_silent_link_s_sweep_ends(void **state)
+/** Run the periodic check every quarter deadline for @a seconds. */
+static void checks_for(long seconds)
+{
+  long t;
+  for (t = 0; t < seconds; t += MDSYNC_PULL_DEADLINE / 4) {
+    CurrentTime += MDSYNC_PULL_DEADLINE / 4;
+    mdsync_sweep_check();
+  }
+}
+
+/** No wait ends a silent link's sweep.  Its first answer, however late,
+ * sends the next batch -- with a deadline of its own -- and the rest of
+ * the queue is asked. */
+static void a_silent_link_s_sweep_goes_on_at_its_first_answer(void **state)
 {
   (void)state;
   CurrentTime += MDSYNC_PULL_DEADLINE;
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
-  CurrentTime += MDSYNC_PULL_GRACE - 1;
-  mdsync_sweep_check();
-  assert_int_equal(warnings, 1);
+
+  checks_for(24 * 3600L);                          /* a day of silence */
+  assert_int_equal(n_sent, 1);
   assert_non_null(st->eob_queue);
-  CurrentTime += 1;
+  assert_int_equal(st->eob_queue_count, 40);
+  assert_int_equal(st->eob_queue_next, 16);
+  assert_int_equal(st->eob_outstanding_seq, sent[0].seq);
+
+  mdsync_on_pull_end(&link_cli, sent[0].seq);      /* not too late */
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[1].first, "acct16");
+  assert_int_equal(resume_lines, 1);
+
+  CurrentTime += MDSYNC_PULL_DEADLINE - 1;         /* the second's own */
   mdsync_sweep_check();
-  assert_int_equal(warnings, 2);
+  assert_int_equal(n_sent, 2);
+  mdsync_on_pull_end(&link_cli, sent[1].seq);
+  assert_int_equal(n_sent, 3);
+  assert_string_equal(sent[2].first, "acct32");
+  mdsync_on_pull_end(&link_cli, sent[2].seq);      /* the last: drained */
   assert_null(st->eob_queue);
   assert_int_equal(st->eob_deadline, 0);
-  assert_int_equal(n_sent, 1);
+  assert_int_equal(st->eob_unanswered, 0);
+  assert_int_equal(n_sent, 3);
+  assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
+  assert_int_equal(resume_lines, 1);
+}
 
-  mdsync_on_pull_end(&link_cli, sent[0].seq);      /* too late */
+/** A link that never answers holds its queue and is sent nothing more,
+ * for as long as it is linked; its end frees the queue. */
+static void a_link_that_never_answers_holds_its_queue(void **state)
+{
+  uintptr_t queue, state_block;
+  (void)state;
+  checks_for(7 * 24 * 3600L);                      /* a week */
   assert_int_equal(n_sent, 1);
-  assert_null(st->eob_queue);
+  assert_non_null(st->eob_queue);
+  assert_int_equal(st->eob_queue_next, 16);
+  assert_int_equal(st->eob_outstanding_seq, sent[0].seq);
+  assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
+  assert_int_equal(resume_lines, 0);
+
+  queue = (uintptr_t)st->eob_queue;
+  state_block = (uintptr_t)st;
+  n_freed = 0;
+  mdsync_link_free(&link_cli);                     /* the link goes */
+  assert_null(link_serv.mdsync);
+  assert_int_equal(n_freed, 2);                    /* its queue, its state */
+  assert_true(freed[0] == queue);
+  assert_true(freed[1] == state_block);
+  checks_for(2 * MDSYNC_PULL_DEADLINE);            /* nothing left to find */
+  assert_int_equal(n_sent, 1);
+  assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
+}
+
+/** One user logged in to "Fresh": what mdsync_link_eob finds to ask. */
+static void one_user_attached(void)
+{
+  static struct Client user;
+  static struct User user_u;
+  static struct Connection user_con;
+
+  memset(&user, 0, sizeof(user));
+  memset(&user_u, 0, sizeof(user_u));
+  cli_status(&user) = STAT_USER;
+  SetFlag(&user, FLAG_ACCOUNT);
+  cli_user(&user) = &user_u;
+  cli_connect(&user) = &user_con;
+  cli_from(&user) = &user;
+  strcpy(user_u.account, "Fresh");
+  GlobalClientList = &user;
+}
+
+/** The warning and the oper notice belong to a sweep: one when its first
+ * request passes its deadline with nothing heard from the link, none
+ * while it waits, and a later sweep of the same link has its own. */
+static void the_notice_is_sent_once_per_sweep(void **state)
+{
+  (void)state;
+  CurrentTime += MDSYNC_PULL_DEADLINE - 1;
+  mdsync_sweep_check();
+  assert_int_equal(wait_notices, 0);               /* not before it */
+  checks_for(3600L);
+  assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
+
+  one_user_attached();                             /* it ends a burst again */
+  mdsync_link_eob(&link_cli);
+  GlobalClientList = NULL;
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[1].first, "fresh");
+  CurrentTime += MDSYNC_PULL_DEADLINE - 1;
+  mdsync_sweep_check();
+  assert_int_equal(warnings, 1);
+  assert_int_equal(wait_notices, 1);
+  checks_for(3600L);
+  assert_int_equal(warnings, 2);
+  assert_int_equal(wait_notices, 2);
+  assert_int_equal(n_sent, 2);
 }
 
 /** M6 finding 2: an "MD ." with a sequence number that is not the
  * outstanding one -- here 0, as closes an attach pull -- shows the link
  * serves pulls: an unanswered first request is passed over at its
- * deadline, with no grace. */
+ * deadline, with no wait. */
 static void a_link_heard_from_passes_its_first_request_over(void **state)
 {
   (void)state;
@@ -265,27 +401,33 @@ static void a_link_heard_from_passes_its_first_request_over(void **state)
   assert_string_equal(sent[1].first, "acct16");
   assert_int_equal(st->eob_unanswered, 1);
   assert_int_equal(st->eob_waiting, 0);
+  assert_int_equal(wait_notices, 0);               /* it never waited */
+  assert_int_equal(resume_lines, 0);
 }
 
-/** The same once the first request is in its grace: a stale "MD ."
- * then has it passed over at the next check, not at the grace's end. */
-static void a_link_heard_from_in_the_grace_moves_on(void **state)
+/** The same once the sweep waits, however long it has: a stale "MD ."
+ * shows the link serves pulls, and the first request -- long past its
+ * deadline -- is passed over at the next check. */
+static void a_link_heard_from_while_its_sweep_waits_moves_on(void **state)
 {
   (void)state;
   CurrentTime += MDSYNC_PULL_DEADLINE;
-  mdsync_sweep_check();                            /* the grace starts */
+  mdsync_sweep_check();                            /* the wait starts */
   assert_int_equal(warnings, 1);
   assert_int_equal(n_sent, 1);
 
-  CurrentTime += 10;
+  checks_for(2 * 3600L);
   mdsync_on_pull_end(&link_cli, sent[0].seq + 1000); /* stale */
   assert_int_equal(n_sent, 1);
+  assert_int_equal(resume_lines, 1);
   CurrentTime += MDSYNC_PULL_DEADLINE / 4;         /* the next check */
   mdsync_sweep_check();
   assert_int_equal(warnings, 2);
   assert_int_equal(n_sent, 2);
   assert_string_equal(sent[1].first, "acct16");
+  assert_int_equal(st->eob_unanswered, 1);
   assert_non_null(st->eob_queue);
+  assert_int_equal(wait_notices, 1);
 }
 
 /** A last batch passed over completes the sweep: its queue freed,
@@ -314,7 +456,7 @@ static void a_last_batch_passed_over_completes(void **state)
 
 /** mdsync_link_eob starts each sweep's counts from zero, and the proof
  * that the link serves pulls outlives the sweep: a second sweep's
- * unanswered first request is passed over, with no grace. */
+ * unanswered first request is passed over, with no wait. */
 static void a_new_sweep_starts_its_counts_afresh(void **state)
 {
   static struct Client user;
@@ -353,7 +495,7 @@ static void a_new_sweep_starts_its_counts_afresh(void **state)
   CurrentTime += MDSYNC_PULL_DEADLINE;
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
-  assert_int_equal(st->eob_waiting, 0);            /* passed, no grace */
+  assert_int_equal(st->eob_waiting, 0);            /* passed, no wait */
   assert_int_equal(st->eob_unanswered, 1);
   assert_null(st->eob_queue);                      /* and complete */
 }
@@ -364,9 +506,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(before_the_deadline_nothing_happens, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unanswered_request_moves_on, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_that_never_answers_waits, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_silent_link_s_sweep_ends, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_silent_link_s_sweep_goes_on_at_its_first_answer, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_link_that_never_answers_holds_its_queue, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_notice_is_sent_once_per_sweep, setup, teardown),
     cmocka_unit_test_setup_teardown(a_link_heard_from_passes_its_first_request_over, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_link_heard_from_in_the_grace_moves_on, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_link_heard_from_while_its_sweep_waits_moves_on, setup, teardown),
     cmocka_unit_test_setup_teardown(a_last_batch_passed_over_completes, setup, teardown),
     cmocka_unit_test_setup_teardown(a_new_sweep_starts_its_counts_afresh, setup, teardown),
   };

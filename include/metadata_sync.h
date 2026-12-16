@@ -61,7 +61,9 @@ struct MdSyncLink {
    * 'A'-scope entries first, then 'R'-scope), drained in <=16-account
    * batches by mdsync_eob_send_next(), one batch in flight at a time.
    * NULL when no sweep is in progress (also its state right after
-   * mdsync_link_free() -- the queue dies with the link). */
+   * mdsync_link_free() -- the queue dies with the link).  Kept until the
+   * sweep is complete or the link goes, however long a sweep waits on a
+   * link that has answered nothing: at most 4096 entries. */
   struct MdSyncEobEntry *eob_queue;
   unsigned int eob_queue_count;    /**< total entries in eob_queue */
   unsigned int eob_queue_next;     /**< index of the next entry to send */
@@ -72,20 +74,31 @@ struct MdSyncLink {
                                         *   sequence number, 0 = none */
   unsigned int eob_requests_sent;  /**< "MD ?" batches sent so far this
                                       *   sweep, for the completion log line */
-  unsigned int eob_unanswered;     /**< of those, passed over at their
-                                      *   deadline (a late answer may
-                                      *   still come) */
+  unsigned int eob_unanswered;     /**< of those, passed over:
+                                      *   unanswered at their deadline
+                                      *   (a late answer may still come;
+                                      *   the first of a sweep that
+                                      *   waited is passed over later
+                                      *   than its deadline) */
   int eob_heard;                   /**< the link has sent some "MD ."
                                       *   (any sequence number, late,
                                       *   stale or 0): it serves pulls,
                                       *   so its first request is passed
                                       *   over like any other.  Kept for
                                       *   the life of the link. */
-  int eob_waiting;                 /**< the first is past its deadline:
-                                      *   waiting MDSYNC_PULL_GRACE more */
-  time_t eob_deadline;             /**< when the outstanding one is given
-                                      *   up on (M6), 0 = none (or the
-                                      *   sweep waits for its answer) */
+  int eob_waiting;                 /**< this sweep's first request is
+                                      *   past its deadline and the link
+                                      *   has sent no "MD ." at all: the
+                                      *   sweep waits for one, and that
+                                      *   has been said (log, opers) --
+                                      *   set once per sweep, cleared
+                                      *   when it goes on (logged) */
+  time_t eob_deadline;             /**< when the outstanding one is
+                                      *   passed over if the link has
+                                      *   been heard from, or its sweep
+                                      *   starts to wait if not (M6); it
+                                      *   stays as it was through a
+                                      *   wait.  0 = no sweep */
 
   /** A pull request from this link refused as malformed: logged at most
    * once per MDSYNC_NOTICE_INTERVAL (md_log_due()), with a count of the
@@ -357,11 +370,12 @@ extern void mdsync_on_attach(struct Client *cptr, const char *account);
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no
  * account is attached anywhere.  A request unanswered past
  * MDSYNC_PULL_DEADLINE is passed over once the link has sent any
- * "MD .", and is not asked again by the sweep; a first request
- * unanswered past MDSYNC_PULL_DEADLINE + MDSYNC_PULL_GRACE, from a link
- * that has sent none, ends the sweep (M6, metadata_sync.c).  The queue
- * is freed with the link (mdsync_link_free) if it never finishes
- * draining.
+ * "MD .", and is not asked again by the sweep.  A link that has sent
+ * none is sent nothing after its first request: its sweep waits, said
+ * once in the log and to opers (SNO_NETWORK), and goes on from where it
+ * stood when an "MD ." comes from the link, however late (M6,
+ * metadata_sync.c).  No wait ends a sweep: the queue is freed when it
+ * has drained, or with the link (mdsync_link_free).
  * @param[in] link The directly-connected server that just finished its
  *            burst to us.
  */
@@ -378,20 +392,19 @@ extern void mdsync_link_eob(struct Client *link);
  * real desync, since this link's own queue is unaffected either way.
  * Any "MD ." from a link that has state, matching or not, marks it as
  * one that serves pulls (eob_heard), so its sweep passes an unanswered
- * first request over rather than waiting on it (M6).
+ * first request over rather than waiting on it (M6); a sweep already
+ * waiting goes on, which is logged once (L_INFO).
  * @param[in] link The link whose pull-end this is.
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
 
-/** Seconds an end-of-burst re-pull request may go unanswered (M6): no
- * shorter than the pull window (MDSYNC_PULL_INTERVAL, 60), so a sweep's
- * accounts are out of it by the time one is given up. */
+/** Seconds an end-of-burst re-pull request may go unanswered (M6)
+ * before it is passed over, or -- the first request to a link that has
+ * answered nothing -- before its sweep starts to wait: no shorter than
+ * the pull window (MDSYNC_PULL_INTERVAL, 60), so a sweep's accounts are
+ * out of it by then.  The only duration the sweep has: a waiting sweep
+ * has none. */
 #define MDSYNC_PULL_DEADLINE 60
-
-/** Seconds more a sweep whose first request went unanswered waits for
- * it before it ends (M6): a slow peer still gets its sweep, a silent
- * one gives its queue back. */
-#define MDSYNC_PULL_GRACE 240
 
 #endif /* INCLUDED_metadata_sync_h */
