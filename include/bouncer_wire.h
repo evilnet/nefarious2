@@ -1577,16 +1577,21 @@ enum bounce_resume_route {
 
 /** The registration's route for a chooser answer (NULL is PLAIN).
  *
- * This is the registration's rule as the tests read it
- * (bouncer_wire_cmocka: the route rows, registration_and_hold_on_agree,
- * a_plaintext_login_is_beside_never_refused_for_tls).  The chooser it
- * maps is the one bounce_auto_resume() runs; the mapping is not:
- * bounce_auto_resume() switches on the chooser's kinds itself (a held
- * revive that fails there falls back to the live-session answer, which
- * no single route says).  Keep the two in step: a kind whose handling
- * changes there changes here, and the other way round. */
+ * This is the registration's own decision: bounce_auto_resume() asks the
+ * chooser, then this, and does what the route says -- it has no second
+ * reading of the chooser's kinds to drift from this one (it reads the
+ * kind only to word a log line, and for the unread-link guard of a login
+ * whose account has no session).  So a case in bouncer_wire_cmocka that
+ * expects a route expects what the server does. */
 extern enum bounce_resume_route
 bounce_resume_route(const struct bounce_choice *c);
+
+/** The route once BOUNCE_ROUTE_REVIVE has failed (the ghost could not be
+ * taken over): the live-session check's own answer, which the chooser
+ * worked out beside the held one (bounce_choice.active_kind).  Never a
+ * revive again: the live-session check answers no held session. */
+extern enum bounce_resume_route
+bounce_resume_route_fallback(const struct bounce_choice *c);
 
 /** What turning hold on does for a client of ours (W3 12c-2b, design A):
  * MODE +b, BOUNCER SET HOLD on and PERSISTENCE SET ON alike. */

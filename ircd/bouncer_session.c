@@ -1740,6 +1740,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     struct bounce_choose_row rows[BOUNCE_CHOOSE_MAX_ROWS];
     struct bounce_choice ch;
     enum bounce_choose_kind kind;
+    enum bounce_resume_route route;
     int n, i, idx, tls_refused = bounce_tls_refused(cptr);
 
   rechoose:
@@ -1785,8 +1786,13 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     kind = ch.kind;
     idx = ch.index;
     session = idx >= 0 ? sessions[idx] : NULL;
-    switch (kind) {
-    case BOUNCE_CHOOSE_KC_REFUSE:
+    /* What this login does with that answer is one rule,
+     * bounce_resume_route(): everything below does what the route says.
+     * The kind is read again only to word a log line and for the
+     * unread-link guard of a login whose account has no session. */
+    route = bounce_resume_route(&ch);
+    switch (route) {
+    case BOUNCE_ROUTE_REJECT_KC:
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: refusing %s for %s: session %s carries Keycloak id "
                 "%s, the login %s", cli_name(cptr), account, session->hs_sessid,
@@ -1794,17 +1800,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       *out_session = session;
       return BOUNCE_RESUME_REJECT_KC_CONFLICT;
 
-    case BOUNCE_CHOOSE_HELD_REMOTE:
-      /* The server holding the session is its primary's: the origin the
-       * record noted goes stale (a rebind keeps it, a merge moves it). */
-      *out_session = session;
-      log_write(LS_USER, L_INFO, 0,
-                "Bouncer: HELD alias_remote path for %s session %s (primary on %s)",
-                account, session->hs_sessid,
-                cli_name(bounce_primary_server(session)));
-      return BOUNCE_RESUME_ALIAS_REMOTE;
-
-    case BOUNCE_CHOOSE_HELD_LOCAL: {
+    case BOUNCE_ROUTE_REVIVE: {
       /* Local session — proceed with normal resume */
       char original_nick[NICKLEN + 1];
 
@@ -1864,10 +1860,12 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
         *out_session = session;
         return 1;
       }
-      /* The revive failed: the live-session check decides. */
+      /* The revive failed: the live-session check decides
+       * (bounce_resume_route_fallback(): never a revive again). */
       kind = ch.active_kind;
       idx = ch.active_index;
       session = idx >= 0 ? sessions[idx] : NULL;
+      route = bounce_resume_route_fallback(&ch);
       break;
     }
     default:
@@ -1885,16 +1883,21 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
                 session->hs_sessid, account, session->hs_origin,
                 cli_yxx(&me), (void*)session->hs_client,
                 session->hs_alias_count);
-    switch (kind) {
-    case BOUNCE_CHOOSE_ACTIVE_REMOTE:
+    switch (route) {
+    case BOUNCE_ROUTE_ALIAS_REMOTE:
+      /* Held or live, its primary is another server's.  For a held one:
+       * the server holding the session is its primary's, and the origin
+       * the record noted goes stale (a rebind keeps it, a merge moves
+       * it). */
       *out_session = session;
       log_write(LS_USER, L_INFO, 0,
-                "Bouncer: ACTIVE alias_remote path for %s session %s (primary on %s)",
+                "Bouncer: %s alias_remote path for %s session %s (primary on %s)",
+                kind == BOUNCE_CHOOSE_HELD_REMOTE ? "HELD" : "ACTIVE",
                 account, session->hs_sessid,
                 cli_name(bounce_primary_server(session)));
       return BOUNCE_RESUME_ALIAS_REMOTE;
 
-    case BOUNCE_CHOOSE_WAIT:
+    case BOUNCE_ROUTE_DEFER:
       /* A peer announced this session a moment ago and has not named its
        * primary yet: its N and BS A are on their way (a read that ended
        * between them).  Reclaiming it now would put a second live primary
@@ -1924,7 +1927,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       bounce_note_registration_wait(session);
       return BOUNCE_RESUME_DEFER_PEER_INBOUND;
 
-    case BOUNCE_CHOOSE_ORPHAN:
+    case BOUNCE_ROUTE_RECLAIM:
       /* Orphaned ACTIVE session -- reclaim as primary.  An orphaned
        * session is ACTIVE but has no primary (hs_client == NULL): after a
        * server restart, or when the primary exits before its aliases and
@@ -1945,14 +1948,14 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
                 account, session->hs_sessid);
       return 0;
 
-    case BOUNCE_CHOOSE_ACTIVE_ALIAS:
+    case BOUNCE_ROUTE_ALIAS_LOCAL:
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: ACTIVE alias_local path for %s session %s",
                 account, session->hs_sessid);
       *out_session = session;
       return BOUNCE_RESUME_ALIAS_LOCAL;
 
-    case BOUNCE_CHOOSE_TLS:
+    case BOUNCE_ROUTE_BESIDE:
       /* A plaintext login under BOUNCER_REQUIRE_TLS, where the account has
        * a session a TLS login would go into: held or live, its primary
        * here or on another server, or none to reclaim (#308).  It goes
@@ -1972,7 +1975,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       *out_session = session;
       return BOUNCE_RESUME_PLAINTEXT;
 
-    case BOUNCE_CHOOSE_FULL:
+    case BOUNCE_ROUTE_REJECT_DUPLICATE:
       /* ACTIVE session with live primary but no alias slot available
        * (max reached).  Letting this connection proceed to
        * register_user's NICK N broadcast would collide with the primary
@@ -1986,12 +1989,17 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
       *out_session = session;
       return BOUNCE_RESUME_REJECT_DUPLICATE;
 
-    case BOUNCE_CHOOSE_NONE:
+    case BOUNCE_ROUTE_CREATE:
+      break;   /* no session left: one is made below */
+
+    case BOUNCE_ROUTE_PLAIN:
       /* BOUNCER_REQUIRE_TLS: a plaintext login makes no session either
        * (#308).  Its session's revive and every attach would refuse that
        * same login once it disconnected, for as long as the hold lasts:
-       * it registers on its own, in no session, as an ordinary client. */
-      if (tls_refused) {
+       * it registers on its own, in no session, as an ordinary client.
+       * (PLAIN for an account with no session is that login alone: any
+       * other makes one, CREATE.) */
+      if (kind == BOUNCE_CHOOSE_NONE) {
         /* The same race guard as a session's creation below: a BS C for
          * this account may be in the unread bytes.  Registered at once,
          * this login would meet the new primary as an outsider of the
@@ -2017,24 +2025,24 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
          * batch (bounce_tls_login_note()). */
         return BOUNCE_RESUME_PLAINTEXT;
       }
-      break;
-
-    case BOUNCE_CHOOSE_FOREIGN:
       /* The session's primary is not the session's identity (its account
        * changed under it, or another Keycloak id): never an alias of
        * another identity (ruling W3-T12c-2b-f1b).  The login registers
        * on its own, in no session. */
-      log_write(LS_USER, L_INFO, 0,
-                "Bouncer: %s for %s registers in no session: session %s's "
-                "primary %s is not that identity (account %s)",
-                cli_name(cptr), account, session->hs_sessid,
-                cli_name(session->hs_client),
-                IsAccount(session->hs_client) ? cli_account(session->hs_client) : "*");
+      if (kind == BOUNCE_CHOOSE_FOREIGN)
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session: session %s's "
+                  "primary %s is not that identity (account %s)",
+                  cli_name(cptr), account, session->hs_sessid,
+                  cli_name(session->hs_client),
+                  IsAccount(session->hs_client) ? cli_account(session->hs_client) : "*");
+      /* Else sessions are left and none of them can take this login: it
+       * registers on its own. */
       return 0;
 
     default:
-      /* Sessions are left and none of them can take this login: it
-       * registers on its own. */
+      /* No other route is left here: a refusal for Keycloak returned
+       * above, and a failed revive's fallback is never a revive. */
       return 0;
     }
   }

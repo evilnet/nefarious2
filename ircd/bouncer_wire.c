@@ -781,15 +781,15 @@ void bounce_choose(const struct bounce_choose_row *rows, int n,
   }
 }
 
-enum bounce_resume_route bounce_resume_route(const struct bounce_choice *c)
+/** The registration's route for one answer of the chooser. */
+static enum bounce_resume_route route_of(enum bounce_choose_kind kind,
+                                         int tls_refused)
 {
-  if (!c)
-    return BOUNCE_ROUTE_PLAIN;
-  switch (c->kind) {
+  switch (kind) {
   case BOUNCE_CHOOSE_NONE:
     /* A plaintext login under BOUNCER_REQUIRE_TLS makes no session: it
      * registers in none (#308). */
-    return c->tls_refused ? BOUNCE_ROUTE_PLAIN : BOUNCE_ROUTE_CREATE;
+    return tls_refused ? BOUNCE_ROUTE_PLAIN : BOUNCE_ROUTE_CREATE;
   case BOUNCE_CHOOSE_KC_REFUSE:     return BOUNCE_ROUTE_REJECT_KC;
   case BOUNCE_CHOOSE_HELD_LOCAL:    return BOUNCE_ROUTE_REVIVE;
   case BOUNCE_CHOOSE_HELD_REMOTE:   return BOUNCE_ROUTE_ALIAS_REMOTE;
@@ -804,6 +804,17 @@ enum bounce_resume_route bounce_resume_route(const struct bounce_choice *c)
   case BOUNCE_CHOOSE_WAIT:          return BOUNCE_ROUTE_DEFER;
   }
   return BOUNCE_ROUTE_PLAIN;
+}
+
+enum bounce_resume_route bounce_resume_route(const struct bounce_choice *c)
+{
+  return c ? route_of(c->kind, c->tls_refused) : BOUNCE_ROUTE_PLAIN;
+}
+
+enum bounce_resume_route
+bounce_resume_route_fallback(const struct bounce_choice *c)
+{
+  return c ? route_of(c->active_kind, c->tls_refused) : BOUNCE_ROUTE_PLAIN;
 }
 
 enum bounce_hold_on_plan

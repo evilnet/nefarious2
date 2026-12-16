@@ -3127,6 +3127,56 @@ static struct bounce_choose_row grid_row(unsigned int v)
   return r;
 }
 
+/* A revive that fails goes on by the live-session check's answer, which
+ * the chooser worked out beside the held one: the fallback route reads
+ * that answer, by the same rule, and is never a revive again. */
+static void a_failed_revive_goes_on_by_the_live_session_answer(void **s)
+{
+  static const struct {
+    enum bounce_choose_kind live;
+    enum bounce_resume_route route;
+  } rows[] = {
+    { BOUNCE_CHOOSE_NONE,          BOUNCE_ROUTE_CREATE },
+    { BOUNCE_CHOOSE_ACTIVE_REMOTE, BOUNCE_ROUTE_ALIAS_REMOTE },
+    { BOUNCE_CHOOSE_ACTIVE_ALIAS,  BOUNCE_ROUTE_ALIAS_LOCAL },
+    { BOUNCE_CHOOSE_ORPHAN,        BOUNCE_ROUTE_RECLAIM },
+    { BOUNCE_CHOOSE_FULL,          BOUNCE_ROUTE_REJECT_DUPLICATE },
+    { BOUNCE_CHOOSE_WAIT,          BOUNCE_ROUTE_DEFER },
+    { BOUNCE_CHOOSE_UNREACHABLE,   BOUNCE_ROUTE_PLAIN },
+    { BOUNCE_CHOOSE_FOREIGN,       BOUNCE_ROUTE_PLAIN },
+  };
+  struct bounce_choice c;
+  unsigned int i;
+  (void)s;
+  for (i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+    memset(&c, 0, sizeof c);
+    c.kind = BOUNCE_CHOOSE_HELD_LOCAL;
+    c.active_kind = rows[i].live;
+    assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REVIVE);
+    assert_int_equal(bounce_resume_route_fallback(&c), rows[i].route);
+  }
+  assert_int_equal(bounce_resume_route_fallback(NULL), BOUNCE_ROUTE_PLAIN);
+
+  /* Over the grid: the chooser never leaves a held answer, nor a
+   * Keycloak refusal, as the live-session answer -- so the fallback is
+   * never a revive, and never a refusal the first route did not give. */
+  {
+    unsigned int a, b, tls, grid = 3 * 2048;
+    for (a = 0; a < grid; a++)
+      for (b = 0; b < grid; b += 7)
+        for (tls = 0; tls < 2; tls++) {
+          struct bounce_choose_row r[2];
+          enum bounce_resume_route fb;
+          r[0] = grid_row(a);
+          r[1] = grid_row(b);
+          bounce_choose(r, 2, (int)tls, &c);
+          fb = bounce_resume_route_fallback(&c);
+          assert_true(fb != BOUNCE_ROUTE_REVIVE);
+          assert_true(fb != BOUNCE_ROUTE_REJECT_KC);
+        }
+  }
+}
+
 static void registration_and_hold_on_agree(void **s)
 {
   /* Every pair of sessions from the grid, both TLS answers: wherever the
@@ -4302,6 +4352,7 @@ int main(void)
     cmocka_unit_test(plan_refuses_a_primary_of_another_identity),
     cmocka_unit_test(plan_refuses_a_member_of_another_identitys_session),
     cmocka_unit_test(registration_and_hold_on_agree),
+    cmocka_unit_test(a_failed_revive_goes_on_by_the_live_session_answer),
     cmocka_unit_test(a_plaintext_login_is_beside_never_refused_for_tls),
     cmocka_unit_test(swap_survivor_takes_the_faces_channel),
     cmocka_unit_test(reconcile_demote_converts_nothing),
