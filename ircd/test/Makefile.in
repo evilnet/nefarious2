@@ -965,11 +965,14 @@ tagmsg_silence_cmocka: $(TAGMSG_SILENCE_CMOCKA_OBJS)
 # -ffunction-sections, the program linked with --gc-sections) and the
 # real text-budget helpers of ircd_string.o.  Whether the pair is silenced
 # is the test's answer; the replies, the lines and the side effects are
-# kept in the test.
+# kept in the test.  The ring a silenced message is remembered on is the
+# REAL one (../chathistory_ephemeral.o, with ../chathistory_merge.o for
+# its page cut); the store is the test's and keeps each row it is given.
 rs_ircd_relay.o: ../ircd_relay.c
 	${CC} ${CFLAGS} -Wno-unused-function -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../ircd_relay.c
 
 RELAY_SILENCED_CMOCKA_OBJS = relay_silenced_cmocka.o rs_ircd_relay.o \
+	../chathistory_ephemeral.o ../chathistory_merge.o ../ircd_alloc.o \
 	../ircd_string.o ../ircd_snprintf.o
 relay_silenced_cmocka: $(RELAY_SILENCED_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(RELAY_SILENCED_CMOCKA_OBJS) $(CMOCKA_LIBS)

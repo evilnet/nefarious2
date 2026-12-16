@@ -40,6 +40,7 @@
 
 #include "capab.h"
 #include "channel.h"
+#include "chathistory_ephemeral.h"
 #include "client.h"
 #include "hash.h"
 #include "ircd.h"
@@ -2122,9 +2123,10 @@ process_multiline_batch(struct Client *sptr)
   const char *batch_paste_url = NULL;
   static char batch_paste_url_buf[256];
   {
-    /* Silenced: no URL.  Its content is stored with the history row,
-     * which a silenced batch does not have, so a URL given to the
-     * sender's own legacy devices would be a dead link. */
+    /* Silenced: no URL.  Its content is stored with the history row in
+     * the store, which a silenced batch does not have (its row is
+     * remembered in memory, for the sending connection alone), so a URL
+     * given to the sender's own legacy devices would be a dead link. */
     const char *url = silenced ? NULL
         : generate_paste_url(batch_base_msgid,
                              batch_paste_secret, sizeof(batch_paste_secret));
@@ -2715,8 +2717,16 @@ process_multiline_batch(struct Client *sptr)
   log_write(LS_SYSTEM, L_INFO, 0, "multiline: history_is_available=%d, target=%s, msgid=%s",
             history_is_available(), is_channel ? chptr->chname : cli_name(acptr),
             batch_base_msgid);
-  /* Not a silenced batch: the row is the conversation both sides read. */
-  if (history_is_available() && !silenced) {
+  /* A silenced batch has no row in the store: that row is the
+   * conversation both sides read, and no history reader consults
+   * SILENCE.  It is remembered instead for the sending connection alone
+   * (chathistory_sender_remember(), below), where and as what the
+   * delivered batch would have been stored -- the same gates, pair key,
+   * msgid and time, the gap row of a pair that opted out -- so the
+   * sender's own CHATHISTORY does not tell.  That memory has no multiline
+   * storage: the row keeps all of the batch's lines when they fit one
+   * entry's text, else the whole lines that do. */
+  if (history_is_available()) {
     /* Compute total content size from batch messages for dynamic allocation */
     size_t total_content = 0;
     char *history_content;
@@ -2809,7 +2819,17 @@ process_multiline_batch(struct Client *sptr)
           store_target = pm_pairkey;
       }
 
-      if (dm_gap) {
+      if (silenced) {
+        /* Only a DM batch is ever silenced.  No paste secret: there is
+         * no paste (see batch_paste_url). */
+        if (dm_gap || store_target)
+          chathistory_sender_remember(sptr, pm_pairkey, cli_name(acptr),
+                                      sender_mask,
+                                      cli_user(sptr)->account[0] ? cli_user(sptr)->account : NULL,
+                                      dm_gap ? HISTORY_GAP : HISTORY_MULTILINE,
+                                      dm_gap ? "" : history_content, NULL,
+                                      batch_base_msgid, timestamp);
+      } else if (dm_gap) {
         history_store_message(batch_base_msgid, timestamp, pm_pairkey,
                               cli_name(acptr), sender_mask,
                               cli_user(sptr)->account[0] ? cli_user(sptr)->account : NULL,

@@ -779,31 +779,56 @@ static int should_store_pm(struct Client *sender, struct Client *recipient)
   return 1;
 }
 
-/** Store a private (DM) message in the history database.
- * Uses a consistent target format: sorted pair of nicks as "nick1:nick2".
- * @param[in] sptr Client that sent the message.
- * @param[in] acptr Target client.
- * @param[in] text Message content.
- * @param[in] type Message type (HISTORY_PRIVMSG or HISTORY_NOTICE).
- * @param[in] msgid Message ID (same one sent to clients via echo-message).
- * @param[in] timestamp ISO 8601 timestamp.
+/** Hand over the history row of a private message: to the store, or, for
+ * a message its recipient's SILENCE kept from being delivered
+ * (@a only_for, the sender), to where the sender's connection alone
+ * reads it (chathistory_sender_remember) -- the same row either way. */
+static void pm_row_put(struct Client *only_for, const char *msgid,
+                       const char *timestamp, const char *target,
+                       const char *original_target, const char *sender,
+                       const char *account, enum HistoryMessageType type,
+                       const char *content, const char *client_tags,
+                       const char *owner)
+{
+  if (only_for)
+    chathistory_sender_remember(only_for, target, original_target, sender,
+                                account, type, content, client_tags,
+                                msgid, timestamp);
+  else
+    history_store_message(msgid, timestamp, target, original_target, sender,
+                          account, type, content, client_tags, owner);
+}
+
+/** store_private_history() and store_silenced_private_history(): one
+ * body, so that a message is remembered for its silenced sender exactly
+ * where, and as what, it would have been stored had it been delivered.
+ * @param[in] silenced The recipient silences the sender: no push, and
+ *   the row -- the pair's ring row, the gap row or the message's own --
+ *   is kept for the sender's connection alone.
  */
-void store_private_history(struct Client *sptr, struct Client *acptr,
-                                   const char *text, enum HistoryMessageType type,
-                                   const char *msgid, const char *timestamp,
-                                   const char *client_tags)
+static void store_private_row(struct Client *sptr, struct Client *acptr,
+                              const char *text, enum HistoryMessageType type,
+                              const char *msgid, const char *timestamp,
+                              const char *client_tags, int silenced)
 {
   char sender[HISTORY_SENDER_LEN];
   char target[PM_PAIRKEY_BUFSIZE];  /* identity pair-key */
   char owner[HTC_OWNER_MAX];
   const char *account;
   const char *nick1, *nick2;
+  /* A silenced message's row is its sender's alone, and a sender's
+   * connection is on its own server. */
+  struct Client *only_for = silenced ? sptr : NULL;
+
+  if (silenced && !MyConnect(sptr))
+    return;
 
   /* WebPush v1 trigger: PM/NOTICE toward a held bouncer session.
    * Deliberately BEFORE the history feature gates -- push delivery
    * must not depend on chathistory storage being enabled.  All gating
-   * (hold state, subscriptions, cooldown, FEAT) lives inside. */
-  if (type != HISTORY_TAGMSG)
+   * (hold state, subscriptions, cooldown, FEAT) lives inside.  Never for
+   * a silenced message: the recipient is not to hear of it. */
+  if (type != HISTORY_TAGMSG && !silenced)
     webpush_notify_pm(sptr, acptr, text, type == HISTORY_NOTICE,
                       msgid, timestamp);
 
@@ -846,8 +871,12 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
         return;  /* nobody can query an account-less storage anyway */
       if (either_optout)
         return;  /* honor opt-out, ephemeral ring receives nothing */
-      chathistory_ephemeral_store_pair(sptr, acptr, text, type, msgid,
-                                        timestamp, client_tags);
+      if (silenced)
+        chathistory_ephemeral_store_silenced(sptr, acptr, text, type, msgid,
+                                             timestamp, client_tags);
+      else
+        chathistory_ephemeral_store_pair(sptr, acptr, text, type, msgid,
+                                          timestamp, client_tags);
       return;
     }
   }
@@ -883,15 +912,15 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
    * (LMDB path: at least one party authed, so we have an anchor for
    * the gap marker and a queryable party who can see it). */
   if (has_pm_optout(sptr) || has_pm_optout(acptr)) {
-    history_store_message(msgid, timestamp, target, cli_name(acptr), sender,
-                          account, HISTORY_GAP, "", NULL, owner);
+    pm_row_put(only_for, msgid, timestamp, target, cli_name(acptr), sender,
+               account, HISTORY_GAP, "", NULL, owner);
     return;
   }
 
   /* Check +Y no-storage — store gap marker */
   if (IsNoStorage(sptr)) {
-    history_store_message(msgid, timestamp, target, cli_name(acptr), sender,
-                          account, HISTORY_GAP, "", NULL, owner);
+    pm_row_put(only_for, msgid, timestamp, target, cli_name(acptr), sender,
+               account, HISTORY_GAP, "", NULL, owner);
     return;
   }
 
@@ -966,10 +995,55 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
     if (*filtered_tags)
       pos += ircd_snprintf(0, tagbuf + pos, sizeof(tagbuf) - pos,
                            "%s%s", pos ? ";" : "", filtered_tags);
-    history_store_message(msgid, timestamp, target, cli_name(acptr), sender,
-                          account, type, text, pos ? tagbuf : NULL,
-                          owner);
+    pm_row_put(only_for, msgid, timestamp, target, cli_name(acptr), sender,
+               account, type, text, pos ? tagbuf : NULL, owner);
   }
+}
+
+/** Store a private (DM) message in the history database.
+ * Uses a consistent target format: sorted pair of nicks as "nick1:nick2".
+ * @param[in] sptr Client that sent the message.
+ * @param[in] acptr Target client.
+ * @param[in] text Message content.
+ * @param[in] type Message type (HISTORY_PRIVMSG or HISTORY_NOTICE).
+ * @param[in] msgid Message ID (same one sent to clients via echo-message).
+ * @param[in] timestamp ISO 8601 timestamp.
+ */
+void store_private_history(struct Client *sptr, struct Client *acptr,
+                                   const char *text, enum HistoryMessageType type,
+                                   const char *msgid, const char *timestamp,
+                                   const char *client_tags)
+{
+  store_private_row(sptr, acptr, text, type, msgid, timestamp, client_tags, 0);
+}
+
+/** Remember a private PRIVMSG, NOTICE or TAGMSG of a local client that
+ * was not delivered because its recipient silences the sender (#227).
+ * The sender is answered as if it had been delivered, and its own
+ * CHATHISTORY must agree: the message is kept as the row
+ * store_private_history() would have written -- the same pair key, the
+ * msgid and time the sender's echo carried, the gap row of a pair that
+ * opted out -- and only where one would have been written (a store here,
+ * PM history on, the pair's consent; for two parties without an account,
+ * the conversation's ring).  It is kept for the sender's connection alone
+ * and for as long as that connection lasts: never in the store, where the
+ * recipient could read it back, never on the recipient's ring, on another
+ * server or in a push.
+ * @param[in] sptr The local sender.
+ * @param[in] acptr The target user, who silences @a sptr.
+ * @param[in] text The text as it would have been delivered ("" for a
+ *   TAGMSG).
+ * @param[in] type HISTORY_PRIVMSG, HISTORY_NOTICE or HISTORY_TAGMSG.
+ * @param[in] msgid The msgid the sender's echo carried.
+ * @param[in] timestamp That event's time, as the store takes it.
+ * @param[in] client_tags The sender's client-only tags, or NULL.
+ */
+void store_silenced_private_history(struct Client *sptr, struct Client *acptr,
+                                    const char *text, enum HistoryMessageType type,
+                                    const char *msgid, const char *timestamp,
+                                    const char *client_tags)
+{
+  store_private_row(sptr, acptr, text, type, msgid, timestamp, client_tags, 1);
 }
 
 /** Store a DM that arrived from a server (server_relay_private_message,
@@ -2134,10 +2208,12 @@ void relay_directed_notice(struct Client* sptr, char* name, char* server, const 
  * the sender's other devices -- what an accepted message gets, so that
  * neither the echo's absence nor a bare ACK tells the sender they are
  * silenced, and RPL_AWAY to a PRIVMSG to an away target, as for any
- * other.  Nothing reaches the target or its devices, and nothing is
- * stored here: the history row is the conversation both sides read back.
- * So the sender's own CHATHISTORY does not hold the message (a choice:
- * a row only the sender could read is not something the store has).
+ * other.  Nothing reaches the target or its devices, and nothing goes
+ * into the store: its row is the conversation both sides read back, and
+ * no history reader consults SILENCE.  The sender's own CHATHISTORY must
+ * not tell either, so the message is remembered for the sending
+ * connection alone, under the echo's msgid and time
+ * (store_silenced_private_history()); it is gone when that connection is.
  * Only the sender's server answers this way: a target on another server
  * whose mask this server does not know yet is sent the message, and its
  * server drops it there (server_relay_private_message()).
@@ -2194,6 +2270,15 @@ static void relay_private_silenced(struct Client *sptr, struct Client *acptr,
                              "%C :%s", acptr, text);
   }
   sendcmdto_set_client_msgid(NULL);
+
+#ifdef USE_ROCKSDB
+  /* Where the accepted message is stored (relay_private_message()): the
+   * same text, msgid and time, for the sender's connection alone. */
+  if (pm_msgid[0])
+    store_silenced_private_history(sptr, acptr, text,
+                                   is_notice ? HISTORY_NOTICE : HISTORY_PRIVMSG,
+                                   pm_msgid, pm_timestamp, client_tags);
+#endif
 }
 
 /** Relay a private message from a local user.

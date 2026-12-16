@@ -6,6 +6,9 @@
  * server (m_tagmsg()) and on the target's (ms_tagmsg()); the sender is
  * answered as for a delivered one -- the echo, under a msgid of its own
  * -- so the answer does not tell them they are silenced (#227, #303).
+ * Nor may the sender's own history: a silenced TAGMSG that would have
+ * been stored is handed over to be remembered for the sender alone
+ * (store_silenced_private_history()), under the echo's msgid and time.
  *
  * This drives the REAL m_tagmsg() and ms_tagmsg(): m_tagmsg.c is
  * compiled with -ffunction-sections and the program is linked with
@@ -100,7 +103,10 @@ char *generate_msgid(char *buf, size_t buflen)
   return buf;
 }
 uint64_t history_event_time_ms(struct Client *link) { return 1700000000123ULL; }
-void history_format_ms(char *buf, size_t buflen, uint64_t ms) { buf[0] = '\0'; }
+void history_format_ms(char *buf, size_t buflen, uint64_t ms)
+{
+  snprintf(buf, buflen, "%llu", (unsigned long long)ms);
+}
 void sendcmdto_set_client_event(const char *msgid, uint64_t event_ms)
 {
   snprintf(armed_msgid, sizeof(armed_msgid), "%s", msgid);
@@ -189,6 +195,32 @@ void store_private_history(struct Client *sptr, struct Client *acptr,
   nstored++;
 }
 
+/* The same TAGMSG silenced: what is handed over to be remembered for its
+ * sender alone. */
+static struct {
+  struct Client *from, *to;
+  char msgid[64], timestamp[32], tags[64];
+} remembered[4];
+static int nremembered;
+void store_silenced_private_history(struct Client *sptr, struct Client *acptr,
+                                    const char *text, enum HistoryMessageType type,
+                                    const char *msgid, const char *timestamp,
+                                    const char *client_tags)
+{
+  assert_int_equal(type, HISTORY_TAGMSG);
+  assert_string_equal(text, "");
+  if (nremembered < 4) {
+    remembered[nremembered].from = sptr;
+    remembered[nremembered].to = acptr;
+    snprintf(remembered[nremembered].msgid, sizeof(remembered[0].msgid), "%s", msgid);
+    snprintf(remembered[nremembered].timestamp, sizeof(remembered[0].timestamp),
+             "%s", timestamp);
+    snprintf(remembered[nremembered].tags, sizeof(remembered[0].tags), "%s",
+             client_tags);
+  }
+  nremembered++;
+}
+
 /* Nothing here is refused with a reply, and no case names a channel. */
 int send_reply(struct Client *to, int reply, ...) { fail(); return 0; }
 void send_fail(struct Client *to, const char *command, const char *code,
@@ -267,7 +299,8 @@ static int setup(void **state)
   con_client(&link_c.con) = &link_c.cli;
   strcpy(cli_name(&link_c.cli), "ac.test");
   SetIRCv3Aware(&link_c.cli);
-  nusers = nsent = nstored = nasked = nminted = 0;
+  nusers = nsent = nstored = nasked = nminted = nremembered = 0;
+  memset(remembered, 0, sizeof(remembered));
   silenced = 0;
   asked_sender = asked_target = NULL;
   armed_msgid[0] = '\0';
@@ -304,7 +337,9 @@ static void relayed_tagmsg(struct fake_client *from, const char *tags)
 /* ------------------------------------------------------------------ */
 
 /* A reaction to a user of ours who silences the sender: the sender's
- * echo and nothing else -- no line for the target, no row. */
+ * echo and nothing else -- no line for the target, no row in the store.
+ * It is handed over to be remembered for the sender, under the echo's
+ * msgid and its one time. */
 static void silenced_target_gets_nothing_and_the_sender_its_echo(void **state)
 {
   user_init(&sender, "sender", NULL);
@@ -326,6 +361,35 @@ static void silenced_target_gets_nothing_and_the_sender_its_echo(void **state)
   assert_true(armed_ms == 1700000000123ULL);
   assert_string_equal(armed_msgid, "");                    /* and disarmed after */
   assert_int_equal(nstored, 0);
+#ifdef USE_ROCKSDB
+  assert_int_equal(nremembered, 1);
+  assert_ptr_equal(remembered[0].from, &sender.cli);
+  assert_ptr_equal(remembered[0].to, &target.cli);
+  assert_string_equal(remembered[0].msgid, sent[0].msgid);
+  assert_string_equal(remembered[0].timestamp, "1700000000123");
+  assert_string_equal(remembered[0].tags, "+draft/react=x");
+#endif
+}
+
+/* A typing notice is never stored, delivered or not: silenced, it is not
+ * remembered either. */
+static void silenced_typing_is_not_remembered(void **state)
+{
+  user_init(&sender, "sender", NULL);
+  echo_message(&sender);
+  user_init(&target, "target", NULL);
+  silenced = 1;
+
+  tagmsg(&sender, "+typing=active");
+
+  assert_int_equal(nsent, 1);
+  assert_int_equal(nstored, 0);
+  assert_int_equal(nremembered, 0);
+
+  silenced = 0;
+  tagmsg(&sender, "+typing=active");
+  assert_int_equal(nstored, 0);
+  assert_int_equal(nremembered, 0);
 }
 
 /* The same TAGMSG delivered: the target's copy and the same echo, under
@@ -352,10 +416,13 @@ static void delivered_target_and_echo_share_one_event(void **state)
   assert_ptr_equal(stored[0].to, &target.cli);
   assert_string_equal(stored[0].msgid, "ABAAAAAAAAAAA1");
 #endif
+  assert_int_equal(nremembered, 0);
 }
 
 /* Without echo-message a silenced TAGMSG makes no line at all, as a
- * delivered one makes none for the sender. */
+ * delivered one makes none for the sender.  It is remembered all the
+ * same, under a msgid minted once, as a delivered one is stored whatever
+ * the sender's capabilities. */
 static void silenced_without_echo_message_sends_nothing(void **state)
 {
   user_init(&sender, "sender", NULL);
@@ -366,8 +433,12 @@ static void silenced_without_echo_message_sends_nothing(void **state)
 
   assert_int_equal(nasked, 1);
   assert_int_equal(nsent, 0);
-  assert_int_equal(nminted, 0);
+  assert_int_equal(nminted, 1);
   assert_int_equal(nstored, 0);
+#ifdef USE_ROCKSDB
+  assert_int_equal(nremembered, 1);
+  assert_string_equal(remembered[0].msgid, "ABAAAAAAAAAAA1");
+#endif
 }
 
 /* A target on another server whose mask this server knows: nothing
@@ -386,9 +457,13 @@ static void silenced_remote_target_nothing_crosses_the_link(void **state)
   assert_int_equal(sent[0].s2s, 0);
   assert_ptr_equal(sent[0].to, &sender.cli);
   assert_int_equal(nstored, 0);
+#ifdef USE_ROCKSDB
+  assert_int_equal(nremembered, 1);
+  assert_ptr_equal(remembered[0].to, &target.cli);
+#endif
 
   silenced = 0;
-  nsent = 0;
+  nsent = nremembered = 0;
   tagmsg(&sender, "+draft/react=x");
 
   assert_int_equal(nsent, 2);
@@ -398,6 +473,7 @@ static void silenced_remote_target_nothing_crosses_the_link(void **state)
 #ifdef USE_ROCKSDB
   assert_int_equal(nstored, 1);
 #endif
+  assert_int_equal(nremembered, 0);
 }
 
 /* A device of ours is handed in as it is: is_silenced_private() takes a
@@ -439,6 +515,7 @@ static void relayed_silenced_is_dropped(void **state)
   assert_ptr_equal(asked_target, &target.cli);
   assert_int_equal(nsent, 0);
   assert_int_equal(nstored, 0);
+  assert_int_equal(nremembered, 0);   /* the sender's own server does that */
 }
 
 /* Not silenced: delivered under the line's msgid, and stored. */
@@ -483,6 +560,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(silenced_target_gets_nothing_and_the_sender_its_echo, setup),
+    cmocka_unit_test_setup(silenced_typing_is_not_remembered, setup),
     cmocka_unit_test_setup(delivered_target_and_echo_share_one_event, setup),
     cmocka_unit_test_setup(silenced_without_echo_message_sends_nothing, setup),
     cmocka_unit_test_setup(silenced_remote_target_nothing_crosses_the_link, setup),

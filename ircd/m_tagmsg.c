@@ -360,23 +360,39 @@ int m_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
     /* A recipient who silences the sender gets nothing from them, as for
      * PRIVMSG and NOTICE (relay_private_refused()): no delivery, nothing
-     * stored.  The sender is answered as for a delivered TAGMSG -- the
-     * echo, with a msgid of its own -- so that a bare ACK does not tell
-     * them they are silenced (#227).  For a remote target this is the
-     * part of its list this server knows; the target's server checks the
-     * rest.  A TAGMSG to oneself, or between a bouncer session's own
+     * in the store.  The sender is answered as for a delivered TAGMSG --
+     * the echo, with a msgid of its own -- so that a bare ACK does not
+     * tell them they are silenced (#227).  For a remote target this is
+     * the part of its list this server knows; the target's server checks
+     * the rest.  A TAGMSG to oneself, or between a bouncer session's own
      * connections, is never silenced (is_silenced_private()), and a
-     * device that sends is matched as its primary (is_silenced()). */
+     * device that sends is matched as its primary (is_silenced()).
+     *
+     * The sender's own history must not tell either: a TAGMSG that would
+     * have been stored (below: not a typing notice) is remembered for the
+     * sending connection alone, under the msgid and the one time the echo
+     * carries (store_silenced_private_history()), whether or not the
+     * sender has echo-message -- a delivered one is stored either way. */
     if (is_silenced_private(sptr, acptr)) {
-      if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
-        char dm_msgid[64];
+      char dm_msgid[64];
+      uint64_t dm_ms;
 
-        generate_msgid(dm_msgid, sizeof(dm_msgid));
-        sendcmdto_set_client_event(dm_msgid, history_event_time_ms(NULL));
+      generate_msgid(dm_msgid, sizeof(dm_msgid));
+      dm_ms = history_event_time_ms(NULL);   /* the msgid's mint time */
+      if (feature_bool(FEAT_CAP_echo_message) && CapOwnHas(sptr, CAP_ECHOMSG)) {
+        sendcmdto_set_client_event(dm_msgid, dm_ms);
         sendcmdto_one_client_tags(sptr, MSG_TAGMSG, sptr, client_tags,
                                   "%C", acptr);
         sendcmdto_set_client_msgid(NULL);
       }
+#ifdef USE_ROCKSDB
+      if (!has_only_ephemeral_tags(client_tags)) {
+        char ts_buf[HISTORY_TIMESTAMP_LEN];
+        history_format_ms(ts_buf, sizeof(ts_buf), dm_ms);
+        store_silenced_private_history(sptr, acptr, "", HISTORY_TAGMSG,
+                                       dm_msgid, ts_buf, client_tags);
+      }
+#endif
       return 0;
     }
 

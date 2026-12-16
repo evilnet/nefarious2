@@ -108,6 +108,10 @@ extern void store_private_history(struct Client *sptr, struct Client *acptr,
                                   const char *text, enum HistoryMessageType type,
                                   const char *msgid, const char *timestamp,
                                   const char *client_tags);
+extern void store_silenced_private_history(struct Client *sptr, struct Client *acptr,
+                                           const char *text, enum HistoryMessageType type,
+                                           const char *msgid, const char *timestamp,
+                                           const char *client_tags);
 extern int  history_pm_identity_matches(struct Client *cli,
                                         const char *half, size_t half_len);
 

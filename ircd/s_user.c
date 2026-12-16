@@ -2277,7 +2277,11 @@ int whisper(struct Client* source, const char* nick, const char* channel,
 
   /* SILENCE after +R and +D, and answered as a delivered one is (RPL_AWAY
    * to a CPRIVMSG to an away target), so the answer never tells a
-   * silenced sender apart (#227). */
+   * silenced sender apart (#227).  Nothing is remembered for the sender's
+   * history, unlike a silenced PRIVMSG (store_silenced_private_history()):
+   * this server stores no row for a delivered CPRIVMSG or CNOTICE either
+   * (below: no msgid, no echo, no store), so there is no row to stand in
+   * for. */
   if (is_silenced_private(source, dest)) {
     if (!is_notice && cli_user(dest)->away)
       send_reply(source, RPL_AWAY, cli_name(dest), away_text_for(source, cli_user(dest)->away));
