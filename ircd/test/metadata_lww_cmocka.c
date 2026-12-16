@@ -116,22 +116,22 @@ static void test_row_from_future(void **state)
   assert_int_equal(1, md_row_from_future(&past, wall, 60000));
   /* unbounded */
   assert_int_equal(0, md_row_from_future(&past, wall, 0));
-  /* A stamp with no successor -- past MD_STAMP_MS_MAX, or at it with the
-   * last logical count (md_stamp_beat() fails on both) -- is dropped
-   * whatever the bound, so every row taken can be beaten; the one before
-   * it is taken, and beaten. */
+  /* The top of the range: a stamp past MD_STAMP_MS_MAX, or at it with
+   * one of the last two logical counts, is dropped whatever the bound.
+   * The last has no successor, and the one before it only that one; the
+   * stamp below them is taken (test_beat_stays_where_a_peer_takes_it). */
   {
     struct md_stamp last = { MD_STAMP_MS_MAX, UINT16_MAX, 0 };
     struct md_stamp before = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 0 };
+    struct md_stamp taken = { MD_STAMP_MS_MAX, UINT16_MAX - 2, 0 };
     struct md_stamp beyond = { MD_STAMP_MS_MAX + 1, 0, 0 };
-    struct md_stamp st = { wall, 0, 4 };
 
     assert_int_equal(1, md_row_from_future(&last, wall, 0));
     assert_int_equal(1, md_row_from_future(&last, wall, 60000));
     assert_int_equal(1, md_row_from_future(&beyond, wall, 0));
-    assert_int_equal(0, md_row_from_future(&before, wall, 0));
-    assert_int_equal(0, md_stamp_beat(&st, &before));
-    assert_true(md_stamp_cmp(&st, &before) > 0);
+    assert_int_equal(1, md_row_from_future(&before, wall, 0));
+    assert_int_equal(1, md_row_from_future(&before, wall, 60000));
+    assert_int_equal(0, md_row_from_future(&taken, wall, 0));
   }
   /* The 2B edge (M5 fix round): a row taken at wall + 2B at the last
    * logical count, beaten, carries into wall + 2B + 1 ms -- dropped by a
@@ -186,6 +186,48 @@ static void test_stamp_beat(void **state)
     assert_int_equal(0, md_stamp_beat(&st, &below));
     assert_true(st.ms == MD_STAMP_MS_MAX && st.logical == 8);
   }
+}
+
+/* The top of the range (reachable only with HLC_MAX_FORWARD_MS 0): a
+ * write made here over a row taken from a peer is a stamp every peer
+ * takes too.  md_stamp_beat() never yields one md_row_from_future()
+ * refuses for its place in the range; where the successor would be one,
+ * it fails and nothing is written, on every server alike -- a write
+ * stored here and dropped by each peer would leave the servers holding
+ * different values for good. */
+static void test_beat_stays_where_a_peer_takes_it(void **state)
+{
+  uint64_t wall = 1000000000;
+  struct md_stamp refused = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 9 };
+  struct md_stamp last_taken = { MD_STAMP_MS_MAX, UINT16_MAX - 2, 9 };
+  struct md_stamp below = { MD_STAMP_MS_MAX, UINT16_MAX - 3, 9 };
+  struct md_stamp carry = { MD_STAMP_MS_MAX - 1, UINT16_MAX, 9 };
+  struct md_stamp now = { wall, 0, 4 }, st;
+
+  (void)state;
+  /* Below the last stamp taken: beaten, and the beat is taken. */
+  st = now;
+  assert_int_equal(0, md_stamp_beat(&st, &below));
+  assert_true(st.ms == MD_STAMP_MS_MAX && st.logical == UINT16_MAX - 2
+              && st.node == 4);
+  assert_int_equal(0, md_row_from_future(&st, wall, 0));
+  st = now;                       /* the carry into the last millisecond */
+  assert_int_equal(0, md_stamp_beat(&st, &carry));
+  assert_true(st.ms == MD_STAMP_MS_MAX && st.logical == 0);
+  assert_int_equal(0, md_row_from_future(&st, wall, 0));
+
+  /* The last stamp taken: its successor is one every peer refuses. */
+  assert_int_equal(0, md_row_from_future(&last_taken, wall, 0));
+  st = now;
+  assert_int_equal(-1, md_stamp_beat(&st, &last_taken));
+  assert_true(st.ms == wall && st.logical == 0 && st.node == 4);
+
+  /* A stamp receipt refuses (one stored before it did) is not beaten
+   * either. */
+  assert_int_equal(1, md_row_from_future(&refused, wall, 0));
+  st = now;
+  assert_int_equal(-1, md_stamp_beat(&st, &refused));
+  assert_true(st.ms == wall && st.logical == 0);
 }
 
 static void test_take_when_absent(void **state)
@@ -2060,6 +2102,7 @@ int main(void)
     cmocka_unit_test(test_stamp_ahead_unbounded),
     cmocka_unit_test(test_row_from_future),
     cmocka_unit_test(test_stamp_beat),
+    cmocka_unit_test(test_beat_stays_where_a_peer_takes_it),
     cmocka_unit_test(test_take_when_absent),
     cmocka_unit_test(test_newer_wins_older_loses),
     cmocka_unit_test(test_later_delete_beats_set),

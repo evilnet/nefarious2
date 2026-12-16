@@ -1385,7 +1385,7 @@ static void a_row_at_the_edge_does_not_take_the_clock_past_it(void **state)
 {
   struct Channel *c = new_chan("#edge", 1);
   struct md_version v, out;
-  struct md_stamp edge = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 9 }, now;
+  struct md_stamp edge = { MD_STAMP_MS_MAX, UINT16_MAX - 3, 9 }, now;
   int ov;
 
   (void)state;
@@ -1398,7 +1398,11 @@ static void a_row_at_the_edge_does_not_take_the_clock_past_it(void **state)
   assert_true(now.ms < MD_STAMP_MS_MAX);
   assert_int_equal(metadata_channel_write(c, "k", "mine", 0, &out), 1);
   assert_int_equal(out.st.ms, MD_STAMP_MS_MAX);
-  assert_int_equal(out.st.logical, UINT16_MAX);
+  assert_int_equal(out.st.logical, UINT16_MAX - 2);
+  /* That is the last stamp a peer takes: a second write would be one
+   * every peer refuses, and is not made. */
+  assert_int_equal(metadata_channel_write(c, "k", "again", 0, &out), -1);
+  assert_string_equal(chan_value(c, "k"), "mine");
   drop_chan(c);
 
   assert_int_equal(metadata_account_merge("kim", "bio", &v), 1);

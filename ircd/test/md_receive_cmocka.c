@@ -7,9 +7,9 @@
  *    it) is taken -- merged under its own stamp -- and relayed to every
  *    other link;
  *  - a row further ahead is a clock gone wrong: dropped, not relayed;
- *  - a row with no successor (at MD_STAMP_MS_MAX with the last logical
- *    count, what md_stamp_beat() cannot step past) is dropped whatever
- *    the bound, so every row taken here can be beaten by a local write.
+ *  - a row at the top of the range (at MD_STAMP_MS_MAX with one of the
+ *    last two logical counts: no stamp after it, or only the last one)
+ *    is dropped whatever the bound.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections (as md_batch_fail_cmocka does), with the
@@ -253,12 +253,14 @@ static void a_row_past_twice_the_bound_is_dropped(void **state)
   assert_int_equal(relays, 1);
 }
 
-/* A stamp no write could ever beat is dropped even with the bound 0
- * (unbounded); the one before it is taken. */
+/* The top of the range, with the bound 0 (unbounded): the last stamp,
+ * which no write could beat, and the one before it, whose beat would be
+ * that last stamp, are dropped; the one below them is taken. */
 static void a_row_with_no_successor_is_dropped(void **state)
 {
   struct md_stamp last = { MD_STAMP_MS_MAX, UINT16_MAX, 9 };
   struct md_stamp before = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 9 };
+  struct md_stamp taken = { MD_STAMP_MS_MAX, UINT16_MAX - 2, 9 };
 
   (void)state;
   max_forward = 0;
@@ -266,6 +268,9 @@ static void a_row_with_no_successor_is_dropped(void **state)
   assert_int_equal(merges, 0);
   assert_int_equal(relays, 0);
   receive(&before);
+  assert_int_equal(merges, 0);
+  assert_int_equal(relays, 0);
+  receive(&taken);
   assert_int_equal(merges, 1);
   assert_int_equal(relays, 1);
 }

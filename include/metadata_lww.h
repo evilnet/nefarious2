@@ -85,10 +85,11 @@ extern int md_stamp_format(char *buf, size_t len, const struct md_stamp *s);
 extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
 
 /** The latest time a stamp may carry (ms; 2100-01-01, the msgid decoder's
- * own bound): a row past it, or at it with the last logical count, is
- * refused whatever the forward bound (md_row_from_future), so every row
- * taken from a peer has a successor
- * (md_stamp_beat) and the HLC never adopts a time it cannot step past. */
+ * own bound).  A row past it, or at it with one of the last two logical
+ * counts, is refused whatever the forward bound (md_row_from_future()),
+ * and no local write is stamped there (md_stamp_beat()): the last stamp
+ * has no successor, and the one before it only that one.  The HLC never
+ * adopts a time it cannot step past. */
 #define MD_STAMP_MS_MAX 4102444800000ULL
 
 /** Is a peer's stamped row too far ahead to take (M5)?  Judged against
@@ -99,9 +100,12 @@ extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
  * be ahead of what our HLC adopts (wall + bound); a local write to it is
  * stamped past it (md_stamp_beat()), so it still wins.  @a max_forward_ms
  * is hlc_max_forward_ms(), an int feature, so doubling it cannot wrap.
- * A row with no successor -- past MD_STAMP_MS_MAX, or at it with the last
- * logical count, what md_stamp_beat() cannot step past -- is dropped
- * whatever the bound, so every row taken can be beaten.  At the edge:
+ * A row at the top of the range -- past MD_STAMP_MS_MAX, or at it with
+ * one of the last two logical counts -- is dropped whatever the bound
+ * (reachable only with the bound 0).  That leaves one stamp, the last
+ * one taken, that nothing can beat: md_stamp_beat() refuses the write on
+ * every server alike, rather than stamp it where each peer drops it.
+ * Any cut-off has such a last stamp.  At the forward edge:
  * a beat of a row at logical 65535 carries into the next millisecond, so
  * it can land 1 ms past what a replica that took that row would take now;
  * that replica drops it (and does not relay it) until its clock has moved
@@ -116,9 +120,10 @@ extern int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
  * logical count, keeping @a st's node.  A row taken from a peer whose
  * clock runs ahead of ours stays ahead of our HLC; a write here, made
  * after it, must still win.  @a prev NULL: left as it is.
- * @return 0; -1 when @a prev's successor would be past MD_STAMP_MS_MAX
- * (only a row stored before that bound was enforced), @a st left as it
- * was -- the caller does not write. */
+ * @return 0; -1 when @a prev's successor would be at the top of the
+ * range, where md_row_from_future() refuses it on every peer (@a prev is
+ * the last stamp taken, or one stored before the top was refused),
+ * @a st left as it was -- the caller does not write. */
 extern int md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev);
 
 /** Whether @a s claims to be more than @a max_forward_ms ahead of

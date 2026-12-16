@@ -184,30 +184,46 @@ int md_stamp_ahead(const struct md_stamp *s, uint64_t now_ms,
   return diff > max_forward_ms ? 1 : 0;
 }
 
+/** Whether @a s is at the top of the range: past MD_STAMP_MS_MAX, or at
+ * it with one of the last two logical counts.  The last stamp has no
+ * successor; the one before it only that one, which no write could then
+ * follow.  The one rule of the receivers (md_row_from_future()) and of a
+ * local write (md_stamp_beat()), so a write is never stamped where a
+ * peer refuses it. */
+static int md_stamp_top(const struct md_stamp *s)
+{
+  return s->ms > MD_STAMP_MS_MAX
+         || (s->ms == MD_STAMP_MS_MAX && s->logical >= UINT16_MAX - 1);
+}
+
 int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
                        uint64_t max_forward_ms)
 {
-  if (s && (s->ms > MD_STAMP_MS_MAX
-            || (s->ms == MD_STAMP_MS_MAX && s->logical == UINT16_MAX)))
-    return 1;   /* no successor (md_stamp_beat() fails on it), whatever the
-                 * bound: nothing could ever beat it */
+  if (s && md_stamp_top(s))
+    return 1;   /* whatever the bound */
   return md_stamp_ahead(s, wall_ms, 2 * max_forward_ms);
 }
 
 int md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev)
 {
+  struct md_stamp next;
+
   if (!st || !prev || md_stamp_cmp(st, prev) > 0)
     return 0;
-  if (prev->ms > MD_STAMP_MS_MAX
-      || (prev->ms == MD_STAMP_MS_MAX && prev->logical == UINT16_MAX))
-    return -1;   /* its successor is past what any peer takes: a clock gone
-                  * wrong, not ours */
-  st->ms = prev->ms;
+  if (md_stamp_top(prev))
+    return -1;   /* a clock gone wrong, not ours: nothing after it */
+  next = *st;
+  next.ms = prev->ms;
   if (prev->logical == UINT16_MAX) {
-    st->ms++;
-    st->logical = 0;
+    next.ms++;
+    next.logical = 0;
   } else
-    st->logical = prev->logical + 1;
+    next.logical = prev->logical + 1;
+  if (md_stamp_top(&next))
+    return -1;   /* every peer would refuse it (md_row_from_future()): a
+                  * write stored here alone would leave the servers
+                  * holding different values for good */
+  *st = next;
   return 0;
 }
 
