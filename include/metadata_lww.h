@@ -115,6 +115,27 @@ extern int md_stamp_cmp(const struct md_stamp *a, const struct md_stamp *b);
 extern int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
                               uint64_t max_forward_ms);
 
+/** Is a peer's CLEAR floor too far ahead to take?  md_row_from_future()'s
+ * sibling, and the two bounds differ on purpose:
+ *  - a key's row is taken up to TWICE the bound ahead of our wall clock:
+ *    its stamp is the writer's HLC, which may lead the writer's wall
+ *    clock by the bound, and that wall clock may lead ours by the bound;
+ *  - a floor is taken up to ONE bound ahead.  A CLEAR raises its floor
+ *    from its own wall clock (metadata_floor_now()), never from its HLC,
+ *    so only the second term applies and a floor is not ahead of a
+ *    healthy receiver by more than the clocks' skew.  And a floor taken
+ *    is folded into this server's clock, so a write made here afterwards
+ *    is stamped past it; the clock adopts nothing more than one bound
+ *    ahead, so a floor taken further out would leave this server's own
+ *    writes under it, for the other servers to convert.
+ * A row past the first bound is stored and beaten by the next local
+ * write (md_stamp_beat()); a floor has no row to beat, which is why it
+ * may not be ahead of the clock.  @a max_forward_ms 0 is unbounded for
+ * both, and the top of the stamp range is refused by both.
+ * @return 1 to drop it, 0 to take it. */
+extern int md_floor_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                                uint64_t max_forward_ms);
+
 /** Move a local write's stamp @a st past @a prev, the stamp of the row it
  * replaces, when it is not already later: @a prev's time with the next
  * logical count, keeping @a st's node.  A row taken from a peer whose

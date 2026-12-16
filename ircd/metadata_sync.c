@@ -12,7 +12,6 @@
 
 #include "channel.h"
 #include "client.h"
-#include "crdt_hlc.h"
 #include "db_casefold.h"
 #include "hash.h"
 #include "ircd.h"
@@ -2031,18 +2030,17 @@ void mdsync_floor_send(struct Client *one, char sigil, const char *target,
 }
 
 /** Fold a floor taken from the wire into this server's clock, as a taken
- * row's stamp is (metadata_account_merge()): every write made here after
- * it arrived is stamped past it, so the tombstones the floor makes on
- * other servers never beat it.  Bounded as every row is (the receiver
- * has already refused one too far ahead, md_row_too_far()). */
+ * row's stamp is (metadata_account_merge()) and by the same capped adopt
+ * (metadata_clock_adopt()): every write made here after it arrived is
+ * stamped past it, so the tombstones the floor makes on other servers
+ * never beat it.  The receiver has already refused a floor more than one
+ * forward bound ahead (md_floor_from_future()), which is all the clock
+ * adopts, so a floor taken is never left ahead of the clock -- but for
+ * one within a day of the top of the stamp range, which only the bound 0
+ * lets in, and which a row's stamp does not move the clock to either. */
 static void mdsync_floor_clock(const struct md_stamp *st)
 {
-  struct HLC remote;
-
-  remote.physical_ms = st->ms;
-  remote.logical = st->logical;
-  remote.node_id = st->node;
-  hlc_global_receive(&remote, hlc_max_forward_ms(), NULL);
+  metadata_clock_adopt(st);
 }
 
 int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,

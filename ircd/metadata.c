@@ -125,6 +125,13 @@ static void md_hlc_adopt(const struct md_stamp *st, uint64_t bound)
 }
 
 /** See include/metadata.h. */
+void metadata_clock_adopt(const struct md_stamp *st)
+{
+  if (st)
+    md_hlc_adopt(st, hlc_max_forward_ms());
+}
+
+/** See include/metadata.h. */
 struct md_stamp metadata_floor_now(void)
 {
   struct md_stamp st;

@@ -1550,6 +1550,39 @@ static void a_row_at_the_edge_does_not_take_the_clock_past_it(void **state)
   assert_true(now.ms < MD_STAMP_MS_MAX);
 }
 
+/* A stamp taken from a peer outside a merge (a CLEAR floor) moves the
+ * clock as a taken row's does: past it when it is within the forward
+ * bound, not at all when it is further ahead, and with the bound 0 never
+ * nearer the top of the stamp range than a day. */
+static void a_taken_stamp_moves_the_clock_as_a_rows_does(void **state)
+{
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp near = { wall + 30000, 2, 9 };
+  struct md_stamp far = { wall + 90000, 0, 9 };
+  struct md_stamp edge = { MD_STAMP_MS_MAX - 1000, 0, 9 };
+  struct md_stamp now;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  metadata_clock_adopt(&far);                 /* past the bound: refused */
+  now = metadata_stamp_now();
+  assert_true(now.ms < wall + 30000);
+  metadata_clock_adopt(&near);
+  now = metadata_stamp_now();
+  assert_true(md_stamp_cmp(&now, &near) > 0);
+  assert_true(now.ms < far.ms);
+  assert_int_equal(now.node, 5);
+
+  max_forward = 0;                            /* unbounded */
+  hlc_init(5);
+  metadata_clock_adopt(&edge);
+  now = metadata_stamp_now();
+  assert_true(now.ms > wall + 86400000ULL);   /* it moved ... */
+  assert_true(now.ms + 86400000ULL <= MD_STAMP_MS_MAX + 1000);  /* ... a day short */
+  hlc_init(5);
+}
+
 /* M5 fix round 2: a write to a logged-in client the store refuses (its
  * row at the last stamp) leaves its memory as it was.  (Memory itself is
  * not reached: the harness's bounce_get_session() stub fails a test that
@@ -2935,6 +2968,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_registered_channels_undecodable_clock_does_not_pin_the_key, setup, teardown),
     cmocka_unit_test_setup_teardown(a_write_after_a_wipe_survives_the_next_registration, setup, teardown),
     cmocka_unit_test_setup_teardown(a_wipe_leaves_a_key_it_cannot_beat, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_taken_stamp_moves_the_clock_as_a_rows_does, setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_client_write_is_not_applied, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_at_the_edge_does_not_take_the_clock_past_it, setup, teardown),
     cmocka_unit_test_setup_teardown(a_delete_or_rewrite_beats_a_far_row, setup, teardown),

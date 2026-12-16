@@ -3401,18 +3401,26 @@ static void md_mem_note_now(const char *account, const char *key,
   (void)metadata_memory_stamp_take(account, key, &w);
 }
 
-/** Whether a peer's CLEAR floor reads too far ahead of our clock to take:
- * logged, and the caller drops it without relaying.  One forward bound;
- * the stamped receivers take a row up to twice that
- * (md_row_from_future()). */
-static int md_row_too_far(const struct md_stamp *st, struct Client *sptr,
-                          const char *target, const char *key)
+/** Whether a peer's stamp reads too far ahead of our clock to take:
+ * logged, and the caller drops the line without relaying.  The one clock
+ * check of the stamped receivers and the CLEAR floor, against one
+ * reading of the wall clock.  A key's row (@a floor 0) is taken up to
+ * twice the forward bound ahead, a CLEAR floor (@a floor 1) up to once:
+ * md_row_from_future() and md_floor_from_future() say why. */
+static int md_row_too_far(const struct md_stamp *st, int floor,
+                          struct Client *sptr, const char *target,
+                          const char *key)
 {
-  if (!md_stamp_ahead(st, hlc_wall_clock_ms(), hlc_max_forward_ms()))
+  uint64_t wall = hlc_wall_clock_ms();
+  uint64_t bound = hlc_max_forward_ms();
+
+  if (!(floor ? md_floor_from_future(st, wall, bound)
+              : md_row_from_future(st, wall, bound)))
     return 0;
   log_write(LS_SYSTEM, L_WARNING, 0,
-            "ms_metadata: stamped row for %s/%s from %C reads too far "
-            "ahead of our clock — dropped, not relayed", target, key, sptr);
+            "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
+            "ahead of our clock — dropped, not relayed", target, key, sptr,
+            (unsigned long long)(st->ms > wall ? st->ms - wall : 0));
   return 1;
 }
 
@@ -3446,7 +3454,7 @@ static int md_floor_line(struct Client *cptr, struct Client *sptr,
     if (*end)
       return 1;
   }
-  if (md_row_too_far(&st, sptr, target, wire_key))
+  if (md_row_too_far(&st, 1, sptr, target, wire_key))
     return 1;
   /* A channel's floor in the burst of a channel that lost on TS goes
    * with its rows (metadata_burst_lost()). */
@@ -3480,7 +3488,6 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
   const char *flags_tok;
   const char *piece;
   struct md_stamp st;
-  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3555,14 +3562,8 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
     return 0;   /* PENDING (wait for more pieces) or ERROR: nothing to merge */
 
   /* Checked once, on the whole row, against one reading of the clock. */
-  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
-                         hlc_max_forward_ms())) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
-              "ahead of our clock — dropped, not relayed",
-              account_name, wire_key, sptr, (unsigned long long)(st.ms - wall));
+  if (md_row_too_far(&st, 0, sptr, account_name, wire_key))
     return 0;
-  }
 
   in.st = st;
   in.tombstone = tombstone;
@@ -3736,7 +3737,6 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
   const char *chname = target + 1;
   const char *stamp_text, *wire_key, *flags_tok, *piece;
   struct md_stamp st;
-  uint64_t wall;
   int vis = METADATA_VIS_PUBLIC;
   int tombstone = 0;
   int more = 0;
@@ -3780,14 +3780,8 @@ static int ms_metadata_channel_stamped(struct Client *cptr, struct Client *sptr,
       != MD_CHUNK_DONE)
     return 0;
 
-  if (md_row_from_future(&st, (wall = hlc_wall_clock_ms()),
-                         hlc_max_forward_ms())) {
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_metadata: stamped row for %s/%s from %C reads %llu ms "
-              "ahead of our clock — dropped, not relayed",
-              chname, wire_key, sptr, (unsigned long long)(st.ms - wall));
+  if (md_row_too_far(&st, 0, sptr, chname, wire_key))
     return 0;
-  }
 
   /* Every server holds every channel that has members; one this server
    * does not have is gone here, and the row with it. */

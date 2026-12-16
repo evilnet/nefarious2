@@ -204,6 +204,14 @@ int md_row_from_future(const struct md_stamp *s, uint64_t wall_ms,
   return md_stamp_ahead(s, wall_ms, 2 * max_forward_ms);
 }
 
+int md_floor_from_future(const struct md_stamp *s, uint64_t wall_ms,
+                         uint64_t max_forward_ms)
+{
+  if (s && md_stamp_top(s))
+    return 1;   /* whatever the bound, as a row */
+  return md_stamp_ahead(s, wall_ms, max_forward_ms);   /* one bound */
+}
+
 int md_stamp_beat(struct md_stamp *st, const struct md_stamp *prev)
 {
   struct md_stamp next;

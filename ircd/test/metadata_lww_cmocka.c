@@ -148,6 +148,35 @@ static void test_row_from_future(void **state)
   }
 }
 
+/* Where the two rules meet: a key's row is taken up to twice the forward
+ * bound ahead of our wall clock, a CLEAR floor up to once.  The floor
+ * comes from its sender's wall clock, not from an HLC that may lead it,
+ * and is folded into our clock, which adopts nothing further ahead.  The
+ * clocks whose rows read 65 s ahead here (a writer that adopted a peer
+ * 50 s fast, 15 s ahead of us) send a floor that reads 15 s ahead. */
+static void test_floor_from_future(void **state)
+{
+  uint64_t wall = 1000000000;
+  struct md_stamp from_wall = { wall + 15000, 0, 0 };
+  struct md_stamp edge = { wall + 60000, 0, 0 };
+  struct md_stamp past = { wall + 60001, 0, 0 };
+  struct md_stamp skewed = { wall + 65000, 0, 0 };
+  struct md_stamp top = { MD_STAMP_MS_MAX, UINT16_MAX - 1, 0 };
+  struct md_stamp under_top = { MD_STAMP_MS_MAX, UINT16_MAX - 2, 0 };
+
+  (void)state;
+  assert_int_equal(0, md_floor_from_future(&from_wall, wall, 60000));
+  assert_int_equal(0, md_floor_from_future(&edge, wall, 60000));
+  assert_int_equal(1, md_floor_from_future(&past, wall, 60000));
+  assert_int_equal(1, md_floor_from_future(&skewed, wall, 60000));
+  assert_int_equal(0, md_row_from_future(&skewed, wall, 60000));  /* a row */
+  /* The bound 0 is unbounded for both, and both stop at the top. */
+  assert_int_equal(0, md_floor_from_future(&skewed, wall, 0));
+  assert_int_equal(0, md_floor_from_future(&under_top, wall, 0));
+  assert_int_equal(1, md_floor_from_future(&top, wall, 0));
+  assert_int_equal(1, md_row_from_future(&top, wall, 0));
+}
+
 /* M5: a local write is stamped past the row it replaces, keeping its own
  * node; a stamp already later is left alone. */
 static void test_stamp_beat(void **state)
@@ -2101,6 +2130,7 @@ int main(void)
     cmocka_unit_test(test_stamp_ahead_boundary),
     cmocka_unit_test(test_stamp_ahead_unbounded),
     cmocka_unit_test(test_row_from_future),
+    cmocka_unit_test(test_floor_from_future),
     cmocka_unit_test(test_stamp_beat),
     cmocka_unit_test(test_beat_stays_where_a_peer_takes_it),
     cmocka_unit_test(test_take_when_absent),

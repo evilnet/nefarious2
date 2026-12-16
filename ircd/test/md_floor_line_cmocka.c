@@ -12,7 +12,9 @@
  *  - an "=" floor naming a channel is dropped: a channel's comes as "%";
  *  - a "%" floor without its creation TS, with a TS that is not a
  *    number, or with text after it, is dropped;
- *  - one too far ahead of this server's clock is dropped (and logged);
+ *  - one too far ahead of this server's clock is dropped (and logged):
+ *    past ONE forward bound, where a key's row is taken up to two, and
+ *    at the top of the stamp range whatever the bound;
  *  - a channel's floor in the burst of a channel that lost on TS is
  *    dropped with its rows;
  *  - a well-formed one goes to mdsync_floor_receive(), with its TS;
@@ -48,10 +50,11 @@ time_t CurrentTime;
 struct Client me;
 int log_inassert;
 
-/* The clock: "now" is NOW_MS, the bound one minute. */
+/* The clock: "now" is NOW_MS, the bound one minute (0: unbounded). */
 #define NOW_MS 1700000000000ULL
+static int max_forward = 60000;
 uint64_t hlc_wall_clock_ms(void) { return NOW_MS; }
-uint64_t hlc_max_forward_ms(void) { return 60000; }
+uint64_t hlc_max_forward_ms(void) { return (uint64_t)max_forward; }
 
 static int n_warned;
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
@@ -104,6 +107,7 @@ static int setup(void **state)
   (void)state;
   memset(&got, 0, sizeof(got));
   n_received = n_warned = 0;
+  max_forward = 60000;
   the_channel = NULL;
   burst_lost = 0;
   memset(&chan_, 0, sizeof(chan_));
@@ -201,6 +205,56 @@ static void a_floor_too_far_ahead_is_dropped(void **state)
   assert_int_equal(n_warned, 2);
 }
 
+/** A stamp as text. */
+static const char *stamp_at(uint64_t ms, uint16_t logical)
+{
+  static char text[MD_STAMP_BUFSIZE];
+  struct md_stamp st = { ms, logical, 9 };
+
+  assert_true(md_stamp_format(text, sizeof(text), &st) > 0);
+  return text;
+}
+
+/* A floor is judged at ONE forward bound, where a key's row is taken up
+ * to two (md_receive_cmocka): it comes from its sender's wall clock, not
+ * from an HLC that may lead it, and it is folded into this server's
+ * clock, which adopts nothing further ahead.  The floor 65 s ahead that
+ * the same clocks' rows are taken at is dropped. */
+static void a_floor_is_judged_at_one_bound(void **state)
+{
+  (void)state;
+  assert_int_equal(line('=', "ann", stamp_at(NOW_MS + 60000, 0), "$cleared",
+                        "D", NULL), 1);
+  assert_int_equal(n_received, 1);
+  assert_int_equal(n_warned, 0);
+  assert_int_equal(line('=', "ann", stamp_at(NOW_MS + 60001, 0), "$cleared",
+                        "D", NULL), 1);
+  assert_int_equal(line('=', "ann", stamp_at(NOW_MS + 65000, 0), "$cleared",
+                        "D", NULL), 1);
+  assert_int_equal(n_received, 1);
+  assert_int_equal(n_warned, 2);
+}
+
+/* HLC_MAX_FORWARD_MS 0 (unbounded) is read for a floor as for a row: any
+ * time is taken, but not a stamp at the top of the range, which a row is
+ * refused at too. */
+static void an_unbounded_floor_still_stops_at_the_top_of_the_range(void **state)
+{
+  (void)state;
+  max_forward = 0;
+  assert_int_equal(line('=', "ann", stamp_at(NOW_MS + 86400000ULL, 0),
+                        "$cleared", "D", NULL), 1);
+  assert_int_equal(n_received, 1);
+  assert_int_equal(line('=', "ann", stamp_at(MD_STAMP_MS_MAX, UINT16_MAX),
+                        "$cleared", "D", NULL), 1);
+  assert_int_equal(line('=', "ann", stamp_at(MD_STAMP_MS_MAX, UINT16_MAX - 1),
+                        "$cleared", "D", NULL), 1);
+  assert_int_equal(line('%', "#c", stamp_at(MD_STAMP_MS_MAX + 1, 0),
+                        "$cleared", "D", "1234"), 1);
+  assert_int_equal(n_received, 1);
+  assert_int_equal(n_warned, 3);
+}
+
 static void a_floor_in_a_lost_burst_is_dropped(void **state)
 {
   (void)state;
@@ -227,6 +281,8 @@ int main(void)
     cmocka_unit_test_setup(an_account_floor_naming_a_channel_is_dropped, setup),
     cmocka_unit_test_setup(a_channel_floor_without_a_clean_ts_is_dropped, setup),
     cmocka_unit_test_setup(a_floor_too_far_ahead_is_dropped, setup),
+    cmocka_unit_test_setup(a_floor_is_judged_at_one_bound, setup),
+    cmocka_unit_test_setup(an_unbounded_floor_still_stops_at_the_top_of_the_range, setup),
     cmocka_unit_test_setup(a_floor_in_a_lost_burst_is_dropped, setup),
     cmocka_unit_test_setup(the_floor_never_passes_the_key_check, setup),
   };

@@ -326,7 +326,7 @@ extern void mdsync_floor_send(struct Client *one, char sigil,
  * (@a ts, its creation TS) when the channel here has another TS, for it
  * belongs to another incarnation; otherwise raise this server's floor
  * for @a target to @a st, fold @a st into this server's clock
- * (hlc_global_receive(), so a write made here after it is stamped past
+ * (metadata_clock_adopt(), so a write made here after it is stamped past
  * it), and relay it to every other IRCv3-aware link when it raised (or
  * when this server keeps no floor for it: no store, no such channel, the
  * store refused it), whatever METADATA_SEND_CLEAR_FLOOR says; then, only

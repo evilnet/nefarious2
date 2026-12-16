@@ -36,7 +36,6 @@
 #include <string.h>
 #include <cmocka.h>
 
-#include "crdt_hlc.h"
 #include "../metadata_sync.c"
 
 time_t CurrentTime;
@@ -58,18 +57,17 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   n_warned += severity == L_WARNING;
 }
 
-/* The clock: what a floor folded into it, and how often. */
-static struct HLC hlc_seen;
+/* The clock: what a floor folded into it, and how often.  Through the
+ * store's capped adopt (metadata_clock_adopt()), as a taken row's stamp
+ * is, never straight into the HLC: metadata_sync.c calls no HLC function,
+ * and none is given here to link against. */
+static struct md_stamp hlc_seen;
 static int n_hlc;
-int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms,
-                       uint64_t *out)
+void metadata_clock_adopt(const struct md_stamp *st)
 {
-  (void)max_forward_ms; (void)out;
-  hlc_seen = *remote;
+  hlc_seen = *st;
   n_hlc++;
-  return 0;
 }
-uint64_t hlc_max_forward_ms(void) { return 60000; }
 
 /* Whether a floor is still in force here (its life). */
 static int floor_alive;
@@ -473,16 +471,15 @@ static void a_sweeps_tombstone_goes_toward_the_floor_too(void **state)
 }
 
 /* Review finding 1: a floor taken from the wire moves this server's clock,
- * as a taken row does, so a write made here after it is stamped past it.
- * One that stops here, or belongs to another incarnation, does not. */
+ * as a taken row does and by the same capped adopt (metadata_clock_adopt()),
+ * so a write made here after it is stamped past it.  One that stops
+ * here, or belongs to another incarnation, does not. */
 static void a_taken_floor_moves_the_clock(void **state)
 {
   (void)state;
   assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
   assert_int_equal(n_hlc, 1);
-  assert_true(hlc_seen.physical_ms == st.ms);
-  assert_int_equal(hlc_seen.logical, st.logical);
-  assert_int_equal(hlc_seen.node_id, st.node);
+  assert_int_equal(md_stamp_cmp(&hlc_seen, &st), 0);
   have_store = 0;                                 /* relayed, not kept */
   assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
   assert_int_equal(n_hlc, 2);

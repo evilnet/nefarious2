@@ -972,6 +972,15 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  */
 extern struct md_stamp metadata_stamp_now(void);
 
+/** Move this server's clock to a stamp taken from a peer, as the merge
+ * of a taken row does: within HLC_MAX_FORWARD_MS of the wall clock (0:
+ * unbounded), and never nearer the top of the stamp range than a day
+ * (with the bound 0 a stamp near MD_STAMP_MS_MAX would otherwise put
+ * every later local stamp where each peer drops it).  A CLEAR floor
+ * taken from the wire goes through here (mdsync_floor_receive()), so the
+ * bound 0 means the same for a floor as for a row. */
+extern void metadata_clock_adopt(const struct md_stamp *st);
+
 /** The stamp a CLEAR made now raises its floor to: this server's wall
  * clock (hlc_wall_clock_ms(), read here: once per CLEAR), logical 0, this
  * server's node.  Not its HLC (metadata_stamp_now()), which may run up to
