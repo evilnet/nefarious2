@@ -2032,6 +2032,49 @@ static void a_resume_says_the_count_once(void **state)
   assert_true(line_at(cc) > line_at("v3 BS A xavier "));
 }
 
+/** What BOUNCER INFO shows for an attached session is the hold it would
+ * get if its primary dropped now: the time attached so far counts (an
+ * hour per full day), not only the stretches a hold has closed.  And the
+ * hold it then gets is that figure. */
+static void the_hold_shown_counts_the_time_attached_so_far(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  time_t at_start, shown;
+
+  max_hold = 14 * 86400;
+  at_start = bounce_compute_hold_time_ext(s);
+  assert_int_equal(at_start, 3600 + 3600 / 4);
+
+  CurrentTime += 3 * 86400 + 100;               /* attached all the while */
+  shown = bounce_compute_hold_time_ext(s);
+  assert_int_equal(shown - at_start, 3 * 3600);
+
+  /* The primary drops: the hold armed is the one that was shown. */
+  bounce_accrue_active(s);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  assert_int_equal(bounce_hold_remaining(s), shown);
+  assert_int_equal(bounce_compute_hold_time_ext(s), shown);
+}
+
+/** Another server's copy has no stretch of its own to add: it shows the
+ * active time it was told. */
+static void a_copy_shows_the_active_time_it_was_told(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  time_t at_start;
+
+  max_hold = 14 * 86400;
+  s->hs_connect_count = 1;
+  at_start = bounce_compute_hold_time_ext(s);
+  CurrentTime += 3 * 86400 + 100;
+  assert_int_equal(bounce_compute_hold_time_ext(s), at_start);
+  deliver_bx(far, "U ACAAB :ta=%lu", (unsigned long)(2 * 86400));
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 2 * 3600);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -2080,6 +2123,8 @@ int main(void)
     T(an_announcement_says_the_count_after_the_primary),
     T(a_registering_attach_says_the_count_with_its_bs_a),
     T(a_resume_says_the_count_once),
+    T(the_hold_shown_counts_the_time_attached_so_far),
+    T(a_copy_shows_the_active_time_it_was_told),
   };
 #undef T
 

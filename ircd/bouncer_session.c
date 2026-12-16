@@ -3718,14 +3718,21 @@ static time_t bounce_compute_hold_time(struct BouncerSession *session)
 {
   struct bounce_hold_rule r = bounce_hold_rule_now();
   time_t idle = 0;
+  time_t active = session->hs_total_active;
 
   /* bounce_hold_length() (bouncer_record.c, cmocka): the one rule the
    * restore reads too. */
   if (session->hs_state == BOUNCE_HOLDING && session->hs_disconnect_time > 0)
     idle = CurrentTime - session->hs_disconnect_time;
+  /* "If it were held now": the hold would first close the stretch its
+   * primary has been attached here (bounce_accrue_active()), so that
+   * stretch counts in what is shown.  A held session has none open, and
+   * a copy of another server's session has none of its own. */
+  else if (session->hs_state == BOUNCE_ACTIVE && session->hs_attach_time > 0
+           && CurrentTime > session->hs_attach_time)
+    active += CurrentTime - session->hs_attach_time;
   return (time_t)bounce_hold_length(&r, session->hs_connect_count,
-                                    (int64_t)session->hs_total_active,
-                                    (int64_t)idle);
+                                    (int64_t)active, (int64_t)idle);
 }
 
 /** Seconds until a holding session expires, by the decayed hold; 0 when
