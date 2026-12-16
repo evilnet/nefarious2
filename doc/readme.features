@@ -979,6 +979,15 @@ a plaintext login made under an older build: they register beside it.
 A WEBIRC gateway that connects over TLS but does not pass "secure" used
 to count as TLS by its socket, and now counts by +z.
 
+Upgrading, +Z channels: a server one release older keeps the plaintext
+devices it has in a channel that turns +Z (it has no rule that takes
+them out; it refused a +Z set by its own users instead, see
+CHMODE_Z_STRICT).  While the network runs both builds, a +Z that a user
+sets on a server with this build is accepted there, and a plaintext
+device connected to an older server stays in the channel, reading it,
+until that server is upgraded.  Upgrade every server before relying on
++Z for a channel that bouncer sessions are in.
+
 When this is FALSE, plaintext connections make and join sessions as TLS
 ones do (a +Z channel still keeps each plaintext connection out).  The
 setting is read only in a build with TLS support.
@@ -2069,9 +2078,19 @@ the +A and +U keys to bypass it and can be set whilst non-SSL users
 are present on the channel. When enabled only services can join a
 channel with channel mode +Z and channel mode +Z cannot be set on a
 channel while non-SSL users are present.  A bouncer session's plaintext
-connection that is in the channel only as a device of its primary (it is
-not in NAMES or WHO) does not count: it does not hold the mode back, and
-leaves the channel when +Z is set, with or without this setting.
+connection that is in the channel only as a device (it is not in NAMES
+or WHO) does not count: it does not hold the mode back, and leaves the
+channel when +Z is set, with or without this setting.  (One case stays:
+in a channel whose only members are devices and users being removed by a
+KICK that has not finished, the devices are left as they are.)
+
+Upgrading: a server one release older refused a +Z set by its own users
+while a plaintext device was in the channel, and has no rule that takes
+the device out.  While the network runs both builds, a +Z set on a
+server with this build is accepted, and a plaintext device connected to
+an older server stays in the channel, reading it, until that server is
+upgraded.  A +Z set by services was never refused, so that case is as it
+was.
 
 MAX_BOUNCE
  * Type: integer
