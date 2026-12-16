@@ -130,6 +130,15 @@ struct kc_webhook_config {
     const char *realm_name;         /* Refuse payloads whose realmName differs (NULL = no check) */
     void      (*on_reject)(const char *peer, const char *cause, void *data);  /* every refusal, by cause */
     void       *reject_data;
+    /* Whether the host does anything with an event beyond noting it.  Asked
+     * once per authenticated delivery of this realm, before its id is kept
+     * against replay.  An event it answers 0 for is answered 200 there and
+     * then: its id takes no place in the replay store, it is not queued and
+     * the event callback never sees it (played back, it would again do
+     * nothing).  So the callback must act on nothing this answers 0 for.
+     * NULL: every event is acted on. */
+    int       (*acts_on)(const struct kc_webhook_event *event, void *data);
+    void       *acts_on_data;
 };
 
 /* The longest event id the replay store keeps (Keycloak's are UUIDs). */
@@ -161,6 +170,7 @@ struct kc_webhook_stats {
     unsigned long requests_too_large;     /* over max_request_size: 413 */
     unsigned long requests_malformed;     /* unparsable request: 400 before any check */
     unsigned long connections_timed_out;  /* no whole request in time: 408 */
+    unsigned long events_not_acted;       /* authenticated, but of a kind the host does not act on: answered 200, id not kept, not queued */
     time_t        last_reject_time;
     char          last_reject_cause[32];
 };

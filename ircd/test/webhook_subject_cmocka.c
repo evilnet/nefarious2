@@ -254,6 +254,93 @@ static void test_relay_kind_round_trip(void **s)
   assert_int_equal(webhook_subject_kind_for_relay('Z'), WH_SUBJECT_NONE);
 }
 
+/* Which events the ircd does anything with: the listener keeps only their
+ * ids against replay and hands only them to the handler.  What an SPI set
+ * to send every event adds (logins, token refreshes, the other user and
+ * admin events) is not acted on, and must not take a place in the store. */
+static void test_events_acted_on(void **state)
+{
+  static const char *const acted[] = {
+    "user-delete.json", "user-delete-root-username.json",
+    "user-update-disable.json", "user-update-disable-bare.json",
+    "user-action-reset-password.json",
+    "user-delete-credential.json", "user-action-credential.json",
+  };
+  static const char *const not_acted[] = {
+    "user-create.json", "user-update-partial.json", "user-update-subpath.json",
+    "user-delete-federated-identity.json",
+    "user-delete-actor-named.json", "user-delete-bad-path.json",
+  };
+  struct fixture f; struct kc_webhook_event ev;
+  size_t i;
+  (void)state;
+
+  for (i = 0; i < sizeof(acted) / sizeof(acted[0]); i++) {
+    load(&f, acted[i]);
+    assert_int_equal(webhook_event_acted_on(&f.ev), 1);
+    unload(&f);
+  }
+  for (i = 0; i < sizeof(not_acted) / sizeof(not_acted[0]); i++) {
+    load(&f, not_acted[i]);
+    assert_int_equal(webhook_event_acted_on(&f.ev), 0);
+    unload(&f);
+  }
+
+  /* An enable is acted on (the negative cache, the relay). */
+  load(&f, "user-update-disable-bare.json");
+  json_object_set_new(f.rep, "enabled", json_true());
+  assert_int_equal(webhook_event_acted_on(&f.ev), 1);
+  unload(&f);
+
+  /* The SPI's user events.  A credential event is acted on, with a name
+   * or with the user's id alone. */
+  memset(&ev, 0, sizeof(ev));
+  ev.resource_type = KC_WH_RESOURCE_CREDENTIAL;
+  ev.operation_type = KC_WH_OP_UPDATE;
+  ev.username = "someone";
+  assert_int_equal(webhook_event_acted_on(&ev), 1);
+  ev.operation_type = KC_WH_OP_DELETE;
+  ev.username = NULL;
+  ev.user_id = "0b4a2f0e-1d4c-4c4a-9a1e-000000000002";
+  assert_int_equal(webhook_event_acted_on(&ev), 1);
+
+  /* LOGIN, LOGOUT, LOGIN_ERROR: USER_SESSION/ACTION. */
+  memset(&ev, 0, sizeof(ev));
+  ev.resource_type = KC_WH_RESOURCE_USER_SESSION;
+  ev.operation_type = KC_WH_OP_ACTION;
+  ev.user_id = "0b4a2f0e-1d4c-4c4a-9a1e-000000000002";
+  ev.username = "someone";
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+
+  /* Every other user event (REFRESH_TOKEN, CODE_TO_TOKEN, CLIENT_LOGIN,
+   * ...) is USER/ACTION with no resource path; REGISTER is USER/CREATE and
+   * UPDATE_PROFILE is USER/UPDATE with no representation. */
+  ev.resource_type = KC_WH_RESOURCE_USER;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  ev.operation_type = KC_WH_OP_CREATE;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  ev.operation_type = KC_WH_OP_UPDATE;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+
+  /* An admin logging a user out: logged only. */
+  ev.operation_type = KC_WH_OP_ACTION;
+  ev.resource_path = "users/0b4a2f0e-1d4c-4c4a-9a1e-000000000002/logout";
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+
+  /* Groups, the admin events of other resources, and nothing at all. */
+  memset(&ev, 0, sizeof(ev));
+  ev.resource_type = KC_WH_RESOURCE_GROUP_MEMBERSHIP;
+  ev.operation_type = KC_WH_OP_CREATE;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  ev.resource_type = KC_WH_RESOURCE_GROUP;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  ev.resource_type = KC_WH_RESOURCE_ADMIN_EVENT;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  ev.resource_type = KC_WH_RESOURCE_UNKNOWN;
+  assert_int_equal(webhook_event_acted_on(&ev), 0);
+  assert_int_equal(webhook_event_acted_on(NULL), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -268,6 +355,7 @@ int main(void)
     cmocka_unit_test(test_credential_removal_purges),
     cmocka_unit_test(test_bad_username_is_dropped),
     cmocka_unit_test(test_relay_kind_round_trip),
+    cmocka_unit_test(test_events_acted_on),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

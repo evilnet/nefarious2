@@ -54,6 +54,8 @@ static int         cfg_legacy_secret = 0;
 static char       *cfg_realm_name = NULL;
 static void      (*cfg_on_reject)(const char *, const char *, void *) = NULL;
 static void       *cfg_reject_data = NULL;
+static int       (*cfg_acts_on)(const struct kc_webhook_event *, void *) = NULL;
+static void       *cfg_acts_on_data = NULL;
 /* The ids of accepted events.  Set up once, on the first init, and never
  * emptied by a later one: a rehash that re-creates the listener must not
  * forget an id whose signature is still fresh. */
@@ -130,6 +132,7 @@ static void send_response(int fd, int status, const char *message);
 static int  queue_event(const char *payload, size_t len);
 static void process_queue(void *data);
 static void dispatch_event(const char *payload, size_t payload_len);
+static void event_read(json_t *root, struct kc_webhook_event *out);
 
 /* ===================================================================
  * Utility: enum parsers
@@ -231,6 +234,8 @@ kc_webhook_init(const struct kc_webhook_config *config,
     cfg_realm_name = (config->realm_name && config->realm_name[0]) ? strdup(config->realm_name) : NULL;
     cfg_on_reject = config->on_reject;
     cfg_reject_data = config->reject_data;
+    cfg_acts_on = config->acts_on;
+    cfg_acts_on_data = config->acts_on_data;
     if (!replay_ring_ready) {
         kc_replay_ring_init(&replay_ring);
         replay_ring_ready = 1;
@@ -411,6 +416,8 @@ kc_webhook_shutdown(void)
     cfg_realm_name = NULL;
     cfg_on_reject = NULL;
     cfg_reject_data = NULL;
+    cfg_acts_on = NULL;
+    cfg_acts_on_data = NULL;
 
     event_callback = NULL;
     event_cb_data = NULL;
@@ -950,6 +957,30 @@ process_request(struct wh_conn *conn, const char **msg)
                 *msg = "Unauthorized";
                 return 401;
             }
+            /* An event the host does nothing with (a login, a token
+             * refresh, an admin event on something that is not a user:
+             * what an SPI set to send every event delivers) is answered
+             * here.  Its id is not kept and it is not queued: played back
+             * it would again do nothing, while kept, such events could
+             * fill the store and have the ones that matter (a delete, a
+             * disable, a changed credential) refused 503 until ids
+             * expire.  Everything above still holds for it: the signature
+             * and its window, the realm, the id rules, the start floor. */
+            if (cfg_acts_on) {
+                struct kc_webhook_event ev;
+                int acts;
+
+                event_read(root, &ev);
+                acts = cfg_acts_on(&ev, cfg_acts_on_data);
+                if (ev.representation)
+                    json_decref(ev.representation);
+                if (!acts) {
+                    stats.events_received++;
+                    stats.events_not_acted++;
+                    json_decref(root);
+                    return 200;
+                }
+            }
             switch (kc_replay_ring_check(&replay_ring, id, t_sig, now, replay_window)) {
             case KC_RING_REPLAY:
                 stats.events_replayed++;
@@ -1121,24 +1152,19 @@ process_queue(void *data)
  * Event dispatch: JSON parsing → callback
  * =================================================================== */
 
+/* Read a delivery's JSON into the event the host is shown: once when the
+ * request is answered (for acts_on), once when the queue hands it over.
+ * *out points into root, and its user_id into a static buffer, so it is
+ * good until the next call; out->representation, when set, is the
+ * caller's to json_decref. */
 static void
-dispatch_event(const char *payload, size_t payload_len)
+event_read(json_t *root, struct kc_webhook_event *out)
 {
-    json_t *root = NULL;
-    json_error_t error;
     struct kc_webhook_event event;
     /* Static buffer for user_id extraction (UUID = 36 chars) */
     static char user_id_buf[40];
 
     memset(&event, 0, sizeof(event));
-
-    /* Parse JSON */
-    root = json_loadb(payload, payload_len, 0, &error);
-    if (!root) {
-        kc_log_warning("kc_webhook: JSON parse error: %s", error.text);
-        stats.events_invalid++;
-        return;
-    }
 
     event.raw = root;
 
@@ -1273,6 +1299,26 @@ dispatch_event(const char *payload, size_t payload_len)
             }
         }
     }
+
+    *out = event;
+}
+
+static void
+dispatch_event(const char *payload, size_t payload_len)
+{
+    json_t *root = NULL;
+    json_error_t error;
+    struct kc_webhook_event event;
+
+    /* Parse JSON */
+    root = json_loadb(payload, payload_len, 0, &error);
+    if (!root) {
+        kc_log_warning("kc_webhook: JSON parse error: %s", error.text);
+        stats.events_invalid++;
+        return;
+    }
+
+    event_read(root, &event);
 
     /* Update stats */
     stats.last_event_time = time(NULL);

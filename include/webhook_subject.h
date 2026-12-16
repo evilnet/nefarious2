@@ -54,4 +54,15 @@ extern char webhook_relay_kind_for(enum WebhookSubjectKind kind);
  * purge-only line ('P') or anything unknown. */
 extern enum WebhookSubjectKind webhook_subject_kind_for_relay(char kind);
 
+/** Whether the ircd does anything with @a ev beyond noting it: a credential
+ * event, or a USER event whose subject kind is relayed (a delete, a
+ * disable or enable, an admin reset, a removed credential).  Everything
+ * else -- a login or logout, a token refresh, a created or edited user,
+ * an admin logout, a group -- is not acted on.  The webhook listener asks
+ * this before it keeps an event's id against replay (the acts_on of
+ * struct kc_webhook_config): an event this is 0 for takes no place in the
+ * replay store and never reaches the handler, so the handler
+ * (sasl_webhook.c) must act on nothing this is 0 for. */
+extern int webhook_event_acted_on(const struct kc_webhook_event *ev);
+
 #endif /* INCLUDED_webhook_subject_h */

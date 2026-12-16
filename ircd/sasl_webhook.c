@@ -720,22 +720,50 @@ static void nef_webhook_handle_event(const struct kc_webhook_event *event,
     handle_user_event(event);
     break;
 
-  case KC_WH_RESOURCE_USER_SESSION:
-  case KC_WH_RESOURCE_ADMIN_EVENT:
-    handle_session_event(event);
-    break;
-
-  case KC_WH_RESOURCE_GROUP_MEMBERSHIP:
-  case KC_WH_RESOURCE_GROUP:
-    /* No ChanServ in Nefarious — group events are X3's concern */
-    break;
-
   default:
+    /* Not reached: nef_webhook_acts_on() said no to every other kind, so
+     * the listener answered it and did not queue it. */
     log_write(LS_SYSTEM, L_DEBUG, 0,
               "WEBHOOK: Ignoring unhandled resource type: %s",
               event->resource_type_str ? event->resource_type_str : "unknown");
     break;
   }
+}
+
+/** The listener asks this of every authenticated event, before it keeps
+ * the event's id against replay and queues it.  An event nothing here acts
+ * on (webhook_event_acted_on(): a login or logout, a token refresh, a
+ * created or edited user, a group -- what an SPI set to send every event
+ * delivers) is noted now, and that is all the ircd does with it: the
+ * listener answers it 200, its id takes no place in the replay store, and
+ * nef_webhook_handle_event() never sees it.  So nothing reachable from
+ * nef_webhook_handle_event() may act on an event this returns 0 for: such
+ * an event can be played back. */
+static int nef_webhook_acts_on(const struct kc_webhook_event *event, void *data)
+{
+  (void)data;
+
+  if (webhook_event_acted_on(event))
+    return 1;
+
+  switch (event->resource_type) {
+  case KC_WH_RESOURCE_USER_SESSION:
+  case KC_WH_RESOURCE_ADMIN_EVENT:
+    handle_session_event(event);
+    break;
+
+  default:
+    /* A USER event that asks for nothing (created, edited without a
+     * change to "enabled", logged out by an admin), a group event (X3's
+     * concern: no ChanServ here), any other kind. */
+    log_write(LS_SYSTEM, L_DEBUG, 0,
+              "WEBHOOK: %s/%s for %s: nothing to do",
+              event->resource_type_str ? event->resource_type_str : "?",
+              event->operation_type_str ? event->operation_type_str : "?",
+              event->resource_path ? event->resource_path : "(no path)");
+    break;
+  }
+  return 0;
 }
 
 /* ---- Public API ---- */
@@ -779,6 +807,8 @@ int sasl_webhook_init(const struct kc_webhook_config *cfg_in)
   cfg = *cfg_in;
   cfg.on_reject = webhook_reject_notice;
   cfg.reject_data = NULL;
+  cfg.acts_on = nef_webhook_acts_on;
+  cfg.acts_on_data = NULL;
 
   if (kc_webhook_init(&cfg, nef_webhook_handle_event, NULL) != 0) {
     /* kc_webhook_init closed the previous listener before it failed: no
@@ -842,8 +872,10 @@ void sasl_webhook_report_stats(struct Client *to, const struct StatDesc *sd, cha
              "W :WEBHOOK listener: %lu connections (%lu active, %lu refused over the limit), %lu bytes",
              t.connections_total, t.connections_active, t.connections_rejected, t.bytes_received);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
-             "W :  Events: %lu authenticated, %lu processed, %lu invalid, %lu dropped (queue %lu)",
-             t.events_received, t.events_processed, t.events_invalid, t.events_dropped, t.queue_depth);
+             "W :  Events: %lu authenticated, %lu processed, %lu not acted on (answered, their "
+             "ids not kept), %lu invalid, %lu dropped (queue %lu)",
+             t.events_received, t.events_processed, t.events_not_acted, t.events_invalid,
+             t.events_dropped, t.queue_depth);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "W :  Refused: %lu bad or missing signature, %lu replayed, %lu other realm, "
              "%lu plain-secret (transition)",

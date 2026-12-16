@@ -52,10 +52,19 @@ static void fake_socket_remove(int fd)
   if (fd >= 0 && fd < MAX_FDS)
     fds[fd].used = 0;
 }
+/* The event queue's tick (the one timer armed for 0 ms; a connection's
+ * timeout is not), so a test can run the queue.  Armed once while events
+ * wait, so it is kept across tests. */
+static void (*queue_tick)(void *data);
+static void *queue_tick_data;
+
 static void *fake_timer_add(unsigned long ms, void (*cb)(void *data), void *data)
 {
-  (void)ms; (void)cb; (void)data;
   timers_added++;
+  if (ms == 0) {
+    queue_tick = cb;
+    queue_tick_data = data;
+  }
   return &dummy_timer;
 }
 static void fake_timer_cancel(void *h) { (void)h; }
@@ -89,9 +98,15 @@ static const struct kc_log_ops fake_log_ops = { fake_log };
 static int port;
 static int listener = -1;
 
+/* What the last event handed to the host carried. */
+static int events_seen;
+static char seen_user_id[64];
+
 static void on_event(const struct kc_webhook_event *ev, void *data)
 {
-  (void)ev; (void)data;
+  (void)data;
+  events_seen++;
+  snprintf(seen_user_id, sizeof(seen_user_id), "%s", ev->user_id ? ev->user_id : "");
 }
 
 static int free_port(void)
@@ -108,6 +123,13 @@ static int free_port(void)
   p = ntohs(a.sin_port);
   close(fd);
   return p;
+}
+
+/* What the host says it acts on: everything but a session event (a login). */
+static int host_acts_on(const struct kc_webhook_event *ev, void *data)
+{
+  (void)data;
+  return ev->resource_type != KC_WH_RESOURCE_USER_SESSION;
 }
 
 /* Start (or restart, as a rehash does) the listener on loopback.  batch
@@ -129,6 +151,7 @@ static void start_window(int batch, int window)
   cfg.secret = SECRET;
   cfg.batch_size = batch;
   cfg.signature_window = window;
+  cfg.acts_on = host_acts_on;
   assert_int_equal(kc_webhook_init(&cfg, on_event, NULL), 0);
   listener = -1;
   for (fd = 0; fd < MAX_FDS; fd++)
@@ -409,6 +432,62 @@ static void test_overlong_id_is_refused_on_the_legacy_path(void **s)
   start(0);                                          /* legacy off again */
 }
 
+/* Hand the host every queued event (earlier tests' too). */
+static void run_queue(void)
+{
+  struct kc_webhook_stats st;
+  int guard;
+
+  for (guard = 0; guard < 1000; guard++) {
+    kc_webhook_stats_get(&st);
+    if (!st.queue_depth)
+      return;
+    assert_non_null(queue_tick);
+    queue_tick(queue_tick_data);
+  }
+  fail_msg("the event queue never emptied");
+}
+
+#define LOGIN_EVENT(id) "{\"id\":\"" id "\",\"time\":1,\"realmName\":\"testnet\",\"type\":\"LOGIN\"," \
+                        "\"resourceType\":\"USER_SESSION\",\"operationType\":\"ACTION\"," \
+                        "\"userId\":\"0b4a2f0e-1d4c-4c4a-9a1e-000000000003\"}"
+
+/* An event the host does not act on (a login: what an SPI set to send
+ * every event delivers, one per password grant) is answered 200 without
+ * its id taking a place in the replay store, and is not handed to the
+ * host: such events cannot fill the store and have a delete or a disable
+ * refused 503.  Played back it is answered the same and still does
+ * nothing.  An event the host acts on is guarded as before. */
+static void test_event_not_acted_on_takes_no_slot(void **s)
+{
+  struct kc_webhook_stats before, st;
+  long long t = (long long)time(NULL);
+  char sig[128];
+  (void)s;
+  start(0);
+  run_queue();
+  events_seen = 0;
+  kc_webhook_stats_get(&before);
+
+  sign(LOGIN_EVENT("login-1"), t, sig, sizeof(sig));
+  assert_int_equal(post("/", LOGIN_EVENT("login-1"), sig), 200);
+  assert_int_equal(post("/", LOGIN_EVENT("login-1"), sig), 200);     /* the same bytes again */
+  kc_webhook_stats_get(&st);
+  assert_int_equal(st.replay_ids, before.replay_ids);
+  assert_int_equal(st.events_not_acted, before.events_not_acted + 2);
+  assert_int_equal(st.events_replayed, before.events_replayed);
+  assert_int_equal(st.queue_depth, 0);
+
+  sign(EVENT("acted-1"), t, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("acted-1"), sig), 200);
+  assert_int_equal(post("/", EVENT("acted-1"), sig), 401);           /* guarded: a replay */
+  kc_webhook_stats_get(&st);
+  assert_int_equal(st.replay_ids, before.replay_ids + 1);
+  assert_int_equal(st.events_not_acted, before.events_not_acted + 2);
+  run_queue();
+  assert_int_equal(events_seen, 1);                                  /* the delete, not the logins */
+}
+
 /* A vhost given as a host name that has an address of each family
  * (localhost: ::1 and 127.0.0.1) is bound on the IPv4 one, where it was
  * before an IPv6 address could be configured: this suite's client, like a
@@ -460,6 +539,7 @@ int main(void)
     cmocka_unit_test(test_exactly_full_first_read_is_parsed),
     cmocka_unit_test(test_too_large_is_refused),
     cmocka_unit_test(test_overlong_id_is_refused_on_the_legacy_path),
+    cmocka_unit_test(test_event_not_acted_on_takes_no_slot),
     cmocka_unit_test(test_host_name_is_bound_on_its_ipv4_address),
     cmocka_unit_test(test_ipv6_literal_is_bound),
   };

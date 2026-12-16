@@ -154,3 +154,20 @@ enum WebhookSubjectKind webhook_subject_kind_for_relay(char kind)
   default:                  return WH_SUBJECT_NONE;
   }
 }
+
+int webhook_event_acted_on(const struct kc_webhook_event *ev)
+{
+  struct WebhookSubject s;
+
+  if (!ev)
+    return 0;
+  switch (ev->resource_type) {
+  case KC_WH_RESOURCE_CREDENTIAL:
+    return 1;
+  case KC_WH_RESOURCE_USER:
+    /* The kinds that are relayed are the kinds that are acted on. */
+    return webhook_subject_resolve(ev, &s) && webhook_relay_kind_for(s.kind) != 0;
+  default:
+    return 0;
+  }
+}
