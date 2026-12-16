@@ -990,16 +990,16 @@ int sasl_restart_mechanism_allowed(int token)
  * it looks a session up through the client's CURRENT account, and a
  * member can carry another account than the one its session is filed
  * under.  A services rename (AC M from other than the user's server)
- * ends the session on the primary's server (bounce_account_renamed(),
- * #280), so a primary here no longer does after one.  A device here
- * still does: every server gives it its primary's new name, and its
- * primary's server did not end the session (the line did not reach it --
- * the burst gate -- or it runs an older build) or its BS X is still on
- * the way.  So does a member after a switch announced by its own server
- * (an older build or a race; m_account.c applies it and warns, and the
- * session keeps its name) -- read as no member, a further switch would
- * leave that session's primary on another account than its devices
- * (#219's shape). */
+ * no longer leaves a primary of ours so: its session ends here
+ * (bounce_account_renamed(), #280).  And it renames no device, on any
+ * server: the alias update looks the session up through the primary's
+ * new name and finds none, so a device keeps the name its session is
+ * filed under and still finds it.  What still leaves a member so is a
+ * switch announced by the member's own server (an older build or a
+ * race; m_account.c applies it and warns, and the session keeps its
+ * name) -- read as no member, a further switch would leave that
+ * session's primary on another account than its devices (#219's
+ * shape). */
 static int sasl_session_member(struct Client *sptr)
 {
   return bounce_client_in_session(sptr) || IsBouncerHold(sptr);

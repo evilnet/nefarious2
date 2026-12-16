@@ -1434,9 +1434,10 @@ extern int bounce_client_in_session(struct Client *c);
  * build applies it and ends nothing: the session stays filed under the
  * former name with a primary that no longer finds it, as before.  A
  * holder the line does not reach (a split, the burst gate) keeps its
- * session whole under the former name, while the servers the line did
- * reach know the user under the new one and no longer find their copy of
- * the session through it.  Services that send no line rename nothing.
+ * session whole under the former name, while on the servers the line did
+ * reach the primary carries the new one and no longer finds its session
+ * through it (the devices keep the former name everywhere: nothing
+ * renames them).  Services that send no line rename nothing.
  * @param[in] c           The renamed client.
  * @param[in] old_account Its former account.
  * @return 1 when @a c is a held ghost of ours whose session ended: the

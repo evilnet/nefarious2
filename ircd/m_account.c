@@ -328,9 +328,11 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
            * nick collision killed both (#280).  Account names are not
            * reused and renames are not offered to users, so the session
            * does not follow the name: it ends here, under the name it was
-           * filed under, before the devices would be told the new one --
-           * they leave, every server hears the usual BS X -- and the
-           * primary carries on under the new name outside any session.
+           * filed under -- its devices leave, every server hears the usual
+           * BS X -- and the primary carries on under the new name outside
+           * any session.  (No device is renamed, here or elsewhere: the
+           * alias update below finds a session through the primary's
+           * current name, and there is none under the new one.)
            * A held ghost has no connection to carry on with: it leaves
            * below, once the change is relayed. */
           if (services_rename)
