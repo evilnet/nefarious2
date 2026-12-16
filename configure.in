@@ -1098,8 +1098,11 @@ if test x"$unet_cv_enable_keycloak" = xauto; then
   fi
 fi
 
-dnl KC_SRC carries the vendored ircd/kc sources (and webhook_subject.c,
-dnl whose header pulls in kc/kc_webhook.h and so jansson) into ircd/Makefile.in's
+dnl KC_SRC carries the vendored ircd/kc sources, the webhook listener
+dnl (webhook_listener.c and webhook_sig.c: the ircd's own files, built on
+dnl the client's event interface, not part of the vendored client) and
+dnl webhook_subject.c (whose header pulls in webhook_listener.h and so
+dnl jansson) into ircd/Makefile.in's
 dnl IRCD_SRC, and KC_CMOCKA_TESTPROGS carries the kc cmocka suites
 dnl (kc_url_cmocka kc_base64_cmocka kc_cache_cmocka kc_jwt_cmocka
 dnl kc_cred_derive_cmocka kc_error_classify_cmocka kc_keycloak_cmocka, plus
@@ -1119,7 +1122,7 @@ if test x"$unet_cv_enable_keycloak" = xyes; then
   AC_CHECK_LIB([jansson], [json_object], [],
     [AC_MSG_ERROR([libjansson is required for --enable-keycloak])])
 
-  KC_SRC="kc/kc.c kc/kc_base64.c kc/kc_cache.c kc/kc_cred_derive.c kc/kc_error_classify.c kc/kc_http.c kc/kc_http_sync.c kc/kc_jwt.c kc/kc_keycloak.c kc/kc_url.c kc/kc_webhook.c kc/kc_webhook_sig.c webhook_subject.c"
+  KC_SRC="kc/kc.c kc/kc_base64.c kc/kc_cache.c kc/kc_cred_derive.c kc/kc_error_classify.c kc/kc_http.c kc/kc_http_sync.c kc/kc_jwt.c kc/kc_keycloak.c kc/kc_url.c webhook_listener.c webhook_sig.c webhook_subject.c"
   KC_CMOCKA_TESTPROGS="kc_url_cmocka kc_base64_cmocka kc_cache_cmocka kc_jwt_cmocka kc_cred_derive_cmocka kc_error_classify_cmocka kc_keycloak_cmocka kc_http_cmocka ircd_kc_adapter_cmocka webhook_subject_cmocka kc_webhook_sig_cmocka"
 
   AC_DEFINE([USE_LIBKC], , [Define if Keycloak support (in-tree ircd/kc) is built])

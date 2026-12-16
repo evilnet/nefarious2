@@ -13,7 +13,7 @@
 
 #include "account_id.h"
 #include "webhook_eventlog.h"   /* the WH_RELAY_* kind letters */
-#include "kc/kc_webhook.h"
+#include "webhook_listener.h"
 
 enum WebhookSubjectKind {
   WH_SUBJECT_NONE = 0,        /**< nothing for the ircd to do */

@@ -1,5 +1,5 @@
 /*
- * kc_webhook_sig.h - signature check and replay ring for the webhook listener.
+ * webhook_sig.h - signature check and replay ring for the webhook listener.
  *
  * The SPI signs every delivery: X-Webhook-Signature: t=<unix>,v1=<hex
  * HMAC-SHA256(secret, "<t>." + body)>.  Verify in constant time, within a

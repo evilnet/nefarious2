@@ -1,8 +1,8 @@
 /*
- * kc_webhook_sig.c - signature check and replay ring for the webhook listener.
- * See kc/kc_webhook_sig.h.  Pure: OpenSSL and libc only.
+ * webhook_sig.c - signature check and replay ring for the webhook listener.
+ * See webhook_sig.h.  Pure: OpenSSL and libc only.
  */
-#include <kc/kc_webhook_sig.h>
+#include "webhook_sig.h"
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>

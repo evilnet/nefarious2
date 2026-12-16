@@ -6,7 +6,8 @@
  * Receives admin events from Keycloak and invalidates auth caches,
  * kills sessions on account disable/delete, etc.
  *
- * TCP/HTTP/JSON infrastructure is provided by libkc's kc_webhook module.
+ * TCP/HTTP/JSON infrastructure is provided by the kc_webhook module
+ * (webhook_listener.c).
  * This module provides the business-logic callback.
  *
  * This program is free software; you can redistribute it and/or modify

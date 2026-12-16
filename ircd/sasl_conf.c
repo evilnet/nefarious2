@@ -36,7 +36,7 @@
 
 #ifdef USE_LIBKC
 #include <kc/kc_keycloak.h>
-#include <kc/kc_webhook.h>
+#include "webhook_listener.h"
 #endif
 
 /* Buffer sizes — tracked separately so we don't bake an opaque magic number

@@ -1,5 +1,5 @@
 /*
- * kc_webhook.c - Keycloak webhook HTTP server for libkc
+ * webhook_listener.c - Keycloak webhook HTTP server
  *
  * Generic TCP listener with HTTP/1.1 parsing, secret validation,
  * async event queue, and JSON event parsing. Extracted from X3's
@@ -10,7 +10,7 @@
  */
 
 #include <kc/kc.h>
-#include <kc/kc_webhook.h>
+#include "webhook_listener.h"
 
 #include <string.h>
 #include <stdlib.h>

@@ -1,5 +1,5 @@
 /* cmocka suite for the webhook signature check and the replay ring
- * (include/kc/kc_webhook_sig.h).  The vector is shared with the SPI's
+ * (include/webhook_sig.h).  The vector is shared with the SPI's
  * WebhookSignatureTest, so both sides agree on the bytes that are signed. */
 #include <stdarg.h>
 #include <stddef.h>
@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <cmocka.h>
 
-#include "../../include/kc/kc_webhook_sig.h"
+#include "../../include/webhook_sig.h"
 
 #define SECRET "x3-webhook-secret"
 #define T      1790200000LL

@@ -1,5 +1,5 @@
 /*
- * kc_webhook.h - Keycloak webhook HTTP server for libkc
+ * webhook_listener.h - Keycloak webhook HTTP server
  *
  * Generic TCP listener, HTTP/1.1 parsing, secret validation, event queuing,
  * and JSON event parsing. The host application provides a callback to handle
@@ -25,7 +25,7 @@
 #include <stddef.h>
 #include <time.h>
 #include <jansson.h>
-#include <kc/kc_webhook_sig.h>
+#include "webhook_sig.h"
 
 /* Resource types from Keycloak admin events */
 enum kc_webhook_resource_type {

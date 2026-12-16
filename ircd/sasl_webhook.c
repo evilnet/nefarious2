@@ -3,7 +3,8 @@
  * Copyright (C) 2026 Afternet Development
  *
  * Keycloak webhook handler for Nefarious.
- * Business-logic callback on top of libkc's kc_webhook TCP/HTTP server.
+ * Business-logic callback on top of the kc_webhook TCP/HTTP server
+ * (webhook_listener.c).
  *
  * Events handled:
  *   - Password change  → invalidate auth caches for user (by name)
@@ -182,7 +183,7 @@ void sasl_webhook_link_catchup(struct Client *cptr)
 #include "bouncer_session.h"
 
 #include <jansson.h>
-#include <kc/kc_webhook.h>
+#include "webhook_listener.h"
 
 static int webhook_initialized = 0;
 

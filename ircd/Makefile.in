@@ -87,14 +87,17 @@ UMKPASSWD_SRC = ${CRYPTO_SRC} \
 	memdebug.c \
 	umkpasswd.c
 
-# The KC_SRC list below is the vendored ircd/kc/*.c sources plus
-# webhook_subject.c (its header includes kc/kc_webhook.h, so jansson).  configure
-# substitutes them only under --enable-keycloak, and nothing otherwise:
-# unlike every other optional consumer (sasl_auth.c, ircd_kc_adapter.c,
-# ...) the kc/ sources are verbatim from evilnet/libkc and carry no
-# #ifdef USE_LIBKC, so they must be gated at the source-list level or a
-# default (keycloak-disabled) build fails to link against libcurl and
-# libjansson.  See configure.in's Keycloak block.
+# The KC_SRC list below is the vendored ircd/kc/*.c sources plus the
+# webhook listener (webhook_listener.c, webhook_sig.c: the ircd's own
+# files, which need the client's event interface and jansson) and
+# webhook_subject.c (its header includes webhook_listener.h, so jansson).
+# configure substitutes them only under --enable-keycloak, and nothing
+# otherwise: unlike every other optional consumer (sasl_auth.c,
+# ircd_kc_adapter.c, ...) the kc/ sources are verbatim from evilnet/libkc
+# and carry no #ifdef USE_LIBKC (nor do the webhook files), so they must
+# be gated at the source-list level or a default (keycloak-disabled) build
+# fails to link against libcurl and libjansson.  See configure.in's
+# Keycloak block.
 IRCD_SRC = \
 	batch_meter.c \
 	bouncer_session.c \
@@ -387,6 +390,12 @@ all:
 # separate .so.  Including an ircd header here collapses that seam, so it is
 # a build error.  See .claude/para/projects/libkc-ircd-merge.md in the
 # testnet superproject.
+#
+# The webhook listener (webhook_listener.c and webhook_sig.c, with their
+# headers include/webhook_listener.h and include/webhook_sig.h) is not part
+# of that subtree: it is the ircd's own code, built on kc_event_ops, kept
+# beside the other ircd sources and not checked here.  It may include ircd
+# headers.
 #
 # The rule is an ALLOW-LIST, not a deny-list: an ircd header is
 # structurally indistinguishable from a system header (<client.h> vs
