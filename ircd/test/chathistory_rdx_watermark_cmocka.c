@@ -15,7 +15,14 @@
  *    restamped (touch), judged as of when it came back; one that leaves
  *    before its burst ended is not touched, on any link;
  *  - so C, split before B's round completes, is asked on its return from
- *    C's mark, not from where B's round left B's.
+ *    C's mark, not from where B's round left B's;
+ *  - a round goes out under an id of its store's own, and that store owes
+ *    its E (H6); a store that leaves with its round out is counted off at
+ *    once: the round ends from its timer, moved to now, cut and not timed
+ *    out, moves no mark and arms no retry -- not even for a store back
+ *    under the same numeric before the old round ends, by either of the
+ *    two marks the departure leaves (the request's store_left, the
+ *    catch-up's own left).
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -107,9 +114,17 @@ void timer_add(struct Timer *t, EventCallBack cb, void *data, enum TimerType typ
 }
 void timer_del(struct Timer *t) { (void)t; }
 /* A round whose store left is ended from its timer, moved to now. */
+static int timer_chgs;
+static struct Timer *timer_chg_timer;
+static enum TimerType timer_chg_type;
+static time_t timer_chg_to;
+
 void timer_chg(struct Timer *t, enum TimerType type, time_t value)
 {
-  (void)t; (void)type; (void)value;
+  timer_chgs++;
+  timer_chg_timer = t;
+  timer_chg_type = type;
+  timer_chg_to = value;
 }
 
 /* What the receive windows and ISUPPORT are told is not these cases'. */
@@ -162,7 +177,12 @@ void replay_start_batch(struct Client *p0, const char *p1, struct HistoryMessage
 /* ---- the wire: every CH Q * D asked ------------------------------- */
 
 #define MAX_ASKS 16
-static struct { struct Client *to; uint64_t since; char reqid[32]; } asks[MAX_ASKS];
+static struct {
+  struct Client *to;
+  uint64_t since;
+  char reqid[32];           /**< the id on the wire */
+  char dest[8];             /**< the destination numeric on the wire */
+} asks[MAX_ASKS];
 static int nasks;
 
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
@@ -178,8 +198,8 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   vsnprintf(line, sizeof line, pattern, vl);
   va_end(vl);
   assert_true(nasks < MAX_ASKS);
-  assert_int_equal(sscanf(line, "Q * D %llu %d %31s", &since, &limit,
-                          asks[nasks].reqid), 3);
+  assert_int_equal(sscanf(line, "Q * D %llu %d %31s %7s", &since, &limit,
+                          asks[nasks].reqid, asks[nasks].dest), 4);
   asks[nasks].to = to;
   asks[nasks].since = since;
   nasks++;
@@ -300,6 +320,7 @@ static int setup(void **state)
   cli_connect(&store_c) = &conn_c;
   c_linked = 1;
   nasks = nmarks = nsets = ntouches = 0;
+  timer_chgs = 0;
   for (i = 0; i < MAX_FED_REQUESTS; i++)
     assert_null(fed_requests[i]);
   return 0;
@@ -462,6 +483,137 @@ static void a_store_that_left_before_its_burst_ended_is_not_touched(void **state
   assert_int_equal(touch_back[1], T0 + 400);
 }
 
+/* ------------------------------------------------------------------ */
+/* A round and the store it asked (H6)                                 */
+/* ------------------------------------------------------------------ */
+
+/** A round goes to its store under an id of that store's own -- the
+ * request's, '.', the store's numeric -- and addressed to it; the store is
+ * the one that owes the round its E, and nobody else. */
+static void a_round_is_asked_under_its_store_s_own_id(void **state)
+{
+  struct FedRequest *req;
+  char want[48];
+  int i;
+
+  (void)state;
+  advertise(&store_b, 1);
+  assert_int_equal(nasks, 1);
+  req = request_of(0);
+  snprintf(want, sizeof want, "%s.BB", req->reqid);
+  assert_string_equal(asks[0].reqid, want);
+  assert_string_equal(asks[0].dest, "BB");
+  for (i = 0; i < MAX_AD_SERVERS; i++) {
+    assert_int_equal(FlagHas(&req->owed, i) != 0, i == server_ad_index(&store_b));
+    assert_false(FlagHas(&req->k_owed, i) != 0);
+  }
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 0);
+}
+
+/** The round's timer runs, as timer_run runs one: its expiry. */
+static void timer_expires(struct FedRequest *req)
+{
+  struct Event ev;
+
+  memset(&ev, 0, sizeof ev);
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &req->timer;
+  t_data(&req->timer) = req;
+  fed_timeout_callback(&ev);
+}
+
+/** A store leaves with its round out.  The round is counted off at once:
+ * cut, with nothing left to wait for, its timer moved to now.  When that
+ * runs the round is not timed out (nobody waited for the store), moves no
+ * mark and arms no retry; the store's return asks from its own mark. */
+static void a_round_whose_store_left_ends_at_once(void **state)
+{
+  struct FedRequest *req;
+  unsigned long off = fed_stores_counted_off;
+  int idx = server_ad_index(&store_b);
+
+  (void)state;
+  history_redact_watermark_set("b.test", MS(T0 - 600));
+  nsets = 0;
+  advertise(&store_b, 1);
+  assert_int_equal(nasks, 1);
+  req = request_of(0);
+  assert_false(req->store_left);
+  assert_int_equal(timer_chgs, 0);
+
+  CurrentTime = T0 + 2;
+  clear_server_ad(&store_b);
+  assert_true(req->store_left);
+  assert_true(req->cut);
+  assert_int_equal(req->servers_pending, 0);
+  assert_int_equal(fed_stores_counted_off, off + 1);
+  assert_int_equal(timer_chgs, 1);
+  assert_ptr_equal(timer_chg_timer, &req->timer);
+  assert_int_equal(timer_chg_type, TT_ABSOLUTE);
+  assert_int_equal(timer_chg_to, T0 + 2);
+
+  timer_expires(req);
+  assert_false(req->timed_out);
+  assert_int_equal(nsets, 0);
+  assert_null(rdx_retry[idx]);
+  free_fed_request(req);                        /* the timer's ET_DESTROY */
+
+  CurrentTime = T0 + 60;
+  advertise(&store_b, 1);
+  assert_int_equal(nasks, 2);
+  assert_ptr_equal(asks[1].to, &store_b);
+  assert_int_equal(asks[1].since, MS(T0 - 600) - 60000);
+}
+
+/** B leaves with its round out and is back under its numeric, its return
+ * asking again, before the old round ends (cut).  Does the old round's
+ * end arm a retry for the store now there?  The departure set two marks,
+ * the request's (store_left) and the catch-up's own (left): each is kept
+ * as set, or cleared by hand. */
+static int the_old_round_arms_a_retry(int store_left, int rc_left)
+{
+  struct FedRequest *old;
+  struct RdxCatchup *rc;
+  int idx = server_ad_index(&store_b), armed;
+
+  nasks = 0;
+  advertise(&store_b, 1);
+  old = request_of(0);
+  rc = (struct RdxCatchup *)old->cb_data;
+  clear_server_ad(&store_b);
+  assert_true(old->store_left);
+  assert_true(rc->left);
+  advertise(&store_b, 1);                       /* back: its own round */
+  assert_int_equal(nasks, 2);
+  assert_null(rdx_retry[idx]);
+
+  if (!store_left)
+    old->store_left = 0;
+  if (!rc_left)
+    rc->left = 0;
+  timer_expires(old);
+  armed = rdx_retry[idx] && rdx_retry[idx]->armed;
+  free_fed_request(old);
+
+  answer(1, 0, 0);                              /* the return's own round */
+  clear_server_ad(&store_b);
+  return armed;
+}
+
+/** The old round of a store that left and came back arms no retry for the
+ * store now there -- that store's own return owns the next round and any
+ * retry -- by either mark alone.  With neither, a cut round of a linked
+ * store asks again, as any cut round does. */
+static void an_old_round_leaves_the_retry_to_the_store_s_return(void **state)
+{
+  (void)state;
+  assert_false(the_old_round_arms_a_retry(1, 1));   /* as the departure leaves them */
+  assert_false(the_old_round_arms_a_retry(1, 0));   /* the request's mark alone */
+  assert_false(the_old_round_arms_a_retry(0, 1));   /* the catch-up's alone */
+  assert_true(the_old_round_arms_a_retry(0, 0));    /* what they prevent */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -470,6 +622,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_continuing_round_and_the_retry_stay_with_their_store,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_that_left_before_its_burst_ended_is_not_touched,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_round_is_asked_under_its_store_s_own_id,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_round_whose_store_left_ends_at_once,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(an_old_round_leaves_the_retry_to_the_store_s_return,
                                     setup, teardown),
   };
 

@@ -514,10 +514,14 @@ static int setup(void **state)
   return 0;
 }
 
+static void the_store_goes(void);
+
 static int teardown(void **state)
 {
   while (nlines > 0)
     free(lines[--nlines]);
+  if (server_ads[2 * 64 + 3])
+    the_store_goes();   /* an asking-side case that failed midway left it */
   return 0;
 }
 
@@ -1307,6 +1311,148 @@ static void the_autoreplay_page_carries_the_identity_token(void **state)
   the_store_goes();
 }
 
+/* ------------------------------------------------------------------ */
+/* The asking side: the id a query goes out under, and who then owes   */
+/* ------------------------------------------------------------------ */
+
+#define CD_INDEX (2 * 64 + 3)           /* the one store linked */
+
+/** The one request out.  It asked CD on its page leg and nobody else: CD
+ * owes it one E there, nobody owes the children leg, and what the request
+ * waits for is what it sent (fed_note_asked, at the send site). */
+static struct FedRequest *the_request_that_asked_cd(void)
+{
+  struct FedRequest *req = NULL;
+  int i;
+
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i]) {
+      assert_null(req);
+      req = fed_requests[i];
+    }
+  assert_non_null(req);
+  for (i = 0; i < MAX_AD_SERVERS; i++) {
+    assert_int_equal(FlagHas(&req->owed, i) != 0, i == CD_INDEX);
+    assert_false(FlagHas(&req->k_owed, i) != 0);
+  }
+  assert_int_equal(req->servers_pending, 1);
+  assert_int_equal(req->k_pending, 0);
+  return req;
+}
+
+/** The only line sent is @a fmt, whose one %s is the request's id as it
+ * went to CD: its own, '.', CD (fed_wire_id).  A reply counts under that
+ * id alone (fed_reply_request). */
+static void assert_sent_under_cd_s_id(const struct FedRequest *req, const char *fmt)
+{
+  char wire[64], want[512];
+
+  snprintf(wire, sizeof(wire), "%s.CD", req->reqid);
+  snprintf(want, sizeof(want), fmt, wire);
+  assert_lines(1, want);
+}
+
+static void the_request_goes(struct FedRequest *req)
+{
+  req->timer_active = 0;
+  free_fed_request(req);
+  the_store_goes();
+}
+
+/** A page: asked under the store's own id, and the store owes its E. */
+static void a_page_is_asked_under_the_store_s_own_id(void **state)
+{
+  struct FedRequest *req;
+  char fmt[128];
+
+  a_store_is_linked();
+  assert_non_null(start_fed_query(&requester, "#chan", "#chan", "LATEST",
+                                  "*", 50, NULL, 0, 0, NULL, 1));
+  req = the_request_that_asked_cd();
+  snprintf(fmt, sizeof(fmt), "Q #chan L * 50 %%s CD * PABAAB %x :Aann",
+           requester_type_mask(&requester));
+  assert_sent_under_cd_s_id(req, fmt);
+  the_request_goes(req);
+}
+
+/** The REDACT lookup (EXACT) is addressed to each store, as the other
+ * queries are -- Q <chan> X M<msgid> 1 <id>.<YY> <YY> -- not sent to the
+ * direct links to relay on, so the store that answers is one recorded as
+ * asked. */
+static void the_redact_lookup_is_addressed_to_the_store(void **state)
+{
+  struct FedRequest *req;
+
+  a_store_is_linked();
+  assert_int_equal(start_redact_fed_query(&requester, NULL, "#chan", "AB-1",
+                                          NULL, 0, 0), 0);
+  req = the_request_that_asked_cd();
+  assert_sent_under_cd_s_id(req, "Q #chan X MAB-1 1 %s CD");
+  the_request_goes(req);
+}
+
+/** TARGETS: the same. */
+static void a_targets_query_is_asked_under_the_store_s_own_id(void **state)
+{
+  struct FedRequest *req;
+
+  a_store_is_linked();
+  req = start_fed_targets_query(&requester, "1700000000.000", "1700000100.000",
+                                1700000000000ULL, 1700000100000ULL, 50, NULL, 0);
+  assert_non_null(req);
+  assert_ptr_equal(the_request_that_asked_cd(), req);
+  assert_sent_under_cd_s_id(req, "Q * T 1700000000.000,1700000100.000 50 %s CD * "
+                                 "PABAAB 0 :Aann");
+  the_request_goes(req);
+}
+
+/** SEARCH: the same. */
+static void a_search_is_asked_under_the_store_s_own_id(void **state)
+{
+  struct FedRequest *req;
+  struct SearchMatch sm;
+  char text[] = "needle", fmt[128];
+
+  a_store_is_linked();
+  memset(&sm, 0, sizeof(sm));
+  sm.text = text;
+  req = start_fed_search(&requester, "#chan", "#chan", "1700000100.000", NULL,
+                         50, &sm, NULL, 0);
+  assert_non_null(req);
+  assert_ptr_equal(the_request_that_asked_cd(), req);
+  snprintf(fmt, sizeof(fmt), "Q #chan S 1700000100.000 50 %%s CD * PABAAB %x "
+           ":text=needle", requester_type_mask(&requester));
+  assert_sent_under_cd_s_id(req, fmt);
+  the_request_goes(req);
+}
+
+/** The bouncer's replay asks each channel's page the same way. */
+static void the_autoreplay_page_is_asked_under_the_store_s_own_id(void **state)
+{
+  static char chanbuf[sizeof(struct Channel) + 8];
+  struct Channel *chptr = (struct Channel *)chanbuf;
+  struct Membership member;
+  struct AutoReplayContext *ctx;
+  struct FedRequest *req;
+
+  a_store_is_linked();
+  memset(chanbuf, 0, sizeof(chanbuf));
+  strcpy(chptr->chname, "#chan");
+  memset(&member, 0, sizeof(member));
+  member.channel = chptr;
+  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(*ctx));
+  strcpy(ctx->client_yxx, "CDAAB");
+  ctx->cursor = &member;
+  ctx->limit = 50;
+  ctx->type_mask = 5;
+  autoreplay_next_channel(ctx);
+  req = the_request_that_asked_cd();
+  assert_sent_under_cd_s_id(req, "Q #chan L * 50 %s CD * PCDAAB 5 :Aann");
+  req->cb_data = NULL;                  /* the context is this case's */
+  MyFree(ctx);
+  the_request_goes(req);
+}
+
 /** The limit text, as the responder answers it. */
 static void the_page_limit_is_read_into_a_bounded_range(void **state)
 {
@@ -1451,6 +1597,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_channel_page_carries_the_identity_token, setup, teardown),
     cmocka_unit_test_setup_teardown(a_private_page_carries_no_identity_token, setup, teardown),
     cmocka_unit_test_setup_teardown(the_autoreplay_page_carries_the_identity_token, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_page_is_asked_under_the_store_s_own_id, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_redact_lookup_is_addressed_to_the_store, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_targets_query_is_asked_under_the_store_s_own_id, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_is_asked_under_the_store_s_own_id, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_autoreplay_page_is_asked_under_the_store_s_own_id, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_requester_the_walk_is_unfiltered, setup, teardown),
     cmocka_unit_test_setup_teardown(the_limit_is_cut_to_what_a_requester_keeps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_limit_within_the_bound_is_kept, setup, teardown),
@@ -1500,6 +1651,24 @@ static void never(const char *what)
   print_error("%s() reached: not the SEARCH responder's path\n", what);
   abort();
 }
+
+/* What the completions of the asking side's requests call (the REDACT
+ * lookup's, a SEARCH's): those cases end at the query sent. */
+char *generate_msgid(char *p0, size_t p1) { never("generate_msgid"); }
+uint64_t history_event_time_ms(struct Client *p0) { never("history_event_time_ms"); }
+char *history_forward_encode(char *p0, size_t p1, const char *p2, const char *p3) { never("history_forward_encode"); }
+int history_message_is_redacted(const char *p0, const char *p1) { never("history_message_is_redacted"); }
+const char *history_owner_of(char *p0, size_t p1, struct Client *p2) { never("history_owner_of"); }
+int pm_row_is_own(struct Client *p0, const struct HistoryMessage *p1) { never("pm_row_is_own"); }
+void redact_announce_local(struct Client *p0, struct Channel *p1, const char *p2, const char *p3, uint64_t p4, const char *p5) { never("redact_announce_local"); }
+enum redact_auth redact_authorize(const struct redact_auth_in *p0, long *p1) { never("redact_authorize"); }
+void redact_echo_requester(struct Client *p0, const char *p1, const char *p2, const char *p3) { never("redact_echo_requester"); }
+void send_fail(struct Client *p0, const char *p1, const char *p2, const char *p3, const char *p4) { never("send_fail"); }
+void send_labeled_ack(struct Client *p0) { never("send_labeled_ack"); }
+void sendcmdto_set_client_event(const char *p0, uint64_t p1) { never("sendcmdto_set_client_event"); }
+void sendcmdto_set_client_msgid(const char *p0) { never("sendcmdto_set_client_msgid"); }
+void sendcmdto_set_s2s_tags(uint64_t p0, const char *p1) { never("sendcmdto_set_s2s_tags"); }
+void sendcmdto_want_s2s_tags(int p0) { never("sendcmdto_want_s2s_tags"); }
 
 void add_isupport_i(const char *p0, int p1) { never("add_isupport_i"); }
 /* A store asked owes its E under its own index (fed_note_asked): the
