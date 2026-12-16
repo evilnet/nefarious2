@@ -54,8 +54,10 @@ static int peer_missing;          /**< history_recv_peer_missing() */
 static int received;              /**< history_recv_covers() */
 static uint64_t live_floor_ms;    /**< history_live_floor_ms() */
 static uint64_t trimmed_ms;       /**< history_trimmed_floor_ms() */
+static uint64_t forward_ms;       /**< HLC_MAX_FORWARD_MS (0: no bound) */
 
 time_t stale_limit(void) { return stale_limit_clamp(stale_after); }
+uint64_t hlc_max_forward_ms(void) { return forward_ms; }
 
 /* The disk (history_recv_absences_put): each store's last row. */
 #define ROWS 4
@@ -168,6 +170,16 @@ static void restart(time_t alive)
                                rows[i].n, alive);
 }
 
+/** The disk holds one row: store @a name, linked since @a linked, with no
+ * absence. */
+static void linked_row(const char *name, time_t linked)
+{
+  memset(rows, 0, sizeof rows);
+  snprintf(rows[0].name, sizeof rows[0].name, "%s", name);
+  rows[0].present = 1;
+  rows[0].linked = linked;
+}
+
 static int row_of(const char *name)
 {
   int i;
@@ -201,6 +213,7 @@ static int setup(void **state)
   received = 1;
   live_floor_ms = 0;
   trimmed_ms = 0;
+  forward_ms = 60000;
   put_fails = 0;
   put_count = 0;
   each_partial = 0;
@@ -837,9 +850,10 @@ static void the_boot_keeps_an_open_one_at_a_closed_start(void **state)
   assert_int_equal(rows[row_of("c.test")].n, 2);
 }
 
-/** A heartbeat later than the boot (the clock stepped back across the
- * restart): a store linked then is away from its link time, not from the
- * boot, so the downtime is covered. */
+/** A heartbeat later than the boot by more than the HLC may lead the wall
+ * clock (the clock stepped back across the restart): a store linked then
+ * is away from its link time, not from the boot, so the downtime is
+ * covered. */
 static void a_heartbeat_past_the_boot_falls_back_to_the_link(void **state)
 {
   int open_hit;
@@ -850,6 +864,110 @@ static void a_heartbeat_past_the_boot_falls_back_to_the_link(void **state)
   assert_true(store_away_now());
   assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));
   assert_true(open_hit);
+}
+
+/** A heartbeat a little later than the boot is the HLC's lead over the
+ * wall clock (a peer's clock runs ahead, and the restart was quicker than
+ * that lead): the run was up no earlier than the heartbeat less the most
+ * the HLC may lead (HLC_MAX_FORWARD_MS), and a store linked for a day is
+ * away from then -- not for the day it was linked. */
+static void a_heartbeat_just_past_the_boot_opens_near_the_boot(void **state)
+{
+  int open_hit, r;
+
+  absence_close(&srv_c);                          /* c linked at T0 */
+  CurrentTime = T0 + DAY;                         /* the boot, a day later */
+  restart(T0 + DAY + 30);                         /* the heartbeat: 30 s past it */
+  assert_true(store_away_now());
+  r = row_of("c.test");
+  assert_int_equal(rows[r].n, 1);
+  assert_int_equal(rows[r].iv[0], T0 + DAY - 30); /* the heartbeat less 60 s */
+  assert_int_equal(rows[r].iv[1], 0);
+  assert_int_equal(rows[r].iv[2], T0 + DAY);      /* known so since the boot */
+  assert_false(overlaps(T0 + 3600, T0 + DAY - 31, &open_hit));
+  assert_true(overlaps(T0 + DAY - 5, T0 + DAY, &open_hit));   /* the downtime */
+  assert_true(open_hit);
+  CurrentTime = T0 + DAY + 3;
+  absence_close(&srv_c);                          /* back */
+  assert_false(overlaps(T0 + 3600, T0 + DAY - 31, &open_hit));
+}
+
+/** The same lead at its limit, and one second past it: the heartbeat less
+ * the bound is the boot itself, then the link time. */
+static void the_lead_is_bounded_by_the_forward_bound(void **state)
+{
+  absence_close(&srv_c);                          /* c linked at T0 */
+  CurrentTime = T0 + DAY;
+  restart(T0 + DAY + 60);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0 + DAY);
+  absence_close(&srv_c);
+  assert_int_equal(rows[row_of("c.test")].linked, T0 + DAY);
+  CurrentTime = T0 + 2 * DAY;
+  restart(T0 + 2 * DAY + 61);
+  assert_int_equal(rows[row_of("c.test")].n, 2);
+  assert_int_equal(rows[row_of("c.test")].iv[3], T0 + DAY);   /* its link time */
+  assert_int_equal(rows[row_of("c.test")].iv[4], 0);
+}
+
+/** The bound is the setting's: with a shorter one a heartbeat 30 s past
+ * the boot is no HLC lead, and with none (0) the HLC may lead by any time,
+ * so no heartbeat past the boot says when the run went down: the link time
+ * does. */
+static void a_lead_past_the_setting_falls_back_to_the_link(void **state)
+{
+  CurrentTime = T0 + DAY;
+  forward_ms = 10000;
+  linked_row("c.test", T0);                       /* c linked at T0 */
+  restart(T0 + DAY + 30);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0);
+  forward_ms = 0;
+  linked_row("c.test", T0);
+  restart(T0 + DAY + 5);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0);
+  forward_ms = 10500;                             /* read as whole seconds, up */
+  linked_row("c.test", T0);
+  restart(T0 + DAY + 11);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0 + DAY);
+}
+
+/** A store that linked later than the heartbeat less the bound is away
+ * from when it linked: never from before. */
+static void a_lead_never_reaches_before_the_link(void **state)
+{
+  CurrentTime = T0 + DAY - 10;
+  absence_close(&srv_c);                          /* c linked 10 s before the boot */
+  CurrentTime = T0 + DAY;
+  restart(T0 + DAY + 30);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0 + DAY - 10);
+}
+
+/** The clock really went back across the restart, by less than the bound:
+ * the heartbeat (in the old clock) is 30 s past the boot (in the new one),
+ * 10 s after the run went down.  The absence starts before the run went
+ * down, in the new clock's time too: the downtime is covered. */
+static void a_small_step_back_still_covers_the_downtime(void **state)
+{
+  int open_hit;
+
+  absence_close(&srv_c);                          /* c linked at T0 */
+  CurrentTime = T0 + 970;                         /* the boot: 40 s were taken back */
+  restart(T0 + 1000);                             /* T0 + 960 by the clock as it is now */
+  assert_true(overlaps(T0 + 960, T0 + 965, &open_hit));
+  assert_true(open_hit);
+}
+
+/** A linked store whose link time is not known (a row that says only that
+ * it was linked) is away from the heartbeat less the bound too, not from
+ * the beginning of time. */
+static void a_lead_bounds_an_unknown_link_time_too(void **state)
+{
+  int open_hit;
+
+  linked_row("c.test", 1);
+  CurrentTime = T0 + DAY;
+  restart(T0 + DAY + 30);
+  assert_int_equal(rows[row_of("c.test")].iv[0], T0 + DAY - 30);
+  assert_false(overlaps(T0, T0 + 3600, &open_hit));
 }
 
 int main(void)
@@ -889,6 +1007,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_split_back_before_the_read_again_closes, setup, teardown),
     cmocka_unit_test_setup_teardown(the_boot_keeps_an_open_one_at_a_closed_start, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_past_the_boot_falls_back_to_the_link, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_heartbeat_just_past_the_boot_opens_near_the_boot, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_lead_is_bounded_by_the_forward_bound, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_lead_past_the_setting_falls_back_to_the_link, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_lead_never_reaches_before_the_link, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_small_step_back_still_covers_the_downtime, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_lead_bounds_an_unknown_link_time_too, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

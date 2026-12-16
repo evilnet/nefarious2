@@ -39,6 +39,7 @@
 #include "chathistory_presence.h"
 #include "chathistory_ref.h"
 #include "client.h"
+#include "crdt_hlc.h"
 #include "handlers.h"
 #include "hash.h"
 #include "history.h"
@@ -1802,18 +1803,57 @@ static void absence_close(struct Client *server)
     absences_save(sa);
 }
 
+/** Since when a store linked at @a linked (1: since when is not known) is
+ * away, the run that had it linked having left the heartbeat @a alive (0:
+ * none) and this one having started at @a boot.
+ *
+ * The later of the heartbeat and the link time: the run went down after
+ * both, and a crash before its first heartbeat leaves only the link time.
+ *
+ * A heartbeat past the boot is not when the run was last up by this clock.
+ * The heartbeat is the later of the HLC and the wall clock (history_recv_
+ * now_ms), and the HLC takes a peer's reading up to HLC_MAX_FORWARD_MS
+ * ahead of the wall clock (hlc_global_receive), so one peer whose clock
+ * runs ahead and a restart quicker than that lead leave a heartbeat past
+ * the boot with no clock having gone back.  A heartbeat past the boot by
+ * no more than that bound is read so: the run was up, by the wall clock,
+ * no earlier than the heartbeat less the bound, and the store is away from
+ * then (never from before it linked).  That is not later than the run
+ * went down either when it was the wall clock that went back, by up to the
+ * bound.  A heartbeat further past the boot, or any past it when no bound
+ * is set (0: the HLC may lead by any time), says nothing of when the run
+ * went down: the link time does, and covers more -- every page back to it
+ * then fans out to the store, once it is back, until the floor passes its
+ * return.  What stays uncovered: the clock taken back by more than the
+ * bound across a downtime long enough to leave the heartbeat within the
+ * bound of the boot (the heartbeat less the bound can then be later than
+ * the run went down, by the step less the bound), and a bound lowered
+ * across the restart while the HLC led by more than the new one. */
+static time_t absence_since(time_t linked, time_t alive, time_t boot)
+{
+  time_t lead = (time_t)((hlc_max_forward_ms() + 999ULL) / 1000ULL);
+  time_t since = linked;
+
+  if (alive > boot) {
+    if (lead > 0 && alive - boot <= lead && alive - lead > linked)
+      since = alive - lead;
+  } else if (alive > linked)
+    since = alive;
+  return since > boot ? boot : since;
+}
+
 /** Store @a name's record as the last run left it (@a linked: since when
  * it was linked, 0: it was not; @a n intervals in @a iv, start, end and
  * known in turn), @a alive the last time that run was up (unix seconds; 0:
  * unknown, or not read), into the table: at boot (@a booted 0), or on a
  * read again after a boot that read only in part (@a booted: that boot's
  * time; the entry may have changed since, and keeps what it has).  A
- * store linked then is away from the later of @a alive and @a linked --
- * the run went down after both, and a crash before its first heartbeat
- * leaves only the link time -- known so since the boot; one back since
- * the boot was away until it came back.  A time past now (the clock went
- * back) is taken as now for a start, and kept for an end: an absence
- * reaches back further and ends no sooner, never less. */
+ * store linked then is away from the later of @a alive and @a linked, or
+ * from near the boot when @a alive is a little past it (absence_since),
+ * known so since the boot; one back since the boot was away until it came
+ * back.  A time past now (the clock went back) is taken as now for a
+ * start, and kept for an end: an absence reaches back further and ends no
+ * sooner, never less. */
 static void absence_read(const char *name, time_t linked, const int64_t *iv,
                          int n, time_t alive, time_t booted)
 {
@@ -1853,14 +1893,8 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
       (void)absence_add(sa->a, st, en, kn > st ? (kn < CurrentTime ? kn : CurrentTime) : st);
   }
   if (linked) {
-    /* A heartbeat past the boot (the clock went back across the restart,
-     * or the HLC led the wall clock by more than the downtime) says
-     * nothing of when this run went down: the link time does, and covers
-     * more. */
-    time_t since = alive > linked && alive <= boot ? alive : linked;
+    time_t since = absence_since(linked, alive, boot);
 
-    if (since > boot)
-      since = boot;
     if (booted && sa->back_unread) {
       time_t back = sa->back_unread > since ? sa->back_unread : since;
 
