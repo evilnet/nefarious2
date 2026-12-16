@@ -428,6 +428,8 @@ static void test_classify_table(void **state)
   assert_int_equal(MD_T_SESSION, md_target_classify("!Ab+/9"));
   assert_int_equal(MD_T_PULL, md_target_classify("?"));
   assert_int_equal(MD_T_PULL_END, md_target_classify("."));
+  assert_int_equal(MD_T_PULL_MORE, md_target_classify("+"));   /* ship 2 */
+  assert_int_equal(MD_T_NICK, md_target_classify("+x"));
   assert_int_equal(MD_T_INVALID, md_target_classify("*"));
   assert_int_equal(MD_T_INVALID, md_target_classify("="));
   assert_int_equal(MD_T_INVALID, md_target_classify("!"));

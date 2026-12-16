@@ -1,7 +1,7 @@
 /*
  * mdsync_pull_cmocka.c - the attach pull's de-duplication window (M7)
  *
- * An account that attaches is pulled ("MD ? 0 <scope> <acct>") from every
+ * An account that attaches is pulled ("MD ? 0 <scope> <acct>=<fp>") from every
  * direct IRCv3-aware link, at most once per MDSYNC_PULL_INTERVAL.  The
  * window is per link: a link that was split off at the last pull, and is
  * back within the interval, still has rows only it holds (written during
@@ -106,7 +106,7 @@ void timer_add(struct Timer *timer, EventCallBack call, void *data,
 /** The pulls sent: which link, and the line.  Room for a pull answer:
  * MDSYNC_MAX_MARKERS MR lines and its closing line. */
 #define MAX_SENT (MDSYNC_MAX_MARKERS + 16)
-static struct { struct Client *to; char line[128]; } sent[MAX_SENT];
+static struct { struct Client *to; char line[512]; } sent[MAX_SENT];
 static int n_sent;
 
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
@@ -214,6 +214,26 @@ int md_topn_insert(struct md_stamp *kept, int *slot, int *count, int cap,
   return -1;
 }
 
+/* Ship 2: what the asks carry.  The store holds nothing of any account:
+ * the fingerprint of an empty account, "0.0000000000000000". */
+int metadata_account_fingerprint(const char *account, struct md_fp *out)
+{
+  (void)account;
+  md_fp_init(out);
+  return 0;
+}
+void md_fp_init(struct md_fp *fp) { memset(fp, 0, sizeof(*fp)); }
+int md_fp_format(char *buf, size_t len, const struct md_fp *fp)
+{
+  return snprintf(buf, len, "%lu.%016llx", (unsigned long)fp->rows,
+                  (unsigned long long)fp->sum);
+}
+int md_pull_account_wire_ok(const char *name)
+{
+  return name && name[0] && strlen(name) <= 15 && !strpbrk(name, "=, \r\n")
+         && name[0] != ':';
+}
+
 /* ------------------------------------------------------------------ */
 /* A server with links, and a local user                               */
 /* ------------------------------------------------------------------ */
@@ -262,7 +282,7 @@ static int pulls_to(struct link *l)
   int i, n = 0;
   for (i = 0; i < n_sent; i++)
     if (sent[i].to == &l->cli) {
-      assert_string_equal(sent[i].line, "? 0 A Ann");
+      assert_string_equal(sent[i].line, "? 0 A Ann=0.0000000000000000");
       n++;
     }
   return n;
@@ -424,7 +444,7 @@ static void the_sweep_asks_for_markers_too(void **state)
   GlobalClientList = NULL;
   assert_int_equal(n_sent, 1);
   assert_ptr_equal(sent[0].to, &b.cli);
-  assert_string_equal(sent[0].line, "? 1 A ann");
+  assert_string_equal(sent[0].line, "? 1 A ann=0.0000000000000000");
   n_sent = 0;
   mdsync_on_attach(&remote, "Ann");             /* the sweep noted it */
   assert_int_equal(pulls_to(&b), 0);
@@ -468,7 +488,7 @@ static void the_sweep_notes_a_batch_as_it_goes(void **state)
   GlobalClientList = NULL;
   assert_int_equal(n_sent, 1);
   assert_ptr_equal(sent[0].to, &b.cli);
-  assert_int_equal(strncmp(sent[0].line, "? 1 A ann,", 10), 0);   /* ours first */
+  assert_int_equal(strncmp(sent[0].line, "? 1 A ann=0.0000000000000000,", 29), 0);   /* ours first */
 
   for (i = 0; i < 20 && !queued; i++) {
     snprintf(name, sizeof(name), ",r%02d", i);

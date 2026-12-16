@@ -322,6 +322,7 @@ enum md_target_kind {
   MD_T_SESSION,          /**< "!<session-id>" -- a bouncer session. */
   MD_T_PULL,             /**< Exactly "?" -- a pull request. */
   MD_T_PULL_END,         /**< Exactly "." -- a pull end marker. */
+  MD_T_PULL_MORE,        /**< Exactly "+" -- more rows remain (ship 2). */
   MD_T_INVALID           /**< Empty, or a bare sigil with nothing after
                            *   it, or "?"/"." with trailing bytes. */
 };
@@ -659,8 +660,8 @@ enum md_pull_form {
  * fewer, a valid key after "=+", an account name the items parser takes
  * before it) is read as a continuation for account "x".  It is answered
  * with x's rows after "key" (none without a store), "MD + <seq> x <last
- * key>" when more remain, and "MD ."; if x's CLEAR floor is in force, an
- * old-form pull of x back follows.  A b51f53a8 asker takes x's rows as it
+ * key>" when more remain, and "MD ."; if x's CLEAR floor is in force, a
+ * pull of x back follows.  A b51f53a8 asker takes x's rows as it
  * takes any, drops the "MD +" without a word (its nick form refuses the
  * key, a sequence number, which starts with a digit), and its pull ends
  * at the "MD ."; the account it named gets no rows.  X3 handles are valid

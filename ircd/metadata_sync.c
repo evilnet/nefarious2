@@ -114,6 +114,7 @@ void mdsync_link_free(struct Client *server)
   /* Task 10: the EOB re-pull queue dies with the link -- nothing left
    * to drain it once this server's Client goes away. */
   MyFree(serv->mdsync->eob_queue);
+  MyFree(serv->mdsync->eob_deferred);
   MyFree(serv->mdsync);
   serv->mdsync = NULL;
 }
@@ -1044,8 +1045,10 @@ static void mdsync_marker_log(struct Client *link, const char *account,
 #define MDSYNC_NOTICE_INTERVAL 30
 
 static void mdsync_pull_key(char *out, const char *account);
-static void mdsync_send_pull(struct Client *link, unsigned long seq,
-                             char scope, const char * const *accounts, int n);
+static int mdsync_send_pull(struct Client *link, unsigned long seq,
+                            char scope, const char * const *accounts, int n);
+static int mdsync_ask_one(struct Client *link, char scope,
+                          const char *account);
 
 /** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
  * "MR account target ts" (the channel's canonical spelling when the target
@@ -1201,13 +1204,10 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
    * the ring holds them.  A peer
    * without this answers the pull as any other. */
   for (i = 0; i < n; i++) {
-    const char *one[1];
-
     if (!metadata_account_floor_in_force(accounts[i])
         || !mdsync_pullback_due(link, accounts[i]))
       continue;
-    one[0] = accounts[i];
-    mdsync_send_pull(link, 0, 'R', one, 1);
+    mdsync_ask_one(link, 'R', accounts[i]);
   }
 }
 
@@ -1361,15 +1361,12 @@ void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
    * the ring holds them.  A peer
    * without this answers the pull as any other. */
   for (i = 0; i < n; i++) {
-    const char *one[1];
-
     if (!metadata_account_floor_in_force(items[i].account)
         || !mdsync_pullback_due(link, items[i].account))
       continue;
-    one[0] = items[i].account;
-    /* Ship 1: this server asks in the names form, as every fork server
-     * still answers it. */
-    mdsync_send_pull(link, 0, 'R', one, 1);
+    /* Ship 2: asked with a fingerprint, and paged
+     * (mdsync_ask_one()). */
+    mdsync_ask_one(link, 'R', items[i].account);
   }
 }
 
@@ -1544,45 +1541,160 @@ static int mdsync_pull_recent(struct Client *link, const char *account)
   return 1;
 }
 
-/** Send one "MD ? <seq> <scope> <acct>[,<acct>...]" pull request to
- * @a link: up to 16 comma-joined account names.  Shared by
- * mdsync_on_attach (a single account, seq 0 -- unqueued, no reply
- * tracked) and Task 10's EOB queue (mdsync_eob_send_next, up to 16
- * accounts per batch, seq = that link's own outstanding request
- * number).  A no-op on a link that is not IRCv3-aware, matching every
- * other new MD form's guard (metadata_emit_versioned, mdsync_answer_pull):
- * an older fork peer would otherwise see a wire form it cannot parse.
+/** Ship 2: the text an ask carries for what this server holds of
+ * @a account: its fingerprint (metadata_account_fingerprint()), or, when
+ * it has none (more than MDSYNC_FP_MAX_VISIT rows, or a store error), that
+ * of an empty account.  An answerer that holds rows of the account never
+ * finds that in step and pages them all, as an unknown fingerprint asks;
+ * one that holds none has nothing to send either way.
+ * @param[out] buf At least MD_FP_BUFSIZE bytes.
+ */
+static void mdsync_ask_fp(char *buf, size_t len, const char *account)
+{
+  struct md_fp fp;
+
+  if (metadata_account_fingerprint(account, &fp) < 0
+      || md_fp_format(buf, len, &fp) < 0) {
+    md_fp_init(&fp);
+    md_fp_format(buf, len, &fp);
+  }
+}
+
+/** Send one pull request to @a link for @a n accounts (1 to
+ * MD_PULL_MAX_ACCOUNTS).  Ship 2: in the fingerprinted form,
+ * "MD ? <seq> <scope> <acct>=<fp>[,<acct>=<fp>...]", each with what this
+ * server holds of it (mdsync_ask_fp()), when every account can be carried
+ * in that form (md_pull_account_wire_ok(): an X3 handle always can);
+ * else in the form of bare names, "MD ? <seq> <scope> <acct>[,...]", which
+ * every fork server still answers.  Shared by the sequence-0 asks
+ * (mdsync_ask_one(): an attach pull, a pull back) and Task 10's EOB queue
+ * (mdsync_eob_send_next(), its own sequence numbers).  A no-op on a link
+ * that is not IRCv3-aware, matching every other new MD form's guard.
  * @param[in] link The directly-connected server to ask.
  * @param[in] seq The request's sequence number (0 = unqueued).
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to ask about.
- * @param[in] n Number of entries in @a accounts (1-16).
+ * @param[in] n Number of entries in @a accounts.
+ * @return 1 when the request went in the fingerprinted form, 0 when in
+ *   the form of bare names, -1 when nothing was sent.
  */
-static void mdsync_send_pull(struct Client *link, unsigned long seq,
-                             char scope, const char * const *accounts, int n)
+static int mdsync_send_pull(struct Client *link, unsigned long seq,
+                            char scope, const char * const *accounts, int n)
 {
-  char joined[16 * (ACCOUNTLEN + 1)];
+  char joined[MD_PULL_MAX_ACCOUNTS * (ACCOUNTLEN + 1 + MD_FP_BUFSIZE)];
   size_t len = 0;
-  int i;
+  int i, items = 1;
 
-  if (!link || !IsIRCv3Aware(link) || !accounts || n <= 0)
-    return;
+  if (!link || !IsIRCv3Aware(link) || !accounts || n <= 0
+      || n > MD_PULL_MAX_ACCOUNTS)
+    return -1;
+
+  for (i = 0; i < n; i++)
+    if (!md_pull_account_wire_ok(accounts[i]))
+      items = 0;
 
   for (i = 0; i < n; i++) {
+    char fp[MD_FP_BUFSIZE];
     size_t alen = strlen(accounts[i]);
-    size_t sep = (i > 0) ? 1 : 0;
+    size_t flen = 0;
 
-    if (len + sep + alen >= sizeof(joined))
-      break;   /* unreachable in practice: callers cap at 16 names of
-                * at most ACCOUNTLEN bytes each */
-    if (sep)
+    if (items) {
+      mdsync_ask_fp(fp, sizeof(fp), accounts[i]);
+      flen = 1 + strlen(fp);
+    }
+    if (len + (i > 0) + alen + flen >= sizeof(joined))
+      break;   /* unreachable: at most 8 accounts of at most ACCOUNTLEN
+                * bytes, each with at most MD_FP_BUFSIZE - 1 more */
+    if (i > 0)
       joined[len++] = ',';
     memcpy(joined + len, accounts[i], alen);
     len += alen;
+    if (items) {
+      joined[len++] = '=';
+      memcpy(joined + len, fp, flen - 1);
+      len += flen - 1;
+    }
   }
   joined[len] = '\0';
 
   sendcmdto_one(&me, CMD_METADATA, link, "? %lu %c %s", seq, scope, joined);
+  return items;
+}
+
+/** Ship 2: ask @a link for the page of @a c's account after @a c's key,
+ * "MD ? <seq> R <acct>=+<key>" (a continuation is rows only and the only
+ * item of its request). */
+static void mdsync_send_cont(struct Client *link, unsigned long seq,
+                             const struct MdSyncCursor *c)
+{
+  sendcmdto_one(&me, CMD_METADATA, link, "? %lu R %s=+%s", seq,
+                c->account, c->key);
+}
+
+/** Ship 2: @a st's sequence-0 paging entry for folded @a key, or NULL. */
+static struct MdSyncCursor *mdsync_attach_find(struct MdSyncLink *st,
+                                               const char *key, int *idx)
+{
+  unsigned int i;
+
+  for (i = 0; i < MDSYNC_ATTACH_RING; i++)
+    if (st->attach_ask[i].c.account[0]
+        && !strcmp(st->attach_ask[i].c.account, key)) {
+      *idx = (int)i;
+      return &st->attach_ask[i].c;
+    }
+  return NULL;
+}
+
+/** Ask @a link about one account with sequence 0: an attach pull (scope
+ * 'A') or a pull back (scope 'R').  Ship 2: in the fingerprinted form,
+ * noted in the link's ring of sequence-0 pagings (MdSyncLink.attach_ask),
+ * so the answer's "more remains" mark is taken; or, when the account's
+ * last paging from this link spent its turn (deferred), a continuation
+ * from where it stopped, rows only, which starts the account's next turn.
+ * An account the fingerprinted form cannot carry is asked by name and
+ * not noted: its answer never pages.
+ * @return 1 when a request went to @a link. */
+static int mdsync_ask_one(struct Client *link, char scope,
+                          const char *account)
+{
+  struct MdSyncLink *st;
+  struct MdSyncCursor *c;
+  char key[ACCOUNTLEN + 1];
+  const char *one[1];
+  int r = -1;
+
+  if (!link || !IsIRCv3Aware(link) || !account || !account[0])
+    return 0;
+  one[0] = account;
+  if (!md_pull_account_wire_ok(account) || !(st = mdsync_link_state(link)))
+    return mdsync_send_pull(link, 0, scope, one, 1) >= 0;
+
+  mdsync_pull_key(key, account);
+  c = mdsync_attach_find(st, key, &r);
+  if (c && st->attach_ask[r].deferred) {
+    st->attach_ask[r].deferred = 0;
+    st->attach_ask[r].at = CurrentTime;
+    c->pages = 1;
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "metadata sync with %C: account %s goes on paging after %s",
+              link, c->account, c->key);
+    mdsync_send_cont(link, 0, c);
+    return 1;
+  }
+  if (!c) {
+    r = (int)st->attach_ask_next;
+    st->attach_ask_next = (st->attach_ask_next + 1) % MDSYNC_ATTACH_RING;
+    c = &st->attach_ask[r].c;
+    ircd_strncpy(c->account, key, sizeof(c->account));
+  }
+  if (mdsync_send_pull(link, 0, scope, one, 1) < 0)
+    return 0;
+  c->key[0] = '\0';
+  c->pages = 1;
+  st->attach_ask[r].at = CurrentTime;
+  st->attach_ask[r].deferred = 0;
+  return 1;
 }
 
 void mdsync_on_attach(struct Client *cptr, const char *account)
@@ -1609,7 +1721,6 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
    * went to that link. */
   for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
     struct Client *link = lp->value.cptr;
-    const char *one[1];
 
     if (!IsIRCv3Aware(link) || IsBurst(link))
       continue;
@@ -1619,9 +1730,8 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
      * on the far side reaches the account's own server. */
     if (mdsync_pull_recent(link, account))
       continue;
-    one[0] = account;
-    mdsync_send_pull(link, 0, 'A', one, 1);
-    mdsync_note_pulled(link, account);
+    if (mdsync_ask_one(link, 'A', account))
+      mdsync_note_pulled(link, account);
   }
 }
 
@@ -1669,6 +1779,40 @@ static struct mdsync_eob_dedup *mdsync_eob_dedup_slot(
 
 static void mdsync_sweep_timer_arm(void);
 
+/** Ship 2: forget every paging of @a st's sweep -- the one in flight,
+ * those waiting their turn, the deferred -- and its page counts: at the
+ * sweep's end, and when a new sweep replaces one (what an abandoned sweep
+ * left to page is not the new one's to ask; it asks with fingerprints
+ * again). */
+static void mdsync_eob_paging_reset(struct MdSyncLink *st)
+{
+  memset(st->eob_asked, 0, sizeof(st->eob_asked));
+  st->eob_asked_cont = 0;
+  st->eob_more_count = 0;
+  MyFree(st->eob_deferred);
+  st->eob_deferred = NULL;
+  st->eob_deferred_count = 0;
+  st->eob_deferred_next = 0;
+  st->eob_deferred_cap = 0;
+  st->eob_pages_asked = 0;
+  st->eob_deferrals = 0;
+}
+
+/** Ship 2: take the next sequence number of @a st's sweep for a request
+ * about to go out, and start its deadline. */
+static unsigned long mdsync_eob_next_seq(struct MdSyncLink *st)
+{
+  st->eob_seq_next++;
+  if (st->eob_seq_next == 0)   /* wrapped past ULONG_MAX: 0 means "unqueued" */
+    st->eob_seq_next = 1;
+  st->eob_outstanding_seq = st->eob_seq_next;
+  st->eob_requests_sent++;
+  st->eob_deadline = CurrentTime + MDSYNC_PULL_DEADLINE;
+  st->eob_waiting = 0;
+  mdsync_sweep_timer_arm();
+  return st->eob_outstanding_seq;
+}
+
 /** End @a st's sweep, its queue drained: free it, nothing outstanding.
  * Only a sweep that is complete ends; one that waits on a silent link
  * keeps its queue until the link goes (mdsync_link_free). */
@@ -1681,57 +1825,92 @@ static void mdsync_eob_end(struct MdSyncLink *st)
   st->eob_outstanding_seq = 0;
   st->eob_deadline = 0;
   st->eob_waiting = 0;
+  mdsync_eob_paging_reset(st);
 }
 
-/** Send @a link's next EOB batch (<=16 accounts, scope 'A'), or --
- * once its queue is exhausted -- log the completion line and free it.
+/** Send @a link's next EOB request, or -- once there is none left -- log
+ * the completion line and end the sweep.  In order (ship 2): first a
+ * paging the last answer opened or moved on (eob_more, oldest first), as
+ * a continuation; else the queue's next batch, up to MD_PULL_MAX_ACCOUNTS
+ * accounts at scope 'A' with their fingerprints (an account that form
+ * cannot carry goes alone, by name); else, once the queue has drained,
+ * the next paging that spent its turn (eob_deferred), with a new turn.
  * Called once by mdsync_link_eob() to start a sweep, and once more by
- * mdsync_on_pull_end() for every "MD . seq" that closes the previous
- * batch (W4 plan Task 10: "one outstanding request; the next batch
- * goes out only on MD . <outstanding seq>").
+ * mdsync_on_pull_end() for every "MD . seq" that closes the request in
+ * flight, and by the deadline check for one passed over (W4 plan Task
+ * 10: "one outstanding request; the next batch goes out only on MD .
+ * <outstanding seq>").  Every request, a continuation too, has its own
+ * sequence number and deadline.
  * @param[in] link The link being asked (unchanged across the sweep).
  * @param[in] st @a link's per-link state, already allocated by the
  *            caller (mdsync_link_state(link)).
  */
 static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
 {
-  const char *batch[16];
-  int n = 0;
+  const char *batch[MD_PULL_MAX_ACCOUNTS];
+  int n = 0, items;
   unsigned int i;
+
+  memset(st->eob_asked, 0, sizeof(st->eob_asked));
+  st->eob_asked_cont = 0;
+
+  /* A deferred paging's new turn, once every account had its first. */
+  if (!st->eob_more_count && st->eob_queue_next >= st->eob_queue_count
+      && st->eob_deferred_next < st->eob_deferred_count) {
+    st->eob_more[0] = st->eob_deferred[st->eob_deferred_next++];
+    st->eob_more[0].pages = 0;
+    st->eob_more_count = 1;
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "metadata sync with %C: account %s goes on paging after %s",
+              link, st->eob_more[0].account, st->eob_more[0].key);
+  }
+
+  if (st->eob_more_count) {
+    st->eob_cont = st->eob_more[0];
+    st->eob_more_count--;
+    memmove(&st->eob_more[0], &st->eob_more[1],
+            st->eob_more_count * sizeof(st->eob_more[0]));
+    st->eob_cont.pages++;
+    st->eob_asked_cont = 1;
+    st->eob_pages_asked++;
+    mdsync_send_cont(link, mdsync_eob_next_seq(st), &st->eob_cont);
+    return;
+  }
 
   if (st->eob_queue_next >= st->eob_queue_count) {
     /* Reached only once a real sweep's queue (always built with at
      * least one entry -- mdsync_link_eob never starts one with zero)
      * has fully drained, so eob_queue_count here is never 0. */
     log_write(LS_SYSTEM, L_INFO, 0,
-              "metadata sync with %C: %u accounts in %u requests "
-              "(%u passed over, unanswered at their deadline)", link,
+              "metadata sync with %C: %u accounts in %u requests, %u of "
+              "them pages (%u turns deferred; %u passed over, unanswered "
+              "at their deadline)", link,
               st->eob_queue_count, st->eob_requests_sent,
-              st->eob_unanswered);
+              st->eob_pages_asked, st->eob_deferrals, st->eob_unanswered);
     mdsync_eob_end(st);
     return;
   }
 
-  for (i = st->eob_queue_next; i < st->eob_queue_count && n < 16; i++)
+  /* One form a request: the accounts the fingerprinted form carries
+   * together, one it cannot alone. */
+  items = md_pull_account_wire_ok(st->eob_queue[st->eob_queue_next].account);
+  for (i = st->eob_queue_next;
+       i < st->eob_queue_count && n < MD_PULL_MAX_ACCOUNTS
+       && (n == 0 || (items
+                      && md_pull_account_wire_ok(st->eob_queue[i].account)));
+       i++)
     batch[n++] = st->eob_queue[i].account;
 
-  st->eob_seq_next++;
-  if (st->eob_seq_next == 0)   /* wrapped past ULONG_MAX: 0 means "unqueued" */
-    st->eob_seq_next = 1;
-  st->eob_outstanding_seq = st->eob_seq_next;
-
-  mdsync_send_pull(link, st->eob_outstanding_seq, 'A', batch, n);
+  if (mdsync_send_pull(link, mdsync_eob_next_seq(st), 'A', batch, n) == 1)
+    for (i = 0; i < (unsigned int)n; i++)
+      ircd_strncpy(st->eob_asked[i], batch[i], sizeof(st->eob_asked[i]));
   /* Noted as its batch goes, not when it is queued (M2 fix round): an
    * account still queued behind an unanswered batch has not been asked,
    * so an attach of it asks the link itself.  At worst that is one pull
    * more than the sweep's own, within the window. */
   for (i = 0; i < (unsigned int)n; i++)
     mdsync_note_pulled(link, batch[i]);
-  st->eob_requests_sent++;
   st->eob_queue_next += (unsigned int)n;
-  st->eob_deadline = CurrentTime + MDSYNC_PULL_DEADLINE;
-  st->eob_waiting = 0;
-  mdsync_sweep_timer_arm();
 }
 
 void mdsync_link_eob(struct Client *link)
@@ -1845,6 +2024,7 @@ void mdsync_link_eob(struct Client *link)
   st->eob_requests_sent = 0;
   st->eob_unanswered = 0;
   st->eob_outstanding_seq = 0;
+  mdsync_eob_paging_reset(st);
 
   mdsync_eob_send_next(link, st);
 }
@@ -1905,8 +2085,195 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
     return;
   }
 
+  /* Ship 2: a continuation whose answer named no further key ends its
+   * account's paging: said, since a paging is what an operator asks
+   * about when an account's rows are missing. */
+  if (st->eob_asked_cont)
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "metadata sync with %C: account %s paged to its end (%u "
+              "page(s) this turn)", link, st->eob_cont.account,
+              st->eob_cont.pages);
   st->eob_outstanding_seq = 0;
   mdsync_eob_send_next(link, st);
+}
+
+/* ------------------------------------------------------------------ */
+/* Ship 2: "MD +", more rows remain                                    */
+/* ------------------------------------------------------------------ */
+
+/** Log a "more remains" mark from @a link that is dropped: at most one
+ * line per link per MDSYNC_NOTICE_INTERVAL, with a count of the ones
+ * held back, so a peer cannot flood the log. */
+static void mdsync_more_drop(struct Client *link, struct MdSyncLink *st,
+                             unsigned long seq, const char *account,
+                             const char *key, const char *why)
+{
+  unsigned int held = 0;
+
+  if (st && !md_log_due(&st->more_drop_log, CurrentTime,
+                        MDSYNC_NOTICE_INTERVAL, &held))
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "metadata sync: \"MD + %lu %s %s\" from %C dropped (%s) - the "
+            "rest of the account's rows waits for its next pull (%u more "
+            "not logged)", seq, account, key, link, why, held);
+}
+
+/** Whether @a key moves on from @a c's: it sorts strictly after the key
+ * @a c last asked from ("" sorts first), as the answerer's walk goes
+ * (store key order, bytewise).  A mark that names the same key or an
+ * earlier one would ask the same pages again. */
+static int mdsync_more_moves(const struct MdSyncCursor *c, const char *key)
+{
+  return strcmp(key, c->key) > 0;
+}
+
+/** Ship 2: one more turn's page of @a c's paging, now at @a key, for the
+ * sweep of @a st: waits its turn in eob_more, or, its turn's budget
+ * spent, is deferred until the queue has drained. */
+static void mdsync_eob_more(struct Client *link, struct MdSyncLink *st,
+                            const struct MdSyncCursor *c, const char *key)
+{
+  struct MdSyncCursor next = *c;
+
+  ircd_strncpy(next.key, key, sizeof(next.key));
+  if (next.pages < MDSYNC_PAGE_BUDGET) {
+    if (st->eob_more_count >= MD_PULL_MAX_ACCOUNTS)
+      return;   /* unreachable: a batch opens at most that many, and a
+                 * continuation, taken from the front, puts one back */
+    st->eob_more[st->eob_more_count++] = next;
+    return;
+  }
+
+  if (st->eob_deferred_count >= st->eob_deferred_cap) {
+    unsigned int cap = st->eob_deferred_cap ? st->eob_deferred_cap * 2 : 8;
+    struct MdSyncCursor *grown =
+      (struct MdSyncCursor *)MyMalloc(cap * sizeof(*grown));
+
+    if (!grown)
+      return;
+    if (st->eob_deferred_count)
+      memcpy(grown, st->eob_deferred,
+             st->eob_deferred_count * sizeof(*grown));
+    MyFree(st->eob_deferred);
+    st->eob_deferred = grown;
+    st->eob_deferred_cap = cap;
+  }
+  st->eob_deferred[st->eob_deferred_count++] = next;
+  st->eob_deferrals++;
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "metadata sync with %C: account %s spent its turn of %d pages "
+            "at %s - it goes on from there once every other account of "
+            "the sweep is asked", link, next.account, MDSYNC_PAGE_BUDGET,
+            next.key);
+}
+
+void mdsync_on_pull_more(struct Client *link, unsigned long seq,
+                         const char *account, const char *key)
+{
+  struct MdSyncLink *st;
+  char folded[ACCOUNTLEN + 1];
+
+  if (!link || !account || !key || !IsIRCv3Aware(link))
+    return;
+  st = cli_serv(link) ? cli_serv(link)->mdsync : NULL;
+
+  if (!md_pull_account_wire_ok(account) || !md_wire_key_valid(key)
+      || strlen(key) >= MDSYNC_CURSOR_LEN) {
+    mdsync_more_drop(link, st, seq, account, key, "malformed");
+    return;
+  }
+  mdsync_pull_key(folded, account);
+
+  /* The end-of-burst sweep: only for the request in flight, and only for
+   * an account it asked -- once. */
+  if (seq) {
+    unsigned int i;
+
+    if (!st || !st->eob_outstanding_seq || seq != st->eob_outstanding_seq) {
+      mdsync_more_drop(link, st, seq, account, key, "not the request in "
+                       "flight");
+      return;
+    }
+    if (st->eob_asked_cont) {
+      if (strcmp(folded, st->eob_cont.account)) {
+        mdsync_more_drop(link, st, seq, account, key, "not the account "
+                         "asked");
+        return;
+      }
+      if (!mdsync_more_moves(&st->eob_cont, key)) {
+        mdsync_more_drop(link, st, seq, account, key, "the key did not "
+                         "move on");
+        return;
+      }
+      st->eob_asked_cont = 0;
+      mdsync_eob_more(link, st, &st->eob_cont, key);
+      return;
+    }
+    for (i = 0; i < MD_PULL_MAX_ACCOUNTS; i++)
+      if (st->eob_asked[i][0] && !strcmp(st->eob_asked[i], folded))
+        break;
+    if (i == MD_PULL_MAX_ACCOUNTS) {
+      mdsync_more_drop(link, st, seq, account, key, "not an account asked, "
+                       "or named twice");
+      return;
+    }
+    {
+      struct MdSyncCursor first;
+
+      memset(&first, 0, sizeof(first));
+      ircd_strncpy(first.account, folded, sizeof(first.account));
+      first.pages = 1;   /* the answer to its fingerprint */
+      st->eob_asked[i][0] = '\0';
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "metadata sync with %C: account %s differs - paging it",
+                link, first.account);
+      mdsync_eob_more(link, st, &first, key);
+    }
+    return;
+  }
+
+  /* Sequence 0, an attach pull or a pull back: its answer carries no
+   * request identity, so the ring of what this server asked says whether
+   * the mark answers a live ask of its own. */
+  {
+    struct MdSyncCursor *c;
+    int r = -1;
+
+    c = st ? mdsync_attach_find(st, folded, &r) : NULL;
+    if (!c || CurrentTime - st->attach_ask[r].at >= MDSYNC_PULL_DEADLINE) {
+      mdsync_more_drop(link, st, seq, account, key, "not asked");
+      return;
+    }
+    if (st->attach_ask[r].deferred) {
+      mdsync_more_drop(link, st, seq, account, key, "its paging is "
+                       "deferred");
+      return;
+    }
+    if (!mdsync_more_moves(c, key)) {
+      mdsync_more_drop(link, st, seq, account, key, "the key did not move "
+                       "on");
+      return;
+    }
+    if (!c->key[0])
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "metadata sync with %C: account %s differs - paging it",
+                link, c->account);
+    ircd_strncpy(c->key, key, sizeof(c->key));
+    if (c->pages >= MDSYNC_PAGE_BUDGET) {
+      /* Deferred, not ended: the account's next sequence-0 ask of this
+       * link goes on from here (mdsync_ask_one()). */
+      st->attach_ask[r].deferred = 1;
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "metadata sync with %C: account %s spent its turn of %d "
+                "pages at %s - it goes on from there at its next pull",
+                link, c->account, MDSYNC_PAGE_BUDGET, c->key);
+      return;
+    }
+    c->pages++;
+    st->attach_ask[r].at = CurrentTime;
+    mdsync_send_cont(link, 0, c);
+  }
 }
 
 /** Every end-of-burst re-pull request past its deadline (M6), run by a
