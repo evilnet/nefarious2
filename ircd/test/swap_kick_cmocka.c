@@ -16,6 +16,10 @@
  * gives -- the primary's own JOIN from the mirror, an event's own for a
  * device a -Z returns -- then the topic, the read marker and NAMES.
  *
+ * And a BX V + (bounce_visibility_membership): it files a device into
+ * the channel, except a plaintext device into a +Z channel, which is
+ * told 469 and stays out (#165).
+ *
  * This includes the REAL bouncer_session.c, compiled with
  * -ffunction-sections and linked with --gc-sections, so the program keeps
  * bounce_swap_kick() and what it calls; and the real m_burst.c, built the
@@ -174,9 +178,13 @@ void sendcmdto_one_tags_ext(struct Client *from, const char *cmd,
   ircd_strncpy(echo_join, pattern, sizeof(echo_join));
   echo_note('J');
 }
+static int last_reply;
+static struct Client *last_reply_to;
 int send_reply(struct Client *to, int reply, ...)
 {
   echo_note(reply == RPL_TOPIC ? 'T' : reply == RPL_TOPICWHOTIME ? 'W' : '?');
+  last_reply = reply;
+  last_reply_to = to;
   return 0;
 }
 void send_markread_on_join(struct Client *sptr, const char *target)
@@ -186,6 +194,39 @@ void send_markread_on_join(struct Client *sptr, const char *target)
 void do_names(struct Client *sptr, struct Channel *chptr, int filter)
 {
   echo_note('N');
+}
+
+/* A BX V: the line toward the other servers, the device and the channel
+ * it names, the filing, and the JOIN or PART its own socket is shown. */
+static struct Channel *chan;
+static struct Client *bxv_device;
+static int bxv_lines, filed, shown;
+static struct Client *filed_who;
+static unsigned int filed_flags;
+static char shown_cmd[8];
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  assert_string_equal(tok, TOK_BOUNCER_TRANSFER);
+  bxv_lines++;
+}
+struct Client *findNUser(const char *yxx) { return bxv_device; }
+struct Channel *hSeekChannel(const char *name) { return chan; }
+void add_user_to_channel(struct Channel *chptr, struct Client *who,
+                         unsigned int flags, int oplevel)
+{
+  filed++;
+  filed_who = who;
+  filed_flags = flags;
+}
+void sendcmdto_one_tags(struct Client *from, const char *cmd,
+                        const char *tok, struct Client *to,
+                        const char *pattern, ...)
+{
+  assert_ptr_equal(from, to);
+  ircd_strncpy(shown_cmd, cmd, sizeof(shown_cmd));
+  shown++;
 }
 
 /* ------------------------------------------------------------------ */
@@ -201,8 +242,7 @@ struct fake_client {
 static struct Connection me_con, far_con;
 static struct Server me_serv, far_serv;
 static struct Client far;                      /* the survivor's server */
-static struct fake_client face, phone, erin, survivor;
-static struct Channel *chan;
+static struct fake_client face, phone, tablet, erin, survivor;
 static struct Membership members[3];
 
 static void server_init(struct Client *c, struct Connection *con,
@@ -258,6 +298,10 @@ static void world(unsigned int face_status)
   user_init(&phone, &me, "dave");
   SetBouncerAlias(&phone.cli);
   phone.user.alias_primary = &face.cli;
+  /* a second device of the face, in no channel yet */
+  user_init(&tablet, &me, "dave");
+  SetBouncerAlias(&tablet.cli);
+  tablet.user.alias_primary = &face.cli;
   user_init(&erin, &me, "erin");
   user_init(&survivor, &far, "dave");
 
@@ -281,6 +325,13 @@ static void world(unsigned int face_status)
   echo_time[0] = echo_msgid[0] = echo_join[0] = echo_order[0] = '\0';
   memset(echo_order, 0, sizeof(echo_order));
   echo_time_sets = 0;
+  last_reply = 0;
+  last_reply_to = NULL;
+  bxv_device = &tablet.cli;
+  bxv_lines = filed = shown = 0;
+  filed_who = NULL;
+  filed_flags = 0;
+  shown_cmd[0] = '\0';
 }
 
 /** What every swap kick does, whoever is told here: the KICK of the
@@ -382,6 +433,58 @@ static void a_device_join_echo_without_an_event(void **state)
   assert_string_equal(echo_order, "JM");
 }
 
+/** A BX V + for a plaintext device and a +Z channel files nothing: the
+ * device is told 469 and is shown no JOIN.  (A +Z that crossed the line,
+ * or a line that waited for its BX C, would otherwise put back the
+ * device the +Z's drop took out.)  The line still goes on: each server
+ * decides for its own copy. */
+static void bx_v_plus_keeps_a_plaintext_device_out_of_plus_z(void **state)
+{
+  world(CHFL_CHANOP);
+  chan->mode.exmode |= EXMODE_SSLONLY;
+
+  bounce_visibility_membership("ABAAC", "#sw", 1);
+
+  assert_int_equal(bxv_lines, 1);
+  assert_int_equal(filed, 0);
+  assert_int_equal(shown, 0);
+  assert_int_equal(last_reply, ERR_SSLONLYCHAN);
+  assert_ptr_equal(last_reply_to, &tablet.cli);
+}
+
+/** The same line for a TLS device of the session files it, under its
+ * primary's status, and shows it the JOIN. */
+static void bx_v_plus_files_a_tls_device_into_plus_z(void **state)
+{
+  world(CHFL_CHANOP);
+  chan->mode.exmode |= EXMODE_SSLONLY;
+  SetSSL(&tablet.cli);
+
+  bounce_visibility_membership("ABAAC", "#sw", 1);
+
+  assert_int_equal(bxv_lines, 1);
+  assert_int_equal(filed, 1);
+  assert_ptr_equal(filed_who, &tablet.cli);
+  assert_int_equal(filed_flags, CHFL_ALIAS | CHFL_CHANOP);
+  assert_int_equal(shown, 1);
+  assert_string_equal(shown_cmd, "JOIN");
+  assert_int_equal(last_reply, 0);
+}
+
+/** And a plaintext device goes into a channel that is not +Z. */
+static void bx_v_plus_files_a_plaintext_device_without_plus_z(void **state)
+{
+  world(0);
+
+  bounce_visibility_membership("ABAAC", "#sw", 1);
+
+  assert_int_equal(filed, 1);
+  assert_ptr_equal(filed_who, &tablet.cli);
+  assert_int_equal(filed_flags, CHFL_ALIAS);
+  assert_int_equal(shown, 1);
+  assert_int_equal(last_reply, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -390,6 +493,9 @@ int main(void)
     cmocka_unit_test(no_row_without_a_msgid),
     cmocka_unit_test(a_device_join_echo_carries_the_id_and_time_given),
     cmocka_unit_test(a_device_join_echo_without_an_event),
+    cmocka_unit_test(bx_v_plus_keeps_a_plaintext_device_out_of_plus_z),
+    cmocka_unit_test(bx_v_plus_files_a_tls_device_into_plus_z),
+    cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

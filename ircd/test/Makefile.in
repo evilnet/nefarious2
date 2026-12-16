@@ -1055,7 +1055,8 @@ reveal_handlers_cmocka: $(REVEAL_HANDLERS_CMOCKA_OBJS)
 # layer, the store and the channel code are stubbed in the test.
 # It also keeps bounce_alias_join_echo(), the JOIN a device of ours is
 # sent when it is filed into a channel (the ircd's printf formats its
-# time).
+# time), and bounce_visibility_membership(), a BX V: a plaintext device
+# is not filed into a +Z channel.
 # -Wno-unused: bouncer_session.c has locals only -Wall names, which the
 # ircd's own build does not pass.
 SWAP_KICK_CMOCKA_OBJS = swap_kick_cmocka.o rv_m_burst.o ../ircd_string.o \
