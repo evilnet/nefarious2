@@ -520,7 +520,11 @@ extern void mdsync_link_eob(struct Client *link);
  * not know, so a fork server behind one cannot be told from a stock one,
  * and gets nothing that goes only to IRCv3-aware links from this side:
  * metadata, read markers, presence, history store ads.  Each server is
- * told once per boot (up to MDSYNC_LEGACY_TOLD_MAX remembered names).
+ * told once per link of its own: when its name is new since boot, and
+ * once more each time it comes with another link time, so a server
+ * converted in place is told again, and so is one that only relinked;
+ * the servers behind a hub that links again are not (up to
+ * MDSYNC_LEGACY_TOLD_MAX remembered names, one entry per name).
  * One SNO_NETWORK notice naming the first few, with the stock server
  * nearest this one on each path, and log lines naming every one;
  * services are left out.  Nothing when none is new.

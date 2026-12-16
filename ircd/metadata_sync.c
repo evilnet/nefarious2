@@ -2199,24 +2199,62 @@ void mdsync_floor_sweep(char sigil, const char *target)
  * The log names every one. */
 #define MDSYNC_LEGACY_NAMED 5
 /** How many names are remembered as told since boot.  Past it a server
- * is still told, at every end of burst that brings it: louder, never
- * silent. */
+ * whose name finds no room is still told, at every end of burst that
+ * brings it: louder, never silent. */
 #define MDSYNC_LEGACY_TOLD_MAX 256
 /** Bytes of names in one log line; a longer list goes on more lines. */
 #define MDSYNC_LEGACY_LOG_CHUNK 400
 
-/** The servers already told of since boot, by name. */
-static char mdsync_legacy_told[MDSYNC_LEGACY_TOLD_MAX][HOSTLEN + 1];
+/** The servers already told of since boot: each name once, with the
+ * link time it was last told at.  That is the server's own link time
+ * (cli_serv()->timestamp, the fourth field of its SERVER line): new each
+ * time the server itself links, after a restart or not, the same for as
+ * long as that link stands, and passed on unchanged by every server, a
+ * stock one too.  So a server that linked again is told once more -- one
+ * converted to this build in place among them, which is the case the
+ * notice is for, and a legacy server that only relinked, which cannot be
+ * told from it -- while the servers behind a hub that links again are
+ * not.  The start time of a SERVER line cannot do this: no server keeps
+ * it and each relays 0 in its place for a server behind it. */
+static struct mdsync_legacy_told {
+  char name[HOSTLEN + 1];
+  time_t link;
+} mdsync_legacy_told[MDSYNC_LEGACY_TOLD_MAX];
 static unsigned int mdsync_legacy_n_told;
 
-static int mdsync_legacy_was_told(const char *name)
+static struct mdsync_legacy_told *mdsync_legacy_find(const char *name)
 {
   unsigned int i;
 
   for (i = 0; i < mdsync_legacy_n_told; i++)
-    if (!ircd_strcmp(mdsync_legacy_told[i], name))
-      return 1;
-  return 0;
+    if (!ircd_strcmp(mdsync_legacy_told[i].name, name))
+      return &mdsync_legacy_told[i];
+  return NULL;
+}
+
+/** Whether @a s was told of at the link it has now. */
+static int mdsync_legacy_was_told(struct Client *s)
+{
+  const struct mdsync_legacy_told *e = mdsync_legacy_find(cli_name(s));
+
+  return e && e->link == cli_serv(s)->timestamp;
+}
+
+/** @a s is told of at the link it has now.  A name already remembered
+ * keeps its entry, with or without room for new names, so the table is
+ * bounded by names, not by links; a new name with no room left is not
+ * remembered. */
+static void mdsync_legacy_remember(struct Client *s)
+{
+  struct mdsync_legacy_told *e = mdsync_legacy_find(cli_name(s));
+
+  if (!e) {
+    if (mdsync_legacy_n_told >= MDSYNC_LEGACY_TOLD_MAX)
+      return;
+    e = &mdsync_legacy_told[mdsync_legacy_n_told++];
+    ircd_strncpy(e->name, cli_name(s), sizeof(e->name));
+  }
+  e->link = cli_serv(s)->timestamp;
 }
 
 struct mdsync_legacy_walk {
@@ -2237,15 +2275,15 @@ static void mdsync_legacy_log_flush(struct mdsync_legacy_walk *w)
 
 /** Visit @a s and the servers behind it, @a via being the stock server
  * nearest us on the path to @a s (NULL: none so far).  The first pass
- * counts the servers behind a stock one that were not told of yet and
- * names the first few for the notice; the second logs every one of them
- * and remembers it. */
+ * counts the servers behind a stock one that were not told of at the
+ * link they have now and names the first few for the notice; the second
+ * logs every one of them and remembers it. */
 static void mdsync_legacy_walk(struct Client *s, struct Client *via,
                                struct mdsync_legacy_walk *w)
 {
   struct DLink *lp;
 
-  if (via && !IsService(s) && !mdsync_legacy_was_told(cli_name(s))) {
+  if (via && !IsService(s) && !mdsync_legacy_was_told(s)) {
     if (w->logging) {
       size_t len = strlen(w->log);
 
@@ -2255,9 +2293,7 @@ static void mdsync_legacy_walk(struct Client *s, struct Client *via,
       }
       ircd_snprintf(0, w->log + len, sizeof(w->log) - len, "%s%s (via %s)",
                     len ? ", " : "", cli_name(s), cli_name(via));
-      if (mdsync_legacy_n_told < MDSYNC_LEGACY_TOLD_MAX)
-        ircd_strncpy(mdsync_legacy_told[mdsync_legacy_n_told++],
-                     cli_name(s), HOSTLEN + 1);
+      mdsync_legacy_remember(s);
     } else {
       if (w->n < MDSYNC_LEGACY_NAMED) {
         size_t len = strlen(w->names);

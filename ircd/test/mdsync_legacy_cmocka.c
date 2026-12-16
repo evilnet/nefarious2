@@ -16,8 +16,11 @@
  *    the stock server nearest us;
  *  - services are left out;
  *  - the notice names five, the log every one;
- *  - each server is told once per boot: a relink is quiet, a new server
- *    is named alone;
+ *  - each server is told once per link of its own: the same servers at
+ *    another end of burst are quiet, a new server is named alone;
+ *  - a server that linked again (its link time is new) is told once
+ *    more, alone, and keeps its one entry, also in a full memory;
+ *  - the servers behind a hub that links again are not told again;
  *  - past the names the memory holds, a server is told at every end of
  *    burst that brings it;
  *  - a fork server joining behind a stock server already linked is told
@@ -110,6 +113,24 @@ static struct Client *server(const char *name, struct Client *up, int fork)
   s->dl.next = cli_serv(up)->down;
   cli_serv(up)->down = &s->dl;
   return &s->cli;
+}
+
+/** The same, its own link made at @a link: the link time of its SERVER
+ * line, which every server passes on unchanged, a stock one too. */
+static struct Client *server_at(const char *name, struct Client *up, int fork,
+                                time_t link)
+{
+  struct Client *c = server(name, up, fork);
+
+  cli_serv(c)->timestamp = link;
+  return c;
+}
+
+/** Every server is gone; what was told of since boot stays remembered. */
+static void all_gone(void)
+{
+  memset(&me_serv, 0, sizeof(me_serv));
+  n_srv = 0;
 }
 
 static void eob(struct Client *s)
@@ -230,8 +251,9 @@ static void the_log_names_every_one(void **state)
   }
 }
 
-/* Told once per boot: the same servers at a relink say nothing; a new
- * one behind the stock server is named alone. */
+/* Told once per link of its own: the same servers, at the links they
+ * had, say nothing at another end of burst; a new one behind the stock
+ * server is named alone. */
 static void each_server_is_told_once(void **state)
 {
   struct Client *s = server("s.net", &me, 0);
@@ -241,7 +263,7 @@ static void each_server_is_told_once(void **state)
   eob(s);
   assert_int_equal(n_notices, 1);
   assert_int_equal(n_logged, 2);
-  eob(s);                                       /* a relink */
+  eob(s);                                       /* the same, again */
   assert_int_equal(n_notices, 0);
   assert_int_equal(n_logged, 0);
   server("new.net", s, 1);
@@ -252,6 +274,78 @@ static void each_server_is_told_once(void **state)
   assert_null(strstr(notice, "old1.net"));
   assert_null(strstr(logged, "old2.net"));
   assert_non_null(strstr(logged, "new.net (via s.net)"));
+}
+
+/* A server is remembered by its name and its own link time.  One that
+ * linked again behind the stock server -- restarted or not, converted to
+ * this build or not: from here they look the same, no 'v' either way --
+ * is told once more, alone, and keeps its one entry. */
+static void a_server_that_linked_again_is_told_once_more(void **state)
+{
+  struct Client *s = server_at("s.net", &me, 0, 1000);
+  struct Client *x;
+  (void)state;
+  server_at("x.net", s, 0, 500);
+  server_at("y.net", s, 0, 600);
+  eob(s);
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "2 servers newly reach"));
+  assert_int_equal(mdsync_legacy_n_told, 2);
+
+  all_gone();
+  s = server_at("s.net", &me, 0, 1000);
+  server_at("y.net", s, 0, 600);
+  x = server_at("x.net", s, 0, 700);            /* x.net linked again */
+  eob(x);                                       /* relayed through s.net */
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "1 server newly reaches"));
+  assert_non_null(strstr(notice, "x.net (via s.net)"));
+  assert_null(strstr(notice, "y.net"));
+  assert_int_equal(n_logged, 2);
+  assert_non_null(strstr(logged, "x.net (via s.net)"));
+  assert_null(strstr(logged, "y.net"));
+  assert_int_equal(mdsync_legacy_n_told, 2);    /* its entry, not a second */
+
+  eob(x);                                       /* told at this link now */
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+  eob(s);
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+}
+
+/* A hub that links again brings the servers behind it at the links they
+ * had: they are not told again, at our own link's end of burst or at a
+ * relayed one.  A legacy hub that linked again behind the stock server
+ * is itself told once more, like any server whose own link is new. */
+static void a_hub_linking_again_is_quiet_about_its_servers(void **state)
+{
+  struct Client *s = server_at("s.net", &me, 0, 1000);
+  struct Client *h = server_at("h.net", s, 0, 400);
+  (void)state;
+  server_at("x.net", h, 0, 500);
+  eob(s);
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "2 servers newly reach"));
+
+  all_gone();                                   /* our link to s.net dropped */
+  s = server_at("s.net", &me, 0, 2000);         /* and was made again */
+  h = server_at("h.net", s, 0, 400);
+  server_at("x.net", h, 0, 500);
+  eob(s);
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+
+  all_gone();                                   /* h.net left s.net */
+  s = server_at("s.net", &me, 0, 2000);
+  h = server_at("h.net", s, 0, 3000);           /* and linked to it again */
+  server_at("x.net", h, 0, 500);                /* x.net stayed behind it */
+  eob(h);                                       /* relayed through s.net */
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "1 server newly reaches"));
+  assert_non_null(strstr(notice, "h.net (via s.net)"));
+  assert_null(strstr(notice, "x.net"));
+  assert_null(strstr(logged, "x.net"));
 }
 
 /* The memory holds MDSYNC_LEGACY_TOLD_MAX names and is never cleared.  A
@@ -295,6 +389,38 @@ static void past_the_memory_a_server_is_told_every_time(void **state)
   }
 }
 
+/* A remembered server keeps its entry when it links again, also with the
+ * memory full: it is told once at its new link, not at every end of burst
+ * like a server that found no room. */
+static void a_remembered_server_keeps_its_entry_in_a_full_memory(void **state)
+{
+  struct Client *s = server_at("s.net", &me, 0, 1000);
+  struct Client *x = NULL;
+  char text[96], last[64];
+  int i;
+  (void)state;
+  for (i = 0; i < MDSYNC_LEGACY_TOLD_MAX; i++) {
+    snprintf(last, sizeof(last), "l%03d.net", i);
+    x = server_at(last, s, 0, 500);
+  }
+  eob(s);                                       /* fills the memory */
+  assert_int_equal(mdsync_legacy_n_told, MDSYNC_LEGACY_TOLD_MAX);
+
+  cli_serv(x)->timestamp = 700;                 /* the last linked again */
+  eob(x);
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "1 server newly reaches"));
+  snprintf(text, sizeof(text), "%s (via s.net)", last);
+  assert_non_null(strstr(notice, text));
+  assert_int_equal(mdsync_legacy_n_told, MDSYNC_LEGACY_TOLD_MAX);
+  eob(x);
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+  eob(s);                                       /* nor the 255 others */
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+}
+
 /* Fork hub b, stock s behind it, both linked: a fork server joining
  * behind s is told at its own end of burst, relayed through b, with s;
  * the servers behind it too. */
@@ -325,7 +451,12 @@ int main(void)
     cmocka_unit_test_setup(past_five_the_rest_are_counted, setup),
     cmocka_unit_test_setup(the_log_names_every_one, setup),
     cmocka_unit_test_setup(each_server_is_told_once, setup),
+    cmocka_unit_test_setup(a_server_that_linked_again_is_told_once_more, setup),
+    cmocka_unit_test_setup(a_hub_linking_again_is_quiet_about_its_servers,
+                           setup),
     cmocka_unit_test_setup(past_the_memory_a_server_is_told_every_time, setup),
+    cmocka_unit_test_setup(a_remembered_server_keeps_its_entry_in_a_full_memory,
+                           setup),
     cmocka_unit_test_setup(a_fork_server_joining_behind_a_linked_stock_one_is_told,
                            setup),
   };

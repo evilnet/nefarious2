@@ -202,7 +202,8 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
    * metadata, read markers, presence or history store ads from this side;
    * say so.  For every EB, relayed ones included: a fork server joining
    * behind a stock server already linked is told here at its own EB.
-   * Each server is told once per boot, so a legacy relink is quiet. */
+   * Each server is told once per link of its own, so a hub that links
+   * again with the same servers behind it is quiet about them. */
   mdsync_legacy_path_notice(sptr);
 
   if (MyConnect(sptr)) {
