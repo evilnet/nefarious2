@@ -120,6 +120,17 @@ static const char *line_with(const char *a, const char *b, int nth)
   return NULL;
 }
 
+/** The first line, tagged or not, with @a needle in it. */
+static const char *any_line(const char *needle)
+{
+  int i;
+
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], needle))
+      return lines[i];
+  return NULL;
+}
+
 /** The msgid of a line line_with() found. */
 static const char *id_of(const char *line)
 {
@@ -341,7 +352,15 @@ void relocate_tombstone_marks_changed(struct Channel *chptr) {}
 int bounce_burst_gate_passes(const char *tok) { return 1; }
 int bounce_hold_mark_valid(char mark) { return 0; }
 void bounce_mark_dirty(struct Client *cptr) {}
-void bounce_sync_alias_chanmodes(struct Channel *chptr, struct Client *primary) {}
+/* A member's status change is mirrored onto its session's devices:
+ * counted, with the member it was for. */
+static int alias_syncs;
+static struct Client *alias_sync_for;
+void bounce_sync_alias_chanmodes(struct Channel *chptr, struct Client *primary)
+{
+  alias_syncs++;
+  alias_sync_for = primary;
+}
 int metadata_account_clear(const char *account) { return 0; }
 int metadata_account_set_permanent(const char *account, const char *key,
                                    const char *value, int visibility) { return 0; }
@@ -504,6 +523,8 @@ static int setup(void **state)
   memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
   metadata_writes = 0;
+  alias_syncs = 0;
+  alias_sync_for = NULL;
   memset(lines, 0, sizeof(lines));
   memset(line_to, 0, sizeof(line_to));
   sendcmdto_set_inbound_link(NULL);
@@ -1482,6 +1503,7 @@ static void remote_device_mode_stale_op_bounced(void **state)
   struct Channel *c = chan_new("#m", 0, 0);
   char chname[] = "#m", modes[] = "+m";
   char *parv[] = { "", chname, modes, NULL };
+  const char *bounce;
 
   join(c, &watcher, 0);
   user_init(&prim, &peer, "user", "AAP");
@@ -1495,6 +1517,13 @@ static void remote_device_mode_stale_op_bounced(void **state)
   sendcmdto_reset_s2s_overrides();
 
   assert_false(c->mode.mode & MODE_MODERATED);
+  /* The bounce back to the device's server deops the PRIMARY: that
+   * server skips a change aimed at a device's alias membership, and the
+   * status it has to lose is the one it judged the device by. */
+  bounce = any_line("AB M #m -mo ");
+  assert_non_null(bounce);
+  assert_non_null(strstr(bounce, " -mo ACAAP "));
+  assert_null(any_line("ACAAD"));
 }
 
 /** The same remote device, its primary op: the MODE is applied. */
@@ -1516,6 +1545,115 @@ static void remote_device_mode_by_primary_op(void **state)
   sendcmdto_reset_s2s_overrides();
 
   assert_true(c->mode.mode & MODE_MODERATED);
+}
+
+/** A KICK from another server's device ("user", ACAAD, its primary
+ * ACAAP on that server too) of a voiced member of ours in #k, as it
+ * arrives (ms_kick()): the primary's membership has @a pstatus, the
+ * device's own alias membership @a dstatus. */
+static struct Channel *remote_device_kick(unsigned int pstatus,
+                                          unsigned int dstatus)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", numeric[] = "ABAAV", reason[] = "bye";
+  char *parv[] = { "user", chname, numeric, reason, NULL };
+
+  join(k, &watcher, 0);
+  user_init(&victim, &me, "victim", "AAV");
+  /* ms_kick finds its victim by numeric */
+  SetServerYXX(&me, &me, "AB]]]");
+  SetRemoteNumNick(&victim.cli, numeric);
+  join(k, &victim, CHFL_VOICE);
+  user_init(&prim, &peer, "user", "AAP");
+  user_init(&actor, &peer, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(k, &prim, pstatus);
+  join(k, &actor, CHFL_ALIAS | dstatus);
+
+  ms_kick(&peer, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+  return k;
+}
+
+/** The device's alias membership still says op, its primary's does not:
+ * the KICK is bounced (#305).  The victim stays, its JOIN goes back to
+ * the link, nobody here is told of a KICK, and the bounce that gives the
+ * victim its voice back deops the PRIMARY, not the device. */
+static void remote_device_kick_stale_op_bounced(void **state)
+{
+  struct Channel *k = remote_device_kick(0, CHFL_CHANOP);
+  struct Membership *vm = find_member_link(k, &victim.cli);
+  const char *bounce;
+
+  assert_non_null(vm);
+  assert_false(IsZombie(vm));
+  assert_true(HasVoice(vm));
+  assert_non_null(any_line("ABAAV J #k"));
+  assert_null(any_line(" KICK #k"));
+  bounce = any_line("AB M #k ");
+  assert_non_null(bounce);
+  assert_non_null(strstr(bounce, " -o+v ACAAP ABAAV "));
+  assert_null(any_line("ACAAD"));
+}
+
+/** The primary is op, the device's alias membership is not: the KICK is
+ * applied -- the channel is told, the victim is gone, nothing is
+ * bounced. */
+static void remote_device_kick_by_primary_op(void **state)
+{
+  struct Channel *k = remote_device_kick(CHFL_CHANOP, 0);
+
+  assert_null(find_member_link(k, &victim.cli));
+  assert_non_null(any_line(" KICK #k victim :bye"));
+  assert_null(any_line("ABAAV J #k"));
+  assert_null(any_line("AB M #k "));
+}
+
+/** The bounce where it arrives, on the device's own server: our device
+ * set +m by a copy of its primary's op that the primary's server does not
+ * have.  A deop naming the device, as a server one release older sends
+ * it, takes the mode back and changes no status: a change aimed at an
+ * alias membership is skipped, so we would go on judging the device by
+ * the primary's stale op.  The deop naming the primary takes that op
+ * away, and the primary's devices are brought along. */
+static void bounced_deop_of_the_primary_is_applied_here(void **state)
+{
+  struct Channel *c = chan_new("#m", MODE_MODERATED, 0);
+  char chname[] = "#m", old_modes[] = "-mo", new_modes[] = "-mo";
+  char old_ts[] = "1700000000", new_ts[] = "1700000000";
+  char pnum[] = "ACAAP", dnum[] = "ABAAD";
+  char *old_form[] = { "", chname, old_modes, dnum, old_ts, NULL };
+  char *new_form[] = { "", chname, new_modes, pnum, new_ts, NULL };
+  struct Membership *pm, *dm;
+
+  join(c, &watcher, 0);
+  /* a server names a user by numeric */
+  SetServerYXX(&peer, &peer, "AC]]]");
+  SetServerYXX(&me, &me, "AB]]]");
+  user_init(&prim, &peer, "user", "AAP");
+  SetRemoteNumNick(&prim.cli, pnum);
+  user_init(&actor, &me, "user", "AAD");
+  SetRemoteNumNick(&actor.cli, dnum);
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  pm = join(c, &prim, CHFL_CHANOP);
+  dm = join(c, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  ms_mode(&peer, &peer, 5, old_form);
+  sendcmdto_reset_s2s_overrides();
+  assert_false(c->mode.mode & MODE_MODERATED);
+  assert_true(IsChanOp(pm));
+  assert_true(IsChanOp(dm));
+  assert_int_equal(alias_syncs, 0);
+
+  c->mode.mode |= MODE_MODERATED;
+  ms_mode(&peer, &peer, 5, new_form);
+  sendcmdto_reset_s2s_overrides();
+  assert_false(c->mode.mode & MODE_MODERATED);
+  assert_false(IsChanOp(pm));
+  assert_int_equal(alias_syncs, 1);
+  assert_ptr_equal(alias_sync_for, &prim.cli);
 }
 
 /** KICK of an orphan device (an alias membership with no primary): the
@@ -1598,6 +1736,9 @@ int main(void)
     cmocka_unit_test_setup(device_local_channel_primary_member_decides, setup),
     cmocka_unit_test_setup(remote_device_mode_stale_op_bounced, setup),
     cmocka_unit_test_setup(remote_device_mode_by_primary_op, setup),
+    cmocka_unit_test_setup(remote_device_kick_stale_op_bounced, setup),
+    cmocka_unit_test_setup(remote_device_kick_by_primary_op, setup),
+    cmocka_unit_test_setup(bounced_deop_of_the_primary_is_applied_here, setup),
     cmocka_unit_test_setup(kick_orphan_device_target, setup),
     cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
   };

@@ -3419,10 +3419,22 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
 
     /* we were told to deop the source */
     if (mbuf->mb_dest & MODEBUF_DEST_DEOP) {
+      /* A bouncer device was judged by its primary's status
+       * (find_acting_member(), #305), so the status to take away is the
+       * primary's: the deop names the primary.  The device's own server
+       * skips a change aimed at an alias membership
+       * (mode_process_clients()), so a deop naming the device would tell
+       * it nothing, and it would go on accepting the device's changes by
+       * its stale copy of the primary's op.  The bounce goes only to the
+       * link the line came from, which knows both numerics. */
+      struct Client *deop = mbuf->mb_source;
+
+      if (IsUser(deop) && IsBouncerAlias(deop) && cli_alias_primary(deop))
+        deop = cli_alias_primary(deop);
       addbuf[addbuf_i++] = 'o'; /* remember, sense is reversed */
       addbuf[addbuf_i] = '\0'; /* terminate the string... */
-      build_string(addstr, &addstr_i, NumNick(mbuf->mb_source), ' ');
-      build_string(addstro, &addstro_i, NumNick(mbuf->mb_source), ' ');
+      build_string(addstr, &addstr_i, NumNick(deop), ' ');
+      build_string(addstro, &addstro_i, NumNick(deop), ' ');
 
       /* mark that we've done this, so we don't do it again */
       mbuf->mb_dest &= ~MODEBUF_DEST_DEOP;
