@@ -11,6 +11,11 @@
  * Either way the KICK of the survivor goes toward the other servers and
  * the face leaves the channel.
  *
+ * And what a device of ours is sent when it is filed into a channel
+ * (bounce_alias_join_echo): the JOIN under the id and time its caller
+ * gives -- the primary's own JOIN from the mirror, an event's own for a
+ * device a -Z returns -- then the topic, the read marker and NAMES.
+ *
  * This includes the REAL bouncer_session.c, compiled with
  * -ffunction-sections and linked with --gc-sections, so the program keeps
  * bounce_swap_kick() and what it calls; and the real m_burst.c, built the
@@ -141,6 +146,48 @@ void remove_user_from_channel(struct Client *cptr, struct Channel *chptr)
   removed_who = cptr;
 }
 
+/* A device's JOIN echo: the time armed for the JOIN, the JOIN's id and
+ * text, and the replies behind it, in the order they went out. */
+static char echo_time[40], echo_msgid[32], echo_join[128], echo_order[16];
+static int echo_time_sets;
+static void echo_note(char what)
+{
+  size_t n = strlen(echo_order);
+
+  if (n + 1 < sizeof(echo_order))
+    echo_order[n] = what;
+}
+void sendcmdto_set_client_time(const char *timestr)
+{
+  if (timestr) {
+    ircd_strncpy(echo_time, timestr, sizeof(echo_time));
+    echo_time_sets++;
+  }
+}
+void sendcmdto_one_tags_ext(struct Client *from, const char *cmd,
+                            const char *tok, struct Client *to,
+                            const char *ext_msgid, const char *pattern, ...)
+{
+  assert_string_equal(cmd, "JOIN");
+  assert_ptr_equal(from, to);          /* under the device's own face */
+  ircd_strncpy(echo_msgid, ext_msgid ? ext_msgid : "", sizeof(echo_msgid));
+  ircd_strncpy(echo_join, pattern, sizeof(echo_join));
+  echo_note('J');
+}
+int send_reply(struct Client *to, int reply, ...)
+{
+  echo_note(reply == RPL_TOPIC ? 'T' : reply == RPL_TOPICWHOTIME ? 'W' : '?');
+  return 0;
+}
+void send_markread_on_join(struct Client *sptr, const char *target)
+{
+  echo_note('M');
+}
+void do_names(struct Client *sptr, struct Channel *chptr, int filter)
+{
+  echo_note('N');
+}
+
 /* ------------------------------------------------------------------ */
 /* Fixtures                                                            */
 /* ------------------------------------------------------------------ */
@@ -231,6 +278,9 @@ static void world(unsigned int face_status)
   removed = 0;
   removed_who = NULL;
   inbound = &far;
+  echo_time[0] = echo_msgid[0] = echo_join[0] = echo_order[0] = '\0';
+  memset(echo_order, 0, sizeof(echo_order));
+  echo_time_sets = 0;
 }
 
 /** What every swap kick does, whoever is told here: the KICK of the
@@ -297,12 +347,49 @@ static void no_row_without_a_msgid(void **state)
   assert_kicked_everywhere_else();
 }
 
+/** The JOIN a device is sent carries the id and the time it is handed:
+ * the time to the millisecond, as the server-time tag writes it.  Then
+ * the topic, the read marker and NAMES, in that order. */
+static void a_device_join_echo_carries_the_id_and_time_given(void **state)
+{
+  world(0);
+  strcpy(chan->topic, "a topic");
+
+  /* 2026-11-13T02:00:00.123Z */
+  bounce_alias_join_echo(&phone.cli, chan, "ABAAAZp6]R57AB", 1794535200123ULL);
+
+  assert_string_equal(echo_msgid, "ABAAAZp6]R57AB");
+  assert_int_equal(echo_time_sets, 1);
+  assert_string_equal(echo_time, "2026-11-13T02:00:00.123Z");
+  assert_string_equal(echo_join, ":%H");
+  assert_string_equal(echo_order, "JTWMN");
+}
+
+/** No id and no time given (FEAT_MSGID off): none armed; the extended
+ * form for a device that asked for it; no NAMES for one that asked for
+ * none; no topic lines without a topic. */
+static void a_device_join_echo_without_an_event(void **state)
+{
+  world(0);
+  CapSet(cli_active_own(&phone.cli), CAP_EXTJOIN);
+  CapSet(cli_active_own(&phone.cli), CAP_NOIMPLICITNAMES);
+
+  bounce_alias_join_echo(&phone.cli, chan, NULL, 0);
+
+  assert_string_equal(echo_msgid, "");
+  assert_int_equal(echo_time_sets, 0);
+  assert_string_equal(echo_join, "%H %s :%s");
+  assert_string_equal(echo_order, "JM");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(a_seen_face_is_kicked_before_the_channel),
     cmocka_unit_test(a_hidden_face_is_kicked_before_its_own_connections),
     cmocka_unit_test(no_row_without_a_msgid),
+    cmocka_unit_test(a_device_join_echo_carries_the_id_and_time_given),
+    cmocka_unit_test(a_device_join_echo_without_an_event),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

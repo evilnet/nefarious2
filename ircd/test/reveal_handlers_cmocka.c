@@ -48,6 +48,10 @@
  * server with a PART and a NOTICE, and leaves the primary, its TLS
  * devices and everybody else in.  CHMODE_Z_STRICT refuses +Z for a
  * plaintext member the channel can see, never for a hidden device.
+ * A MODE -Z files the devices again through the mirror (stubbed: it files
+ * the devices a case names), and each device of ours is told with a JOIN
+ * named after the MODE and 1 ms before it, never under its primary's old
+ * JOIN.
  */
 #include "config.h"
 
@@ -408,8 +412,58 @@ int64_t presence_event_time(const char *msgid, uint64_t event_ms) { return 0; }
 void presence_set_event_time(int64_t t) {}
 void presence_on_channel_add(struct Client *who, struct Channel *chptr) {}
 void presence_on_channel_remove(struct Client *who, struct Channel *chptr) {}
-void bounce_alias_join_echo_quiet(int quiet) {}
-void bounce_sync_alias_join(struct Channel *chptr, struct Client *who) {}
+/* The mirror (bounce_sync_alias_join()): files the devices of
+ * mirror_primary a case names, as the real one files a primary's devices
+ * that are not in the channel yet -- an alias membership with the
+ * primary's status and a copy of its JOIN's id and time -- and tells
+ * nobody.  Whether its caller had asked it to stay quiet is counted. */
+static int echo_quiet;
+static struct Client *mirror_primary, *mirror_devs[4];
+static int mirror_calls, mirror_quiet_calls;
+void bounce_alias_join_echo_quiet(int quiet) { echo_quiet = quiet; }
+void bounce_sync_alias_join(struct Channel *chptr, struct Client *who)
+{
+  struct Membership *pm = find_member_link(chptr, who), *am;
+  int i;
+
+  mirror_calls++;
+  if (echo_quiet)
+    mirror_quiet_calls++;
+  if (!pm || who != mirror_primary)
+    return;
+  for (i = 0; i < 4; i++) {
+    if (!mirror_devs[i] || find_member_link(chptr, mirror_devs[i]))
+      continue;
+    add_user_to_channel(chptr, mirror_devs[i], CHFL_ALIAS
+                        | (pm->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE)),
+                        OpLevel(pm));
+    am = find_member_link(chptr, mirror_devs[i]);
+    memcpy(am->join_msgid, pm->join_msgid, sizeof(am->join_msgid));
+    am->join_tv = pm->join_tv;
+  }
+}
+/* What a device of ours is told when it is filed (the JOIN, the topic,
+ * NAMES): kept, with the JOIN's id and time. */
+#define MAXECHOES 4
+static struct {
+  struct Client *to;
+  struct Channel *chan;
+  char msgid[32];
+  uint64_t ms;
+} echoes[MAXECHOES];
+static int nechoes;
+void bounce_alias_join_echo(struct Client *alias, struct Channel *chptr,
+                            const char *msgid, uint64_t ms)
+{
+  if (nechoes < MAXECHOES) {
+    echoes[nechoes].to = alias;
+    echoes[nechoes].chan = chptr;
+    ircd_strncpy(echoes[nechoes].msgid, msgid ? msgid : "",
+                 sizeof(echoes[0].msgid));
+    echoes[nechoes].ms = ms;
+  }
+  nechoes++;
+}
 void bounce_sync_alias_part(struct Channel *chptr, struct Client *who) {}
 void bounce_send_alias_join_replies(struct Channel *chptr, struct Client *who) {}
 void metadata_send_join_notifications(struct Client *joiner,
@@ -544,6 +598,10 @@ static int setup(void **state)
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
   chmode_z = z_strict = 0;
+  echo_quiet = mirror_calls = mirror_quiet_calls = nechoes = 0;
+  mirror_primary = NULL;
+  memset(mirror_devs, 0, sizeof(mirror_devs));
+  memset(echoes, 0, sizeof(echoes));
   msgid_off = store_on = nrows = 0;
   memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
@@ -2323,6 +2381,119 @@ static void strict_plus_z_refused_for_a_plaintext_member(void **state)
   assert_int_equal(lines_having(" PART #z"), 0);
 }
 
+/** #z, +Z, with the watcher and the session's primary (an op, on TLS)
+ * in it under a JOIN made long ago; its plaintext devices, ours and the
+ * other server's, are out, and the mirror would file both. */
+static struct Channel *minus_z_world(struct Membership **pm)
+{
+  struct Channel *z = chan_new("#z", 0, EXMODE_SSLONLY);
+
+  session_world();
+  really_join(z, &watcher, 0);
+  *pm = really_join(z, &prim, CHFL_CHANOP);
+  strcpy((*pm)->join_msgid, "ABAAAZp6]R57AB");
+  (*pm)->join_tv.tv_sec = 1794500000;
+  /* from here on (the two JOINs above asked the mirror too) */
+  mirror_primary = &prim.cli;
+  mirror_devs[0] = &dev.cli;
+  mirror_devs[1] = &rdev.cli;
+  mirror_calls = mirror_quiet_calls = 0;
+  chmode_z = 1;
+  return z;
+}
+
+/** MODE #z -Z: the devices the +Z kept out are members again, filed by
+ * the mirror, which is asked to tell nobody.  Our device is told by a
+ * JOIN of its own: its id made from the MODE's, the channel and the
+ * device, its time 1 ms before the MODE's -- not the primary's JOIN,
+ * which the device was sent once already and has been PARTed since.  The
+ * other server's device is told nothing here.  Its membership keeps the
+ * copy of the primary's JOIN, for replay. */
+static void minus_z_returns_a_device_under_a_join_of_its_own(void **state)
+{
+  struct Membership *pm, *dm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", modes[] = "-Z";
+  char *parv[] = { "", chname, modes, NULL };
+  const char *mode_line;
+
+  m_mode(&prim.cli, &prim.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  dm = find_member_link(z, &dev.cli);
+  assert_non_null(dm);
+  assert_true(IsMemberAlias(dm));
+  assert_non_null(find_member_link(z, &rdev.cli));
+  /* once for each member that is no device, quiet every time */
+  assert_int_equal(mirror_calls, 2);
+  assert_int_equal(mirror_quiet_calls, 2);
+  assert_int_equal(echo_quiet, 0);
+
+  mode_line = line_with(" MODE #z ", "-Z", 0);
+  assert_non_null(mode_line);
+  assert_int_equal(nechoes, 1);
+  assert_ptr_equal(echoes[0].to, &dev.cli);
+  assert_ptr_equal(echoes[0].chan, z);
+  assert_string_equal(echoes[0].msgid, derived(id_of(mode_line), "#z", &dev));
+  assert_string_not_equal(echoes[0].msgid, pm->join_msgid);
+  assert_true(echoes[0].ms + 1 == ms_of(mode_line));
+  assert_string_equal(dm->join_msgid, pm->join_msgid);
+}
+
+/** With FEAT_MSGID off the JOIN has no id and the clock's time. */
+static void minus_z_msgid_off_returns_a_device_unnamed(void **state)
+{
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", modes[] = "-Z";
+  char *parv[] = { "", chname, modes, NULL };
+
+  msgid_off = 1;
+  m_mode(&prim.cli, &prim.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_non_null(find_member_link(z, &dev.cli));
+  assert_int_equal(nechoes, 1);
+  assert_string_equal(echoes[0].msgid, "");
+  assert_true(echoes[0].ms == 0);
+}
+
+/** A MODE -Z from another server, its line tagged: the JOIN is named
+ * after the line's id and comes 1 ms before the line's time. */
+static void minus_z_from_a_server_names_the_join_after_its_line(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", modes[] = "-Z";
+  char *parv[] = { "", chname, modes, NULL };
+  char event[16], t7[8];
+
+  user_init(&actor, &peer, "remoteop", "AAB");
+  really_join(z, &actor, CHFL_CHANOP);
+  SetFlag(&actor.cli, FLAG_SSL);
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  strcpy(cli_s2s_msgid(&peer), event);
+  cli_s2s_time_ms(&peer) = now;
+  sendcmdto_set_inbound_link(&peer);
+
+  ms_mode(&peer, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+  sendcmdto_set_inbound_link(NULL);
+  cli_s2s_msgid(&peer)[0] = '\0';
+  cli_s2s_time_ms(&peer) = 0;
+
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  assert_non_null(find_member_link(z, &dev.cli));
+  assert_int_equal(nechoes, 1);
+  assert_ptr_equal(echoes[0].to, &dev.cli);
+  assert_string_equal(echoes[0].msgid, derived(event, "#z", &dev));
+  assert_true(echoes[0].ms == now - 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2380,6 +2551,9 @@ int main(void)
     cmocka_unit_test_setup(new_plaintext_device_leaves_its_plus_z_channels_only, setup),
     cmocka_unit_test_setup(strict_plus_z_takes_a_hidden_plaintext_device_out, setup),
     cmocka_unit_test_setup(strict_plus_z_refused_for_a_plaintext_member, setup),
+    cmocka_unit_test_setup(minus_z_returns_a_device_under_a_join_of_its_own, setup),
+    cmocka_unit_test_setup(minus_z_msgid_off_returns_a_device_unnamed, setup),
+    cmocka_unit_test_setup(minus_z_from_a_server_names_the_join_after_its_line, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

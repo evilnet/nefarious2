@@ -1053,9 +1053,13 @@ reveal_handlers_cmocka: $(REVEAL_HANDLERS_CMOCKA_OBJS)
 # real m_burst.c, built for reveal_handlers the same way) gives it
 # channel_show_netrider_kick() and channel_kick_hidden().  The send
 # layer, the store and the channel code are stubbed in the test.
+# It also keeps bounce_alias_join_echo(), the JOIN a device of ours is
+# sent when it is filed into a channel (the ircd's printf formats its
+# time).
 # -Wno-unused: bouncer_session.c has locals only -Wall names, which the
 # ircd's own build does not pass.
-SWAP_KICK_CMOCKA_OBJS = swap_kick_cmocka.o rv_m_burst.o ../ircd_string.o
+SWAP_KICK_CMOCKA_OBJS = swap_kick_cmocka.o rv_m_burst.o ../ircd_string.o \
+	../ircd_snprintf.o
 swap_kick_cmocka.o: ${srcdir}/swap_kick_cmocka.c ../bouncer_session.c
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/swap_kick_cmocka.c
 

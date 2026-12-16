@@ -12330,7 +12330,9 @@ void bounce_hold_on_fail(struct Client *to, const char *command,
  * bounce_sync_alias_join() files the devices and sends them nothing of
  * its own.  Its own echo gave a device that JOIN and NAMES twice, the
  * first without the JOIN's msgid (and, for the device whose JOIN it was,
- * outside its labeled batch). */
+ * outside its labeled batch).  Set as well around the return of the
+ * devices a +Z kept out (channel.c): that caller sends each its JOIN
+ * under the id and time of the event that returns it. */
 static int alias_join_echo_quiet;
 
 /** See include/bouncer_session.h. */
@@ -12464,43 +12466,56 @@ void bounce_sync_alias_join(struct Channel *chptr, struct Client *who)
        *
        * Send the JOIN echo with the primary's join_msgid + timestamp
        * (set above) so clients that key off JOIN msgid for chathistory
-       * see a stable identity.  Not when joinbuf_join() is the caller:
-       * its fan-out and replies tell the device (alias_join_echo_quiet). */
-      if (MyConnect(alias) && !alias_join_echo_quiet) {
-        const char *join_msgid = (pmem && pmem->join_msgid[0])
-                                 ? pmem->join_msgid : NULL;
-        if (pmem && pmem->join_tv.tv_sec) {
-          char timebuf[40];
-          struct tm tm;
-          gmtime_r(&pmem->join_tv.tv_sec, &tm);
-          ircd_snprintf(0, timebuf, sizeof(timebuf),
-                        "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
-                        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                        tm.tm_hour, tm.tm_min, tm.tm_sec,
-                        (long)(pmem->join_tv.tv_usec / 1000));
-          sendcmdto_set_client_time(timebuf);
-        }
-        if (CapRecipientHas(alias, CAP_EXTJOIN))
-          sendcmdto_one_tags_ext(alias, CMD_JOIN, alias, join_msgid,
-                                 "%H %s :%s", chptr,
-                                 IsAccount(alias) ? cli_account(alias) : "*",
-                                 cli_info(alias));
-        else
-          sendcmdto_one_tags_ext(alias, CMD_JOIN, alias, join_msgid,
-                                 ":%H", chptr);
-        sendcmdto_set_client_time(NULL);
-        if (chptr->topic[0]) {
-          send_reply(alias, RPL_TOPIC, chptr->chname, chptr->topic);
-          send_reply(alias, RPL_TOPICWHOTIME, chptr->chname,
-                     chptr->topic_nick, chptr->topic_time);
-        }
-        send_markread_on_join(alias, chptr->chname);
-        if (!CapRecipientHas(alias, CAP_NOIMPLICITNAMES) &&
-            !CapRecipientHas(alias, CAP_NOIMPLICITNAMES_LEGACY))
-          do_names(alias, chptr, NAMES_ALL|NAMES_EON);
-      }
+       * see a stable identity.  That is right here because this runs at
+       * the primary's own JOIN.  Not when the caller tells the device
+       * itself (alias_join_echo_quiet): joinbuf_join(), whose fan-out
+       * and replies do; and the return of the devices a +Z kept out
+       * (channel.c), an event of its own long after that JOIN. */
+      if (MyConnect(alias) && !alias_join_echo_quiet)
+        bounce_alias_join_echo(alias, chptr,
+                               (pmem && pmem->join_msgid[0])
+                                 ? pmem->join_msgid : NULL,
+                               (pmem && pmem->join_tv.tv_sec)
+                                 ? (uint64_t)pmem->join_tv.tv_sec * 1000
+                                   + (uint64_t)(pmem->join_tv.tv_usec / 1000)
+                                 : 0);
     }
   }
+}
+
+/** See include/bouncer_session.h. */
+void bounce_alias_join_echo(struct Client *alias, struct Channel *chptr,
+                            const char *msgid, uint64_t ms)
+{
+  if (ms) {
+    char timebuf[40];
+    struct tm tm;
+    time_t sec = (time_t)(ms / 1000);
+
+    gmtime_r(&sec, &tm);
+    ircd_snprintf(0, timebuf, sizeof(timebuf),
+                  "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                  tm.tm_hour, tm.tm_min, tm.tm_sec, (long)(ms % 1000));
+    sendcmdto_set_client_time(timebuf);
+  }
+  if (CapRecipientHas(alias, CAP_EXTJOIN))
+    sendcmdto_one_tags_ext(alias, CMD_JOIN, alias, msgid,
+                           "%H %s :%s", chptr,
+                           IsAccount(alias) ? cli_account(alias) : "*",
+                           cli_info(alias));
+  else
+    sendcmdto_one_tags_ext(alias, CMD_JOIN, alias, msgid, ":%H", chptr);
+  sendcmdto_set_client_time(NULL);
+  if (chptr->topic[0]) {
+    send_reply(alias, RPL_TOPIC, chptr->chname, chptr->topic);
+    send_reply(alias, RPL_TOPICWHOTIME, chptr->chname,
+               chptr->topic_nick, chptr->topic_time);
+  }
+  send_markread_on_join(alias, chptr->chname);
+  if (!CapRecipientHas(alias, CAP_NOIMPLICITNAMES) &&
+      !CapRecipientHas(alias, CAP_NOIMPLICITNAMES_LEGACY))
+    do_names(alias, chptr, NAMES_ALL|NAMES_EON);
 }
 
 /** Send post-join replies (TOPIC, MARKREAD, NAMES) to all local aliases

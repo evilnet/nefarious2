@@ -1562,23 +1562,69 @@ void sslonly_drop_plaintext_devices(struct Channel *chptr)
   }
 }
 
+static void reveal_msgid_for(struct Client *who, const struct Channel *chan,
+                             const char *event, uint64_t event_ms,
+                             char *out, size_t outlen, uint64_t *ms_out);
+
+/** A device of ours is back in @a chptr, which is no longer +Z: it is
+ * told, by a JOIN that is this event's own.  The device was sent its
+ * primary's JOIN when it attached and a PART when the +Z took it out, so
+ * the primary's JOIN again would be a msgid it has seen, dated before
+ * that PART.  The JOIN's id and time are those of a JOIN an event shows
+ * (reveal_msgid_for(), as for a hidden member a MODE shows): the id made
+ * from the event's, the channel and the device, the time 1 ms before the
+ * event, taken from the event and never from the clock again -- so the
+ * MODE that follows is the later line.  The membership keeps the copy of
+ * its primary's JOIN the mirror gave it: that is the row a replay shows.
+ * @param[in] chptr The channel.
+ * @param[in] device The device, a client of ours and a member again.
+ * @param[in] event_msgid The event's msgid when the caller has it; NULL
+ *            for the line's own, or the one its MODE is about to mint.
+ * @param[in] event_ms The time @a event_msgid's event is shown at. */
+static void sslonly_return_device(struct Channel *chptr, struct Client *device,
+                                  const char *event_msgid, uint64_t event_ms)
+{
+  char msgid[64] = "";
+  uint64_t ms = 0;
+
+  if (feature_bool(FEAT_MSGID))
+    reveal_msgid_for(device, chptr, event_msgid, event_msgid ? event_ms : 0,
+                     msgid, sizeof(msgid), &ms);
+  bounce_alias_join_echo(device, chptr, msgid[0] ? msgid : NULL, ms);
+}
+
 /** +Z went off in @a chptr: the devices it took out come back, as the
  * mirror files a primary's devices when it joins (bounce_sync_alias_join(),
  * which keeps its own filters: a held account's profile, local channels).
  * Each server does it for every device it holds, as the +Z's drop did, so
  * a +Z that another server bounced (or a -Z later) leaves no device out
- * that the mirror would file.
- * @param[in] chptr The channel. */
-void sslonly_restore_devices(struct Channel *chptr)
+ * that the mirror would file.  The mirror files and tells nobody; each
+ * device of ours it filed is told here (sslonly_return_device()), another
+ * server's by its own server.
+ * @param[in] chptr The channel.
+ * @param[in] event_msgid The msgid of the event that took +Z off, when
+ *            the caller has it (see sslonly_return_device()).
+ * @param[in] event_ms That event's time. */
+void sslonly_restore_devices(struct Channel *chptr, const char *event_msgid,
+                             uint64_t event_ms)
 {
-  struct Membership *m, *next;
+  struct Membership *m, *next, *head, *filed;
 
   for (m = chptr->members; m; m = next) {
     next = m->next_member;
     if (IsMemberAlias(m) || IsZombie(m) || !IsUser(m->user)
         || IsBouncerAlias(m->user))
       continue;
+    /* A member is added at the head of the list (add_user_to_channel()):
+     * the devices this call files are the ones before the old head. */
+    head = chptr->members;
+    bounce_alias_join_echo_quiet(1);
     bounce_sync_alias_join(chptr, m->user);
+    bounce_alias_join_echo_quiet(0);
+    for (filed = chptr->members; filed && filed != head;
+         filed = filed->next_member)
+      if (MyConnect(filed->user))
+        sslonly_return_device(chptr, filed->user, event_msgid, event_ms);
   }
 }
 
@@ -6184,7 +6230,13 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   if (sslonly_on)
     sslonly_drop_plaintext_devices(state.chptr);
   else if (sslonly_off)
-    sslonly_restore_devices(state.chptr);
+    /* ... and went off: they come back, each JOIN named after this
+     * MODE's event -- the one the modebuf carries, else the line's, else
+     * the one the MODE is about to mint. */
+    sslonly_restore_devices(state.chptr,
+                            (state.mbuf && state.mbuf->mb_event_msgid[0])
+                              ? state.mbuf->mb_event_msgid : NULL,
+                            state.mbuf ? state.mbuf->mb_event_ms : 0);
 
   return state.args_used; /* tell our parent how many args we gobbled */
 }

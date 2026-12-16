@@ -1118,10 +1118,24 @@ extern void bounce_walk_sessions(void (*cb)(struct BouncerSession *,
  * @param[in] who   The primary client.
  */
 extern void bounce_sync_alias_join(struct Channel *chptr, struct Client *who);
-/** joinbuf_join() around its add_user_to_channel(): non-zero while the JOIN
- * it handles is delivered to the local devices by the joinbuf itself, so
- * bounce_sync_alias_join() sends them no JOIN/TOPIC/NAMES of its own. */
+/** Non-zero while the caller of bounce_sync_alias_join() tells the local
+ * devices it files itself, so the mirror sends them no JOIN/TOPIC/NAMES
+ * of its own: joinbuf_join() around its add_user_to_channel(), whose own
+ * fan-out carries the JOIN it handles; and the return of the devices a
+ * +Z kept out (channel.c), which names each JOIN after its own event
+ * (bounce_alias_join_echo()). */
 extern void bounce_alias_join_echo_quiet(int quiet);
+/** What a device of ours is sent when it is filed into a channel its
+ * primary is in: the JOIN under its own face, the topic, its read marker
+ * and NAMES (unless it asked for none).
+ * @param[in] alias The device, a client of ours.
+ * @param[in] chptr The channel it is now in.
+ * @param[in] msgid The JOIN's msgid, or NULL for none.
+ * @param[in] ms    The JOIN's time (epoch ms), or 0 for the clock's.
+ * The mirror passes the primary's own JOIN (it runs at that JOIN); a
+ * device filed later by an event of its own gets that event's. */
+extern void bounce_alias_join_echo(struct Client *alias, struct Channel *chptr,
+                                   const char *msgid, uint64_t ms);
 
 /** Sync alias part: when primary leaves a channel, remove local aliases.
  * Called from remove_user_from_channel() for non-alias members.
