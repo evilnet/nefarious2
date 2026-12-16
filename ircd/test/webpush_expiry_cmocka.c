@@ -79,11 +79,87 @@ static void test_expired(void **state)
   assert_int_equal(webpush_expired(1, T0, -5), 0);
 }
 
+static void test_time_parse(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_time_parse("1800000000"), T0);
+  assert_int_equal(webpush_time_parse("253402300799"), 253402300799LL);
+  assert_int_equal(webpush_time_parse("253402300800"), 0);
+  assert_int_equal(webpush_time_parse("99999999999999999999"), 0);
+  assert_int_equal(webpush_time_parse("0"), 0);
+  assert_int_equal(webpush_time_parse(""), 0);
+  assert_int_equal(webpush_time_parse(NULL), 0);
+  assert_int_equal(webpush_time_parse("-5"), 0);
+  assert_int_equal(webpush_time_parse("+5"), 0);
+  assert_int_equal(webpush_time_parse(" 5"), 0);
+  assert_int_equal(webpush_time_parse("5x"), 0);
+  assert_int_equal(webpush_time_parse("-"), 0);
+}
+
+/* A removal refuses a record armed at or before it, and one that says no
+ * arming time; a record armed after it is a later REGISTER. */
+static void test_removal_refuses(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_removal_refuses(T0, T0 - 1), 1);
+  assert_int_equal(webpush_removal_refuses(T0, T0), 1);       /* a tie: removed */
+  assert_int_equal(webpush_removal_refuses(T0, T0 + 1), 0);
+  assert_int_equal(webpush_removal_refuses(T0, 0), 1);        /* no arming time */
+  assert_int_equal(webpush_removal_refuses(T0, -1), 1);
+  /* No marker refuses nothing. */
+  assert_int_equal(webpush_removal_refuses(0, T0), 0);
+  assert_int_equal(webpush_removal_refuses(0, 0), 0);
+  assert_int_equal(webpush_removal_refuses(-1, 0), 0);
+}
+
+/* A removal is never timed before the record it removes; a REGISTER
+ * never at or before the removal it follows. */
+static void test_removal_and_rearm_times(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_removal_time(T0, T0 - 100), T0);
+  assert_int_equal(webpush_removal_time(T0, 0), T0);           /* none held */
+  assert_int_equal(webpush_removal_time(T0, T0 + 30), T0 + 30); /* armed by a fast clock */
+  assert_int_equal(webpush_removal_time(T0, T0 + DAY), T0 + DAY);
+  assert_int_equal(webpush_removal_time(T0, T0 + DAY + 1), T0); /* garbage, not carried on */
+  /* Whatever it removes, the removal refuses that record. */
+  assert_int_equal(webpush_removal_refuses(webpush_removal_time(T0, T0 + 30), T0 + 30), 1);
+
+  assert_int_equal(webpush_rearm_time(T0, 0), T0);             /* no marker */
+  assert_int_equal(webpush_rearm_time(T0, T0 - 100), T0);
+  assert_int_equal(webpush_rearm_time(T0, T0), T0 + 1);        /* the same second */
+  assert_int_equal(webpush_rearm_time(T0, T0 + 30), T0 + 31);
+  /* Whatever removal it follows, the registration is taken over it. */
+  assert_int_equal(webpush_removal_refuses(T0, webpush_rearm_time(T0, T0)), 0);
+  assert_int_equal(webpush_removal_refuses(T0 + 30, webpush_rearm_time(T0, T0 + 30)), 0);
+}
+
+/* A marker is spent once every record it could refuse is expired here:
+ * its own time plus the lifetime; never with no lifetime. */
+static void test_removal_spent(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_removal_spent(T0 - 180 * DAY, T0, 180 * DAY), 1);
+  assert_int_equal(webpush_removal_spent(T0 - 180 * DAY + 1, T0, 180 * DAY), 0);
+  assert_int_equal(webpush_removal_spent(1, T0, 0), 0);
+  assert_int_equal(webpush_removal_spent(1, T0, -5), 0);
+  /* The records it refuses (armed at or before it) are expired by then. */
+  assert_int_equal(webpush_expired(T0 - 180 * DAY, T0, 180 * DAY), 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_armed_at),
     cmocka_unit_test(test_expired),
+    cmocka_unit_test(test_time_parse),
+    cmocka_unit_test(test_removal_refuses),
+    cmocka_unit_test(test_removal_and_rearm_times),
+    cmocka_unit_test(test_removal_spent),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

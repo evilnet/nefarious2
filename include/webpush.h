@@ -287,7 +287,8 @@ void webpush_notify_read(const char *account, const char *target,
                          const char *timestamp);
 
 /** Drop every subscription of @a account here and on every peer (a
- * `WP U` per endpoint, sent once that endpoint is removed here).
+ * `WP U` per endpoint, sent once that endpoint is removed here and its
+ * removal marker is written).
  * PERSISTENCE DETACH and WEBPUSH UNREGISTER * use it.  Returns 0, or -1
  * when the store is unavailable, the account's list could not be read
  * (nothing is then removed or sent) or a removal could not be written

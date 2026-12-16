@@ -1852,12 +1852,15 @@ webpush_list_cmocka: $(WEBPUSH_LIST_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(WEBPUSH_LIST_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 
 # webpush_store tests - the subscription store's keys, walks and limits,
-# on the REAL ../webpush_store.o over the in-memory storage fake
-# (fake_db.o is the whole db_* backend; db_env_open is wrapped to hand out
-# a fake env).  ../webpush_list.o gives the key's id (libcrypto);
+# and its removal markers, on the REAL ../webpush_store.o over the
+# in-memory storage fake (fake_db.o is the whole db_* backend; db_env_open
+# is wrapped to hand out a fake env).  ../webpush_list.o gives the key's
+# id (libcrypto), ../db_casefold.o + ../ircd_string.o the fold of a
+# marker's account, ../webpush_expiry.o the reading of its time;
 # test_stub.o supplies log_write.
 WEBPUSH_STORE_CMOCKA_OBJS = webpush_store_cmocka.o test_stub.o \
-	../webpush_store.o ../webpush_list.o fake_db.o
+	../webpush_store.o ../webpush_list.o ../webpush_expiry.o \
+	../db_casefold.o ../ircd_string.o fake_db.o
 webpush_store_cmocka: $(WEBPUSH_STORE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=db_env_open $(WEBPUSH_STORE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 
@@ -1875,7 +1878,8 @@ webpush_handlers_cmocka.o: ${srcdir}/webpush_handlers_cmocka.c ../m_webpush.c
 
 WEBPUSH_HANDLERS_CMOCKA_OBJS = webpush_handlers_cmocka.o ../webpush_store.o \
 	../webpush_list.o ../webpush_expiry.o ../webpush_keyring.o \
-	../webpush_endpoint.o ../ircd_snprintf.o ../ircd_string.o fake_db.o
+	../webpush_endpoint.o ../db_casefold.o ../ircd_snprintf.o \
+	../ircd_string.o fake_db.o
 webpush_handlers_cmocka: $(WEBPUSH_HANDLERS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=db_env_open $(WEBPUSH_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
 

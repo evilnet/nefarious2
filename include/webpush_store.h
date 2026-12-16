@@ -12,6 +12,7 @@
 #define INCLUDED_webpush_store_h
 
 #include <stddef.h>
+#include <time.h>
 
 struct webpush_subscription;  /* forward decl from webpush.h */
 
@@ -89,6 +90,57 @@ typedef int (*webpush_store_iter_cb)(const char *stored, void *data);
  */
 int webpush_store_foreach(const char *account, webpush_store_iter_cb cb,
                           void *data);
+
+/*
+ * Removal markers (the "removed" column family).
+ *
+ * A marker says that an account's subscription for an endpoint was
+ * removed, and when (unix seconds); webpush_expiry.h has the rule it
+ * serves.  It is keyed by the account, case-folded as every other store
+ * folds a name (db_casefold_bytes()), and the endpoint's id: a marker
+ * written under one spelling of an account is found under any other.
+ */
+
+/*
+ * Remove an account's subscription for an endpoint and write its removal
+ * marker, in one write: both happen or neither does.  A marker already
+ * held with a later time is kept.  Works the same when no subscription
+ * is held (the marker alone is written).
+ *
+ * After the write, when the account holds more than max_markers markers
+ * (max_markers > 0), the oldest one is dropped: an account's markers are
+ * bounded as its subscriptions are.
+ *
+ * Returns 0 on success, -1 on error (nothing written).
+ */
+int webpush_store_unregister(const char *account, const char *endpoint,
+                             long long removed_at, int max_markers);
+
+/*
+ * When an account's subscription for an endpoint was removed.
+ * Returns the removal time (> 0), 0 when no marker is held, -1 on error.
+ */
+long long webpush_store_removed_at(const char *account, const char *endpoint);
+
+/*
+ * Drop the removal marker of an account's endpoint (a later REGISTER has
+ * taken its place).  Returns 0 on success (or none held), -1 on error.
+ */
+int webpush_store_removed_del(const char *account, const char *endpoint);
+
+/*
+ * Count an account's removal markers.  Returns count (>= 0), -1 on error.
+ */
+int webpush_store_removed_count(const char *account);
+
+/*
+ * Drop every removal marker, of any account, that is spent at `now` under
+ * the subscription lifetime `max_age` (webpush_removal_spent(): its time
+ * plus the lifetime has passed), and any whose value is not a time.  With
+ * no lifetime (max_age <= 0) none is spent.  Returns the number dropped,
+ * or -1 on error (none dropped).
+ */
+int webpush_store_removed_purge(time_t now, long long max_age);
 
 /*
  * Callback for iterating ALL subscriptions across all accounts.

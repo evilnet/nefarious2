@@ -11,7 +11,11 @@
  *  - an endpoint of 512 bytes is refused, never cut;
  *  - a store error while an account's subscriptions are walked is an
  *    error (-1), never a shorter list, a smaller count or a partial
- *    clear.
+ *    clear;
+ *  - a removal marker is written with the removal, in one write, under
+ *    the FOLDED account and the endpoint's id; the newest time is kept;
+ *    an account holds a bounded number of them, the oldest going first;
+ *    the purge drops those whose time plus the lifetime has passed.
  *
  * webpush_store_init() opens its environment with db_env_open(), which
  * the fake refuses (it has no on-disk env): the link wraps it
@@ -100,6 +104,7 @@ static int teardown(void **state)
 {
   (void)state;
   fake_db_fail_step_at(0);
+  fake_db_fail_get_at(env, 0);
   webpush_store_shutdown();
   fake_db_free(env);
   env = NULL;
@@ -267,6 +272,133 @@ static void a_walk_error_is_not_the_end_of_the_list(void **state)
   assert_int_equal(webpush_store_count("alice"), 0);
 }
 
+/** A removal deletes the subscription and writes its marker in one
+ * write; when that write fails, neither happened. */
+static void a_removal_and_its_marker_are_one_write(void **state)
+{
+  char out[1024];
+  (void)state;
+
+  add("alice", EP1, 100);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 0);
+
+  fake_db_fail_next_commit(env);
+  assert_int_equal(webpush_store_unregister("alice", EP1, 500, 30), -1);
+  assert_int_equal(webpush_store_get("alice", EP1, out, sizeof(out)), 0);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 0);
+
+  assert_int_equal(webpush_store_unregister("alice", EP1, 500, 30), 0);
+  assert_int_equal(webpush_store_get("alice", EP1, out, sizeof(out)), 1);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 500);
+  assert_int_equal(webpush_store_removed_at("alice", EP2), 0);
+  assert_int_equal(webpush_store_removed_at("bob", EP1), 0);
+
+  /* With no subscription held, the marker alone. */
+  assert_int_equal(webpush_store_unregister("alice", EP2, 600, 30), 0);
+  assert_int_equal(webpush_store_removed_at("alice", EP2), 600);
+  assert_int_equal(webpush_store_removed_count("alice"), 2);
+
+  /* The newest removal time is the one kept. */
+  assert_int_equal(webpush_store_unregister("alice", EP1, 400, 30), 0);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 500);
+  assert_int_equal(webpush_store_unregister("alice", EP1, 700, 30), 0);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 700);
+
+  assert_int_equal(webpush_store_removed_del("alice", EP1), 0);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 0);
+  assert_int_equal(webpush_store_removed_del("alice", EP1), 0);   /* none: no error */
+  assert_int_equal(webpush_store_removed_count("alice"), 1);
+
+  /* A marker it cannot read is an error, not "none". */
+  fake_db_fail_get_at(env, 1);
+  assert_int_equal(webpush_store_removed_at("alice", EP2), -1);
+}
+
+/** The marker's key is the account FOLDED by the ircd casemapping, a NUL
+ * and the endpoint's id: written under one spelling, found under every
+ * other.  (The subscription beside it is still filed as given.) */
+static void a_marker_is_keyed_by_the_folded_account(void **state)
+{
+  char key[256], id[WEBPUSH_SUB_ID_LEN + 1];
+  (void)state;
+
+  assert_int_equal(webpush_store_unregister("Rubin[A]", EP1, 500, 30), 0);
+  assert_int_equal(webpush_sub_id(EP1, id), 0);
+  assert_int_equal(key_at("removed", 0, key, sizeof(key)),
+                   8 + 1 + WEBPUSH_SUB_ID_LEN);
+  assert_memory_equal(key, "rubin{a}", 9);   /* with its NUL */
+  assert_memory_equal(key + 9, id, WEBPUSH_SUB_ID_LEN);
+
+  assert_int_equal(webpush_store_removed_at("rubin{a}", EP1), 500);
+  assert_int_equal(webpush_store_removed_at("RUBIN[a]", EP1), 500);
+  assert_int_equal(webpush_store_removed_count("RUBIN{A}"), 1);
+
+  /* A second removal under another spelling is the same marker. */
+  assert_int_equal(webpush_store_unregister("RUBIN[A]", EP1, 600, 30), 0);
+  assert_int_equal(webpush_store_removed_count("rubin{a}"), 1);
+  assert_int_equal(webpush_store_removed_at("Rubin[A]", EP1), 600);
+  assert_int_equal(webpush_store_removed_del("rubin{A}", EP1), 0);
+  assert_int_equal(webpush_store_removed_count("Rubin[A]"), 0);
+}
+
+/** An account holds at most the given number of markers: one more drops
+ * its oldest.  Another account's are not counted or touched, nor is one
+ * whose name begins with this one's. */
+static void an_accounts_markers_are_bounded(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_store_unregister("al", EP1, 300, 3), 0);
+  assert_int_equal(webpush_store_unregister("al", EP2, 100, 3), 0);
+  assert_int_equal(webpush_store_unregister("al", EP3, 200, 3), 0);
+  assert_int_equal(webpush_store_unregister("alice", EP1, 50, 3), 0);
+  assert_int_equal(webpush_store_removed_count("al"), 3);
+
+  assert_int_equal(webpush_store_unregister("al", "https://push.example/four", 400, 3), 0);
+  assert_int_equal(webpush_store_removed_count("al"), 3);
+  assert_int_equal(webpush_store_removed_at("al", EP2), 0);     /* the oldest went */
+  assert_int_equal(webpush_store_removed_at("al", EP3), 200);
+  assert_int_equal(webpush_store_removed_at("al", EP1), 300);
+  assert_int_equal(webpush_store_removed_at("al", "https://push.example/four"), 400);
+  assert_int_equal(webpush_store_removed_at("alice", EP1), 50);
+
+  /* A marker older than all the account holds is the one that goes. */
+  assert_int_equal(webpush_store_unregister("al", EP2, 10, 3), 0);
+  assert_int_equal(webpush_store_removed_count("al"), 3);
+  assert_int_equal(webpush_store_removed_at("al", EP2), 0);
+
+  /* No bound given: none applied. */
+  assert_int_equal(webpush_store_unregister("al", EP2, 500, 0), 0);
+  assert_int_equal(webpush_store_removed_count("al"), 4);
+}
+
+/** The purge drops every marker, of any account, whose time plus the
+ * lifetime has passed, and keeps the younger ones; with no lifetime it
+ * drops none; a store error drops none. */
+static void the_purge_drops_the_spent_markers(void **state)
+{
+  (void)state;
+
+  assert_int_equal(webpush_store_unregister("alice", EP1, 100, 30), 0);
+  assert_int_equal(webpush_store_unregister("alice", EP2, 200, 30), 0);
+  assert_int_equal(webpush_store_unregister("bob", EP1, 150, 30), 0);
+  assert_int_equal(webpush_store_unregister("bob", EP2, 201, 30), 0);
+
+  assert_int_equal(webpush_store_removed_purge(1000000, 0), 0);
+  assert_int_equal(webpush_store_removed_count("alice"), 2);
+
+  fake_db_fail_step_at(2);
+  assert_int_equal(webpush_store_removed_purge(1200, 1000), -1);
+  assert_int_equal(webpush_store_removed_count("alice"), 2);
+
+  /* At 1200 with a lifetime of 1000: those of 200 and before. */
+  assert_int_equal(webpush_store_removed_purge(1200, 1000), 3);
+  assert_int_equal(webpush_store_removed_count("alice"), 0);
+  assert_int_equal(webpush_store_removed_at("bob", EP1), 0);
+  assert_int_equal(webpush_store_removed_at("bob", EP2), 201);
+  assert_int_equal(webpush_store_removed_purge(1200, 1000), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -275,6 +407,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(remove_and_clear_touch_only_their_own, setup, teardown),
     cmocka_unit_test_setup_teardown(a_512_byte_endpoint_is_refused, setup, teardown),
     cmocka_unit_test_setup_teardown(a_walk_error_is_not_the_end_of_the_list, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_removal_and_its_marker_are_one_write, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_marker_is_keyed_by_the_folded_account, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_accounts_markers_are_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_purge_drops_the_spent_markers, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

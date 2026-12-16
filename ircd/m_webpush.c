@@ -52,7 +52,9 @@
  *   WP K <id> <gen> <created> <origin> <manual> :<priv>  - Key ring entry (burst + rotation)
  *   WP V :<vapid_pubkey>                                  - Advertised key (legacy, advisory)
  *   WP R <account> <endpoint> <p256dh> <auth> <armed> <keyid|->  - Register subscription
- *   WP U <account> <endpoint>                             - Unregister subscription
+ *   WP U <account> <endpoint> [<removed>]                 - Unregister subscription
+ *                            (<removed>: the unix second of the removal; a
+ *                            server one release older sends and relays none)
  *   WP B <account> <endpoint> <p256dh> <auth> <armed> <keyid|->  - Burst subscription on link
  *
  * VAPID keys form a ring (webpush_keyring.h): every server holds every key,
@@ -102,9 +104,13 @@ static int webpush_store_count_cached(const char *account);
 static int webpush_pm_cooldown_ok(const char *account, const char *origin);
 static long long webpush_wire_armed(int parc, char *parv[]);
 static const char *webpush_wire_keyid(int parc, char *parv[]);
-static void webpush_store_receive(const char *account, const char *endpoint,
-                                  const char *p256dh, const char *auth_secret,
-                                  long long armed, const char *keyid);
+static int webpush_store_receive(const char *account, const char *endpoint,
+                                 const char *p256dh, const char *auth_secret,
+                                 long long armed, const char *keyid,
+                                 long long *removed);
+static int webpush_removed_max(void);
+static long long webpush_removal_now(const char *account, const char *endpoint);
+static void webpush_drop_and_tell(const char *account, const char *endpoint);
 static void webpush_forbidden(const char *account, const char *endpoint);
 static void webpush_delivered(const char *account, const char *endpoint);
 static int webpush_cooldown_ok(const char *account, const char *origin,
@@ -235,6 +241,7 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
   char auth[WEBPUSH_MAX_AUTH];
   char stored[4096];
   const char *keyid;
+  long long armed, removed;
 
   /* WEBPUSH REGISTER <endpoint> <keys> */
   if (parc < 4) {
@@ -325,12 +332,26 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
   if (!keyid)
     keyid = "";
 
-  /* Build stored format: "endpoint|p256dh|auth|armed|keyid" -- the arming
-   * timestamp is this REGISTER (with FEAT_WEBPUSH_EXPIRE set, the expiry
-   * sweep removes records not re-armed within it: that setting is for
-   * networks whose clients re-arm on every login). */
+  /* The arming time is this REGISTER.  When the subscription was removed
+   * before (a removal marker: UNREGISTER at logout and REGISTER at the
+   * next login is the ordinary case), it must be newer than that removal
+   * on every server, or the peers would refuse it: one second after the
+   * removal when the clock has not passed it (the same second, or a
+   * removal timed by a faster clock) -- webpush_rearm_time(). */
+  removed = webpush_store_removed_at(cli_user(sptr)->account, endpoint);
+  if (removed < 0) {
+    send_webpush_fail(sptr, "INTERNAL_ERROR", "REGISTER",
+                      "Failed to store push subscription");
+    return 0;
+  }
+  armed = webpush_rearm_time((long long)CurrentTime, removed);
+
+  /* Build stored format: "endpoint|p256dh|auth|armed|keyid" (with
+   * FEAT_WEBPUSH_EXPIRE set, the expiry sweep removes records not
+   * re-armed within it: that setting is for networks whose clients re-arm
+   * on every login). */
   snprintf(stored, sizeof(stored), "%s|%s|%s|%lld|%s", endpoint, p256dh, auth,
-           (long long)CurrentTime, keyid);
+           armed, keyid);
 
   /* Store locally in LMDB */
   webpush_subs_cache_invalidate(cli_user(sptr)->account);
@@ -339,6 +360,10 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
                       "Failed to store push subscription");
     return 0;
   }
+  /* The marker has done its work: this record is newer.  (Left behind by
+   * a failed write it refuses nothing this record does not outrank.) */
+  if (removed > 0)
+    webpush_store_removed_del(cli_user(sptr)->account, endpoint);
 
   /* Broadcast to all linked servers */
   /* The arming time rides the wire (trailing param; older peers read
@@ -346,7 +371,7 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
    * same instant. */
   sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "R %s %s %s %s %lld %s",
                         cli_user(sptr)->account, endpoint, p256dh, auth,
-                        (long long)CurrentTime, keyid[0] ? keyid : "-");
+                        armed, keyid[0] ? keyid : "-");
 
   /* Echo success to client per spec */
   sendrawto_one_answer(sptr, ":%s WEBPUSH REGISTER %s", cli_name(&me), endpoint);
@@ -366,19 +391,23 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
  */
 static void webpush_unregister_one(struct Client *sptr, const char *endpoint)
 {
-  /* Remove locally; a write that fails is reported, and not sent on. */
+  long long removed = webpush_removal_now(cli_user(sptr)->account, endpoint);
+
+  /* Remove locally, with the removal's marker; a write that fails is
+   * reported, and not sent on. */
   if (webpush_store_available()) {
     webpush_subs_cache_invalidate(cli_user(sptr)->account);
-    if (webpush_store_remove(cli_user(sptr)->account, endpoint) != 0) {
+    if (webpush_store_unregister(cli_user(sptr)->account, endpoint, removed,
+                                 webpush_removed_max()) != 0) {
       send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
                         "Failed to remove push subscription");
       return;
     }
   }
 
-  /* Broadcast to all linked servers */
-  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
-                        cli_user(sptr)->account, endpoint);
+  /* Broadcast to all linked servers, with the removal's time */
+  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s %lld",
+                        cli_user(sptr)->account, endpoint, removed);
 
   /* Echo success to client per spec (silently succeeds even if not registered) */
   sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
@@ -639,6 +668,8 @@ static struct {
  * one sign of a peer that keeps sending what this server will not hold. */
 static struct {
   unsigned long expired;     /* already past WEBPUSH_EXPIRE by our clock */
+  unsigned long removed;     /* no newer than a removal marker here */
+  unsigned long removal_older; /* a peer's removal older than our copy: kept */
 } wp_refused;
 
 /** Context for async push notification delivery callback. */
@@ -676,14 +707,8 @@ static void notify_send_cb(int result, long http_code, void *data)
               "WEBPUSH: subscription expired for %s (HTTP %ld)",
               ctx->account, http_code);
 
-    if (webpush_store_available()) {
-      webpush_subs_cache_invalidate(ctx->account);
-      webpush_store_remove(ctx->account, ctx->endpoint);
-    }
-
-    /* Broadcast removal to linked servers */
-    sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
-                          ctx->account, ctx->endpoint);
+    /* Remove it here and on the linked servers */
+    webpush_drop_and_tell(ctx->account, ctx->endpoint);
   } else if (result == WEBPUSH_ERR_FORBIDDEN) {
     /* The push service refused our VAPID signature: the subscription was
      * created under a key this server no longer holds.  Transient
@@ -741,11 +766,7 @@ static void webpush_forbidden(const char *account, const char *endpoint)
             "WEBPUSH: reaping subscription of %s after %d HTTP 403s (VAPID key mismatch)",
             account, wp_forbidden[i].count);
   wp_forbidden[i].count = 0;
-  if (webpush_store_available()) {
-    webpush_subs_cache_invalidate(account);
-    webpush_store_remove(account, endpoint);
-  }
-  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s", account, endpoint);
+  webpush_drop_and_tell(account, endpoint);
 }
 
 /** Iterator callback for webpush_notify_account — sends push to each subscription. */
@@ -1437,6 +1458,14 @@ static long long webpush_wire_armed(int parc, char *parv[])
   return armed;
 }
 
+/** The removal time carried on a WP U line (its third parameter), or 0
+ * when the peer sent none -- a server one release older -- or something
+ * that is not a time. */
+static long long webpush_wire_removed(int parc, char *parv[])
+{
+  return parc >= 5 ? webpush_time_parse(parv[4]) : 0;
+}
+
 /** The key id carried on a WP R/B line (7th param), "" when the peer
  * sent none or the "-" placeholder. */
 static const char *webpush_wire_keyid(int parc, char *parv[])
@@ -1452,16 +1481,25 @@ static const char *webpush_wire_keyid(int parc, char *parv[])
  * without one is stamped now), so a burst never re-arms a record.  A
  * record that is already expired by this server's clock and lifetime
  * (WEBPUSH_EXPIRE) is not stored: each server ages its own copy, and a
- * peer's burst must not bring back what the sweep here removed. */
-static void webpush_store_receive(const char *account, const char *endpoint,
-                                  const char *p256dh, const char *auth_secret,
-                                  long long armed, const char *keyid)
+ * peer's burst must not bring back what the sweep here removed.  Nor is
+ * a record this server holds a removal marker against
+ * (webpush_expiry.h): a removed subscription does not come back.
+ * @return 1 when a removal refused the record: the caller does not relay
+ * it, and tells its sender the removal when @a removed was set to its
+ * time; 0 otherwise (stored, kept ours, or dropped for another reason:
+ * relayed as ever). */
+static int webpush_store_receive(const char *account, const char *endpoint,
+                                 const char *p256dh, const char *auth_secret,
+                                 long long armed, const char *keyid,
+                                 long long *removed)
 {
   char stored[4096];
   char existing[4096];
+  long long marker;
 
+  *removed = 0;
   if (!webpush_store_available())
-    return;
+    return 0;
   /* A field holding the record's '|' would shift the ones after it, and
    * one with a space could not be sent on as one parameter. */
   if (!webpush_record_field_ok(account) || !webpush_record_field_ok(endpoint)
@@ -1470,31 +1508,113 @@ static void webpush_store_receive(const char *account, const char *endpoint,
     log_write(LS_SYSTEM, L_WARNING, 0,
               "WEBPUSH: dropped a peer's subscription for %s: a field is empty "
               "or holds '|', a space or a control character", account);
-    return;
+    return 0;
   }
-  /* No arming time, or one in the future (a record armed then would
-   * outlive the expiry window): now. */
-  if (armed <= 0 || armed > (long long)CurrentTime + 86400)
+  /* An arming time in the future (a record armed then would outlive the
+   * expiry window): now. */
+  if (armed > (long long)CurrentTime + 86400)
+    armed = (long long)CurrentTime;
+
+  /* Removed here, at or after the time this record was armed: it is the
+   * copy of a server that missed the removal, and it stays out.  A record
+   * with no arming time cannot show it is newer.  A marker that cannot be
+   * read is not "none": the record is not taken (the peer's next burst
+   * brings it again). */
+  marker = webpush_store_removed_at(account, endpoint);
+  if (marker < 0)
+    return 0;
+  if (webpush_removal_refuses(marker, armed)) {
+    wp_refused.removed++;
+    /* The sender is told only when its record says when it was armed: a
+     * server one release older sends no arming time for a record it may
+     * have had re-registered since, and obeys a removal without looking. */
+    if (armed > 0)
+      *removed = marker;
+    return 1;
+  }
+
+  /* No arming time: now. */
+  if (armed <= 0)
     armed = (long long)CurrentTime;
   /* Expired here already (never with WEBPUSH_EXPIRE 0): the sweep would
    * remove it at its next pass, and until then it would be pushed to. */
   if (webpush_expired(armed, CurrentTime,
                       (long long)feature_int(FEAT_WEBPUSH_EXPIRE))) {
     wp_refused.expired++;
-    return;
+    return 0;
   }
   if (webpush_store_get(account, endpoint, existing, sizeof(existing)) == 0
       && webpush_armed_at(existing) >= armed)
-    return;   /* ours is at least as fresh */
+    return 0;   /* ours is at least as fresh */
   snprintf(stored, sizeof(stored), "%s|%s|%s|%lld|%s", endpoint, p256dh,
            auth_secret, armed, keyid ? keyid : "");
   webpush_subs_cache_invalidate(account);
-  webpush_store_add(account, stored);
+  if (webpush_store_add(account, stored) == 0 && marker > 0)
+    webpush_store_removed_del(account, endpoint);   /* outranked: its work is done */
+  return 0;
 }
 
-/** The endpoints of one account's subscriptions, collected in one walk. */
+/** How many removal markers an account may hold: as many as it may hold
+ * subscriptions (WEBPUSH_MAX_REGISTRATIONS), so that an UNREGISTER * of a
+ * full account leaves one for each; WEBPUSH_REMOVED_UNCAPPED when
+ * subscriptions are not capped, and never more than
+ * WEBPUSH_REMOVED_CEILING, which bounds the walk that finds the oldest.
+ * Past the bound the account's oldest marker goes
+ * (webpush_store_unregister()), and the removal it stood for can again be
+ * undone by a server that still holds the record. */
+#define WEBPUSH_REMOVED_UNCAPPED 64
+#define WEBPUSH_REMOVED_CEILING  1024
+static int webpush_removed_max(void)
+{
+  int max = feature_int(FEAT_WEBPUSH_MAX_REGISTRATIONS);
+
+  if (max <= 0)
+    return WEBPUSH_REMOVED_UNCAPPED;
+  return max > WEBPUSH_REMOVED_CEILING ? WEBPUSH_REMOVED_CEILING : max;
+}
+
+/** The time of a removal of @a account's subscription for @a endpoint
+ * made now: the clock's, read once, or the record's own arming time when
+ * a faster clock armed it (webpush_removal_time()), so that no server
+ * takes the removal for older than the record it removes. */
+static long long webpush_removal_now(const char *account, const char *endpoint)
+{
+  char existing[4096];
+  long long armed = 0;
+
+  if (webpush_store_available()
+      && webpush_store_get(account, endpoint, existing, sizeof(existing)) == 0)
+    armed = webpush_armed_at(existing);
+  return webpush_removal_time((long long)CurrentTime, armed);
+}
+
+/** Remove @a account's subscription for @a endpoint here, with its
+ * removal marker, and tell the peers: a removal this server decides (the
+ * push service says the subscription is gone).  The peers are told
+ * whether or not the write here succeeded, as before; a copy left here by
+ * a failed write is refused by them at the next burst and removed by
+ * their answer. */
+static void webpush_drop_and_tell(const char *account, const char *endpoint)
+{
+  long long removed = webpush_removal_now(account, endpoint);
+
+  if (webpush_store_available()) {
+    webpush_subs_cache_invalidate(account);
+    webpush_store_unregister(account, endpoint, removed, webpush_removed_max());
+  }
+  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s %lld",
+                           account, endpoint, removed);
+}
+
+/** One account's subscriptions, collected in one walk: each endpoint and
+ * the time its removal will carry. */
+struct forget_rec {
+  char *endpoint;
+  long long removed;
+};
+
 struct forget_ctx {
-  char **endpoints;
+  struct forget_rec *recs;
   int n;
   int cap;
   int failed;     /**< out of memory: the list is not whole */
@@ -1510,13 +1630,13 @@ static int forget_iter_cb(const char *stored, void *data)
     return 0;
   if (ctx->n == ctx->cap) {
     int cap = ctx->cap ? ctx->cap * 2 : 16;
-    char **grown = realloc(ctx->endpoints, (size_t)cap * sizeof(*grown));
+    struct forget_rec *grown = realloc(ctx->recs, (size_t)cap * sizeof(*grown));
 
     if (!grown) {
       ctx->failed = 1;
       return 1;
     }
-    ctx->endpoints = grown;
+    ctx->recs = grown;
     ctx->cap = cap;
   }
   copy = malloc(strlen(endpoint) + 1);
@@ -1525,7 +1645,11 @@ static int forget_iter_cb(const char *stored, void *data)
     return 1;
   }
   strcpy(copy, endpoint);
-  ctx->endpoints[ctx->n++] = copy;
+  ctx->recs[ctx->n].endpoint = copy;
+  /* As webpush_removal_now(): never before the record it removes. */
+  ctx->recs[ctx->n].removed = webpush_removal_time((long long)CurrentTime,
+                                                   webpush_armed_at(stored));
+  ctx->n++;
   return 0;
 }
 
@@ -1537,27 +1661,30 @@ int webpush_forget_account(const char *account)
   if (!account || !account[0] || !webpush_store_available())
     return -1;
 
-  /* Read the list first; then each endpoint is removed here and the
-   * peers are told of it only once that is written.  A list that could
-   * not be read whole removes and sends nothing; a removal the store
-   * refuses stops there, so the peers have dropped exactly what this
-   * server dropped (told first, they dropped their copies while ours
-   * stayed and came back to them at the next burst). */
+  /* Read the list first; then each endpoint is removed here, with its
+   * removal marker, and the peers are told of it only once that is
+   * written.  A list that could not be read whole removes and sends
+   * nothing; a removal the store refuses stops there, so the peers have
+   * dropped exactly what this server dropped (told first, they dropped
+   * their copies while ours stayed and came back to them at the next
+   * burst). */
   memset(&ctx, 0, sizeof(ctx));
   if (webpush_store_foreach(account, forget_iter_cb, &ctx) < 0 || ctx.failed)
     rc = -1;
   webpush_subs_cache_invalidate(account);
   for (i = 0; i < ctx.n && rc == 0; i++) {
-    if (webpush_store_remove(account, ctx.endpoints[i]) != 0) {
+    if (webpush_store_unregister(account, ctx.recs[i].endpoint,
+                                 ctx.recs[i].removed,
+                                 webpush_removed_max()) != 0) {
       rc = -1;
       break;
     }
-    sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
-                             account, ctx.endpoints[i]);
+    sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s %lld",
+                             account, ctx.recs[i].endpoint, ctx.recs[i].removed);
   }
   for (i = 0; i < ctx.n; i++)
-    free(ctx.endpoints[i]);
-  free(ctx.endpoints);
+    free(ctx.recs[i].endpoint);
+  free(ctx.recs);
 
   /* What is left has no endpoint to name to a peer (a record that does
    * not parse): it goes too. */
@@ -2335,6 +2462,24 @@ static void webpush_maintenance(struct Event *ev)
               "(this server's copies; peers age their own)",
               ctx.reaped, feature_int(FEAT_WEBPUSH_EXPIRE));
 
+  /* A removal marker has no more work to do once every record it could
+   * refuse is expired here anyway: its own time plus the lifetime
+   * (webpush_removal_spent()).  With no lifetime a record never expires
+   * and no marker is ever spent: an account's markers are then bounded by
+   * their number alone (webpush_removed_max()). */
+  if (ctx.max_age > 0) {
+    int spent = webpush_store_removed_purge(ctx.now, ctx.max_age);
+
+    if (spent > 0)
+      log_write(LS_SYSTEM, L_INFO, 0,
+                "WEBPUSH: dropped %d removal marker(s) older than %d seconds",
+                spent, feature_int(FEAT_WEBPUSH_EXPIRE));
+    else if (spent < 0)
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "WEBPUSH: could not purge the removal markers (store error); "
+                "they are kept until the next pass");
+  }
+
   wp_rotate_if_due(ctx.now);
   wp_prune(ctx.now, ctx.max_age);
 }
@@ -2486,8 +2631,13 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
                wp_suppress.last_reason, (long long)(CurrentTime - wp_suppress.last_at));
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "W :  Expiry: %d s without a REGISTER (0 = never); records from peers "
-             "refused since boot: %lu already expired here",
-             feature_int(FEAT_WEBPUSH_EXPIRE), wp_refused.expired);
+             "refused since boot: %lu already expired here, %lu removed here",
+             feature_int(FEAT_WEBPUSH_EXPIRE), wp_refused.expired,
+             wp_refused.removed);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "W :  Removal markers: up to %d per account; removals from peers "
+             "not applied since boot (our copy was newer): %lu",
+             webpush_removed_max(), wp_refused.removal_older);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "W :  Current key: %s", cur ? cur->id : "(none)");
   /* Fresh counts: the hourly maintenance figures would lag a REGISTER
@@ -2517,13 +2667,28 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
  * Server-to-server handler
  * ---------------------------------------------------------------------------*/
 
+/** A record that link @a cptr sent was refused by a removal marker
+ * (webpush_store_receive() returned 1): it is not relayed, and when the
+ * record said when it was armed (@a removed is then the marker's time)
+ * the link is told the removal, so that the server that still holds the
+ * record drops it instead of pushing to it until its lifetime runs out.
+ * A receiver judges the line by its own copy, relays it away from us, and
+ * answers nothing: this cannot loop. */
+static void webpush_answer_removed(struct Client *cptr, const char *account,
+                                   const char *endpoint, long long removed)
+{
+  if (removed > 0)
+    sendcmdto_one(&me, CMD_WEBPUSH, cptr, "U %s %s %lld",
+                  account, endpoint, removed);
+}
+
 /** Handle WEBPUSH (WP) command from a server (P10).
  *
  * Incoming formats:
  *   WP K <id> <gen> <created> <origin> <manual> :<priv>   - Ring key
  *   WP V :<vapid_pubkey>                                   - Legacy advisory
  *   WP R <account> <endpoint> <p256dh> <auth> <armed> <keyid|->
- *   WP U <account> <endpoint>
+ *   WP U <account> <endpoint> [<removed>]
  *   WP B <account> <endpoint> <p256dh> <auth> <armed> <keyid|->
  *
  * @param[in] cptr Client that sent us the message.
@@ -2596,8 +2761,13 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     const char *auth_secret = parv[5];
     long long armed = webpush_wire_armed(parc, parv);
     const char *keyid = webpush_wire_keyid(parc, parv);
+    long long removed;
 
-    webpush_store_receive(account, endpoint, p256dh, auth_secret, armed, keyid);
+    if (webpush_store_receive(account, endpoint, p256dh, auth_secret, armed,
+                              keyid, &removed)) {
+      webpush_answer_removed(cptr, account, endpoint, removed);
+      return 0;
+    }
 
     /* Propagate to other servers, arming time and key id included */
     sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "R %s %s %s %s %lld %s",
@@ -2607,19 +2777,50 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Removal from a peer: WP U <account> <endpoint> */
+  /* Removal from a peer: WP U <account> <endpoint> [<removed>] */
   if (subcmd[0] == 'U' && parc >= 4) {
     const char *account = parv[2];
     const char *endpoint = parv[3];
+    long long removed = webpush_wire_removed(parc, parv);
 
-    if (webpush_store_available()) {
+    /* A time more than a day ahead of our clock: now, as a peer's arming
+     * time. */
+    if (removed > (long long)CurrentTime + 86400)
+      removed = (long long)CurrentTime;
+
+    if (!webpush_store_available()) {
+      /* nothing to remove, and nothing to judge the removal by */
+    } else if (removed <= 0) {
+      /* The form without a time, from a server one release older or
+       * relayed through one: what it always did.  Our copy goes whatever
+       * its arming time, and no marker is left -- that server's REGISTER
+       * is not timed against removals, so a marker timed by our clock
+       * could refuse the registration that follows this removal. */
       webpush_subs_cache_invalidate(account);
       webpush_store_remove(account, endpoint);
+    } else {
+      char existing[4096];
+
+      if (webpush_store_get(account, endpoint, existing, sizeof(existing)) == 0
+          && webpush_armed_at(existing) > removed) {
+        /* Our copy was armed after this removal: a REGISTER the removal
+         * did not see.  It stays, and no marker stands against it. */
+        wp_refused.removal_older++;
+      } else {
+        webpush_subs_cache_invalidate(account);
+        webpush_store_unregister(account, endpoint, removed,
+                                 webpush_removed_max());
+      }
     }
 
-    /* Propagate to other servers */
-    sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "U %s %s",
-                          account, endpoint);
+    /* Propagate to other servers in the form it came: with the removal's
+     * time, which each judges against its own copy, or without one. */
+    if (removed > 0)
+      sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "U %s %s %lld",
+                            account, endpoint, removed);
+    else
+      sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "U %s %s",
+                            account, endpoint);
 
     return 0;
   }
@@ -2632,11 +2833,18 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     const char *auth_secret = parv[5];
     long long armed = webpush_wire_armed(parc, parv);
     const char *keyid = webpush_wire_keyid(parc, parv);
+    long long removed;
 
     /* A burst is a peer's copy: it must never re-arm a record we hold
      * with a newer stamp, and one that is expired here is not taken, or
-     * every relink would resurrect what the sweep removed. */
-    webpush_store_receive(account, endpoint, p256dh, auth_secret, armed, keyid);
+     * every relink would resurrect what the sweep removed; nor one that
+     * was removed here since it was armed, or the relink of a server
+     * that missed an UNREGISTER would undo it. */
+    if (webpush_store_receive(account, endpoint, p256dh, auth_secret, armed,
+                              keyid, &removed)) {
+      webpush_answer_removed(cptr, account, endpoint, removed);
+      return 0;
+    }
 
     /* Relay onward: the servers behind us never see the linking
      * server's burst otherwise, so a registration made on a split-off

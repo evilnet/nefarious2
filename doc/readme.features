@@ -3081,10 +3081,47 @@ away and still be pushed to when it returns (7776000 is 90 days).  Use
 the same value on every server: a server with a shorter one stops
 pushing to a subscription the others still hold.
 
+A removed subscription stays removed, whatever this setting.  A WEBPUSH
+UNREGISTER (of an endpoint, an id or *), and a push service's answer
+that a subscription is gone, leave a removal marker on this server and
+on every fork server the removal reaches: the account, the
+subscription's id and the second of the removal.  A server that missed
+the removal (it was split or down) still holds the subscription and
+sends it when it links again.  A server holding the marker does not take
+a subscription whose last REGISTER is no later than the removal, does
+not pass it on, and tells the server that sent it, which drops its copy.
+A REGISTER made after the removal is newer than it and is taken
+everywhere; where the clock has not passed the removal's second, the
+REGISTER is timed one second after it.
+
+How long a marker is kept follows from the subscription's own lifetime,
+never from how long a server may be away.  With expiry on, a marker is
+dropped (by the hourly pass) once it is WEBPUSH_EXPIRE seconds old:
+every copy it could refuse was last registered at or before the removal,
+so by then it is expired on any server that still holds it and is not
+taken for that reason.  With expiry off (0) a subscription never
+expires, a copy on a server that was away for any length of time can
+still be sent, and no age makes a marker safe to drop: a marker is then
+kept until a later REGISTER of the same subscription replaces it, and
+markers are bounded by their number alone.  An account holds at most
+WEBPUSH_MAX_REGISTRATIONS markers (64 when that is 0, and never more
+than 1024); past that its oldest marker is dropped, and the removal it
+stood for can again be undone by a server that still holds the
+subscription.  A marker is found under any spelling of the account's
+name.
+
+Two limits.  A fork server one release older keeps no markers and passes
+a removal on without its time: a removal that reaches a server only
+through one is applied there as before and leaves no marker there.  And
+a removal made while a link is held in its burst (the bouncer's burst
+gate) is not sent to that link; the server behind it keeps its copy, and
+pushes to it, until it next links, when its copy is refused as above.
+
 A retired VAPID key is kept while subscriptions here reference it; with
 expiry on, one retired for longer than WEBPUSH_EXPIRE is dropped.  STATS
-webpush shows the value in force and how many subscriptions from other
-servers were refused as already expired.
+webpush shows the value in force, how many subscriptions from other
+servers were refused as already expired or as removed, and the bound on
+an account's removal markers.
 
 CAP_draft_bouncer
  * Type: boolean

@@ -19,7 +19,10 @@
  *    what the client and the peers are told, the FAIL codes;
  *  - WP R / WP B / WP U from a peer: what is stored, dropped and relayed;
  *  - the maintenance pass: which records it removes;
- *  - webpush_forget_account().
+ *  - webpush_forget_account();
+ *  - removal markers: every removal leaves one and sends its time, a
+ *    record no newer than it is refused and its sender told, a REGISTER
+ *    after it is newer than it, and the markers are bounded and age out.
  */
 #include "config.h"
 
@@ -358,6 +361,13 @@ static int holds(const char *account, const char *endpoint)
   return record_of(account, endpoint)[0] != '\0';
 }
 
+/** When @a account's subscription for @a endpoint was removed (0: no
+ * removal marker). */
+static long long removed_at(const char *account, const char *endpoint)
+{
+  return webpush_store_removed_at(account, endpoint);
+}
+
 /** The id WEBPUSH LIST shows for @a endpoint. */
 static const char *id_of(const char *endpoint)
 {
@@ -527,6 +537,7 @@ static int setup(void **state)
   wp_ring_loaded = 1;
 
   memset(wp_subs_cache, 0, sizeof(wp_subs_cache));
+  memset(wp_forbidden, 0, sizeof(wp_forbidden));
   memset(&wp_refused, 0, sizeof(wp_refused));
   forget();
   return 0;
@@ -538,6 +549,7 @@ static int teardown(void **state)
   (void)state;
 
   fake_db_fail_step_at(0);
+  fake_db_fail_get_at(env, 0);
   webpush_store_shutdown();
   fake_db_free(env);
   env = NULL;
@@ -1086,6 +1098,325 @@ static void a_peers_removal_is_applied_and_relayed(void **state)
 }
 
 /* ====================================================================
+ * Removal markers
+ * ==================================================================== */
+
+/** Every UNREGISTER leaves a removal marker and sends the peers its time:
+ * now, or the record's arming time when a faster clock armed it, so that
+ * no server sees the removal as older than the record.  A removal the
+ * store refuses leaves no marker and is not sent. */
+static void an_unregister_leaves_a_marker_and_sends_its_time(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char want[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW + 30);          /* armed by a clock 30 s ahead */
+
+  fake_db_fail_next_commit(env);
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+  assert_true(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), 0);
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), NOW);
+  snprintf(want, sizeof(want), "WP U alice " EP1 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_string_equal(sent_to(peer2, 0), want);
+
+  webpush(a, "UNREGISTER", id_of(EP2), NULL);
+  assert_false(holds("alice", EP2));
+  assert_int_equal(removed_at("alice", EP2), NOW + 30);
+  snprintf(want, sizeof(want), "WP U alice " EP2 " %lld", NOW + 30);
+  assert_string_equal(sent_to(peer1, 0), want);
+
+  /* One the server does not hold is marked all the same: a server that
+   * is split may hold it. */
+  webpush(a, "UNREGISTER", "https://push.example/elsewhere", NULL);
+  assert_int_equal(removed_at("alice", "https://push.example/elsewhere"), NOW);
+
+  have("bob", EP1, NOW - 10);
+  have("bob", EP2, NOW - 20);
+  webpush(user("b", "bob"), "UNREGISTER", "*", NULL);
+  assert_int_equal(removed_at("bob", EP1), NOW);
+  assert_int_equal(removed_at("bob", EP2), NOW);
+  assert_int_equal(sent_count_to(peer1), 2);
+  snprintf(want, sizeof(want), " %lld", NOW);
+  assert_non_null(strstr(sent_to(peer1, 0), want));
+  assert_non_null(strstr(sent_to(peer1, 1), want));
+}
+
+/** A removed subscription does not come back: a peer's record no newer
+ * than the removal -- a burst row of a server that was split, down or
+ * behind a burst gate when the removal was sent, or a registration that
+ * crossed it -- is not stored and not relayed, and the link it came from
+ * is told the removal, with its time, so that it drops its copy.  A
+ * record that says no arming time cannot show it is newer: refused, with
+ * no answer (its sender may be a server that reads none of its arming
+ * times and holds a newer one).  A record armed after the removal is a
+ * later REGISTER: stored, and the marker goes. */
+static void a_removed_subscription_does_not_come_back(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char line[LINE], want[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  webpush(a, "UNREGISTER", EP1, NULL);
+  snprintf(want, sizeof(want), "WP U alice " EP1 " %lld", NOW);
+  CurrentTime = NOW + 100;
+
+  snprintf(line, sizeof(line), "B alice " EP1 " PPPP AAAA %lld " KEYID, NOW - 10);
+  wp(peer1, line);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(sent_count_to(peer2), 0);
+  assert_int_equal(sent_count_to(peer1), 1);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_int_equal(wp_refused.removed, 1);
+
+  /* Armed in the very second of the removal: the removal wins. */
+  snprintf(line, sizeof(line), "R alice " EP1 " PPPP AAAA %lld " KEYID, NOW);
+  wp(peer1, line);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(sent_count_to(peer2), 0);
+  assert_string_equal(sent_to(peer1, 0), want);
+
+  wp(peer1, "B alice " EP1 " PPPP AAAA 0 " KEYID);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(nsent, 0);
+
+  /* The marker is the account's under any spelling of its name. */
+  snprintf(line, sizeof(line), "B ALICE " EP1 " PPPP AAAA %lld " KEYID, NOW - 10);
+  wp(peer1, line);
+  assert_false(holds("ALICE", EP1));
+  snprintf(line, sizeof(line), "WP U ALICE " EP1 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), line);
+  assert_int_equal(wp_refused.removed, 4);
+
+  /* Another endpoint of the account, and this endpoint on another
+   * account, are not marked. */
+  snprintf(line, sizeof(line), "B alice " EP2 " PPPP AAAA %lld " KEYID, NOW - 10);
+  wp(peer1, line);
+  assert_true(holds("alice", EP2));
+  snprintf(line, sizeof(line), "B bob " EP1 " PPPP AAAA %lld " KEYID, NOW - 10);
+  wp(peer1, line);
+  assert_true(holds("bob", EP1));
+
+  snprintf(line, sizeof(line), "R alice " EP1 " PPPP AAAA %lld " KEYID, NOW + 1);
+  wp(peer1, line);
+  assert_true(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), 0);
+  assert_int_equal(sent_count_to(peer2), 1);
+  assert_int_equal(sent_count_to(peer1), 0);
+}
+
+/** A peer's removal carries its time (WP U <account> <endpoint> <time>).
+ * It removes a copy armed at or before it and leaves its marker; a copy
+ * armed after it is a REGISTER the removal did not see, and stays.
+ * Either way it is relayed with its time.  A time more than a day ahead
+ * is taken as now.  The older form, with no time, does what it always
+ * did: it removes whatever is held, leaves no marker (its sender's
+ * REGISTER is not timed against removals), and is relayed as it came. */
+static void a_peers_removal_carries_its_time(void **state)
+{
+  char line[LINE], want[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  snprintf(line, sizeof(line), "U alice " EP1 " %lld", NOW - 5);
+  wp(peer1, line);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), NOW - 5);
+  assert_int_equal(sent_count_to(peer1), 0);
+  snprintf(want, sizeof(want), "WP U alice " EP1 " %lld", NOW - 5);
+  assert_string_equal(sent_to(peer2, 0), want);
+
+  have("alice", EP2, NOW - 10);
+  snprintf(line, sizeof(line), "U alice " EP2 " %lld", NOW - 20);
+  wp(peer1, line);
+  assert_true(holds("alice", EP2));
+  assert_int_equal(removed_at("alice", EP2), 0);
+  snprintf(want, sizeof(want), "WP U alice " EP2 " %lld", NOW - 20);
+  assert_string_equal(sent_to(peer2, 0), want);
+  assert_int_equal(wp_refused.removal_older, 1);
+
+  /* A copy armed in the removal's own second goes. */
+  snprintf(line, sizeof(line), "U alice " EP2 " %lld", NOW - 10);
+  wp(peer1, line);
+  assert_false(holds("alice", EP2));
+
+  /* So does one that says no arming time. */
+  have("bob", EP1, 0);
+  snprintf(line, sizeof(line), "U bob " EP1 " %lld", NOW - 5);
+  wp(peer1, line);
+  assert_false(holds("bob", EP1));
+
+  snprintf(line, sizeof(line), "U dave " EP1 " %lld", NOW + DAY + 1);
+  wp(peer1, line);
+  assert_int_equal(removed_at("dave", EP1), NOW);
+  snprintf(want, sizeof(want), "WP U dave " EP1 " %lld", NOW);
+  assert_string_equal(sent_to(peer2, 0), want);
+
+  /* The form a server one release older sends, and what is not a time. */
+  have("carol", EP1, NOW + 30);
+  wp(peer1, "U carol " EP1);
+  assert_false(holds("carol", EP1));
+  assert_int_equal(removed_at("carol", EP1), 0);
+  assert_string_equal(sent_to(peer2, 0), "WP U carol " EP1);
+
+  have("carol", EP2, NOW - 10);
+  wp(peer1, "U carol " EP2 " soon");
+  assert_false(holds("carol", EP2));
+  assert_int_equal(removed_at("carol", EP2), 0);
+  assert_string_equal(sent_to(peer2, 0), "WP U carol " EP2);
+}
+
+/** A server one release older sends its removals without a time and arms
+ * its registrations by its own clock alone: the UNREGISTER and REGISTER
+ * of one endpoint it sends within a second are both applied, in order, as
+ * they always were. */
+static void an_older_servers_removal_and_registration(void **state)
+{
+  char line[LINE], want[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  wp(peer1, "U alice " EP1);
+  assert_false(holds("alice", EP1));
+  snprintf(line, sizeof(line), "R alice " EP1 " PPPP AAAA %lld " KEYID, NOW - 1);
+  wp(peer1, line);
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW - 1);
+  assert_string_equal(record_of("alice", EP1), want);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(sent_count_to(peer2), 1);
+}
+
+/** A REGISTER of a removed subscription is newer than the removal on
+ * every server, also in the same second and when the removal was timed
+ * by a faster clock: it is armed one second after it, the peers are sent
+ * that time, and the marker goes. */
+static void a_register_after_a_removal_is_newer_than_it(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char line[LINE], want[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_int_equal(removed_at("alice", EP1), NOW);
+
+  webpush(a, "REGISTER", EP1, KEYS);
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW + 1);
+  assert_string_equal(record_of("alice", EP1), want);
+  snprintf(want, sizeof(want), "WP R alice " EP1 " PPPP AAAA %lld " KEYID, NOW + 1);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_int_equal(removed_at("alice", EP1), 0);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH REGISTER " EP1);
+
+  /* A removal a peer timed 40 s ahead of this clock. */
+  snprintf(line, sizeof(line), "U alice " EP2 " %lld", NOW + 40);
+  wp(peer1, line);
+  webpush(a, "REGISTER", EP2, KEYS);
+  snprintf(want, sizeof(want), EP2 "|PPPP|AAAA|%lld|" KEYID, NOW + 41);
+  assert_string_equal(record_of("alice", EP2), want);
+
+  /* With no marker in the way, the clock's time as ever. */
+  webpush(a, "REGISTER", "https://push.example/three", KEYS);
+  snprintf(want, sizeof(want), "https://push.example/three|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("alice", "https://push.example/three"), want);
+
+  /* A marker it cannot read is not "no marker" (the first read is the
+   * cap check's, the second the marker's). */
+  fake_db_fail_get_at(env, 2);
+  webpush(a, "REGISTER", "https://push.example/four", KEYS);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR REGISTER :"));
+  assert_false(holds("alice", "https://push.example/four"));
+  fake_db_fail_get_at(env, 0);
+}
+
+/** A subscription the push service says is gone (HTTP 410), and one it
+ * refused three times running (403), are removals like any other: a
+ * marker here, and the time to the peers. */
+static void the_push_services_gone_is_a_removal_too(void **state)
+{
+  struct notify_ctx *ctx;
+  char want[LINE];
+  int i;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  ctx = malloc(sizeof(*ctx));
+  assert_non_null(ctx);
+  snprintf(ctx->account, sizeof(ctx->account), "alice");
+  snprintf(ctx->endpoint, sizeof(ctx->endpoint), "%s", EP1);
+  forget();
+  notify_send_cb(WEBPUSH_ERR_EXPIRED, 410, ctx);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), NOW);
+  snprintf(want, sizeof(want), "WP U alice " EP1 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+
+  have("alice", EP2, NOW - 10);
+  forget();
+  for (i = 0; i < WEBPUSH_FORBIDDEN_REAP; i++)
+    webpush_forbidden("alice", EP2);
+  assert_false(holds("alice", EP2));
+  assert_int_equal(removed_at("alice", EP2), NOW);
+  snprintf(want, sizeof(want), "WP U alice " EP2 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+}
+
+/** An account holds as many removal markers as it may hold subscriptions
+ * (64 when those are not capped), the oldest going first.  With a
+ * lifetime set, the maintenance pass drops a marker once every record it
+ * could refuse is expired here anyway: its own time plus the lifetime.
+ * With none, no time bound applies and the pass drops nothing. */
+static void markers_are_bounded_and_age_out(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char ep[64];
+  int i;
+  (void)state;
+
+  feat_max_registrations = 2;
+  webpush(a, "UNREGISTER", EP1, NULL);
+  CurrentTime = NOW + 1;
+  webpush(a, "UNREGISTER", EP2, NULL);
+  CurrentTime = NOW + 2;
+  webpush(a, "UNREGISTER", "https://push.example/three", NULL);
+  assert_int_equal(webpush_store_removed_count("alice"), 2);
+  assert_int_equal(removed_at("alice", EP1), 0);
+  assert_int_equal(removed_at("alice", EP2), NOW + 1);
+
+  feat_max_registrations = 0;           /* subscriptions not capped */
+  for (i = 0; i < 70; i++) {
+    snprintf(ep, sizeof(ep), "https://push.example/n%d", i);
+    webpush(a, "UNREGISTER", ep, NULL);
+  }
+  assert_int_equal(webpush_store_removed_count("alice"), 64);
+
+  /* No lifetime: nothing ages out, however old. */
+  CurrentTime = NOW + 400 * DAY;
+  feat_expire = 0;
+  maintenance();
+  assert_int_equal(webpush_store_removed_count("alice"), 64);
+
+  /* A lifetime: the marker of NOW + 2 goes at NOW + 2 + lifetime. */
+  feat_expire = 1000;
+  CurrentTime = NOW + 2 + 999;
+  maintenance();
+  assert_int_equal(webpush_store_removed_count("alice"), 64);
+  CurrentTime = NOW + 2 + 1000;
+  maintenance();
+  assert_int_equal(webpush_store_removed_count("alice"), 0);
+  assert_int_equal(nsent, 0);
+}
+
+/* ====================================================================
  * The maintenance pass
  * ==================================================================== */
 
@@ -1208,6 +1539,13 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_copy_never_re_arms_backwards, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unregister_leaves_a_marker_and_sends_its_time, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_removed_subscription_does_not_come_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_removal_carries_its_time, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_older_servers_removal_and_registration, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_register_after_a_removal_is_newer_than_it, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_push_services_gone_is_a_removal_too, setup, teardown),
+    cmocka_unit_test_setup_teardown(markers_are_bounded_and_age_out, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_removes_what_was_not_re_armed, setup, teardown),
     cmocka_unit_test_setup_teardown(an_expired_record_from_a_peer_is_not_taken, setup, teardown),
     cmocka_unit_test_setup_teardown(no_lifetime_no_sweep, setup, teardown),
