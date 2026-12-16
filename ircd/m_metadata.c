@@ -3539,19 +3539,22 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
    * write here, and with a mode key flip the user's live mode
    * network-wide.  The receive ceiling counts memory
    * (metadata_check_received).  What memory holds of the key stands for
-   * the stored row (metadata_account_memory_row): a delete is told as
-   * the entry it removes was visible, and to nobody when this server
-   * held none; a live row of the value and visibility held already is
-   * relayed and told to nobody, as a merge's 2 is. */
+   * the stored row, client by client -- without a store the clients of
+   * one account can differ (metadata_account_memory_unchanged): a row
+   * that changes no client's entry is relayed and told to nobody, as a
+   * merge's 2 is; one that changes any client's is told.  A delete is
+   * told as the entry it removes was visible
+   * (metadata_account_memory_row), and to nobody when no client here
+   * held one. */
   if (!metadata_lmdb_is_available()) {
     struct md_version held;
-    int is_held;
 
     if (!metadata_memory_stamp_take(account_name, wire_key, &in))
       return 0;   /* does not replace what is held here: kept, no relay */
-    is_held = metadata_account_memory_row(account_name, wire_key, &held);
-    merge_rc = md_row_unchanged(is_held ? &held : NULL, &in) ? 2 : 1;
-    if (tombstone && is_held)
+    merge_rc = metadata_account_memory_unchanged(account_name, wire_key, &in)
+               ? 2 : 1;
+    if (tombstone
+        && metadata_account_memory_row(account_name, wire_key, &held))
       vis = held.vis;
     /* Its stamp is seen, as a merge sees it (M8 fix round): a write made
      * here after this row, by a client that saw it, must not get an

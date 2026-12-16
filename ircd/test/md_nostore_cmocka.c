@@ -191,6 +191,29 @@ int metadata_account_memory_row(const char *a, const char *k, struct md_version 
   out->vlen = strlen(live_value);
   return 1;
 }
+/** A second client of the account holds nothing of the key (a login
+ * emptied its memory, or it was introduced after the row). */
+static int another_lacks;
+/* Client by client, as the real one (md_nostore_memory_cmocka holds that
+ * one to it): the client holding live_value, when live_vis says there is
+ * one, and the client another_lacks adds. */
+int metadata_account_memory_unchanged(const char *a, const char *k,
+                                      const struct md_version *in)
+{
+  struct md_version held;
+
+  (void)a; (void)k;
+  if (live_vis < 0 || another_lacks)
+    if (!md_row_unchanged(NULL, in))
+      return 0;
+  if (live_vis < 0)
+    return 1;
+  memset(&held, 0, sizeof(held));
+  held.vis = live_vis;
+  held.value = live_value;
+  held.vlen = strlen(live_value);
+  return md_row_unchanged(&held, in);
+}
 int metadata_account_put_versioned(const char *a, const char *k, const char *v, int vis,
                                    const struct md_stamp *st) { never("metadata_account_put_versioned"); return -1; }
 int metadata_burst_lost(struct Client *l, struct Channel *ch) { never("metadata_burst_lost"); return 0; }
@@ -291,6 +314,7 @@ static int setup(void **state)
   merge_answer = -1;
   live_vis = -1;
   live_value = "held.png";
+  another_lacks = 0;
   row_key = "avatar";
   stamps_seen = key_counts = memory_keys = memory_held = limit_notices = 0;
   store_errors = relayed_unstamped = 0;
@@ -623,6 +647,37 @@ static void with_no_store_an_unchanged_value_is_not_told_again(void **state)
   assert_int_equal(applied_tell, 1);
 }
 
+/** No store: what is unchanged is judged client by client.  One client of
+ * the account holds the value and another holds nothing of the key (a
+ * login emptied its memory, or it was introduced later): the row changes
+ * that one's memory, so it is told, as a row that changes the stored one
+ * is.  Once every client holds it, it is told to nobody. */
+static void with_no_store_a_client_lacking_the_value_is_told(void **state)
+{
+  (void)state;
+  live_vis = METADATA_VIS_PUBLIC;
+  live_value = "pic.png";
+  another_lacks = 1;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(applied_tell, 1);
+  assert_int_equal(emitted, 1);
+
+  another_lacks = 0;
+  row_from_peer("*", "pic.png");
+  assert_int_equal(applied, 1);
+  assert_int_equal(applied_tell, 0);
+  assert_int_equal(emitted, 1);
+
+  /* A delete: the client holding nothing changes nothing of the verdict
+   * (the other's entry goes, and is told as it was visible). */
+  another_lacks = 1;
+  live_vis = METADATA_VIS_PRIVATE;
+  row_from_peer("D", NULL);
+  assert_int_equal(applied_tell, 1);
+  assert_int_equal(applied_vis, METADATA_VIS_PRIVATE);
+}
+
 /** No store: the unstamped "*account" form is noted under a stamp of now,
  * as a store stamps it at receipt, so an older stamped row of the key
  * that arrives after it is dropped. */
@@ -793,6 +848,7 @@ int main(void)
     cmocka_unit_test_setup(with_no_store_an_equal_stamp_follows_the_tie_rules, setup),
     cmocka_unit_test_setup(with_no_store_a_tie_on_a_long_value, setup),
     cmocka_unit_test_setup(with_no_store_an_unchanged_value_is_not_told_again, setup),
+    cmocka_unit_test_setup(with_no_store_a_client_lacking_the_value_is_told, setup),
     cmocka_unit_test_setup(with_no_store_the_unstamped_form_is_noted, setup),
     cmocka_unit_test_setup(with_no_store_eviction_is_oldest_first, setup),
     cmocka_unit_test_setup(with_no_store_a_full_count_over_an_empty_list_is_put_right, setup),

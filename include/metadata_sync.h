@@ -258,6 +258,26 @@ extern int metadata_account_live_vis(const char *account, const char *key,
 extern int metadata_account_memory_row(const char *account, const char *key,
                                        struct md_version *out);
 
+/** With no store, does row @a in of @a account's @a key leave memory as
+ * it is?  Judged client by client, by md_row_unchanged(): what each
+ * client of the account here holds of the key stands for the stored row,
+ * and a client that holds nothing of it for no row.  The clients of one
+ * account can differ without a store (a login empties a client and
+ * nothing refills it; one introduced later starts empty), so one client
+ * holding the value says nothing of the next.  With no client of the
+ * account here there is no row: a live row changes that, a delete does
+ * not.
+ *
+ * A mode-synced key's entry on a remote copy is passed over: its server's
+ * M line wrote it, before the row (set_user_mode() sends the M line
+ * first) and whatever the row says (metadata_account_apply_memory_ex()
+ * never writes it), so it cannot say what the row was.
+ * @return 1 when the row changes no client's entry (a merge's 2: told to
+ * nobody), 0 when it changes any (a merge's 1). */
+extern int metadata_account_memory_unchanged(const char *account,
+                                             const char *key,
+                                             const struct md_version *in);
+
 /** Whether a user's metadata goes to other servers by its session id
  * ("MD !<sessid>"): it has no account, it has a session id, and
  * P10_MESSAGE_TAGS is on -- the only way every peer holds the same

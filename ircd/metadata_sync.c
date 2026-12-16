@@ -301,6 +301,40 @@ int metadata_account_memory_row(const char *account, const char *key,
   return 0;
 }
 
+int metadata_account_memory_unchanged(const char *account, const char *key,
+                                      const struct md_version *in)
+{
+  struct Client *cptr;
+  struct MetadataEntry *e;
+  struct md_version held;
+  int mode_key, judged = 0;
+
+  if (!account || !account[0] || !key || !in)
+    return 0;
+  mode_key = metadata_key_mode_synced(key);
+  for (cptr = GlobalClientList; cptr; cptr = cli_next(cptr)) {
+    if (!IsUser(cptr) || !cli_user(cptr) || !cli_user(cptr)->account[0]
+        || ircd_strcmp(cli_user(cptr)->account, account) != 0)
+      continue;
+    /* A remote copy's entry of a mode-synced key is its server's M
+     * line's, written before the row came: not what the row was. */
+    if (mode_key && !MyConnect(cptr))
+      continue;
+    judged = 1;
+    if ((e = metadata_get_client(cptr, key)) && e->value) {
+      memset(&held, 0, sizeof(held));
+      held.vis = e->visibility;
+      held.value = e->value;
+      held.vlen = strlen(e->value);
+      if (!md_row_unchanged(&held, in))
+        return 0;
+    } else if (!md_row_unchanged(NULL, in))
+      return 0;
+  }
+  /* Nobody to judge by: no row. */
+  return judged ? 1 : md_row_unchanged(NULL, in);
+}
+
 int metadata_account_write(struct Client *src, const char *account,
                            const char *key, const char *value, int vis)
 {

@@ -95,6 +95,7 @@ CMOCKA_TESTPROGS = \
 	mdsync_pull_cmocka \
 	mdsync_sweep_cmocka \
 	md_nostore_cmocka \
+	md_nostore_memory_cmocka \
 	bouncer_record_cmocka \
 	webpush_line_cmocka \
 	reply_tag_cmocka \
@@ -233,6 +234,7 @@ DEP_SRC = \
 	mdsync_pull_cmocka.c \
 	mdsync_sweep_cmocka.c \
 	md_nostore_cmocka.c \
+	md_nostore_memory_cmocka.c \
 	bouncer_record_cmocka.c \
 	webhook_eventlog_cmocka.c \
 	webpush_line_cmocka.c \
@@ -1447,6 +1449,20 @@ MD_NOSTORE_CMOCKA_OBJS = md_nostore_cmocka.o ../metadata_lww.o ../ircd_string.o 
 	../ircd_alloc.o
 md_nostore_cmocka: $(MD_NOSTORE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_NOSTORE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_nostore_memory tests - on a server with no metadata store, what its
+# clients hold of an account's key stands for the stored row (M8): a row
+# is unchanged only when it changes no client's entry.  Built as
+# mdsync_pull is: the real metadata_sync.c, included and
+# garbage-collected, with the real metadata_lww.o; the rest of the ircd
+# it reaches is the test's.
+MD_NOSTORE_MEMORY_CMOCKA_OBJS = md_nostore_memory_cmocka.o ../metadata_lww.o \
+	../ircd_string.o ../ircd_alloc.o
+md_nostore_memory_cmocka.o: ${srcdir}/md_nostore_memory_cmocka.c ../metadata_sync.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_nostore_memory_cmocka.c
+
+md_nostore_memory_cmocka: $(MD_NOSTORE_MEMORY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_NOSTORE_MEMORY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor
