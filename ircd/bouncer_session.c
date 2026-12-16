@@ -1092,6 +1092,22 @@ int bounce_tls_refused(struct Client *cptr)
 }
 
 /** See include/bouncer_session.h. */
+int bounce_tls_kept_out(struct Client *cptr)
+{
+  if (!cptr || !MyUser(cptr) || !IsAccount(cptr) || !bounce_tls_refused(cptr))
+    return 0;
+  /* The bouncer off for it: the setting (on by default, where the bouncer
+   * is off by default) keeps it out of nothing -- a TLS login has no
+   * session here either, and turning hold on joins and makes none
+   * (hold_on_read()). */
+  if (!bounce_enabled_for(cptr))
+    return 0;
+  /* In a session all the same -- its primary, or a device of it, from
+   * before the setting was on: not kept out. */
+  return !IsBouncerAlias(cptr) && !bounce_get_session(cptr);
+}
+
+/** See include/bouncer_session.h. */
 void bounce_tls_login_note(struct Client *cptr, int beside)
 {
   /* Once for the connection: a second login on it (a services AUTH after

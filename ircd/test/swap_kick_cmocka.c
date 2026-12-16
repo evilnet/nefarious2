@@ -762,6 +762,62 @@ static void a_plaintext_registration_without_a_session_makes_none(void **state)
   assert_null(out);
 }
 
+/** bounce_tls_kept_out(): the connection BOUNCER_REQUIRE_TLS left outside
+ * every session -- ours, registered, logged in, plaintext, the setting on,
+ * the bouncer on for it, and a member of no session (whether or not its
+ * account has one).  Not a member of a session, plaintext as it may be:
+ * its primary and its devices from before the setting was on stay what
+ * they were.  And nobody where the bouncer is off (BOUNCER_ENABLE is off
+ * by default while BOUNCER_REQUIRE_TLS is on by default): there the
+ * setting keeps a plaintext login out of nothing. */
+static void the_setting_keeps_out_a_plaintext_login_in_no_session(void **state)
+{
+  a_live_session_of_dave();
+  SetAccount(&erin.cli);
+  strcpy(erin.user.account, "dave");
+
+  /* the setting off: nobody is kept out */
+  require_tls = 0;
+  assert_false(bounce_tls_kept_out(&erin.cli));
+
+  require_tls = 1;
+  assert_true(bounce_tls_kept_out(&erin.cli));
+
+  /* the bouncer off for it: no session to be kept out of */
+  bouncer_on = 0;
+  assert_false(bounce_tls_kept_out(&erin.cli));
+  bouncer_on = 1;
+
+  /* an account with no session: kept from making one all the same */
+  strcpy(erin.user.account, "nobody");
+  assert_true(bounce_tls_kept_out(&erin.cli));
+  strcpy(erin.user.account, "dave");
+
+  SetSSL(&erin.cli);                              /* a TLS connection */
+  assert_false(bounce_tls_kept_out(&erin.cli));
+  ClearSSL(&erin.cli);
+
+  ClrFlag(&erin.cli, FLAG_ACCOUNT);               /* logged out */
+  assert_false(bounce_tls_kept_out(&erin.cli));
+  SetAccount(&erin.cli);
+
+  cli_status(&erin.cli) = STAT_UNKNOWN;           /* not registered yet */
+  assert_false(bounce_tls_kept_out(&erin.cli));
+  cli_status(&erin.cli) = STAT_USER;
+
+  /* the session's own plaintext primary and its plaintext device */
+  assert_false(IsSSL(&face.cli));
+  assert_false(bounce_tls_kept_out(&face.cli));
+  assert_false(bounce_tls_kept_out(&phone.cli));
+
+  SetAccount(&survivor.cli);                      /* another server's user */
+  strcpy(survivor.user.account, "dave");
+  assert_false(bounce_tls_kept_out(&survivor.cli));
+  assert_false(bounce_tls_kept_out(NULL));
+
+  assert_true(bounce_tls_kept_out(&erin.cli));    /* and erin still is */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -779,6 +835,7 @@ int main(void)
     cmocka_unit_test(a_login_the_setting_lets_in_is_a_device_or_a_duplicate),
     cmocka_unit_test(a_plaintext_registration_is_beside_a_session_passed_over),
     cmocka_unit_test(a_plaintext_registration_without_a_session_makes_none),
+    cmocka_unit_test(the_setting_keeps_out_a_plaintext_login_in_no_session),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -2627,6 +2627,31 @@ extern int bounce_enabled_for(struct Client *cptr);
  * N) is taken as that server decided, with no check here.  Every server
  * of a network is meant to run the same setting (doc/readme.features). */
 extern int bounce_tls_refused(struct Client *cptr);
+/** Is @a cptr a login that BOUNCER_REQUIRE_TLS left outside every
+ * session: a registered client of ours, logged in, that the setting
+ * refuses (bounce_tls_refused()), with the bouncer on for it
+ * (bounce_enabled_for()), and a member of no session -- neither a primary
+ * nor a device?  Whether its account has a session is not asked: with
+ * one it is registered beside it, without one it was kept from making
+ * it.
+ *
+ * Such a connection shares the account and nothing else with the
+ * account's session.  It has no part in the account's persistence
+ * profiles: its JOIN and PART are an ordinary user's (m_join(), m_part():
+ * nothing is added to or taken from a profile's channel list, no PART is
+ * suppressed, no device of the session loses a channel by it), a
+ * session's suppressed PART is not told to it, and the delivery filter
+ * (persistence_channel_visible()) shows it every channel it is in.
+ *
+ * Never a member of a session, plaintext as it may be: a primary or a
+ * device from before the setting was turned on stays what it was.  Never
+ * a client the bouncer is off for: BOUNCER_REQUIRE_TLS is on by default
+ * and BOUNCER_ENABLE off, and where there is no bouncer the setting keeps
+ * a plaintext login out of nothing (this predicate changes nothing on a
+ * server that does not run the bouncer).  0 for a client that is not
+ * registered yet, for one with no account, and for another server's
+ * user. */
+extern int bounce_tls_kept_out(struct Client *cptr);
 /** Tell @a cptr, a plaintext login that BOUNCER_REQUIRE_TLS kept out of
  * every session (bounce_auto_resume()'s BOUNCE_RESUME_PLAINTEXT), why it
  * has none and what to do: NOTE BOUNCER TLS_REQUIRED.  Called by

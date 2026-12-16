@@ -20,6 +20,7 @@
  */
 #include "config.h"
 
+#include "bouncer_session.h"
 #include "client.h"
 #include "db_casefold.h"
 #include "ircd_alloc.h"
@@ -990,6 +991,12 @@ int persistence_channel_visible(struct Client *cptr, const char *channel)
   /* Servers and non-account clients have no profile and aren't
    * subject to filtering. */
   if (!MyConnect(cptr) || !IsAccount(cptr))
+    return 1;
+
+  /* Nor is a plaintext login that BOUNCER_REQUIRE_TLS left outside every
+   * session: it is in none of the account's profiles (its JOIN adds
+   * nothing to one, m_join()), so it is shown every channel it is in. */
+  if (bounce_tls_kept_out(cptr))
     return 1;
 
   profile = cli_active_profile(cptr);

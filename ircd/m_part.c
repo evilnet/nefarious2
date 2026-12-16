@@ -249,14 +249,20 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      *      filter delivers their own echo because the profile hasn't
      *      been shrunk yet — order matters here).
      *   4. M4a auto-shrink runs LAST so the parter's PART echo lands
-     *      while the profile still has the channel. */
+     *      while the profile still has the channel.
+     * None of it for a plaintext login that BOUNCER_REQUIRE_TLS left
+     * outside every session (bounce_tls_kept_out()): it is in none of
+     * the account's profiles, so its PART is an ordinary PART of its own
+     * membership -- nothing leaves a profile, nothing is suppressed, no
+     * device of the session loses the channel -- and a session's
+     * suppressed PART is not told to it. */
     {
       struct Client *src = (alias_source ? alias_source : sptr);
       const char *prof = NULL;
       char effective[METADATA_VALUE_LEN];
       int filtering_active = 0;
 
-      if (MyConnect(src) && IsAccount(src)) {
+      if (MyConnect(src) && IsAccount(src) && !bounce_tls_kept_out(src)) {
         prof = cli_active_profile(src);
         if (!prof || !prof[0])
           prof = PERSISTENCE_PROFILE_DEFAULT;
@@ -301,6 +307,8 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
           if (!IsAccount(other)
               || ircd_strcmp(cli_account(other), account) != 0)
             continue;
+          if (bounce_tls_kept_out(other))
+            continue;   /* beside the session: on no profile of it */
           other_prof = cli_active_profile(other);
           if (!other_prof || !other_prof[0])
             other_prof = PERSISTENCE_PROFILE_DEFAULT;

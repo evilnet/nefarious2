@@ -14,6 +14,11 @@
  * The fake network is built per test: this server is "hub.test" (AB);
  * linked() makes a server linked to it, remote_user() a user on one, and
  * local_user() one of ours.
+ *
+ * The same fakes carry a client's own JOIN and PART (m_join(), and
+ * m_part() of the REAL m_part.o) as far as the persistence profile
+ * reconciler: what it adds to and takes from the account's profile, and
+ * whom the suppressed PART tells.
  */
 #include "config.h"
 
@@ -44,6 +49,7 @@
 #include "match.h"
 #include "msg.h"
 #include "numnicks.h"
+#include "s_bsd.h"
 #include "s_debug.h"
 #include "s_misc.h"
 #include "send.h"
@@ -350,6 +356,15 @@ static int destructs_scheduled;
 static struct Channel *joined[MAXREC];
 static int njoined;
 
+/* --- the profile reconciler of m_join() and m_part() --- */
+static const char *profile_list;    /* the active profile's effective channel
+                                     * list; "" is no filter */
+static struct Client *kept_out;     /* whom bounce_tls_kept_out() answers for */
+static int profile_adds, profile_removes;
+static char profile_added[CHANNELLEN + 1], profile_removed[CHANNELLEN + 1];
+static int wants_asked, wants_answer;   /* bounce_account_wants_channel() */
+static int bxv_minus;               /* bounce_visibility_membership(.., 0) */
+
 /* --- the source of a line, as parse_server() splits it --- */
 
 #define MAXARGS (MAXPARA + 2)
@@ -435,6 +450,14 @@ static int world_setup(void **state)
   sslonly_changed_after_flushes = 0;
   njoined = 0;
   destructs_scheduled = 0;
+  profile_list = "";
+  kept_out = NULL;
+  profile_adds = profile_removes = 0;
+  profile_added[0] = profile_removed[0] = '\0';
+  wants_asked = wants_answer = 0;
+  bxv_minus = 0;
+  HighestFd = -1;
+  memset(LocalClientArray, 0, sizeof(LocalClientArray));
 
   memset(&me, 0, sizeof(me));
   memset(&me_con, 0, sizeof(me_con));
@@ -1375,7 +1398,9 @@ void remove_user_from_channel(struct Client *sptr, struct Channel *chptr)
 void bounce_visibility_membership(const char *alias_full, const char *channel,
                                   int add)
 {
-  (void)alias_full; (void)channel; (void)add;
+  (void)alias_full; (void)channel;
+  if (!add)
+    bxv_minus++;
 }
 
 int check_target_limit(struct Client *sptr, void *target, const char *name,
@@ -1423,7 +1448,9 @@ int IsInvited(struct Client *cptr, const void *chptr)
 int persistence_profile_channels_add(const char *account, const char *profile,
                                      const char *channel)
 {
-  (void)account; (void)profile; (void)channel;
+  (void)account; (void)profile;
+  profile_adds++;
+  ircd_strncpy(profile_added, channel, sizeof(profile_added));
   return 0;
 }
 
@@ -1432,9 +1459,58 @@ int persistence_profile_channels_effective(const char *account,
                                            size_t out_len)
 {
   (void)account; (void)profile;
-  if (out_len)
-    out[0] = '\0';
+  ircd_strncpy(out, profile_list, out_len);
   return 0;
+}
+
+/* --- for m_part.o: m_part() as far as the profile reconciler; the
+ * joinbuf above records a PART that went out as one --- */
+
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+
+int bounce_tls_kept_out(struct Client *cptr)
+{
+  return cptr && cptr == kept_out;
+}
+
+int member_can_send_to_channel(struct Membership *member, int reveal)
+{
+  (void)member; (void)reveal;
+  return 1;
+}
+
+int bounce_account_wants_channel(const char *account, const char *channel,
+                                 const char *exclude_profile)
+{
+  (void)account; (void)channel; (void)exclude_profile;
+  wants_asked++;
+  return wants_answer;
+}
+
+/* No device of the account on another server. */
+struct AccountSessions *bounce_find_by_account(const char *account)
+{
+  (void)account;
+  return NULL;
+}
+
+int persistence_profile_channels_remove(const char *account,
+                                        const char *profile,
+                                        const char *channel)
+{
+  (void)account; (void)profile;
+  profile_removes++;
+  ircd_strncpy(profile_removed, channel, sizeof(profile_removed));
+  return 0;
+}
+
+/* The suppressed PART's word to one connection: recorded as "PART". */
+void sendcmdto_one_tags(struct Client *from, const char *cmd, const char *tok,
+                        struct Client *to, const char *pattern, ...)
+{
+  (void)from; (void)tok; (void)pattern;
+  record_sent(to, cmd);
 }
 
 void relocate_follow(struct Client *cptr, struct Client *sptr,
@@ -2313,6 +2389,187 @@ static void test_join_same_ts_returns_nobody(void **state)
 }
 
 /* ====================================================================
+ * A client's JOIN and PART: the persistence profile reconciler
+ * ==================================================================== */
+
+/** One of ours, logged in to "dave", on the default profile, behind
+ * descriptor @a fd, with no limit on its channels. */
+static struct Client *logged_in(const char *nick, const char *yxx, int fd)
+{
+  struct Client *c = local_user(nick, yxx);
+
+  SetAccount(c);
+  ircd_strncpy(cli_user(c)->account, "dave", sizeof(cli_user(c)->account));
+  SetPriv(c, PRIV_CHAN_LIMIT);
+  LocalClientArray[fd] = c;
+  if (fd > HighestFd)
+    HighestFd = fd;
+  return c;
+}
+
+/** A device of @a primary's session, of ours, behind descriptor @a fd. */
+static struct Client *device_of(struct Client *primary, const char *yxx,
+                                int fd)
+{
+  struct Client *c = logged_in(cli_name(primary), yxx, fd);
+
+  SetBouncerAlias(c);
+  cli_user(c)->alias_primary = primary;
+  return c;
+}
+
+/* A JOIN grows the active profile of the connection it came from, when
+ * that profile lists channels: the channel is in the list before the
+ * JOIN goes out, so the delivery filter passes the joiner its own JOIN.
+ * A profile that lists none filters nothing and is left alone. */
+static void test_join_grows_the_profile_of_a_logged_in_connection(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  (void)state;
+
+  fake_channel("#new");
+  profile_list = "#old";
+  deliver(m_join, dave, dave, "#new");
+
+  assert_int_equal(profile_adds, 1);
+  assert_string_equal(profile_added, "#new");
+  assert_int_equal(njoined, 1);
+
+  profile_list = "";
+  fake_channel("#more");
+  deliver(m_join, dave, dave, "#more");
+  assert_int_equal(profile_adds, 1);
+  assert_int_equal(njoined, 2);
+}
+
+/* A plaintext connection that BOUNCER_REQUIRE_TLS kept out of every
+ * session is beside the account's session, in none of its profiles: its
+ * JOIN is an ordinary JOIN and adds nothing to the account's profile. */
+static void test_join_of_a_connection_kept_out_leaves_the_profile(void **state)
+{
+  struct Client *beside = logged_in("dave2", "AAC", 5);
+  (void)state;
+
+  fake_channel("#new");
+  profile_list = "#old";
+  kept_out = beside;
+  deliver(m_join, beside, beside, "#new");
+
+  assert_int_equal(profile_adds, 0);
+  assert_int_equal(njoined, 1);
+  assert_ptr_equal(joined[0], hSeekChannel("#new"));
+}
+
+/* A PART shrinks the active profile of the connection it came from, when
+ * that profile lists channels and no other profile of the account wants
+ * the channel: the PART goes out, then the channel leaves the list. */
+static void test_part_shrinks_the_profile_of_a_logged_in_connection(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Channel *ch = fake_channel("#x");
+  (void)state;
+
+  add_member(ch, dave, 0, 0);
+  profile_list = "#x";
+  deliver(m_part, dave, dave, "#x");
+
+  assert_int_equal(wants_asked, 1);
+  assert_int_equal(njoined, 1);
+  assert_ptr_equal(joined[0], ch);
+  assert_int_equal(profile_removes, 1);
+  assert_string_equal(profile_removed, "#x");
+  assert_int_equal(bxv_minus, 0);
+  assert_int_equal(nsent, 0);
+}
+
+/* ... and where another profile of the account still wants the channel,
+ * no PART goes out at all: the parting connection is told it parted, so
+ * is every other connection of the account on the same profile (a device
+ * by BX V -), and the channel leaves the profile. */
+static void test_part_another_profile_wants_is_suppressed(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Client *phone = device_of(dave, "AAD", 6);
+  struct Channel *ch = fake_channel("#x");
+  (void)state;
+
+  add_member(ch, dave, 0, 0);
+  profile_list = "#x";
+  wants_answer = 1;
+  deliver(m_part, dave, dave, "#x");
+
+  assert_int_equal(njoined, 0);
+  assert_int_equal(sent_count_to(dave), 1);
+  assert_string_equal(sent_to(dave, 0), "PART");
+  assert_int_equal(bxv_minus, 1);
+  assert_int_equal(sent_count_to(phone), 0);
+  assert_int_equal(profile_removes, 1);
+}
+
+/* The PART of a connection kept out of every session is an ordinary PART
+ * of its own membership, whatever the account's profiles want: nothing
+ * leaves the profile, no device of the session loses the channel, and no
+ * connection is told of a PART that is not its own. */
+static void test_part_of_a_connection_kept_out_is_an_ordinary_part(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Client *phone = device_of(dave, "AAD", 6);
+  struct Client *beside = logged_in("dave2", "AAC", 5);
+  struct Channel *ch = fake_channel("#x");
+  (void)state;
+
+  add_member(ch, dave, 0, 0);
+  add_member(ch, beside, 0, 0);
+  profile_list = "#x";
+  wants_answer = 1;
+  kept_out = beside;
+  deliver(m_part, beside, beside, "#x");
+
+  assert_int_equal(njoined, 1);
+  assert_ptr_equal(joined[0], ch);
+  assert_int_equal(profile_removes, 0);
+  assert_int_equal(wants_asked, 0);
+  assert_int_equal(bxv_minus, 0);
+  assert_int_equal(sent_count_to(beside), 0);
+  assert_int_equal(sent_count_to(dave), 0);
+  assert_int_equal(sent_count_to(phone), 0);
+}
+
+/* The other way round: a suppressed PART of the session tells the
+ * session's connections on that profile.  The connection kept out is on
+ * no profile of it and is told nothing -- its own membership of the
+ * channel, if it has one, has not changed. */
+static void test_a_suppressed_part_tells_no_connection_kept_out(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Client *phone = device_of(dave, "AAD", 6);
+  struct Client *beside = logged_in("dave2", "AAC", 5);
+  struct Channel *ch = fake_channel("#x");
+  (void)state;
+
+  add_member(ch, dave, 0, 0);
+  add_member(ch, beside, 0, 0);
+  profile_list = "#x";
+  wants_answer = 1;
+  kept_out = beside;
+  deliver(m_part, phone, phone, "#x");
+
+  assert_int_equal(njoined, 0);
+  assert_int_equal(bxv_minus, 1);               /* the parting device */
+  assert_int_equal(sent_count_to(dave), 1);     /* the primary, told */
+  assert_string_equal(sent_to(dave, 0), "PART");
+  assert_int_equal(sent_count_to(beside), 0);
+  assert_int_equal(profile_removes, 1);
+
+  /* the control: not kept out (the setting off), it is one more
+   * connection of the account on that profile, and is told */
+  forget();
+  kept_out = NULL;
+  deliver(m_part, phone, phone, "#x");
+  assert_int_equal(sent_count_to(beside), 1);
+}
+
+/* ====================================================================
  * SVSNICK
  * ==================================================================== */
 
@@ -2801,6 +3058,12 @@ int main(void)
     T(test_burst_ts_win_returns_nobody),
     T(test_join_older_ts_of_sslonly_returns_the_devices),
     T(test_join_same_ts_returns_nobody),
+    T(test_join_grows_the_profile_of_a_logged_in_connection),
+    T(test_join_of_a_connection_kept_out_leaves_the_profile),
+    T(test_part_shrinks_the_profile_of_a_logged_in_connection),
+    T(test_part_another_profile_wants_is_suppressed),
+    T(test_part_of_a_connection_kept_out_is_an_ordinary_part),
+    T(test_a_suppressed_part_tells_no_connection_kept_out),
     T(test_svsnick_from_services),
     T(test_svsnick_mints_one_event),
     T(test_svsnick_adopts_the_lines_event),

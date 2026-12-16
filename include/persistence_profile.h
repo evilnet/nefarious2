@@ -201,6 +201,10 @@ extern int persistence_profile_channels_has(const char *account,
  * explicit "-<channel>" entry in the active profile (or any
  * intermediate ancestor) subtracts them.  See
  * `persistence_profile_channels_effective_has`.
+ *
+ * A client in no profile is shown everything: one that is not ours, one
+ * with no account, and a plaintext login that BOUNCER_REQUIRE_TLS left
+ * outside every session (bounce_tls_kept_out()).
  * @return 1 if visible (deliver), 0 if filtered out (drop).
  */
 extern int persistence_channel_visible(struct Client *cptr,

@@ -369,6 +369,50 @@ static void create_and_rename_clear_leftover_rows(void **state)
   assert_int_equal(count_prefix(PROFILE_KEY_PREFIX "left/"), 1);
 }
 
+/* --- the delivery filter --- */
+
+static struct Client *kept_out;   /* whom bounce_tls_kept_out() answers for */
+int bounce_tls_kept_out(struct Client *cptr)
+{
+  return cptr && cptr == kept_out;
+}
+
+/* The delivery filter shows a logged-in connection of ours the channels
+ * its active profile lists, when that lists any.  A connection that
+ * BOUNCER_REQUIRE_TLS kept out of every session is in no profile (its
+ * JOIN and PART leave the account's profile alone): it is shown every
+ * channel it is in, as a connection with no account is. */
+static void the_filter_is_not_for_a_connection_kept_out_of_every_session(void **state)
+{
+  struct Client c;
+  struct Connection con;
+  struct User user;
+
+  (void)state;
+  memset(&c, 0, sizeof(c));
+  memset(&con, 0, sizeof(con));
+  memset(&user, 0, sizeof(user));
+  cli_connect(&c) = &con;
+  con_client(&con) = &c;
+  cli_user(&c) = &user;
+  cli_status(&c) = STAT_USER;
+  SetAccount(&c);
+  strcpy(user.account, ACCT);
+  assert_int_equal(metadata_account_write(NULL, ACCT,
+                     PROFILE_KEY_PREFIX "default/channels", "#listed", 0), 0);
+
+  kept_out = NULL;
+  assert_int_equal(persistence_channel_visible(&c, "#listed"), 1);
+  assert_int_equal(persistence_channel_visible(&c, "#other"), 0);
+
+  kept_out = &c;
+  assert_int_equal(persistence_channel_visible(&c, "#listed"), 1);
+  assert_int_equal(persistence_channel_visible(&c, "#other"), 1);
+
+  kept_out = NULL;
+  assert_int_equal(persistence_channel_visible(&c, "#other"), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -381,6 +425,7 @@ int main(void)
     cmocka_unit_test_setup(set_refuses_a_key_the_wire_refuses, setup),
     cmocka_unit_test_setup(rename_refuses_a_key_grown_too_long, setup),
     cmocka_unit_test_setup(create_and_rename_clear_leftover_rows, setup),
+    cmocka_unit_test_setup(the_filter_is_not_for_a_connection_kept_out_of_every_session, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

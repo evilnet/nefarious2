@@ -937,6 +937,12 @@ nor goes into one.  It is never refused the login for that:
    replay; other users see it as a second user of the account.  This
    holds for a session that has no room for another device as well: the
    plaintext login takes none of its places.
+ - That connection shares the account with the session and nothing
+   else.  It has no part in the account's persistence profiles: its JOIN
+   and PART are an ordinary client's (they change no profile's channel
+   list and no channel of the session's connections), a PART the
+   session's profiles keep from the network is not told to it, and no
+   profile's channel list limits the channels it is shown.
  - A login made after registration (AuthServ AUTH, SASL on a registered
    connection, a services SVSMODE +r) leaves a plaintext connection where
    it is, beside the session, the same way, and it is told by the same

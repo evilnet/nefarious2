@@ -449,9 +449,14 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * active profile is a per-connection attribute.
        * M5: effective-set check honours inheritance, so a child
        * profile whose effective set comes entirely from a parent
-       * still triggers auto-grow. */
+       * still triggers auto-grow.
+       * Not for a plaintext login that BOUNCER_REQUIRE_TLS left outside
+       * every session (bounce_tls_kept_out()): it is beside the
+       * account's session, in none of its profiles, and the delivery
+       * filter passes it everything (persistence_channel_visible()). */
       if (MyConnect(alias_source ? alias_source : sptr)
-          && IsAccount(alias_source ? alias_source : sptr)) {
+          && IsAccount(alias_source ? alias_source : sptr)
+          && !bounce_tls_kept_out(alias_source ? alias_source : sptr)) {
         struct Client *src = alias_source ? alias_source : sptr;
         const char *prof = cli_active_profile(src);
         char effective[METADATA_VALUE_LEN];
