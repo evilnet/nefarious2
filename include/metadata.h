@@ -269,8 +269,10 @@ extern void metadata_load_account(struct Client *cptr, const char *account);
 /** metadata_load_account(), saying whether a server with no store empties
  * the client's memory first (@a scrub: any change of the client's
  * account, a client of ours or a remote one; not a remote client's
- * introduction, nor a services rename).  metadata_load_account() always
- * scrubs. */
+ * introduction, nor a services rename).  A remote client keeps the
+ * entries of its mode-synced keys through a scrub: its mode letters
+ * noted them, and they follow its mode flags, not its account.
+ * metadata_load_account() always scrubs. */
 extern void metadata_load_account_ex(struct Client *cptr, const char *account,
                                      int scrub);
 

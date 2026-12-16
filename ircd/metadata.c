@@ -3673,6 +3673,30 @@ void metadata_load_account(struct Client *cptr, const char *account)
   metadata_load_account_ex(cptr, account, 1);
 }
 
+/** With no store, a remote client's account change: free what it held
+ * before it, all but its mode-synced keys' entries.  Those are no
+ * account's rows.  Each is what a mode letter of its N or of an M line
+ * noted (set_user_mode(), umode_md_note()): it says what the client's
+ * mode flag says, the flags stay as they are across the change, and its
+ * server sends an M line only for a mode that changes -- nothing would
+ * put the entry back before that mode next moved.  has_pm_optout() reads
+ * one of them (chathistory.pm, the +y opt-out) to decide whether a
+ * message with this user is stored here: freed, the opt-out of a user
+ * who logged in after connecting stopped counting on this server. */
+static void scrub_but_mode_keys(struct Client *cptr)
+{
+  struct MetadataEntry **ep = &cli_metadata(cptr), *e;
+
+  while ((e = *ep)) {
+    if (metadata_mode_sync_index(e->key) >= 0) {
+      ep = &e->next;
+      continue;
+    }
+    *ep = e->next;
+    metadata_free_entry(e);
+  }
+}
+
 void metadata_load_account_ex(struct Client *cptr, const char *account,
                               int scrub)
 {
@@ -3692,11 +3716,14 @@ void metadata_load_account_ex(struct Client *cptr, const char *account,
    * account's would be shown to the new one's sessions.  Kept only for
    * a remote client's introduction (its memory holds what its N gave it:
    * its umode keys) and a services rename (the same account under a new
-   * name). */
-  if (scrub || metadata_lmdb_is_available()) {
+   * name).  A remote client keeps its mode-synced keys' entries through
+   * any of it (scrub_but_mode_keys()): they follow its mode flags, not
+   * its account. */
+  if (metadata_lmdb_is_available() || (scrub && MyConnect(cptr))) {
     free_entry_list(cli_metadata(cptr));
     cli_metadata(cptr) = NULL;
-  }
+  } else if (scrub)
+    scrub_but_mode_keys(cptr);
 
   if (!metadata_lmdb_is_available()) {
     log_write(LS_DEBUG, L_DEBUG, 0,

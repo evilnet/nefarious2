@@ -264,9 +264,11 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
 
         /* Load account-linked metadata BEFORE setting account flag.  A
          * login or a switch, of a client of ours or a remote one, empties
-         * a storeless server's memory of the client; a services rename
-         * (an M from other than the user's own server, below) is the
-         * same account under a new name, and keeps it (M8 fix round). */
+         * a storeless server's memory of the client (a remote one keeps
+         * what its mode letters noted, metadata_load_account_ex()); a
+         * services rename (an M from other than the user's own server,
+         * below) is the same account under a new name, and keeps it (M8
+         * fix round). */
         metadata_load_account_ex(acptr, parv[3],
                                  !(type == 'M' && IsAccount(acptr)
                                    && sptr != cli_user(acptr)->server));

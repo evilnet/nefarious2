@@ -326,9 +326,13 @@ static void without_a_store_there_are_none(void **state)
 static void without_a_store_a_login_drops_the_keys_set_before_it(void **state)
 {
   struct Client c;
+  struct Connection conn;
   struct MetadataEntry *e = calloc(1, sizeof(*e));
 
   memset(&c, 0, sizeof(c));
+  memset(&conn, 0, sizeof(conn));
+  cli_connect(&c) = &conn;
+  con_client(&conn) = &c;            /* a client of ours */
   strcpy(e->key, "avatar");
   e->value = strdup("pre-login.png");
   cli_metadata(&c) = e;
@@ -347,7 +351,8 @@ static void without_a_store_a_login_drops_the_keys_set_before_it(void **state)
 /** No store: any other account change empties memory, a remote client's
  * too (M8 fix round): metadata_load_account() always scrubs.  A remote
  * user's pre-login key, or the private keys of the account it switched
- * from, are not the new account's. */
+ * from, are not the new account's.  (Its mode-synced keys' entries are
+ * another matter: the next case.) */
 static void without_a_store_a_remote_login_drops_its_keys(void **state)
 {
   struct Client c, server;
@@ -364,6 +369,79 @@ static void without_a_store_a_remote_login_drops_its_keys(void **state)
   cli_metadata(&c) = e;
   metadata_lmdb_shutdown();
   assert_false(MyConnect(&c));
+  metadata_load_account(&c, "ann");
+  assert_null(cli_metadata(&c));
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
+/** @a c's memory gains @a key = @a value at @a vis, at its head. */
+static void memory_holds(struct Client *c, const char *key, const char *value,
+                         int vis)
+{
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  assert_non_null(e);
+  strcpy(e->key, key);
+  e->value = strdup(value);
+  e->visibility = vis;
+  e->next = cli_metadata(c);
+  cli_metadata(c) = e;
+}
+
+/** @a c's memory entry of @a key, the list alone. */
+static struct MetadataEntry *memory_of(struct Client *c, const char *key)
+{
+  struct MetadataEntry *e;
+
+  for (e = cli_metadata(c); e; e = e->next)
+    if (!strcmp(e->key, key))
+      return e;
+  return NULL;
+}
+
+/** No store: what a remote user's mode letters noted (set_user_mode(),
+ * from its N and its M lines) stays across its account change.  Those
+ * entries are no account's rows: they say what the user's mode flags say,
+ * the flags stay as they are, and its server sends an M line only for a
+ * mode that changes, so nothing would put them back.  One is read to
+ * decide whether a message with the user is stored here (chathistory.pm,
+ * the +y opt-out).  Its other keys go, as before; so does everything a
+ * client of ours held. */
+static void without_a_store_a_remote_login_keeps_its_mode_keys(void **state)
+{
+  struct Client c, server;
+  struct Connection conn;
+  struct MetadataEntry *e;
+  int n = 0;
+
+  memset(&c, 0, sizeof(c));
+  memset(&conn, 0, sizeof(conn));
+  cli_connect(&c) = &conn;
+  con_client(&conn) = &server;       /* reached through a link: remote */
+  memory_holds(&c, "avatar", "pre-login.png", METADATA_VIS_PRIVATE);
+  memory_holds(&c, "chathistory.pm", "0", METADATA_VIS_PUBLIC);
+  memory_holds(&c, "color", "blue", METADATA_VIS_PUBLIC);
+  memory_holds(&c, "umode.invisible", "1", METADATA_VIS_PRIVATE);
+  metadata_lmdb_shutdown();
+  assert_false(MyConnect(&c));
+  metadata_load_account(&c, "ann");
+  for (e = cli_metadata(&c); e; e = e->next)
+    n++;
+  assert_int_equal(n, 2);
+  assert_null(memory_of(&c, "avatar"));
+  assert_null(memory_of(&c, "color"));
+  e = memory_of(&c, "chathistory.pm");
+  assert_non_null(e);
+  assert_string_equal(e->value, "0");
+  assert_int_equal(e->visibility, METADATA_VIS_PUBLIC);
+  e = memory_of(&c, "umode.invisible");
+  assert_non_null(e);
+  assert_string_equal(e->value, "1");
+  assert_int_equal(e->visibility, METADATA_VIS_PRIVATE);
+
+  /* A client of ours: all of it goes, as before. */
+  con_client(&conn) = &c;
+  assert_true(MyConnect(&c));
   metadata_load_account(&c, "ann");
   assert_null(cli_metadata(&c));
   assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
@@ -2078,6 +2156,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_account_with_rows_has_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_store_a_login_drops_the_keys_set_before_it, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_store_a_remote_login_drops_its_keys, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_store_a_remote_login_keeps_its_mode_keys, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_without_rows_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_with_only_tombstones_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(a_server_managed_row_counts, setup, teardown),
