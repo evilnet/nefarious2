@@ -103,10 +103,12 @@ void debug(int level, const char *form, ...) {}
 static int timeout;               /**< FEAT_CHATHISTORY_TIMEOUT */
 int feature_int(enum Feature feat) { return feat == FEAT_CHATHISTORY_TIMEOUT ? timeout : 0; }
 static int children_on;           /**< FEAT_CHATHISTORY_FED_CHILDREN */
+static int federation_on;         /**< FEAT_CHATHISTORY_FEDERATION */
 int feature_bool(enum Feature feat)
 {
   return feat == FEAT_CHATHISTORY_STORE
-         || (feat == FEAT_CHATHISTORY_FED_CHILDREN && children_on);
+         || (feat == FEAT_CHATHISTORY_FED_CHILDREN && children_on)
+         || (feat == FEAT_CHATHISTORY_FEDERATION && federation_on);
 }
 
 void history_free_messages(struct HistoryMessage *list)
@@ -1743,6 +1745,55 @@ static void the_storeless_replay_asks_with_its_type_mask(void **state)
   sends_expected = 4;
 }
 
+/** The children leg's first ask, from the real start function: a page
+ * whose own row L has a context range not received here asks each store
+ * for its page, then each K-capable store for L's children under the
+ * request's id, K, '.', and that store's numeric.  Each store owes the
+ * request one E on each leg, as sent. */
+static void a_page_s_children_are_asked_under_each_store_s_own_id(void **state)
+{
+  static struct Connection requester_con;
+  char page[128], kids[128];
+  unsigned int mask;
+  int i;
+
+  free_fed_request(req);
+  req = NULL;
+  auto_owe = 0;
+  children_on = federation_on = 1;
+  received = 0;
+  timeout = 9;
+  stores_answer_children();
+  memset(&requester_con, 0, sizeof(requester_con));
+  cli_connect(&requester) = &requester_con;
+  mask = requester_type_mask(&requester);
+
+  req = start_fed_query(&requester, "#chan", "#chan", "LATEST", "*", 10,
+                        a_row("L", "1700000002.000"), 1, 0, NULL, 0);
+  federation_on = 0;
+  timeout = 0;
+  assert_non_null(req);
+  assert_int_equal(nsends, 4);
+  for (i = 0; i < 2; i++) {
+    struct Client *store = i ? &store_y : &store_x;
+
+    snprintf(page, sizeof(page), "Q #chan L * 10 %s.%s %s * PABAAC %x :S",
+             req->reqid, cli_yxx(store), cli_yxx(store), mask);
+    assert_ptr_equal(sent_to[i], store);
+    assert_string_equal(sent[i], page);
+    snprintf(kids, sizeof(kids), "Q #chan K * 500 %sK.%s %s * PABAAC %x :L",
+             req->reqid, cli_yxx(store), cli_yxx(store), mask);
+    assert_ptr_equal(sent_to[2 + i], store);
+    assert_string_equal(sent[2 + i], kids);
+    assert_true(FlagHas(&req->owed, server_ad_index(store)) != 0);
+    assert_true(FlagHas(&req->k_owed, server_ad_index(store)) != 0);
+  }
+  assert_int_equal(req->servers_pending, 2);
+  assert_int_equal(req->k_pending, 2);
+  assert_true(fed_k_listed(req, "L"));
+  sends_expected = 4;
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1791,6 +1842,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_child_on_the_second_ask_is_shown_after_its_row, setup, teardown),
     cmocka_unit_test_setup_teardown(no_second_ask_that_could_not_help, setup, teardown),
     cmocka_unit_test_setup_teardown(the_storeless_replay_asks_with_its_type_mask, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_page_s_children_are_asked_under_each_store_s_own_id, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -1834,6 +1886,7 @@ int history_has_channel(const char *p0) { return 1; }
 int history_has_msgid(const char *p0) { return 0; }
 int history_identity_pm_targets(const char *p0, uint64_t p1, uint64_t p2, int p3, int p4, struct HistoryTarget **p5, history_target_filter_fn p6, void *p7) { never("history_identity_pm_targets"); }
 int history_is_available(void) { never("history_is_available"); }
+int history_iso_to_unix(const char *p0, char *p1, size_t p2) { never("history_iso_to_unix"); }
 int history_lookup_live_message(const char *p0, const char *p1, struct HistoryMessage **p2) { never("history_lookup_live_message"); }
 int history_message_is_redacted_view(struct HistoryView *p0, const char *p1, const char *p2) { never("history_message_is_redacted_view"); }
 int history_msgid_ref_timestamp(const char *p0, const char *p1, char *p2) { never("history_msgid_ref_timestamp"); }

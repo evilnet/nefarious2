@@ -447,6 +447,63 @@ static const char *ids(const struct HistoryMessage *m)
   return buf;
 }
 
+/** The peers' rows as two responders sent them, B's run and then C's (a
+ * peer leg is in arrival order), and the local rows; C4 and L4 are two
+ * messages of one millisecond.  The local B3 lost its reply tag; C's copy
+ * of it has it. */
+static void two_runs(struct HistoryMessage **local, struct HistoryMessage **peer)
+{
+  *local = chain(3, row("L0", "1790000000.500", ""),
+                    row("B3", "1790000003.000", "+draft/react=x"),
+                    row("L4", "1790000004.000", ""));
+  ircd_strncpy((*local)->next->next->content, "another", sizeof((*local)->content));
+  *peer = chain(6, row("B1", "1790000001.000", ""), row("B3", "1790000003.000", ""),
+                   row("B5", "1790000005.000", ""),
+                   row("C2", "1790000002.000", ""), row("C4", "1790000004.000", ""),
+                   row("B3", "1790000003.000", "+draft/react=x;+draft/reply=P"));
+}
+
+/* Two responders, each with rows the other lacks: the page is in time
+ * order whatever order the rows arrived in (a millisecond's rows in msgid
+ * order), each message once, and its limit cuts that order -- the newest
+ * for a backward page, the oldest for a forward one.  A copy lends the
+ * kept row the reply tag it lost, wherever in the arrival order it came. */
+static void test_merge_two_responders_runs(void **s)
+{
+  struct HistoryMessage *local, *peer, *m;
+
+  (void)s;
+  two_runs(&local, &peer);
+  m = hm_merge(local, peer, 100, 0);
+  assert_string_equal(ids(m), "L0 B1 C2 B3 C4 L4 B5");
+  assert_string_equal(m->next->next->next->client_tags, "+draft/react=x;+draft/reply=P");
+  history_free_messages(m);
+  history_free_messages(local);
+  history_free_messages(peer);
+
+  two_runs(&local, &peer);
+  m = hm_merge(local, peer, 3, 0);              /* LATEST / BEFORE */
+  assert_string_equal(ids(m), "C4 L4 B5");
+  history_free_messages(m);
+  history_free_messages(local);
+  history_free_messages(peer);
+
+  two_runs(&local, &peer);
+  m = hm_merge(local, peer, 3, 1);              /* AFTER */
+  assert_string_equal(ids(m), "L0 B1 C2");
+  history_free_messages(m);
+  history_free_messages(local);
+  history_free_messages(peer);
+
+  /* The peers' rows alone (a storeless server's page). */
+  two_runs(&local, &peer);
+  m = hm_merge(NULL, peer, 2, 0);
+  assert_string_equal(ids(m), "C4 B5");
+  history_free_messages(m);
+  history_free_messages(local);
+  history_free_messages(peer);
+}
+
 /* Seven rows a second apart, msgids P1 P2 P3 R Q1 Q2 Q3: the union a
  * federated AROUND page merges when the requester holds P2 P3 R Q1 and a
  * peer missing the P rows sent R Q1 Q2 Q3. */
@@ -2705,6 +2762,7 @@ int main(void)
     cmocka_unit_test(test_merge_keeps_first_tags),
     cmocka_unit_test(test_merge_semantic_dup),
     cmocka_unit_test(test_merge_semantic_match_lends_no_reply),
+    cmocka_unit_test(test_merge_two_responders_runs),
     cmocka_unit_test(test_merge_trim_direction),
     cmocka_unit_test(test_merge_same_ms_msgid_order),
     cmocka_unit_test(test_merge_moves_heap_content),
