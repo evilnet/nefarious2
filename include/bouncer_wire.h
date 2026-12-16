@@ -1958,6 +1958,40 @@ extern long bounce_peer_device_first_active(long session_la, long now);
 extern int bounce_attach_restates_primary(int ours, int held, int is_slot,
                                           long la);
 
+/** Read the value of BX U <primary> :ta=<closed total>[ <open since>]
+ * (the hold's attached time).  The first word is the session's closed
+ * attached time, in seconds: it only grows, and every server keeps the
+ * larger figure.  The second word is the clock time at which the
+ * primary's socket attached -- the start of the stretch that is still
+ * open, 0 when none is (a held session).  Only the primary's own server
+ * writes it, and a receiver takes it from that server alone: it is a
+ * statement, not a figure that grows.  A server from before the second
+ * word reads the first number and stops, and sends one word.
+ * @param[in]  value The text behind "ta=".
+ * @param[out] total The closed total (0 for no number).
+ * @param[out] since The start of the open stretch; 0 when the second
+ *                   word is absent, 0, or no time.
+ * @return 1 when the value has a second word, else 0. */
+extern int bounce_ta_read(const char *value, unsigned long *total,
+                          long *since);
+
+/** The seconds of the open attached stretch a server counts into the
+ * hold it shows for a live session (BOUNCER INFO and LIST, /CHECK).  The
+ * stretch of its own primary's socket comes first; else the start the
+ * primary's server stated (bounce_ta_read()), while that statement is
+ * about the primary the record has now.  A start ahead of our clock
+ * counts as now.  For showing only: a server adds a stretch to the
+ * closed total when its OWN primary is held or replaced, never a stated
+ * one.
+ * @param[in] own_since        When our primary's socket attached; 0 when
+ *                             the primary is not ours.
+ * @param[in] heard_since      The start its server stated; 0 for none.
+ * @param[in] heard_is_current 1 when that statement named the record's
+ *                             present primary.
+ * @param[in] now              This server's clock. */
+extern long bounce_open_stretch_shown(long own_since, long heard_since,
+                                      int heard_is_current, long now);
+
 /** The clock one of OUR devices starts with (its own idle clock, which
  * is never 0: a promoted device is the face): now when its connect is
  * activity (bounce_connect_is_activity()); else \a session_la clamped to

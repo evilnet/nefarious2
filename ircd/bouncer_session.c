@@ -775,6 +775,13 @@ static void bounce_emit_connect_count(struct BouncerSession *session);
 static void bounce_count_device_connect(struct BouncerSession *session);
 static void bounce_count_one(struct BouncerSession *session);
 static void bounce_emit_total_active(struct BouncerSession *session);
+static void bounce_emit_hold_inputs(struct BouncerSession *session);
+static void bounce_owe_hold_inputs(struct BouncerSession *session);
+static void bounce_device_filed_restate(struct BouncerSession *session,
+                                        struct Client *primary);
+static const char *bounce_ta_value(struct BouncerSession *session, char *buf,
+                                   size_t len);
+static int bounce_stated_start_is_current(struct BouncerSession *session);
 static void bounce_emit_last_active(const char *full_numeric, time_t la);
 static void bounce_repair_realname(struct Client *ghost, const char *realname);
 static enum bounce_demote_bar demote_eligibility_for(enum bounce_demote_stage stage,
@@ -3709,6 +3716,36 @@ static time_t bounce_hold_earned(struct BouncerSession *session)
                                     (int64_t)session->hs_total_active, 0);
 }
 
+/** Is the start another server stated for @a session's open stretch
+ * (hs_stated_attach_time) about the primary the record has now?  It is
+ * kept with the numeric it named, so a promotion, a yield or any other
+ * change of the primary leaves it behind without having to clear it. */
+static int bounce_stated_start_is_current(struct BouncerSession *session)
+{
+  struct Client *primary = session->hs_client;
+  char full_numeric[8];
+
+  if (!session->hs_stated_attach_for[0] || !primary || !cli_user(primary)
+      || !cli_user(primary)->server)
+    return 0;
+  ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
+                cli_yxx(cli_user(primary)->server), cli_yxx(primary));
+  return 0 == strcmp(full_numeric, session->hs_stated_attach_for);
+}
+
+/** See include/bouncer_session.h. */
+time_t bounce_active_time_shown(struct BouncerSession *session)
+{
+  time_t active = session->hs_total_active;
+
+  if (session->hs_state == BOUNCE_ACTIVE)
+    active += (time_t)bounce_open_stretch_shown(
+                (long)session->hs_attach_time,
+                (long)session->hs_stated_attach_time,
+                bounce_stated_start_is_current(session), (long)CurrentTime);
+  return active;
+}
+
 /** The hold a holding session gets, after idle decay (spec: the
  * adaptive hold, "Idle decay").  After BOUNCER_HOLD_DECAY_PERCENT of the
  * earned hold has passed idle, the part that remained at that point
@@ -3729,10 +3766,10 @@ static time_t bounce_compute_hold_time(struct BouncerSession *session)
   /* "If it were held now": the hold would first close the stretch its
    * primary has been attached here (bounce_accrue_active()), so that
    * stretch counts in what is shown.  A held session has none open, and
-   * a copy of another server's session has none of its own. */
-  else if (session->hs_state == BOUNCE_ACTIVE && session->hs_attach_time > 0
-           && CurrentTime > session->hs_attach_time)
-    active += CurrentTime - session->hs_attach_time;
+   * a copy of another server's session shows the one that server stated
+   * (the second word of ta=), which it never accrues. */
+  else
+    active = bounce_active_time_shown(session);
   return (time_t)bounce_hold_length(&r, session->hs_connect_count,
                                     (int64_t)active, (int64_t)idle);
 }
@@ -6887,6 +6924,10 @@ static void bounce_send_primary_bsa(struct BouncerSession *s, struct Client *lin
                   (unsigned long)s->hs_last_active);
     /* Its own away state, as every BS A of a primary of ours. */
     own_away_send(p, link);
+    /* And the figures of its hold, as behind every BS A of a primary of
+     * ours: the copy that yields to this line takes them while it states
+     * its own. */
+    bounce_emit_hold_inputs(s);
   }
 }
 
@@ -7040,6 +7081,8 @@ static void bounce_announce_aliases_to(struct BouncerSession *s,
 static void bounce_announce_session_to(struct BouncerSession *s,
                                        struct Client *link, int burst)
 {
+  char ta_value[48];
+
   bounce_send_bsc(s, link);
   /* Follow with BS O if this session carries an oper grant, so
    * the newly-linked peer records it on its session.  Without
@@ -7112,10 +7155,12 @@ static void bounce_announce_session_to(struct BouncerSession *s,
                   cli_yxx(cli_user(s->hs_client)->server),
                   cli_yxx(s->hs_client), s->hs_connect_count);
     /* BS C does not update a replica that already exists: ta= does,
-     * by the larger figure. */
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :ta=%Tu",
+     * by the larger figure.  With the start of the open stretch when
+     * the primary is ours (bounce_ta_value()). */
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :ta=%s",
                   cli_yxx(cli_user(s->hs_client)->server),
-                  cli_yxx(s->hs_client), s->hs_total_active);
+                  cli_yxx(s->hs_client),
+                  bounce_ta_value(s, ta_value, sizeof(ta_value)));
   }
 
   /* The Keycloak user the session belongs to (a new peer's attach
@@ -7230,14 +7275,17 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
                           extra ? extra : "",
                           (unsigned long)la, caps);
     bounce_emit_session_kc_id(session);
-    /* The session's connection count, behind every BS A of a primary of
-     * ours: a copy that learned its primary from that line files the
-     * count under it, and a login that took the session over while it
-     * registered (bounce_attach() from registration) has had no numeric
-     * to be named by until its N, which this BS A follows. */
+    /* The figures the session's hold is earned from, behind every BS A
+     * of a primary of ours: a copy that learned its primary from that
+     * line files the count under it, and a login that took the session
+     * over while it registered (bounce_attach() from registration) has
+     * had no numeric to be named by until its N, which this BS A
+     * follows.  A BS A of ours is also where a stretch opens (a create,
+     * an attach, a revive): the attached time goes with its start, so
+     * the other servers show the hold this one shows. */
     if (extra && extra[0] && session->hs_client && MyConnect(session->hs_client)
         && 0 == strcmp(cli_yxx(session->hs_client), extra))
-      bounce_emit_connect_count(session);
+      bounce_emit_hold_inputs(session);
     /* The primary's own away state and text (W3 Task 16), after the BS A
      * that names it: a state set before the session existed was never
      * reported (bounce_note_away_state() skips an account with no
@@ -7378,6 +7426,8 @@ static int bounce_held_copy_yields(struct BouncerSession *s,
   bounce_peer_holding_clear(s, sptr);
   /* The persisted record was of our ghost. */
   bounce_db_del(s->hs_sessid);
+  /* Our figures, under the peer's primary, once this line has gone on. */
+  bounce_owe_hold_inputs(s);
 
   /* Every device of our copy follows the peer's primary (T12-2): renamed
    * with it, filed and announced; before the ghost's exit, so its BX X
@@ -9415,8 +9465,10 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
                         "T %s %s %s",
                         session->hs_account, session->hs_sessid,
                         winner_server);
-  /* The outgoing stretch was just accrued: the new holder gets the total. */
-  bounce_emit_total_active(session);
+  /* The outgoing stretch was just accrued: the new holder gets the
+   * count and the total, and, when the promoted device is ours, the
+   * start of the stretch that opens here. */
+  bounce_emit_hold_inputs(session);
   /* ... and the session's clock under the new primary's numeric, forced
    * (no quiet period, no device needed): every receiver of the BX P keeps
    * the later of its own copy and this, so no server shows the promotion
@@ -9779,6 +9831,25 @@ struct BouncerSession *bounce_should_hold(struct Client *cptr)
   return (s && f.wants_hold) ? s : NULL;
 }
 
+/** The value of a session's BX U ta= as this server says it
+ * (bounce_ta_read()): the closed attached time, and, when the primary is
+ * this server's own, the start of the stretch its socket has been
+ * attached -- 0 for a session that is held.  For another server's
+ * primary the closed total alone: only that server knows the start. */
+static const char *bounce_ta_value(struct BouncerSession *session, char *buf,
+                                   size_t len)
+{
+  struct Client *primary = session->hs_client;
+
+  if (primary && cli_user(primary) && cli_user(primary)->server == &me)
+    ircd_snprintf(0, buf, len, "%Tu %Tu", session->hs_total_active,
+                  session->hs_state == BOUNCE_ACTIVE
+                  ? session->hs_attach_time : (time_t)0);
+  else
+    ircd_snprintf(0, buf, len, "%Tu", session->hs_total_active);
+  return buf;
+}
+
 /** Tell the peers a session's active time (BX U ta=): a replica learns it
  * only from the BS C that created it, so the server that becomes the
  * holder by a promotion or a move armed the earned hold from a stale
@@ -9787,15 +9858,36 @@ struct BouncerSession *bounce_should_hold(struct Client *cptr)
  * larger, so order and stale bursts cannot lower it. */
 static void bounce_emit_total_active(struct BouncerSession *session)
 {
-  char full_numeric[16];
+  char full_numeric[16], value[48];
   struct Client *primary = session->hs_client;
 
   if (!primary || !cli_user(primary) || !cli_user(primary)->server)
     return;
+  /* A client that is still registering has no numeric to be named by. */
+  if (!cli_yxx(primary)[0])
+    return;
   ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
-  sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s :ta=%Tu", full_numeric, session->hs_total_active);
+  sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL, "U %s :ta=%s",
+                        full_numeric,
+                        bounce_ta_value(session, value, sizeof(value)));
+}
+
+/** Tell the peers both figures a session's hold is earned from: the
+ * connection count, then the attached time (with the start of the open
+ * stretch when the primary is ours).  Sent wherever a copy starts
+ * following a primary -- a hold, a promotion, a demote, every BS A of a
+ * primary of ours, a BX P that makes our connection the primary, a
+ * device of another server attaching to our primary, our copy yielding
+ * to another server's primary -- so the server that holds the session
+ * next arms the hold from its whole history and every server shows the
+ * same figure meanwhile.  Always after the line that makes the
+ * receivers' copies name that primary: both lines find the session by
+ * it. */
+static void bounce_emit_hold_inputs(struct BouncerSession *session)
+{
+  bounce_emit_connect_count(session);
+  bounce_emit_total_active(session);
 }
 
 /** Tell the BX-aware peers a connection's activity time (BX U
@@ -9811,6 +9903,51 @@ static void bounce_emit_last_active(const char *full_numeric, time_t la)
     return;
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
                         "U %s :la=%lu", full_numeric, (unsigned long)la);
+}
+
+/** Say the figures of every session that owes them
+ * (bounce_owe_hold_inputs()): the body of the timer below. */
+static void bounce_say_owed_hold_inputs(void)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *session;
+  int h;
+
+  for (h = 0; h < BOUNCE_ACCOUNT_HASHSIZE; h++)
+    for (as = accountHash[h]; as; as = as->as_hnext)
+      for (session = as->as_sessions; session; session = session->hs_anext)
+        if (session->hs_inputs_owed) {
+          session->hs_inputs_owed = 0;
+          bounce_emit_hold_inputs(session);
+        }
+}
+
+static struct Timer hold_inputs_timer;
+
+static void bounce_hold_inputs_cb(struct Event *ev)
+{
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+  bounce_say_owed_hold_inputs();
+}
+
+/** Our copy of @a session has just taken another server's client as its
+ * primary by a yield: this server says its own figures under that
+ * primary (bounce_emit_hold_inputs()), so the larger count and the
+ * larger attached time survive on every server -- at the next timer run,
+ * after the line being handled.  Not now: the handler has yet to pass
+ * that line on, and a server behind us files the figures by a primary
+ * its copy learns from it; said first, they would find no copy there and
+ * be dropped.  The mark is on the record, so a session that ends
+ * meanwhile owes nothing, and one whose primary changed again says its
+ * figures under the primary it has then. */
+static void bounce_owe_hold_inputs(struct BouncerSession *session)
+{
+  session->hs_inputs_owed = 1;
+  if (t_active(&hold_inputs_timer))
+    return;
+  timer_add(timer_init(&hold_inputs_timer), bounce_hold_inputs_cb, NULL,
+            TT_RELATIVE, 0);
 }
 
 /** Tell the BX-aware peers a session's connection count (BX U cc=), so a
@@ -9845,6 +9982,19 @@ static void bounce_count_heard(struct BouncerSession *sess, unsigned int cc)
   if (cc <= sess->hs_connect_count)
     return;
   sess->hs_connect_count = cc;
+  bounce_session_mark_dirty(sess);
+}
+
+/** Another server, or a record that joins this one, states @a sess's
+ * closed attached time (BX U ta=, a yield's merge).  Like the count it
+ * only grows, so the larger figure stays, and a figure taken is part of
+ * the record that is saved: the server that holds the session would
+ * otherwise come back from a crash with the smaller one. */
+static void bounce_total_heard(struct BouncerSession *sess, time_t total)
+{
+  if (total <= sess->hs_total_active)
+    return;
+  sess->hs_total_active = total;
   bounce_session_mark_dirty(sess);
 }
 
@@ -9940,10 +10090,16 @@ static int bounce_hold_session(struct Client *cptr,
    * hold is the earned one (spec: adaptive hold), not the flat base. */
   bounce_accrue_active(session);
   bounce_arm_hold_timer(session, 1);
-  bounce_emit_total_active(session);
 
   /* Broadcast detach to all servers (sends channel list for cross-server) */
   bounce_broadcast(session, 'D', NULL);
+  /* Both figures the hold was earned from, with no stretch open: the
+   * server that holds the session next arms from them, and every copy
+   * shows the hold this one armed.  Behind the BS D, as behind every line
+   * that can make a copy name this client: a copy whose primary slot was
+   * empty, or named another client, takes the ghost from the BS D and
+   * only then finds it for these. */
+  bounce_emit_hold_inputs(session);
 
   /* WebSocket farewell (best effort): tell the client WHY before the
    * socket drops, so browsers see a labeled close instead of a bare
@@ -11160,6 +11316,11 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
   /* Persisted record represented a HOLDING ghost held here; it is
    * active now, or held by the introducing server. */
   bounce_db_del(session->hs_sessid);
+  /* Our copy follows that server's client from here on, as after a
+   * yield: our figures, under it, once the handler is done.  The stretch
+   * our primary closed when it was held is known only here, and that
+   * server's own announcement named a client we refused or never had. */
+  bounce_owe_hold_inputs(session);
 }
 
 /** Rebind a held local ghost to be a remote primary on another server.
@@ -11942,7 +12103,11 @@ int bounce_finish_live_primary_demote(struct Client *demoted_alias,
     readmarker_ephemeral_purge(cli_session_id(demoted_alias));
     client_set_session_id(demoted_alias, session->hs_sessid);
   }
-  bounce_emit_total_active(session);
+  /* Our figures, under the primary our record follows now: after a split
+   * each side counted on its own, and the larger of each survives.  The
+   * new primary's server says its own when our BX C below files the
+   * demoted connection there (bounce_device_filed_restate()). */
+  bounce_emit_hold_inputs(session);
 
   /* The demoted connection takes the new primary's face (the alias core,
    * W3 12c-2a): its nick (its socket told first, by the nick it has: #2),
@@ -12141,6 +12306,11 @@ int bounce_yield_held_ghost(struct BouncerSession *session, struct Client *ghost
                     session->hs_aliases[i].ba_numeric, session->hs_sessid);
       }
       session->hs_alias_count = 0;
+      /* One session from here on: the record that stays keeps the larger
+       * count and the larger attached time of the two (each only grows;
+       * ours would be lost with our record). */
+      bounce_count_heard(other, session->hs_connect_count);
+      bounce_total_heard(other, session->hs_total_active);
       bounce_hs_client_assign_checked(session, NULL, "yield");
       /* Ours ends (BS X, destroy) once its devices are announced in the
        * record they join (below): a peer then re-files them before the
@@ -12183,6 +12353,9 @@ int bounce_yield_held_ghost(struct BouncerSession *session, struct Client *ghost
    * it showed: so does our new face. */
   if (installed)
     face_keeps_shown_away(target, ghost, new_primary);
+  /* Our figures, under the incoming primary, once its line has gone on. */
+  if (installed)
+    bounce_owe_hold_inputs(target);
   if (!installed)
     log_write(LS_USER, L_WARNING, 0, "Bouncer yield: session %s of %s "
               "refused %s as its primary after the same-nick verdict; the "
@@ -14425,6 +14598,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   time_t device_la = 0;    /* the promoted device's own last activity */
   time_t restate_la = 0;   /* our new primary's clock, said behind the line */
   char restate_numeric[6] = "";
+  int stretch_opened = 0;  /* our connection became the primary */
 
   if (parc < 6)
     return protocol_violation(sptr, "BX P requires 4 parameters");
@@ -14760,6 +14934,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       /* The promoted connection is ours: its attached stretch starts now
        * and accrues when this server holds the session. */
       bsess->hs_attach_time = MyConnect(new_client) ? CurrentTime : 0;
+      stretch_opened = MyConnect(new_client) ? 1 : 0;
       /* The session is held where its new primary is (BS T says the same,
        * but only to a record of the id it names), under the numeric it has
        * there: the pair a member's end resolves the primary from, should
@@ -14820,6 +14995,15 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
    * the client is read after the old face's exit). */
   if (restate_la > 0)
     bounce_emit_last_active(restate_numeric, restate_la);
+  /* ... and the figures its hold is earned from, with the start of the
+   * stretch that opened here: only this server can state it.  The record
+   * is looked up again: the old face has left since the install. */
+  if (stretch_opened) {
+    struct BouncerSession *ours = bounce_session_of_primary(new_client);
+
+    if (ours)
+      bounce_emit_hold_inputs(ours);
+  }
 
   return 0;
 }
@@ -15609,6 +15793,49 @@ static int bxc_mirror_primary_channels(struct Client *alias,
   return added;
 }
 
+/** A device of another server has been filed under @a primary, the
+ * primary of @a session (the BX C receiver: an attach, a re-file, a face
+ * a split-merge demoted).  When the primary is ours, its server says
+ * once more what only it keeps current:
+ *
+ * - its clock (BX U <primary> :la=), so the device's server and every
+ *   other copy -- which never heard its activity while it had no device
+ *   (ordinary activity of a primary with no device is not sent) -- hold
+ *   the same last_present from this attach on.  A restatement at the
+ *   attach, not replication of ordinary activity.  A held ghost too
+ *   (bounce_attach_restates_primary()): the session move that follows
+ *   does not always promote, and when it does, this line names the
+ *   ghost and the receivers only raise the same clock one line before
+ *   the promoter's;
+ * - the figures its hold is earned from (bounce_emit_hold_inputs()): the
+ *   count, and the attached time with the start of the stretch that is
+ *   open.  A copy hears them otherwise only at a hold, a promotion or a
+ *   burst, so the device's server would show the hold as of the last of
+ *   those; and after a split in which both sides had a primary, this is
+ *   where the side that kept the primary answers the figures the other
+ *   side said at its demote.
+ *
+ * Nothing for a primary of another server: that server says its own. */
+static void bounce_device_filed_restate(struct BouncerSession *session,
+                                        struct Client *primary)
+{
+  if (!session || !primary || !MyUser(primary))
+    return;
+  if (bounce_attach_restates_primary(1, IsBouncerHold(primary),
+                                     session->hs_client == primary,
+                                     (long)session->hs_last_active)) {
+    char primary_full[6];
+
+    ircd_snprintf(0, primary_full, sizeof(primary_full), "%s%s",
+                  cli_yxx(cli_user(primary)->server), cli_yxx(primary));
+    /* The value the replicas were last told. */
+    session->hs_last_active_emitted = session->hs_last_active;
+    bounce_emit_last_active(primary_full, session->hs_last_active);
+  }
+  if (session->hs_client == primary)
+    bounce_emit_hold_inputs(session);
+}
+
 static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
                                int parc, char *parv[])
 {
@@ -16138,27 +16365,9 @@ track_alias:
       bounce_send_member_snomask(alias, session);
   }
 
-  /* The primary is ours: say its clock once (BX U <primary> :la=), so
-   * the device's server and every other copy -- which never heard its
-   * activity while it had no device (ordinary activity of a primary with
-   * no device is not sent) -- hold the same last_present from this attach
-   * on.  A restatement at the attach, not replication of ordinary
-   * activity.  A held ghost too (bounce_attach_restates_primary()): the
-   * session move below does not always promote, and when it does, this
-   * line names the ghost and the receivers only raise the same clock one
-   * line before the promoter's. */
-  if (session && MyUser(primary)
-      && bounce_attach_restates_primary(1, IsBouncerHold(primary),
-                                        session->hs_client == primary,
-                                        (long)session->hs_last_active)) {
-    char primary_full[6];
-
-    ircd_snprintf(0, primary_full, sizeof(primary_full), "%s%s",
-                  cli_yxx(cli_user(primary)->server), cli_yxx(primary));
-    /* The value the replicas were last told. */
-    session->hs_last_active_emitted = session->hs_last_active;
-    bounce_emit_last_active(primary_full, session->hs_last_active);
-  }
+  /* The primary is ours: what its server says once more at the attach
+   * (its clock, the figures of its hold). */
+  bounce_device_filed_restate(session, primary);
 
   /* The primary is ours: we decide the session's away with the device in
    * it (W3 Task 16, (c)) -- when we know the device's own state: a device
@@ -16913,16 +17122,32 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
     goto forward;
   }
   if (0 == strncmp(field_value, "ta=", 3)) {
-    /* A session's active time (bounce_emit_total_active): it only grows,
-     * so the larger figure wins whatever the order. */
+    /* A session's attached time (bounce_emit_total_active(),
+     * bounce_ta_read()).  The closed total only grows, so the larger
+     * figure wins whatever the order and whoever says it.  The start of
+     * the stretch that is still open is the primary's own server's to
+     * say: from that server it replaces what was kept (no second word,
+     * an older build's line, is no stretch known), from any other it is
+     * not read. */
     struct Client *who = bx_find_user_strict(alias_numeric);
-    time_t ta = (time_t)strtoul(field_value + 3, NULL, 10);
+    unsigned long total;
+    long since;
+
+    bounce_ta_read(field_value + 3, &total, &since);
     if (who && IsUser(who) && IsAccount(who) && !IsBouncerAlias(who)) {
       struct AccountSessions *as = bounce_find_by_account(cli_user(who)->account);
       struct BouncerSession *sess;
-      for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext)
-        if (sess->hs_client == who && ta > sess->hs_total_active)
-          sess->hs_total_active = ta;
+      int its_own = cli_user(who)->server == sptr && !MyConnect(who);
+      for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext) {
+        if (sess->hs_client != who)
+          continue;
+        bounce_total_heard(sess, (time_t)total);
+        if (its_own) {
+          sess->hs_stated_attach_time = (time_t)since;
+          ircd_strncpy(sess->hs_stated_attach_for, alias_numeric,
+                       sizeof(sess->hs_stated_attach_for));
+        }
+      }
     }
     goto forward;
   }

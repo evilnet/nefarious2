@@ -3612,6 +3612,65 @@ static void attach_restates_our_primary_live_or_held(void **s)
   assert_int_equal(bounce_attach_restates_primary(1, 0, 1, 0), 0);      /* nothing known */
 }
 
+/* bounce_ta_read(value, &total, &since): the value of BX U <primary>
+ * :ta=<closed total>[ <open since>].  The first word is the session's
+ * closed attached time; the second, which only the primary's own server
+ * writes, is the clock time its primary's socket attached (0: no stretch
+ * is open).  A server from before the second word reads the first and
+ * stops; its own line has one word.  Returns 1 when the value carries the
+ * second word. */
+static void ta_value_is_a_total_and_an_optional_start(void **s)
+{
+  unsigned long total = 7;
+  long since = 7;
+
+  (void)s;
+  /* One word: an older sender, or a server that is not the primary's. */
+  assert_int_equal(bounce_ta_read("86400", &total, &since), 0);
+  assert_int_equal(total, 86400);
+  assert_int_equal(since, 0);
+  /* Two words. */
+  assert_int_equal(bounce_ta_read("86400 1794500000", &total, &since), 1);
+  assert_int_equal(total, 86400);
+  assert_int_equal(since, 1794500000);
+  /* Said: no stretch is open. */
+  since = 7;
+  assert_int_equal(bounce_ta_read("172800 0", &total, &since), 1);
+  assert_int_equal(total, 172800);
+  assert_int_equal(since, 0);
+  /* A second word that is no time is no stretch. */
+  since = 7;
+  assert_int_equal(bounce_ta_read("86400 junk", &total, &since), 1);
+  assert_int_equal(since, 0);
+  since = 7;
+  assert_int_equal(bounce_ta_read("86400 -5", &total, &since), 1);
+  assert_int_equal(since, 0);
+  /* Nothing behind the space is one word. */
+  since = 7;
+  assert_int_equal(bounce_ta_read("86400 ", &total, &since), 0);
+  assert_int_equal(since, 0);
+  total = 7;
+  assert_int_equal(bounce_ta_read("", &total, &since), 0);
+  assert_int_equal(total, 0);
+}
+
+/* bounce_open_stretch_shown(own_since, heard_since, heard_is_current, now):
+ * the seconds of the open attached stretch a server counts into the hold
+ * it shows.  Its own primary's socket first; else the start the
+ * primary's server stated, while that statement is about the primary the
+ * record has now; a start ahead of our clock counts as now. */
+static void open_stretch_shown_is_ours_or_the_one_stated(void **s)
+{
+  (void)s;
+  assert_int_equal(bounce_open_stretch_shown(4000, 0, 0, 5000), 1000);    /* our socket */
+  assert_int_equal(bounce_open_stretch_shown(4000, 1000, 1, 5000), 1000); /* ours first */
+  assert_int_equal(bounce_open_stretch_shown(0, 3000, 1, 5000), 2000);    /* stated */
+  assert_int_equal(bounce_open_stretch_shown(0, 3000, 0, 5000), 0);       /* for an earlier primary */
+  assert_int_equal(bounce_open_stretch_shown(0, 0, 1, 5000), 0);          /* none open */
+  assert_int_equal(bounce_open_stretch_shown(0, 6000, 1, 5000), 0);       /* ahead of our clock */
+  assert_int_equal(bounce_open_stretch_shown(6000, 0, 0, 5000), 0);
+}
+
 /* bounce_peer_device_first_active(session_la, now): the roster clock a BX C
  * receiver files another server's device at -- the session's last
  * activity, never past our clock; unknown (0) when that is unknown, never
@@ -4359,6 +4418,8 @@ int main(void)
     cmocka_unit_test(la_merge_grows_and_clamps),
     cmocka_unit_test(promote_is_never_activity),
     cmocka_unit_test(device_starts_at_the_sessions_time),
+    cmocka_unit_test(ta_value_is_a_total_and_an_optional_start),
+    cmocka_unit_test(open_stretch_shown_is_ours_or_the_one_stated),
     cmocka_unit_test(activity_emit_due_rule),
     cmocka_unit_test(install_never_invents_now_on_a_replica),
     cmocka_unit_test(peer_device_starts_unknown_when_the_session_is),

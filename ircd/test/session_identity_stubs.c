@@ -43,16 +43,12 @@ NEVER(batch_ref_make)
 NEVER(channel_authusers_add)
 NEVER(channel_recv_member_changed)
 NEVER(check_status_watch)
-NEVER(clear_privs)
-NEVER(client_set_privs)
-NEVER(close_connection)
 NEVER(del_list_watch)
 NEVER(do_nick_name)
 NEVER(find_member_link)
 NEVER(format_batch_open_tags_delivered)
 NEVER(free_link)
 NEVER(generate_msgid)
-NEVER(hAddClient)
 NEVER(history_event_time_ms)
 NEVER(hSeekChannel)
 NEVER(hSeekClient)
@@ -61,17 +57,13 @@ NEVER(m_nick)
 NEVER(make_client)
 NEVER(make_link)
 NEVER(make_user)
-NEVER(member_ban_cache_clear)
 NEVER(metadata_account_write)
 NEVER(metadata_clear_client_memory)
 NEVER(nick_device_request)
 NEVER(protocol_violation)
 NEVER(remove_client_from_list)
-NEVER(remove_user_from_all_channels)
 NEVER(remove_user_from_channel)
-NEVER(save_tunefile)
 NEVER(send_multiline_fallback)
-NEVER(send_umode)
 NEVER(sendcmdto_common_channels_but_session)
 NEVER(sendcmdto_common_channels_capab_butone)
 NEVER(sendcmdto_one_delivery)
@@ -84,7 +76,6 @@ NEVER(sendcmdto_stash_is_current)
 NEVER(sendcmdto_want_s2s_tags)
 NEVER(server_release_burst_gate)
 NEVER(user_apply_umode_str)
-NEVER(user_set_away)
 NEVER(userstats_count_clear)
 NEVER(webpush_b64url_encode)
 NEVER(webpush_forget_account)
@@ -105,6 +96,43 @@ NEVER(client_sock_callback)
 NEVER(release_listener)
 NEVER(sendcmdto_legacy_serv_butone)
 NEVER(SSL_free)
+
+/* What a demote names for a face that has channels, another nick or
+ * another session id than its new primary (the swap's KICK, the face's
+ * departure, the channels handed over): the demote case's face has
+ * none of those. */
+NEVER(channel_modes)
+NEVER(channel_show_netrider_kick)
+NEVER(channel_store_kick)
+NEVER(channel_store_wanted)
+NEVER(presence_event_time)
+NEVER(presence_set_event_time)
+NEVER(readmarker_ephemeral_purge)
+NEVER(sendcmdto_set_inbound_link)
+
+/* What a hold, a promotion and a yield call beyond an attach (the socket
+ * that closes, the user counts' tune file, the channels and the away of
+ * a face that leaves): nothing, for a case that says it drives one
+ * (session_stubs_allow, set by the case, cleared for each); a failure
+ * for every other case, as above. */
+int session_stubs_allow;
+#define ALLOWED(name) \
+  int name(void) \
+  { \
+    if (!session_stubs_allow) \
+      fail_msg(#name " called"); \
+    return 0; \
+  }
+ALLOWED(close_connection)
+ALLOWED(save_tunefile)
+ALLOWED(user_set_away)
+ALLOWED(hAddClient)
+ALLOWED(client_set_privs)
+ALLOWED(clear_privs)
+ALLOWED(send_umode)
+ALLOWED(remove_user_from_all_channels)
+ALLOWED(member_ban_cache_clear)
+ALLOWED(free_connection)
 
 /* What an attach and a revive call that no case here reads: each does
  * nothing and answers 0. */

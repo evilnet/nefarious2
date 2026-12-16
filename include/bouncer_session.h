@@ -848,6 +848,18 @@ struct BouncerSession {
   time_t hs_attach_time;              /**< When the primary last got a live
                                          socket (0 = none); the stretch
                                          hs_total_active accrues at hold */
+  time_t hs_stated_attach_time;       /**< For a primary on another server:
+                                         when its socket attached, as its
+                                         own server stated it (the second
+                                         word of BX U ta=).  Shown, never
+                                         accrued (bounce_open_stretch_shown()) */
+  char hs_stated_attach_for[8];       /**< The primary (full numeric) that
+                                         statement was about */
+  unsigned char hs_inputs_owed;       /**< Our copy took another server's
+                                         primary by a yield: our figures
+                                         (BX U cc=, ta=) are said after the
+                                         line being handled
+                                         (bounce_owe_hold_inputs()) */
   struct Timer hs_hold_timer;         /**< Expiry timer for HOLDING state */
   struct Timer hs_promote_timer;      /**< 0-tick deferred-promote timer
                                        *   (cross-server clean-QUIT path)
@@ -2606,6 +2618,14 @@ extern void bounce_legacy_burst_gate_callback(struct Event *ev);
  * @return Hold time in seconds.
  */
 extern time_t bounce_compute_hold_time_ext(struct BouncerSession *session);
+
+/** The attached time of @a session as this server shows it (/CHECK's
+ * "Active time", and what the hold shown is earned from): the closed
+ * total, plus, for a live session, the stretch that is still open -- its
+ * own primary's, or the one the primary's server stated
+ * (bounce_open_stretch_shown()).  For showing: only the closed total is
+ * kept, sent and armed from. */
+extern time_t bounce_active_time_shown(struct BouncerSession *session);
 
 /** Check if bouncer feature is enabled. */
 extern int bounce_enabled(void);

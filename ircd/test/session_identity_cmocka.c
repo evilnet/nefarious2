@@ -415,6 +415,11 @@ size_t client_find_by_session_id(const char *sessid, struct Client **out,
 }
 
 void presence_purge_session(const char *session_id) {}
+/* What a hold drops with the socket (bounce_hold_session()): no case's
+ * subject here. */
+void sasl_session_free(struct Client *sptr) {}
+int abort_sasl(struct Client *cptr, int timeout) { return 0; }
+void metadata_sub_free(struct Client *cptr) {}
 struct ConnectionClass *get_client_class_conf(struct Client *acptr) { return NULL; }
 void userstats_count_sync(struct Client *cptr) {}
 
@@ -645,9 +650,14 @@ static int deliver_bx(struct Client *link, const char *fmt, ...)
 
 static struct Client *far;        /* the other fork server, "AC" */
 
+/** Set by a case that drives a hold, a promotion or a yield: what those
+ * call beyond an attach does nothing then (session_identity_stubs.c). */
+extern int session_stubs_allow;
+
 static int world_setup(void **state)
 {
   nmade = nlines = nexits = nlogged = mode_changes = 0;
+  session_stubs_allow = 0;
   nrows = store_dels = 0;
   random_state = 0;
   inbound = NULL;
@@ -1983,7 +1993,11 @@ static void an_announcement_says_the_count_after_the_primary(void **state)
   bounce_announce_session_to(s, far, 1);
 
   ircd_snprintf(0, cc, sizeof(cc), "one:leaf.test BX U %s :cc=7", numeric_of(dave));
-  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400", numeric_of(dave));
+  /* ... with the start of the stretch its primary is attached for: only
+   * this server knows it. */
+  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400 %lu",
+                numeric_of(dave), (unsigned long)s->hs_attach_time);
+  assert_true(s->hs_attach_time > 0);
   assert_int_equal(line_count(cc), 1);
   assert_int_equal(line_count(ta), 1);
   assert_true(line_at("one:leaf.test BS A xavier ") >= 0);
@@ -2010,7 +2024,8 @@ static void a_held_sessions_announcement_says_the_count_after_its_bs_d(void **st
   bounce_announce_session_to(s, far, 0);
 
   ircd_snprintf(0, cc, sizeof(cc), "one:leaf.test BX U %s :cc=7", numeric_of(ghost));
-  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400", numeric_of(ghost));
+  /* A held session has no stretch open, and its server says so. */
+  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400 0", numeric_of(ghost));
   assert_int_equal(line_count(cc), 1);
   assert_int_equal(line_count(ta), 1);
   assert_true(line_at("one:leaf.test BS D xavier ") >= 0);
@@ -2123,6 +2138,567 @@ static void a_copy_shows_the_active_time_it_was_told(void **state)
   assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 2 * 3600);
 }
 
+/* ------------------------------------------------------------------ */
+/* The hold's inputs, restated where a copy starts following a primary */
+/* ------------------------------------------------------------------ */
+
+/** The position of the first line that is exactly @a exact, or -1. */
+static int line_is_at(const char *exact)
+{
+  int i;
+
+  for (i = 0; i < nlines; i++)
+    if (0 == strcmp(lines[i], exact))
+      return i;
+  return -1;
+}
+
+/** The primary's own server states when its primary's socket attached
+ * (the second word of ta=): another server's copy then shows the hold
+ * the primary's server shows, and the figure grows with the days
+ * attached.  The start is only shown: it is never added to the closed
+ * total, and this server opens no stretch of its own from it. */
+static void a_copy_shows_the_stretch_the_primarys_server_stated(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  time_t at_start;
+  char line[96];
+
+  max_hold = 14 * 86400;
+  s->hs_connect_count = 1;
+  at_start = bounce_compute_hold_time_ext(s);
+  ircd_snprintf(0, line, sizeof(line), "v3 BX U ACAAB :ta=172800 %lu",
+                (unsigned long)(CurrentTime - 3 * 86400 - 100));
+
+  deliver_bx(far, "U ACAAB :ta=172800 %lu",
+             (unsigned long)(CurrentTime - 3 * 86400 - 100));
+
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 5 * 3600);
+  /* /CHECK's "Active time" is the same figure, to the second. */
+  assert_int_equal(bounce_active_time_shown(s), 5 * 86400 + 100);
+  CurrentTime += 86400;
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 6 * 3600);
+  assert_int_equal(bounce_active_time_shown(s), 6 * 86400 + 100);
+  /* Both words go on to the servers behind us. */
+  assert_int_equal(line_count(line), 1);
+
+  /* Shown only. */
+  assert_int_equal(s->hs_total_active, 2 * 86400);
+  assert_int_equal(s->hs_attach_time, 0);
+  bounce_accrue_active(s);                      /* should this server hold it */
+  assert_int_equal(s->hs_total_active, 2 * 86400);
+
+  /* A held session has no stretch open, whatever was stated. */
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 2 * 3600);
+  assert_int_equal(bounce_active_time_shown(s), 2 * 86400);
+}
+
+/** Only the primary's own server knows when its socket attached: the
+ * second word from any other server is not taken (its first word is, as
+ * before), and what the primary's server says replaces what was kept --
+ * a 0 (the session is held) and an older build's one-word line alike
+ * leave no stretch open. */
+static void a_start_is_taken_only_from_the_primarys_own_server(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *third = server_link("third.test", "AD]]]");
+  unsigned long since = (unsigned long)(CurrentTime - 5 * 86400);
+  time_t at_start;
+
+  max_hold = 14 * 86400;
+  s->hs_connect_count = 1;
+  at_start = bounce_compute_hold_time_ext(s);
+
+  deliver_bx(third, "U ACAAB :ta=86400 %lu", since);
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 3600);   /* the total alone */
+
+  deliver_bx(far, "U ACAAB :ta=86400 %lu", since);
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 6 * 3600);
+  deliver_bx(third, "U ACAAB :ta=86400 0");     /* nor its to take back */
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 6 * 3600);
+  deliver_bx(third, "U ACAAB :ta=86400");
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 6 * 3600);
+
+  deliver_bx(far, "U ACAAB :ta=86400 0");
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 3600);
+  deliver_bx(far, "U ACAAB :ta=86400 %lu", since);
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 6 * 3600);
+  deliver_bx(far, "U ACAAB :ta=86400");         /* an older build's line */
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 3600);
+}
+
+/** A start is about the primary it was stated for: once the record's
+ * primary is another client the old start counts for nothing, until the
+ * new primary's server states its own. */
+static void a_start_stated_for_an_earlier_primary_is_not_shown(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *erin = remote_user("erin", far, "ACAAC", "xavier");
+  time_t at_start;
+
+  max_hold = 14 * 86400;
+  s->hs_connect_count = 1;
+  at_start = bounce_compute_hold_time_ext(s);
+  deliver_bx(far, "U ACAAB :ta=0 %lu", (unsigned long)(CurrentTime - 2 * 86400));
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 2 * 3600);
+
+  client_set_session_id(erin, s->hs_sessid);
+  assert_true(bounce_hs_client_assign_checked(s, erin, "a promotion"));
+  assert_int_equal(bounce_compute_hold_time_ext(s), at_start);
+
+  deliver_bx(far, "U ACAAC :ta=0 %lu", (unsigned long)(CurrentTime - 86400));
+  assert_int_equal(bounce_compute_hold_time_ext(s) - at_start, 3600);
+}
+
+/** A session announced by a server that is not its primary's carries no
+ * start: that server does not know one. */
+static void an_announcement_of_another_servers_primary_states_no_start(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *third = server_link("third.test", "AD]]]");
+
+  s->hs_connect_count = 7;
+  s->hs_total_active = 86400;
+  deliver_bx(far, "U ACAAB :ta=86400 %lu", (unsigned long)(CurrentTime - 86400));
+  nlines = 0;
+
+  bounce_announce_session_to(s, third, 1);
+
+  assert_int_equal(line_count("one:third.test BX U ACAAB :cc=7"), 1);
+  assert_int_equal(line_count("one:third.test BX U ACAAB :ta=86400"), 1);
+}
+
+/** Every BS A of a primary of ours (a create, an attach, a revive) opens
+ * a stretch: the count and the attached time with its start follow the
+ * BS A, so every copy shows the hold this server shows from then on. */
+static void a_bs_a_of_our_primary_states_the_holds_inputs(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char cc[64], ta[96];
+
+  s->hs_connect_count = 3;
+  s->hs_total_active = 86400;
+  CurrentTime += 50;
+  s->hs_attach_time = CurrentTime;              /* as an attach leaves it */
+  nlines = 0;
+
+  bounce_broadcast(s, 'A', cli_yxx(dave));
+
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=3", numeric_of(dave));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=86400 %lu",
+                numeric_of(dave), (unsigned long)CurrentTime);
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  assert_true(line_at("v3 BS A xavier ") >= 0);
+  assert_true(line_is_at(cc) > line_at("v3 BS A xavier "));
+  assert_true(line_is_at(ta) > line_is_at(cc));
+}
+
+/** The BS A this server sends one link outside a burst (our live primary
+ * against that server's held copy, which yields to it) is a BS A of a
+ * primary of ours like any other: the figures follow it, so the copy
+ * that yields takes ours while it states its own. */
+static void a_bs_a_to_one_link_is_followed_by_the_figures_too(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char cc[64], ta[96];
+
+  s->hs_connect_count = 3;
+  s->hs_total_active = 86400;
+  nlines = 0;
+
+  bounce_send_primary_bsa(s, far);
+
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=3", numeric_of(dave));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=86400 %lu",
+                numeric_of(dave), (unsigned long)s->hs_attach_time);
+  assert_true(line_at("one:leaf.test BS A xavier ") >= 0);
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  assert_true(line_is_at(cc) > line_at("one:leaf.test BS A xavier "));
+}
+
+/** A hold closes the stretch its primary was attached and says both
+ * figures, the attached time with no stretch open: the server that holds
+ * the session next arms its hold from them. */
+static void a_hold_says_the_count_and_the_closed_total(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char cc[64], ta[96];
+
+  s->hs_connect_count = 3;
+  CurrentTime += 2 * 86400 + 7;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_hold_session(dave, s, "Ping timeout", 0), 0);
+
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=3", numeric_of(dave));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=172807 0", numeric_of(dave));
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  /* Behind the BS D: a copy that names no primary, or another client,
+   * takes the ghost from that line, and only then finds it for these. */
+  assert_true(line_at("v3 BS D xavier ") >= 0);
+  assert_true(line_is_at(cc) > line_at("v3 BS D xavier "));
+  assert_true(line_is_at(ta) > line_at("v3 BS D xavier "));
+}
+
+/** A promotion to a device on another server: the promoting server closes
+ * its primary's stretch and says the count and the closed total under
+ * the new primary, behind the BX P that makes the copies name it -- one
+ * word, since the stretch that opens is the new primary's server's to
+ * state. */
+static void a_promotion_says_both_figures_under_the_new_primary(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = remote_user("phone", far, "ACAAC", "xavier");
+
+  make_device(s, phone, dave);
+  s->hs_connect_count = 4;
+  CurrentTime += 86400 + 5;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+
+  assert_ptr_equal(s->hs_client, phone);
+  assert_int_equal(line_count("v3 BX U ACAAC :cc=4"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAC :ta=86405"), 1);
+  assert_true(line_at("all BX P ") >= 0);
+  assert_true(line_is_at("v3 BX U ACAAC :cc=4") > line_at("all BX P "));
+  assert_true(line_is_at("v3 BX U ACAAC :ta=86405") > line_at("all BX P "));
+}
+
+/** A promotion to a device of ours opens the new stretch here, and this
+ * server states it. */
+static void a_promotion_to_our_own_device_states_the_new_stretch(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("phone", 5, "xavier");
+  char cc[64], ta[96];
+
+  make_device(s, phone, dave);
+  s->hs_connect_count = 4;
+  CurrentTime += 86400 + 5;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+
+  assert_ptr_equal(s->hs_client, phone);
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=4", numeric_of(phone));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=86405 %lu",
+                numeric_of(phone), (unsigned long)CurrentTime);
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+}
+
+/** A BX P that makes a connection of ours the primary: the stretch opens
+ * here, and only this server can say so.  Behind the forwarded BX P, as
+ * the primary's clock is. */
+static void a_bx_p_to_our_device_states_the_stretch_it_opens(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  char cc[64], ta[96];
+
+  make_device(s, phone, dave);
+  s->hs_connect_count = 4;
+  s->hs_total_active = 86400;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  deliver_bx(far, "P ACAAB %s " SID " dave", numeric_of(phone));
+
+  assert_ptr_equal(s->hs_client, phone);
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=4", numeric_of(phone));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=86400 %lu",
+                numeric_of(phone), (unsigned long)CurrentTime);
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  assert_true(line_at("all BX P ACAAB ") >= 0);
+  assert_true(line_is_at(cc) > line_at("all BX P ACAAB "));
+  assert_true(line_is_at(ta) > line_at("all BX P ACAAB "));
+}
+
+/** A device of another server is filed under our primary (an attach, a
+ * re-file, a face a split-merge demoted): this server says the session's
+ * figures once more, with the start of the stretch its primary has been
+ * attached -- the device's server, whose copy heard nothing since the
+ * last hold or burst, shows the hold this one shows -- beside the
+ * primary's clock, which it said there already. */
+static void a_device_filed_from_elsewhere_is_answered_with_the_figures(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = remote_user("phone", far, "ACAAC", "xavier");
+  char cc[64], ta[96], la[96];
+
+  make_device(s, phone, dave);
+  s->hs_connect_count = 7;
+  s->hs_total_active = 86400;
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=7", numeric_of(dave));
+  ircd_snprintf(0, ta, sizeof(ta), "v3 BX U %s :ta=86400 %lu",
+                numeric_of(dave), (unsigned long)s->hs_attach_time);
+  ircd_snprintf(0, la, sizeof(la), "v3 BX U %s :la=%lu", numeric_of(dave),
+                (unsigned long)s->hs_last_active);
+  CurrentTime += 500;
+  nlines = 0;
+
+  bounce_device_filed_restate(s, dave);
+
+  assert_int_equal(line_count(la), 1);
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+}
+
+/** The same filing on a server that is not the primary's says nothing:
+ * the figures and the clock are the primary's server's to restate. */
+static void a_device_filed_under_another_servers_primary_says_nothing(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  make_device(s, phone, dave);
+  s->hs_connect_count = 7;
+  nlines = 0;
+
+  bounce_device_filed_restate(s, dave);
+
+  assert_int_equal(nlines, 0);
+}
+
+/** After a split in which both sides kept a primary, the side whose
+ * primary becomes a device of the other's says its own figures under
+ * the primary that stays: each side counted on its own meanwhile, and
+ * the larger of each survives.  One word of attached time: the stretch
+ * that is open is that primary's server's to state. */
+static void a_demote_says_this_sides_figures_under_the_new_primary(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+
+  SetIRCv3Aware(far);                           /* a fork server */
+  client_set_session_id(peer, s->hs_sessid);
+  s->hs_connect_count = 6;
+  CurrentTime += 86400 + 3;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_demote_live_primary_to_alias(dave, peer, s, NULL), 0);
+  assert_int_equal(bounce_finish_live_primary_demote(dave, peer, s, 0, NULL), 0);
+
+  assert_ptr_equal(s->hs_client, peer);
+  assert_true(IsBouncerAlias(dave));
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=6"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAB :ta=86403"), 1);
+}
+
+/** Our held copy of a session yields to another server's live primary:
+ * this server states its own figures under that primary, so the larger
+ * of each survives on every server -- but only once the line that made
+ * the other servers' copies name that primary has gone on to them, which
+ * the handler does after the yield.  One word: the stretch is that
+ * server's to state. */
+static void a_held_copy_that_yields_states_its_own_figures(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_attach_time = 0;
+  s->hs_connect_count = 9;
+  s->hs_total_active = 3 * 86400;
+  client_set_session_id(peer, s->hs_sessid);
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_held_copy_yields(s, peer, far, far, "BS A"), 1);
+
+  assert_ptr_equal(s->hs_client, peer);
+  assert_int_equal(lines_with(":cc="), 0);      /* not before the forward */
+  assert_int_equal(lines_with(":ta="), 0);
+  bounce_say_owed_hold_inputs();
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+
+  nlines = 0;                                   /* said once */
+  bounce_say_owed_hold_inputs();
+  assert_int_equal(lines_with(":cc="), 0);
+  assert_int_equal(lines_with(":ta="), 0);
+}
+
+/** Two records of one account become one at a yield (our held session
+ * joins the record of the incoming primary's id): the record that stays
+ * keeps the larger count and the larger attached time of the two, and
+ * says them. */
+static void merged_records_keep_the_larger_figures(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *other;
+
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_attach_time = 0;
+  s->hs_connect_count = 9;
+  s->hs_total_active = 86400;
+  other = replica_of(peer, "peers-session-id");
+  other->hs_client = NULL;                      /* its BS A is still to come */
+  other->hs_connect_count = 2;
+  other->hs_total_active = 3 * 86400;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_yield_held_ghost(s, ghost, peer, far,
+                                           "peers-session-id"), 0);
+
+  assert_ptr_equal(other->hs_client, peer);
+  assert_int_equal(other->hs_connect_count, 9);
+  assert_int_equal(other->hs_total_active, 3 * 86400);
+  bounce_say_owed_hold_inputs();
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+}
+
+/** Our held ghost becomes the client another server introduced in its
+ * session (the same session under the same nick: a rebind).  Our copy
+ * follows that server's primary from here on, as after a yield, so this
+ * server states its own figures under it, once the handler is done: the
+ * stretch our primary closed when it was held is known only here. */
+static void a_rebound_ghost_states_its_own_figures(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct irc_in_addr ip;
+
+  memset(&ip, 0, sizeof ip);
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_attach_time = 0;
+  s->hs_connect_count = 9;
+  s->hs_total_active = 3 * 86400;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
+                                          "dave", "host.test", &ip, "Dave",
+                                          "", 0), 0);
+
+  assert_ptr_equal(s->hs_client, ghost);
+  assert_int_equal(s->hs_state, BOUNCE_ACTIVE);
+  assert_int_equal(lines_with(":cc="), 0);      /* not inside the handler */
+  assert_int_equal(lines_with(":ta="), 0);
+  bounce_say_owed_hold_inputs();
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+}
+
+/** The same when the introduced client is that server's held ghost of
+ * the session: our record becomes a copy of a session held there, and
+ * that server arms its hold from the larger figures. */
+static void a_ghost_rebound_to_a_held_one_states_its_figures_too(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct irc_in_addr ip;
+
+  memset(&ip, 0, sizeof ip);
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_attach_time = 0;
+  s->hs_connect_count = 9;
+  s->hs_total_active = 3 * 86400;
+  session_stubs_allow = 1;
+  nlines = 0;
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
+                                          "dave", "host.test", &ip, "Dave",
+                                          "", 1), 0);
+
+  assert_ptr_equal(s->hs_client, ghost);
+  assert_int_equal(s->hs_state, BOUNCE_HOLDING);
+  bounce_say_owed_hold_inputs();
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
+  assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+}
+
+/** A larger attached time heard from another server is part of the
+ * record that is saved: the server that holds the session would
+ * otherwise come back from a crash with the smaller figure.  A figure
+ * that is not larger changes nothing and saves nothing. */
+static void a_larger_total_heard_is_saved(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char line[64];
+
+  s->hs_total_active = 86400;
+  s->hs_dirty = 0;
+
+  ircd_snprintf(0, line, sizeof(line), "U %s :ta=86400", numeric_of(dave));
+  deliver_bx(far, "%s", line);
+  assert_int_equal(s->hs_total_active, 86400);
+  assert_int_equal(s->hs_dirty, 0);
+
+  ircd_snprintf(0, line, sizeof(line), "U %s :ta=259200", numeric_of(dave));
+  deliver_bx(far, "%s", line);
+  assert_int_equal(s->hs_total_active, 3 * 86400);
+  assert_int_equal(s->hs_dirty, 1);
+}
+
+/** The record that stays after two became one is saved with the larger
+ * attached time it took, also when its count did not change. */
+static void a_merged_records_larger_total_is_saved(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *other;
+
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_attach_time = 0;
+  s->hs_connect_count = 2;
+  s->hs_total_active = 3 * 86400;
+  other = replica_of(peer, "peers-session-id");
+  other->hs_client = NULL;
+  other->hs_connect_count = 2;
+  other->hs_total_active = 86400;
+  other->hs_dirty = 0;
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_yield_held_ghost(s, ghost, peer, far,
+                                           "peers-session-id"), 0);
+
+  assert_int_equal(other->hs_connect_count, 2);
+  assert_int_equal(other->hs_total_active, 3 * 86400);
+  assert_int_equal(other->hs_dirty, 1);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -2175,6 +2751,25 @@ int main(void)
     T(a_resume_says_the_count_once),
     T(the_hold_shown_counts_the_time_attached_so_far),
     T(a_copy_shows_the_active_time_it_was_told),
+    T(a_copy_shows_the_stretch_the_primarys_server_stated),
+    T(a_start_is_taken_only_from_the_primarys_own_server),
+    T(a_start_stated_for_an_earlier_primary_is_not_shown),
+    T(an_announcement_of_another_servers_primary_states_no_start),
+    T(a_bs_a_of_our_primary_states_the_holds_inputs),
+    T(a_bs_a_to_one_link_is_followed_by_the_figures_too),
+    T(a_hold_says_the_count_and_the_closed_total),
+    T(a_promotion_says_both_figures_under_the_new_primary),
+    T(a_promotion_to_our_own_device_states_the_new_stretch),
+    T(a_bx_p_to_our_device_states_the_stretch_it_opens),
+    T(a_device_filed_from_elsewhere_is_answered_with_the_figures),
+    T(a_device_filed_under_another_servers_primary_says_nothing),
+    T(a_demote_says_this_sides_figures_under_the_new_primary),
+    T(a_held_copy_that_yields_states_its_own_figures),
+    T(merged_records_keep_the_larger_figures),
+    T(a_rebound_ghost_states_its_own_figures),
+    T(a_ghost_rebound_to_a_held_one_states_its_figures_too),
+    T(a_larger_total_heard_is_saved),
+    T(a_merged_records_larger_total_is_saved),
   };
 #undef T
 

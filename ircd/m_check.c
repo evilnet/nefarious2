@@ -836,18 +836,15 @@ void checkClient(struct Client *sptr, struct Client *acptr, int flags)
          send_reply(sptr, RPL_DATASTR, outbuf);
 
          /* What the earned hold is made of (bounce_hold_earned): the
-          * active time as this server knows it -- closed stretches, plus
-          * the open one when the primary is attached here -- and the
+          * active time as this server shows it -- closed stretches, plus
+          * the open one, its own primary's or the one the primary's
+          * server stated (bounce_active_time_shown()) -- and the
           * connection count. */
-         {
-            time_t active = session->hs_total_active;
-            if (session->hs_attach_time > 0 && CurrentTime > session->hs_attach_time)
-               active += CurrentTime - session->hs_attach_time;
-            ircd_snprintf(0, outbuf, sizeof(outbuf),
-                          "    Active time:: %lus (%u connections)",
-                          (unsigned long)active, session->hs_connect_count);
-            send_reply(sptr, RPL_DATASTR, outbuf);
-         }
+         ircd_snprintf(0, outbuf, sizeof(outbuf),
+                       "    Active time:: %lus (%u connections)",
+                       (unsigned long)bounce_active_time_shown(session),
+                       session->hs_connect_count);
+         send_reply(sptr, RPL_DATASTR, outbuf);
 
          /* HOLDING-specific: disconnect time and hold expiry */
          if (session->hs_state == BOUNCE_HOLDING) {

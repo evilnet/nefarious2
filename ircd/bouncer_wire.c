@@ -12,6 +12,7 @@
 #include "bouncer_wire.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int bounce_legacy_link_knows(int link_aware, int link_gated,
@@ -1076,6 +1077,36 @@ int bounce_attach_restates_primary(int ours, int held, int is_slot, long la)
 {
   (void)held;               /* live or held alike (re-review 1, N-1) */
   return ours && is_slot && la > 0;
+}
+
+int bounce_ta_read(const char *value, unsigned long *total, long *since)
+{
+  char *end = NULL;
+  long start;
+
+  *total = 0;
+  *since = 0;
+  if (!value)
+    return 0;
+  *total = strtoul(value, &end, 10);
+  if (!end || *end != ' ')
+    return 0;
+  while (*end == ' ')
+    end++;
+  if (!*end)
+    return 0;
+  start = strtol(end, NULL, 10);
+  *since = start > 0 ? start : 0;
+  return 1;
+}
+
+long bounce_open_stretch_shown(long own_since, long heard_since,
+                               int heard_is_current, long now)
+{
+  long since = own_since > 0 ? own_since
+               : heard_is_current ? heard_since : 0;
+
+  return since > 0 && now > since ? now - since : 0;
 }
 
 long bounce_device_first_active(int is_activity, long session_la, long now)
