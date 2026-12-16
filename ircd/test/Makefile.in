@@ -1139,9 +1139,10 @@ chathistory_rdx_watermark_cmocka: $(CHATHISTORY_RDX_WATERMARK_CMOCKA_OBJS)
 # mdsync_pull tests - the attach pull's de-duplication window is per
 # link (M7).  Built as chathistory_absence is: the real metadata_sync.c,
 # included and garbage-collected; what the attach pull reaches of the
-# rest of the ircd is the test's.
+# rest of the ircd is the test's.  The real ircd_snprintf.o formats the
+# log lines the cases read.
 MDSYNC_PULL_CMOCKA_OBJS = mdsync_pull_cmocka.o \
-	../ircd_string.o ../ircd_alloc.o
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
 mdsync_pull_cmocka.o: ${srcdir}/mdsync_pull_cmocka.c ../metadata_sync.c
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/mdsync_pull_cmocka.c
 

@@ -20,7 +20,10 @@
  *    rows and read markers;
  *  - (M2) the answer's read-marker walk sends the newest markers and
  *    stops after MDSYNC_MAX_MARKER_VISIT of them, however many the
- *    account has.
+ *    account has;
+ *  - an answer that leaves markers out logs one line that says what it
+ *    left out: the rows read and the markers sent, and for a walk that
+ *    stopped at its bound that it goes in target-name order.
  *
  * metadata_sync.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -39,6 +42,8 @@
 #include <cmocka.h>
 
 #include "../metadata_sync.c"
+
+#include "ircd_snprintf.h"
 
 #define T0    ((time_t)1700000000)
 
@@ -59,10 +64,22 @@ void db_casefold_bytes(char *out, const char *in, size_t len)
     out[i] = (in[i] >= 'A' && in[i] <= 'Z') ? in[i] - 'A' + 'a' : in[i];
 }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
+
+/** The warnings logged: how many, and the text of the last. */
+static int n_warned;
+static char warned[512];
+
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  (void)subsys; (void)severity; (void)flags; (void)fmt;
+  va_list vl;
+  (void)subsys; (void)flags;
+  if (severity != L_WARNING)
+    return;
+  n_warned++;
+  va_start(vl, fmt);
+  ircd_vsnprintf(0, warned, sizeof(warned), fmt, vl);
+  va_end(vl);
 }
 
 /* The end-of-burst sweep lives in the same file, and an answer's walk
@@ -244,6 +261,8 @@ static int setup(void **state)
   memset(mdsync_pull_table, 0, sizeof(mdsync_pull_table));
   mdsync_pull_table_used = 0;
   n_sent = 0;
+  n_warned = 0;
+  warned[0] = '\0';
   return 0;
 }
 
@@ -501,6 +520,78 @@ static void the_answer_sends_the_newest_markers(void **state)
   assert_string_equal(sent[MDSYNC_MAX_MARKERS].line, ". 7");
 }
 
+/* ------------------------------------------------------------------ */
+/* What an answer that leaves markers out logs                         */
+/* ------------------------------------------------------------------ */
+
+/** Answer B's pull of @a account from a store of @a n markers. */
+static void answer(const char *account, int n, int order)
+{
+  char name[ACCOUNTLEN + 1];
+  char *names[1];
+
+  ircd_strncpy(name, account, sizeof(name));
+  names[0] = name;
+  marker_order = order;
+  n_markers = n;
+  n_sent = 0;
+  mdsync_answer_pull(&b.cli, 7, 'A', names, 1);
+}
+
+/** A walk that stopped at its bound says so in ONE line: the rows it
+ * read, the markers it sent, and that it goes in target-name order, so
+ * the reader knows the targets sorting later were not looked at. */
+static void a_stopped_walk_says_what_it_left_out(void **state)
+{
+  char want[64];
+  (void)state;
+  link_up(&b);
+  strcpy(cli_name(&b.cli), "b.test");
+  answer("Ann", MDSYNC_MAX_MARKER_VISIT + 5000, 0);
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "account Ann"));
+  assert_non_null(strstr(warned, "b.test"));
+  snprintf(want, sizeof(want), "bound of %d rows", MDSYNC_MAX_MARKER_VISIT);
+  assert_non_null(strstr(warned, want));
+  snprintf(want, sizeof(want), " %d sent (the newest", MDSYNC_MAX_MARKERS);
+  assert_non_null(strstr(warned, want));
+  assert_non_null(strstr(warned, "target-name order"));
+  assert_non_null(strstr(warned, "not looked at"));
+}
+
+/** An answer cut to the newest markers, every one of them read, says how
+ * many rows it read and how many markers it sent -- and nothing of
+ * targets not looked at: it looked at them all. */
+static void a_cut_answer_says_how_many_it_read_and_sent(void **state)
+{
+  char want[64];
+  (void)state;
+  link_up(&b);
+  strcpy(cli_name(&b.cli), "b.test");
+  answer("Ann", 1000, 1);
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "account Ann"));
+  assert_non_null(strstr(warned, "b.test"));
+  assert_non_null(strstr(warned, "1000 rows read"));
+  snprintf(want, sizeof(want), " %d sent (the newest", MDSYNC_MAX_MARKERS);
+  assert_non_null(strstr(warned, want));
+  assert_null(strstr(warned, "not looked at"));
+}
+
+/** An answer that sends every marker the account has logs nothing: one
+ * marker more than it carries is the first that does. */
+static void a_whole_answer_logs_nothing(void **state)
+{
+  (void)state;
+  link_up(&b);
+  answer("Ann", MDSYNC_MAX_MARKERS, 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  assert_int_equal(n_warned, 0);
+  answer("Ann", MDSYNC_MAX_MARKERS + 1, 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  assert_int_equal(n_warned, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -514,6 +605,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_sweep_notes_a_batch_as_it_goes, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_its_visit_cap, setup, teardown),
     cmocka_unit_test_setup_teardown(the_answer_sends_the_newest_markers, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stopped_walk_says_what_it_left_out, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_cut_answer_says_how_many_it_read_and_sent, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_whole_answer_logs_nothing, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

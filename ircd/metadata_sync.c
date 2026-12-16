@@ -693,8 +693,10 @@ struct mdsync_marker {
  * login makes every server walk the account's markers once per direct
  * link.  The same multiple of the reply's own bound as MDSYNC_MAX_VISIT
  * is of the rows'.  The walk is in target-name order, so a capped walk
- * sends the newest MDSYNC_MAX_MARKERS among the first visited targets,
- * and logs that it stopped. */
+ * sends the newest MDSYNC_MAX_MARKERS among the first visited targets;
+ * a marker on a target that sorts after those is not looked at, however
+ * new it is.  The requester is not told (the answer ends as any other):
+ * mdsync_marker_log() says it in this server's log. */
 #define MDSYNC_MAX_MARKER_VISIT (32 * MDSYNC_MAX_MARKERS)
 
 /** A pull reply's marker selection.  The kept markers sit in a pool and
@@ -704,15 +706,12 @@ struct mdsync_marker {
  * the ~230-byte markers: an account whose timestamps rise in target
  * order would otherwise move the whole kept set at every marker. */
 struct mdsync_marker_arg {
-  struct Client *link;
-  const char *account;
-  int count;
+  int count;    /**< markers kept, 0..MDSYNC_MAX_MARKERS: the ones sent */
   int visited;  /**< markers visited so far, 0..MDSYNC_MAX_MARKER_VISIT */
-  int capped;   /**< 1 once the cap-hit L_WARNING has been logged for
-                 *   this account's walk -- logged once, not once per
-                 *   evicted/discarded marker. */
-  int visit_capped;  /**< 1 once the visit-cap L_WARNING has been
-                      *   logged -- logged once, distinct from capped. */
+  int visit_capped;  /**< 1 once the walk was stopped at
+                      *   MDSYNC_MAX_MARKER_VISIT with a marker still to
+                      *   come: the targets from that one on were not
+                      *   looked at. */
   int slot[MDSYNC_MAX_MARKERS];
   struct mdsync_marker markers[MDSYNC_MAX_MARKERS];
 };
@@ -723,24 +722,22 @@ struct mdsync_marker_arg {
  * walk after MDSYNC_MAX_MARKER_VISIT markers.  Timestamps compare
  * correctly with strcmp only because they are always the same
  * "seconds.milliseconds" decimal width -- the same assumption
- * metadata_readmarker_set already makes for its own newer-than check. */
+ * metadata_readmarker_set already makes for its own newer-than check.
+ * It logs nothing: what a walk left out is known only once it has ended
+ * (mdsync_marker_log()). */
 static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 {
   struct mdsync_marker_arg *a = (struct mdsync_marker_arg *)arg;
   int i, ps;
 
   /* Counted before anything else, so it bounds the walk however many
-   * of the visited markers are kept. */
-  if (++a->visited > MDSYNC_MAX_MARKER_VISIT) {
-    if (!a->visit_capped) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync_answer_pull: marker visit cap (%d) reached for "
-                "account %s pulled by %C - marker walk stopped early",
-                MDSYNC_MAX_MARKER_VISIT, a->account, a->link);
-      a->visit_capped = 1;
-    }
+   * of the visited markers are kept.  The marker that finds the bound
+   * reached is not looked at, and is not counted as visited. */
+  if (a->visited >= MDSYNC_MAX_MARKER_VISIT) {
+    a->visit_capped = 1;
     return 1;   /* stop the walk outright */
   }
+  a->visited++;
 
   if (a->count < MDSYNC_MAX_MARKERS) {
     ps = a->count;
@@ -752,16 +749,8 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   } else {
     /* Every marker from here on is either discarded or evicts the
      * current oldest kept one -- either way the account has more
-     * markers than MDSYNC_MAX_MARKERS and the reply is truncated.
-     * Logged once per account per pull (the first time this branch is
-     * reached), not once per such marker. */
-    if (!a->capped) {
-      log_write(LS_SYSTEM, L_WARNING, 0,
-                "mdsync_answer_pull: marker cap (%d) reached for account "
-                "%s pulled by %C - reply truncated to the newest",
-                MDSYNC_MAX_MARKERS, a->account, a->link);
-      a->capped = 1;
-    }
+     * markers than MDSYNC_MAX_MARKERS and the reply is truncated
+     * (visited then exceeds count: mdsync_marker_log()). */
     if (strcmp(ts, a->markers[a->slot[0]].ts) <= 0)
       return 0;   /* not newer than the smallest kept -- discard */
     ps = a->slot[0];   /* the evicted marker's pool slot is reused */
@@ -776,6 +765,39 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   ircd_strncpy(a->markers[ps].target, target, sizeof(a->markers[ps].target));
   ircd_strncpy(a->markers[ps].ts, ts, sizeof(a->markers[ps].ts));
   return 0;
+}
+
+/** Log what the answer to @a link's pull of @a account left out of the
+ * account's read markers, once its walk @a a has ended: nothing when
+ * every marker was sent, else one line.  The requester is told nothing on
+ * the wire (the answer ends with a plain "MD . seq" either way), so this
+ * line is how a marker that did not cross is explained.
+ *
+ *  - The walk stopped at MDSYNC_MAX_MARKER_VISIT: the markers read, the
+ *    ones sent (the newest of those read), and that the walk goes in
+ *    target-name order -- every target that sorts after the ones read
+ *    was not looked at, however new its marker, and no later pull looks
+ *    at it either while the account holds that many.
+ *  - Every marker was read and more than MDSYNC_MAX_MARKERS were found:
+ *    how many, and that the newest MDSYNC_MAX_MARKERS were sent. */
+static void mdsync_marker_log(struct Client *link, const char *account,
+                              const struct mdsync_marker_arg *a)
+{
+  if (a->visit_capped) {
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync_answer_pull: read-marker walk for account %s pulled "
+              "by %C stopped at its bound of %d rows: %d sent (the newest "
+              "of those read); the walk is in target-name order, so the "
+              "targets sorting after those read were not looked at",
+              account, link, MDSYNC_MAX_MARKER_VISIT, a->count);
+    return;
+  }
+  if (a->visited > a->count)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "mdsync_answer_pull: not every read marker of account %s "
+              "was sent to %C: %d rows read, %d sent (the newest; an "
+              "answer carries at most %d)",
+              account, link, a->visited, a->count, MDSYNC_MAX_MARKERS);
 }
 
 /** Minimum gap between two attach-triggered pulls for the SAME account
@@ -817,14 +839,12 @@ static void mdsync_send_markers(struct Client *link, const char *account)
 
   if (!ma)
     return;
-  ma->link = link;
-  ma->account = account;
   ma->count = 0;
   ma->visited = 0;
-  ma->capped = 0;
   ma->visit_capped = 0;
 
   metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
+  mdsync_marker_log(link, account, ma);
 
   for (j = 0; j < ma->count; j++) {
     const struct mdsync_marker *mk = &ma->markers[ma->slot[j]];
