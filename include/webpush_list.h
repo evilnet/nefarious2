@@ -31,10 +31,15 @@ int webpush_sub_id(const char *endpoint, char *out);
  * never has this shape, so UNREGISTER can tell the two apart. */
 int webpush_sub_id_syntax(const char *s);
 
-/** 1 when `s` may be stored as one field of a subscription record:
- * nonempty and free of the record's '|' separator, else 0.  A '|' in a
- * client's keys (or a peer's) would shift the fields after it -- the
- * arming time included, which decides when the record expires. */
+/** 1 when `s` may be stored as one field of a subscription record and
+ * sent as one parameter of a WP R / WP B line, else 0: nonempty, free of
+ * the record's '|' separator and of any byte at or below a space, and
+ * not starting with ':'.  A '|' in a client's keys (or a peer's) would
+ * shift the fields after it in the record -- the arming time included,
+ * which decides when the record expires; a space would do the same to
+ * the parameters of the line the peers get ("auth=B 1" put 1 where they
+ * read the arming time), and a leading ':' would take the rest of that
+ * line as one parameter. */
 int webpush_record_field_ok(const char *s);
 
 /** Copy a stored record's endpoint (its first `|`-separated field) into

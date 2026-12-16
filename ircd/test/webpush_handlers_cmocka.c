@@ -370,18 +370,27 @@ static void webpush(struct Client *c, const char *sub, const char *a,
 }
 
 /** A WP line from fork server @a from: @a line is its parameters, split
- * at spaces ("R alice https://e P A 123 KEY"). */
+ * at spaces ("R alice https://e P A 123 KEY"); one that starts with ':'
+ * is the last and takes the rest of the line. */
 static void wp(struct Client *from, const char *line)
 {
   char buf[LINE], name[8] = "AB";
   char *parv[16];
   int parc = 1;
-  char *p;
+  char *p = buf;
 
   snprintf(buf, sizeof(buf), "%s", line);
   parv[0] = name;
-  for (p = strtok(buf, " "); p && parc < 15; p = strtok(NULL, " "))
+  while (*p && parc < 15) {
+    if (*p == ':') {
+      parv[parc++] = p + 1;
+      break;
+    }
     parv[parc++] = p;
+    p += strcspn(p, " ");
+    if (*p)
+      *p++ = '\0';
+  }
   parv[parc] = NULL;
   forget();
   ms_webpush(from, from, parc, parv);
@@ -534,6 +543,36 @@ static void register_refusals(void **state)
   assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS REGISTER :"));
   assert_false(holds("alice", EP1));
   assert_int_equal(sent_count_to(peer1), 0);
+
+  /* A space in a key would be two parameters of the peers' WP R line:
+   * they would read 1 as the arming time. */
+  webpush(a, "REGISTER", EP1, "p256dh=PPPP;auth=AAAA 1");
+  assert_non_null(strstr(sent_to(a, 0),
+                         "FAIL WEBPUSH INVALID_PARAMS REGISTER :Invalid keys"));
+  assert_false(holds("alice", EP1));
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  /* The endpoint's own refusals: a separator in its path, and a length
+   * the store would not take (511 bytes is the longest it files). */
+  webpush(a, "REGISTER", "https://push.example/a|b", KEYS);
+  assert_non_null(strstr(sent_to(a, 0),
+                         "FAIL WEBPUSH INVALID_PARAMS REGISTER :Invalid push endpoint"));
+  assert_int_equal(sent_count_to(peer1), 0);
+  {
+    char ep[513];
+
+    memset(ep, 'x', sizeof(ep));
+    memcpy(ep, "https://push.example/", 21);
+    ep[512] = '\0';
+    webpush(a, "REGISTER", ep, KEYS);
+    assert_non_null(strstr(sent_to(a, 0),
+                           "FAIL WEBPUSH INVALID_PARAMS REGISTER :Invalid push endpoint"));
+    assert_int_equal(sent_count_to(peer1), 0);
+    ep[511] = '\0';
+    webpush(a, "REGISTER", ep, KEYS);
+    assert_true(holds("alice", ep));
+    webpush(a, "UNREGISTER", ep, NULL);
+  }
 
   feat_max_registrations = 1;
   webpush(a, "REGISTER", EP1, KEYS);
@@ -701,6 +740,11 @@ static void a_peers_record_with_a_separator_is_dropped(void **state)
   assert_false(holds("alice", EP1));
   assert_int_equal(nwarnings, 1);
   assert_int_equal(sent_count_to(peer2), 1);
+
+  /* So is one with a space in its last parameter, the key id. */
+  wp(peer1, "R alice " EP1 " PPPP AAAA 1799999000 :KEY ID");
+  assert_false(holds("alice", EP1));
+  assert_int_equal(nwarnings, 1);
 }
 
 /** A peer's arming time is taken as now when it sent none, and when it

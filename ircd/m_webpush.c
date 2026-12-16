@@ -124,13 +124,15 @@ static void send_webpush_fail(struct Client *sptr, const char *code,
 }
 
 /** Check if an endpoint URL is valid (HTTPS only, no internal IPs:
- * webpush_endpoint_url_ok()).
+ * webpush_endpoint_url_ok()) and short enough to be stored: the store
+ * and the delivery code hold it in WEBPUSH_MAX_ENDPOINT bytes with its
+ * NUL, so the longest is one byte under that.
  * @param[in] endpoint The endpoint URL to validate.
  * @return 1 if valid, 0 otherwise.
  */
 static int is_valid_endpoint(const char *endpoint)
 {
-  if (strlen(endpoint) > WEBPUSH_MAX_ENDPOINT)
+  if (strlen(endpoint) >= WEBPUSH_MAX_ENDPOINT)
     return 0;
   return webpush_endpoint_url_ok(endpoint);
 }
@@ -236,10 +238,18 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Parse keys.  Every value becomes a field of the stored record, so
-   * none may hold its '|' separator. */
+  /* The endpoint and each key become fields of the stored record and
+   * parameters of the peers' WP R line: none may hold the record's '|'
+   * separator, a space or a control character
+   * (webpush_record_field_ok()). */
+  if (!webpush_record_field_ok(endpoint)) {
+    send_webpush_fail(sptr, "INVALID_PARAMS", "REGISTER",
+                      "Invalid push endpoint (it may not hold '|')");
+    return 0;
+  }
+
+  /* Parse keys */
   if (!parse_keys(keys, p256dh, sizeof(p256dh), auth, sizeof(auth))
-      || !webpush_record_field_ok(endpoint)
       || !webpush_record_field_ok(p256dh)
       || !webpush_record_field_ok(auth)) {
     send_webpush_fail(sptr, "INVALID_PARAMS", "REGISTER",
@@ -1377,13 +1387,14 @@ static void webpush_store_receive(const char *account, const char *endpoint,
 
   if (!webpush_store_available())
     return;
-  /* A field holding the record's '|' would shift the ones after it. */
+  /* A field holding the record's '|' would shift the ones after it, and
+   * one with a space could not be sent on as one parameter. */
   if (!webpush_record_field_ok(account) || !webpush_record_field_ok(endpoint)
       || !webpush_record_field_ok(p256dh) || !webpush_record_field_ok(auth_secret)
       || (keyid && *keyid && !webpush_record_field_ok(keyid))) {
     log_write(LS_SYSTEM, L_WARNING, 0,
-              "WEBPUSH: dropped a peer's subscription for %s: a field holds '|'",
-              account);
+              "WEBPUSH: dropped a peer's subscription for %s: a field is empty "
+              "or holds '|', a space or a control character", account);
     return;
   }
   /* No arming time, or one in the future (a record armed then would

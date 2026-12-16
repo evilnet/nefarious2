@@ -64,6 +64,16 @@ static void test_record_field_ok(void **state)
   assert_false(webpush_record_field_ok("|"));
   assert_false(webpush_record_field_ok(""));
   assert_false(webpush_record_field_ok(NULL));
+  /* Each field is also one parameter of the WP R line the peers get: a
+   * space would make two of it ("auth=B 1" put 1 where the arming time
+   * is read), a leading ':' would take the rest of the line with it. */
+  assert_false(webpush_record_field_ok("B 1"));
+  assert_false(webpush_record_field_ok("A\tB"));
+  assert_false(webpush_record_field_ok("A\rB"));
+  assert_false(webpush_record_field_ok("A\001B"));
+  assert_false(webpush_record_field_ok(" A"));
+  assert_false(webpush_record_field_ok(":A"));
+  assert_true(webpush_record_field_ok("A:B"));
 }
 
 static void test_record_endpoint(void **state)
