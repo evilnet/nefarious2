@@ -2900,18 +2900,21 @@ static struct HistoryMessage *page_sender_rows(struct Client *sptr,
   return rows;
 }
 
-/** Does @a sptr's connection hold a sender-only row of @a pair? */
+/** Does @a sptr's connection hold a sender-only row of @a pair?  Asked of
+ * the list of its conversations, not of the rows (a page of one row would
+ * copy every row of the pair to cut it). */
 static int sender_rows_held(struct Client *sptr, const char *pair)
 {
-  struct HistoryMessage *row = NULL;
-  int complete, n;
+  struct HistoryTarget *own = NULL, *t;
+  int held = 0;
 
   if (!MyConnect(sptr))
     return 0;
-  n = chathistory_sender_rows(sptr, pair, 0, HM_PAGE_LATEST, NULL, NULL, 1,
-                              &row, &complete);
-  history_free_messages(row);
-  return n > 0;
+  chathistory_sender_targets(sptr, 0, &own);
+  for (t = own; t && !held; t = t->next)
+    held = 0 == ircd_strcmp(t->target, pair);
+  history_free_targets(own);
+  return held;
 }
 
 /** Which end of a page's rows its limit keeps: the oldest for AFTER and an

@@ -240,6 +240,52 @@ static void test_page_between(void **s)
   check_page(HM_PAGE_BETWEEN, &MS3, &MS7, 10, "4 5 6", 1);
 }
 
+/* The page's rows are sorted first, and the sort is stable: a ring holds
+ * its rows in delivery order, so a long one is in order already but for
+ * a row a stepped-back clock put late, which is walked to its place; two
+ * rows of one time and msgid keep the order they were given in, at the
+ * end of the list and in its middle. */
+static void test_page_sorts_a_long_ring_stably(void **s)
+{
+  struct HistoryMessage *list = NULL, **tail = &list, *page, *m;
+  char id[HISTORY_MSGID_LEN], ts[HISTORY_TIMESTAMP_LEN];
+  int n = -1, complete = -1, i, seen = 0;
+  (void)s;
+
+  for (i = 0; i < 3000; i++) {
+    snprintf(id, sizeof(id), "AAAAAAAAAA%04d", i);
+    snprintf(ts, sizeof(ts), "1790000%03d.%03d", i / 1000, i % 1000);
+    *tail = row(id, ts, "");
+    tail = &(*tail)->next;
+    if (i == 2000) {          /* a row from a second ago, delivered now */
+      *tail = row("AAAAAAAAAA1000", "1790000001.000", "+late=twin");
+      tail = &(*tail)->next;
+    }
+    if (i == 2999) {          /* and a twin of the newest row */
+      *tail = row(id, ts, "+last=twin");
+      tail = &(*tail)->next;
+    }
+  }
+
+  page = hm_page_select(list, HM_PAGE_LATEST, NULL, NULL, 5000, &n, &complete);
+  assert_int_equal(3002, n);
+  assert_int_equal(1, complete);
+  for (m = page, i = 0; m; m = m->next, i++) {
+    int want = i <= 1000 ? i : i <= 3000 ? i - 1 : 2999;
+
+    snprintf(id, sizeof(id), "AAAAAAAAAA%04d", want);
+    assert_string_equal(id, m->msgid);
+    /* the twin given second sorts second */
+    if (i == 1001 || i == 3001) {
+      assert_string_equal(i == 1001 ? "+late=twin" : "+last=twin", m->client_tags);
+      seen++;
+    } else
+      assert_string_equal("", m->client_tags);
+  }
+  assert_int_equal(2, seen);
+  history_free_messages(page);
+}
+
 static void test_page_empty(void **s)
 {
   int n = -1, complete = -1;
@@ -2993,6 +3039,7 @@ int main(void)
     cmocka_unit_test(test_page_before_after),
     cmocka_unit_test(test_page_around),
     cmocka_unit_test(test_page_between),
+    cmocka_unit_test(test_page_sorts_a_long_ring_stably),
     cmocka_unit_test(test_page_empty),
     cmocka_unit_test(test_merge_keeps_first_tags),
     cmocka_unit_test(test_merge_semantic_dup),

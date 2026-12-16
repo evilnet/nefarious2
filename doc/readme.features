@@ -2502,24 +2502,34 @@ when a bouncer session is held and its socket closes.
    out of private history, or a +Y sender, keeps the gap marker a
    delivered message leaves.  Of a multiline batch the whole lines that
    fit one row are kept (4095 bytes, a separator between lines
-   included), and it gets no paste link.  CHATHISTORY SEARCH does not
-   find these messages.  CPRIVMSG and CNOTICE keep none: a delivered
-   one is not stored either.
+   included), and it gets no paste link; a body with no line break in
+   its first 4095 bytes (lines joined with draft/multiline-concat are
+   one line) is cut there.  CHATHISTORY SEARCH does not find these
+   messages.  CPRIVMSG and CNOTICE keep none: a delivered one is not
+   stored either.
 
-Both kinds share the one limit, counted per connection, and the oldest
-row is dropped first: a user silenced by many people uses no more than
-this.  A row counts for about 5 KB, however short the message, plus
-the length of its text and tags, so the default keeps a connection's
-newest 12 rows or so.  The setting is read whenever a row is added; lowering
-it drops a connection's rows at its next one.
+Both kinds share the one limit, counted per connection over all its
+conversations, and the oldest row is dropped first: a user silenced by
+many people uses no more than this.  A row counts for the bytes it
+takes: its text, its tags, its msgid and time, the conversation's key,
+the recipient's nick, the sender's mask and account, and about 40 bytes
+besides.  An ordinary message is some 250 to 300 bytes, so the default
+keeps a connection's newest 230 rows or so; the largest row there can
+be (4095 bytes of text, 511 of tags) is a little over 5 KB.  The
+setting is read whenever a row is added; lowering it drops a
+connection's rows at its next one.  A much larger value makes that
+connection's history requests dearer: to cut a page, the rows it holds
+of the conversation are each copied to a stored row's size (about 5 KB)
+for the time of the request.
 
-A value smaller than one row keeps nothing (0 is the plain way to write
-it).  The conversation of two users without an account then has no
-history at all, and a silenced message leaves nothing in its sender's
-history: the sender is answered as before, and can tell the message
-from a delivered one by asking for it (CHATHISTORY AROUND
-msgid=<the echoed id>), or by having sent more silenced messages than
-the limit keeps.
+0 keeps nothing, and so does a value no row fits (a row with no text
+is still 100 bytes or more).  The conversation of two users without an account
+then has no history at all, and a silenced message leaves nothing in
+its sender's history: the sender is answered as before, and can tell
+the message from a delivered one by asking for it (CHATHISTORY AROUND
+msgid=<the echoed id>).  Under any value, a sender who has sent more
+silenced messages than the limit keeps can tell by the oldest ones
+being gone.
 
 CAP_evilnet_metadata_batch
  * Type: boolean

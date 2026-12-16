@@ -25,15 +25,18 @@
  * Both kinds share one byte cap per client (EPHEMERAL_HISTORY_BYTES,
  * oldest evicted first) and go when the connection does: at exit, and
  * when a bouncer session's primary is held (the Client stays as a ghost
- * and may get another socket; chathistory_ephemeral_purge).
+ * and may get another socket; chathistory_ephemeral_purge).  An entry
+ * takes of the cap the bytes allocated for it, which are its strings'
+ * lengths and a small fixed head: an ordinary message is a few hundred
+ * bytes, so the default cap holds a couple of hundred of them.
  */
 
 #ifndef INCLUDED_history_h
 #include "history.h"      /* enum HistoryMessageType, struct HistoryMessage */
 #endif
 
-/* PM_PAIRKEY_BUFSIZE sizes struct EphemeralPmEntry::target below.  This
- * header is included before client.h in several translation units
+/* PM_PAIRKEY_BUFSIZE bounds an entry's pair key (chathistory_ephemeral.c).
+ * This header is included before client.h in several translation units
  * (ircd_relay.c, m_chathistory.c, bouncer_session.c, this file's own
  * .c), so it must pull client.h itself rather than rely on include
  * order for the macro's visibility. */
@@ -47,35 +50,50 @@
 
 struct Client;
 
-/** Single ring entry — same fields as we'd populate in a HistoryMessage
- * at query time.  Capped at HISTORY_CONTENT_LEN to match the LMDB
- * record cap.  There is no multiline storage here: a conversation of two
- * parties without an account keeps no multiline batch at all, and a
- * sender-only multiline row keeps as many whole lines of its body as fit
- * the entry (chathistory_sender_remember). */
+/** The strings of a ring entry -- the ones a HistoryMessage is given at
+ * query time -- in the order they are packed in it. */
+enum EphemeralPmField {
+  EPM_MSGID,
+  EPM_TIMESTAMP,
+  EPM_TARGET,                          /**< Canonical identity pair-key */
+  EPM_ORIGINAL_TARGET,                 /**< Receiver nick at send time */
+  EPM_SENDER,                          /**< nick!user@host */
+  EPM_ACCOUNT,                         /**< Sender's account ("" for none) */
+  EPM_CONTENT,
+  EPM_TAGS,                            /**< Client tags, as stored */
+  EPM_FIELDS
+};
+
+/** Single ring entry, allocated to the length of what it holds: the head
+ * below and then its strings, each with its NUL, one after another.  A
+ * string is kept no longer than a HistoryMessage holds of it (the pair
+ * key: PM_PAIRKEY_BUFSIZE), so a row reads back as long as the store
+ * would give it and one entry is a few kilobytes at the very most.
+ * There is no multiline storage here: a conversation of two parties
+ * without an account keeps no multiline batch at all, and a sender-only
+ * multiline row keeps as many whole lines of its body as fit the text of
+ * one row (chathistory_sender_remember). */
 struct EphemeralPmEntry {
   struct EphemeralPmEntry *next;       /**< Singly-linked, oldest-first */
-  char  msgid[HISTORY_MSGID_LEN];
-  char  timestamp[HISTORY_TIMESTAMP_LEN];
-  char  target[PM_PAIRKEY_BUFSIZE];    /**< Canonical identity pair-key */
-  char  original_target[CHANNELLEN + 1]; /**< Receiver nick at send time */
-  char  sender[HISTORY_SENDER_LEN];    /**< nick!user@host */
-  char  account[ACCOUNTLEN + 1];       /**< Sender's account ("" for none) */
+  enum HistoryMessageType type;
+  /** What the entry takes of the ring's cap: the bytes allocated for it,
+   * offsetof(text) and the strings with their NULs. */
+  unsigned short bytes;
+  unsigned short at[EPM_FIELDS];       /**< Where each string starts in text */
   /** A sender-only row: it stands in, for this connection alone, for the
    * store row a delivered message of the pair would have.  0: a row of a
    * conversation the ring itself holds (two parties without an account). */
   unsigned char sender_only;
-  enum HistoryMessageType type;
-  char  content[HISTORY_CONTENT_LEN];
-  char  client_tags[512];
-  size_t bytes;                        /**< Approx memory footprint */
+  char text[];                         /**< The strings (EphemeralPmField order) */
 };
 
 /** Per-Client ring.  Allocated lazily on first insert. */
 struct EphemeralPmRing {
   struct EphemeralPmEntry *head;       /**< Oldest entry */
   struct EphemeralPmEntry *tail;       /**< Newest entry */
-  size_t total_bytes;                  /**< Sum of all entries' .bytes */
+  size_t total_bytes;                  /**< Sum of all entries' .bytes: never
+                                            above the cap a row was last added
+                                            under */
   unsigned int count;                  /**< Entry count (debug/stats) */
 };
 
@@ -118,9 +136,10 @@ extern void chathistory_ephemeral_store_silenced(struct Client *sender,
  * included; stripped on playback), @a msgid and @a timestamp the ones the
  * sender's echo carried.  A HISTORY_GAP row has no content.  A
  * HISTORY_MULTILINE row's @a content is its lines joined by \x1F; when
- * that is longer than an entry holds, the whole lines that fit are kept
- * (the ring has no multiline storage).  Nothing is kept for a client that
- * is not ours, or when one entry does not fit EPHEMERAL_HISTORY_BYTES. */
+ * that is longer than the text of one row (HISTORY_CONTENT_LEN - 1
+ * bytes), the whole lines that fit are kept (the ring has no multiline
+ * storage).  Nothing is kept for a client that is not ours, or when the
+ * entry alone does not fit EPHEMERAL_HISTORY_BYTES. */
 extern void chathistory_sender_remember(struct Client *sender,
                                         const char *pair,
                                         const char *original_target,
@@ -169,7 +188,8 @@ extern int chathistory_sender_targets(struct Client *cli, uint64_t lo_ms,
  * returns how many.  The caller cuts the page (hm_page_select: the
  * subcommand, its selectors, the limit, the end tag -- as the store's
  * walks do) and frees with history_free_messages.  The ring is bounded
- * by a per-client byte cap, so "every entry" is small. */
+ * by a per-client byte cap, so "every entry" is bounded too: a few
+ * hundred rows under the default cap. */
 extern int chathistory_ephemeral_rows(struct Client *cli,
                                       const char *canonical_target,
                                       struct HistoryMessage **result_head);

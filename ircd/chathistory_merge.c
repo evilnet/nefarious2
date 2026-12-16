@@ -378,19 +378,31 @@ static int hm_pos_pos_cmp(const struct hm_pos *a, const struct hm_pos *b)
   return strcmp(ia, ib);
 }
 
-/** Stable insertion sort (the lists are a client's ring: small, and
- * nearly sorted already -- the ring keeps delivery order). */
+/** Stable insertion sort.  The lists are a client's ring, which keeps
+ * delivery order: a row that is not before the last one sorted is put
+ * after it at once, so a list already in order -- the ring's, but for a
+ * clock that stepped back -- costs one comparison a row (a ring holds a
+ * few hundred rows, and more under a raised cap); only a row out of its
+ * place is walked to it from the head. */
 static struct HistoryMessage *hm_sort_rows(struct HistoryMessage *list)
 {
-  struct HistoryMessage *sorted = NULL, *m, **pp;
+  struct HistoryMessage *sorted = NULL, *last = NULL, *m, **pp;
 
   while (list) {
     m = list;
     list = list->next;
+    if (last && hm_row_cmp(last, m) <= 0) {
+      m->next = NULL;
+      last->next = m;
+      last = m;
+      continue;
+    }
     for (pp = &sorted; *pp && hm_row_cmp(*pp, m) <= 0; pp = &(*pp)->next)
       ;
     m->next = *pp;
     *pp = m;
+    if (!m->next)
+      last = m;
   }
   return sorted;
 }

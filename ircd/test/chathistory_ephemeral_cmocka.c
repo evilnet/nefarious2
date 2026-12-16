@@ -611,6 +611,39 @@ static void targets_are_each_pair_at_its_newest_row(void **state)
 /* The bound                                                           */
 /* ------------------------------------------------------------------ */
 
+/** What @a who's ring holds, checked entry by entry: each counts for
+ * exactly the bytes it was allocated -- its head and its strings with
+ * their NULs --, the ring's total is their sum, and that is within
+ * @a cap.  Returns the total. */
+static size_t ring_is_exact(struct fake_client *who, size_t cap)
+{
+  struct EphemeralPmRing *r = cli_ephemeral_pm(&who->cli);
+  struct EphemeralPmEntry *e;
+  size_t sum = 0;
+  unsigned int n = 0;
+  int i;
+
+  if (!r)
+    return 0;
+  for (e = r->head; e; e = e->next, n++) {
+    size_t bytes = offsetof(struct EphemeralPmEntry, text);
+
+    for (i = 0; i < EPM_FIELDS; i++) {
+      /* the strings lie one after another from the start of text */
+      assert_int_equal(e->at[i], bytes - offsetof(struct EphemeralPmEntry, text));
+      bytes += strlen(e->text + e->at[i]) + 1;
+    }
+    assert_int_equal(e->bytes, bytes);
+    sum += bytes;
+    if (!e->next)
+      assert_ptr_equal(r->tail, e);
+  }
+  assert_int_equal(r->count, n);
+  assert_int_equal(r->total_bytes, sum);
+  assert_true(sum <= cap);
+  return sum;
+}
+
 /* However many people silence a sender, its ring stays under the byte
  * cap: the oldest rows go first, sender-only rows and a conversation's
  * own alike. */
@@ -618,11 +651,10 @@ static void the_cap_holds_and_the_oldest_go_first(void **state)
 {
   struct HistoryMessage *rows = NULL;
   struct fake_client other;
-  size_t one = sizeof(struct EphemeralPmEntry) + 16;
+  size_t one;
   char pair[32], msgid[32], ts[32];
   int i;
 
-  ring_bytes = (int)(4 * one);
   user_init(&other, "other", NULL, "GGGGGGGGGGGGGGGGGGGGG2", NULL);
 
   /* a conversation row first: the oldest */
@@ -631,39 +663,277 @@ static void the_cap_holds_and_the_oldest_go_first(void **state)
                                        "1700000000.000", NULL);
   assert_int_equal(chathistory_ephemeral_has_target(
                      &ann.cli, "ann:GGGGGGGGGGGGGGGGGGGGG2"), 1);
-  for (i = 1; i <= 50; i++) {
+  /* fifty rows of one size, to fifty people; the cap is four of them */
+  for (i = 10; i < 60; i++) {
     snprintf(pair, sizeof(pair), "ann:silencer%d", i);
     snprintf(msgid, sizeof(msgid), "ABAAAAAAAAAA%02d", i);
     snprintf(ts, sizeof(ts), "17000000%02d.000", i);
     chathistory_sender_remember(&ann.cli, pair, "x", "ann!user@host.test", "ann",
                                 HISTORY_PRIVMSG, "0123456789abcdef", NULL,
                                 msgid, ts);
-    assert_true(cli_ephemeral_pm(&ann.cli)->total_bytes <= (size_t)ring_bytes);
+    if (i == 10) {
+      one = cli_ephemeral_pm(&ann.cli)->tail->bytes;
+      ring_bytes = (int)(4 * one);
+    }
+    ring_is_exact(&ann, (size_t)ring_bytes);
     assert_true(cli_ephemeral_pm(&ann.cli)->count <= 4);
   }
   assert_int_equal(cli_ephemeral_pm(&ann.cli)->count, 4);
+  assert_int_equal(cli_ephemeral_pm(&ann.cli)->total_bytes, 4 * one);
 
   /* the newest four are left */
-  assert_int_equal(all_rows(&ann, "ann:silencer50", &rows), 1);
+  assert_int_equal(all_rows(&ann, "ann:silencer59", &rows), 1);
   history_free_messages(rows);
-  assert_int_equal(all_rows(&ann, "ann:silencer47", &rows), 1);
+  assert_int_equal(all_rows(&ann, "ann:silencer56", &rows), 1);
   history_free_messages(rows);
-  assert_int_equal(all_rows(&ann, "ann:silencer46", &rows), 0);
+  assert_int_equal(all_rows(&ann, "ann:silencer55", &rows), 0);
   assert_int_equal(chathistory_ephemeral_has_target(
                      &ann.cli, "ann:GGGGGGGGGGGGGGGGGGGGG2"), 0);
 }
 
-/* A ring sized below one entry holds nothing: no row is remembered. */
+/* The cap is exact whatever a sender puts in a message: tags, a target, a
+ * mask or a body longer than a row keeps are cut to what a stored row
+ * holds before they are counted, so one entry is a few kilobytes at most
+ * and the ring's total is never above its cap, not by a byte: checked
+ * after every message, each entry against the bytes it was allocated. */
+static void the_cap_is_exact_whatever_the_message(void **state)
+{
+  struct fake_client guest, other;
+  static char huge[20000], lines[20000], word[600];
+  char msgid[32], ts[32];
+  size_t largest = 0;
+  int i;
+
+  user_init(&guest, "guest", NULL, "GGGGGGGGGGGGGGGGGGGGG1", NULL);
+  user_init(&other, "other", NULL, "GGGGGGGGGGGGGGGGGGGGG2", NULL);
+  filled(huge, sizeof(huge), 'h');            /* 19999 bytes, no break */
+  filled(word, sizeof(word), 'w');
+  for (i = 0; i < (int)sizeof(lines) - 1; i++)
+    lines[i] = i % 500 == 499 ? '\x1F' : 'l';
+  lines[sizeof(lines) - 1] = '\0';
+
+  ring_bytes = 12000;
+  for (i = 0; i < 60; i++) {
+    struct EphemeralPmRing *r;
+
+    snprintf(msgid, sizeof(msgid), "ABAAAAAAAAAA%02d", i);
+    snprintf(ts, sizeof(ts), "17000000%02d.000", i);
+    switch (i % 6) {
+    case 0:   /* tags far past a row's */
+      chathistory_sender_remember(&ann.cli, "ann:bob", "bob", "ann!user@host.test",
+                                  "ann", HISTORY_TAGMSG, "", huge, msgid, ts);
+      break;
+    case 1:   /* a pair key, a nick, a mask and an account far past theirs */
+      chathistory_sender_remember(&ann.cli, word, word, word, word,
+                                  HISTORY_PRIVMSG, "hi", NULL, msgid, ts);
+      break;
+    case 2:   /* a multiline body of 16 KB and more, in lines */
+      chathistory_sender_remember(&ann.cli, "ann:bob", "bob", "ann!user@host.test",
+                                  "ann", HISTORY_MULTILINE, lines, huge, msgid, ts);
+      break;
+    case 3:   /* one with no line break at all */
+      chathistory_sender_remember(&ann.cli, "ann:bob", "bob", "ann!user@host.test",
+                                  "ann", HISTORY_MULTILINE, huge, NULL, msgid, ts);
+      break;
+    case 4:   /* everything at once, a msgid and a time past theirs too */
+      chathistory_sender_remember(&ann.cli, word, word, word, word,
+                                  HISTORY_PRIVMSG, huge, huge, word, word);
+      break;
+    default:  /* a conversation's own row */
+      chathistory_ephemeral_store_silenced(&guest.cli, &other.cli, huge,
+                                           HISTORY_PRIVMSG, msgid, ts, huge);
+      ring_is_exact(&guest, (size_t)ring_bytes);
+      break;
+    }
+    ring_is_exact(&ann, (size_t)ring_bytes);
+    r = cli_ephemeral_pm(&ann.cli);
+    if (r && r->tail && r->tail->bytes > largest)
+      largest = r->tail->bytes;
+  }
+  /* the largest entry there can be: every string at a stored row's limit */
+  assert_int_equal(largest, offsetof(struct EphemeralPmEntry, text)
+                            + HISTORY_MSGID_LEN + HISTORY_TIMESTAMP_LEN
+                            + PM_PAIRKEY_BUFSIZE + (CHANNELLEN + 1)
+                            + HISTORY_SENDER_LEN + (ACCOUNTLEN + 1)
+                            + HISTORY_CONTENT_LEN + 512);
+  assert_true(largest < 5200);
+  assert_true(cli_ephemeral_pm(&ann.cli)->count >= 2);
+  chathistory_ephemeral_purge(&guest.cli);
+}
+
+/* A cap of a few hundred bytes still holds short rows (an entry was a
+ * fixed 5 KB, so such a ring held nothing), and a row that is larger
+ * than the cap by itself is not kept and pushes nothing out. */
+static void a_small_cap_holds_the_rows_that_fit_it(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  static char text[HISTORY_CONTENT_LEN];
+
+  ring_bytes = 400;
+  ann_remembers("ABAAAAAAAAAAA1", "1700000001.000", "one");
+  ann_remembers("ABAAAAAAAAAAA2", "1700000002.000", "two");
+  ring_is_exact(&ann, 400);
+  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 2);
+  assert_string_equal(ids(rows), "ABAAAAAAAAAAA1 ABAAAAAAAAAAA2");
+  history_free_messages(rows);
+
+  ann_remembers("ABAAAAAAAAAAA3", "1700000003.000", filled(text, 1000, 't'));
+  ring_is_exact(&ann, 400);
+  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 2);
+  assert_string_equal(ids(rows), "ABAAAAAAAAAAA1 ABAAAAAAAAAAA2");
+  history_free_messages(rows);
+
+  /* a row that fits takes the place of the oldest */
+  ann_remembers("ABAAAAAAAAAAA4", "1700000004.000", filled(text, 61, 't'));
+  ring_is_exact(&ann, 400);
+  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 2);
+  assert_string_equal(ids(rows), "ABAAAAAAAAAAA2 ABAAAAAAAAAAA4");
+  history_free_messages(rows);
+}
+
+/* The cap is read when a row is added: a ring comes down to a lowered
+ * cap at its next row, to nothing when the ring was switched off. */
+static void a_lowered_cap_takes_effect_at_the_next_row(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  size_t one;
+  int i;
+
+  for (i = 1; i <= 9; i++) {
+    char msgid[32], ts[32];
+
+    snprintf(msgid, sizeof(msgid), "ABAAAAAAAAAAA%d", i);
+    snprintf(ts, sizeof(ts), "170000000%d.000", i);
+    ann_remembers(msgid, ts, "hello");
+  }
+  one = cli_ephemeral_pm(&ann.cli)->tail->bytes;
+  assert_int_equal(ring_is_exact(&ann, 65536), 9 * one);
+
+  ring_bytes = (int)(3 * one);
+  ann_remembers("ABAAAAAAAAAAB0", "1700000010.000", "hello");
+  assert_int_equal(ring_is_exact(&ann, 3 * one), 3 * one);
+  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 3);
+  assert_string_equal(ids(rows), "ABAAAAAAAAAAA8 ABAAAAAAAAAAA9 ABAAAAAAAAAAB0");
+  history_free_messages(rows);
+
+  ring_bytes = 0;
+  ann_remembers("ABAAAAAAAAAAB1", "1700000011.000", "hello");
+  assert_int_equal(ring_is_exact(&ann, 0), 0);
+  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 0);
+  assert_null(rows);
+}
+
+/** An ordinary message as the relay hands it over: a line of chat between
+ * two accounts, with the two session tags a stored row carries. */
+static void an_ordinary_row(int i)
+{
+  char msgid[HISTORY_MSGID_LEN], ts[HISTORY_TIMESTAMP_LEN];
+
+  snprintf(msgid, sizeof(msgid), "ABAAAAAAAA%04d", i);
+  snprintf(ts, sizeof(ts), "17654%05d.123", i);
+  chathistory_sender_remember(&ann.cli, "alexander:mariak", "mariak",
+                              "alexander!~alex@host-203-0-113-7.example.net",
+                              "alexander", HISTORY_PRIVMSG,
+                              "did you see the game last night? what a finish",
+                              "+evilnet.github.io/ssid=AAAAAAAAAAAAAAAAAAAAA1"
+                              ";+evilnet.github.io/rsid=AAAAAAAAAAAAAAAAAAAAA2",
+                              msgid, ts);
+}
+
+/* An entry takes the room its strings need, not a stored row's largest
+ * size: the default cap holds a couple of hundred ordinary messages (it
+ * held 12, and the 13th silenced message pushed the first out of every
+ * page).  Past that the oldest go, and the ring stays under the cap.
+ * The same for the conversation of two parties without an account. */
+static void the_default_cap_holds_a_couple_of_hundred_ordinary_rows(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  int i, held;
+
+  for (i = 1; i <= 100; i++)
+    an_ordinary_row(i);
+  assert_int_equal(cli_ephemeral_pm(&ann.cli)->count, 100);
+  assert_int_equal(all_rows(&ann, "alexander:mariak", &rows), 100);
+  assert_string_equal(rows->msgid, "ABAAAAAAAA0001");
+  history_free_messages(rows);
+
+  for (; i <= 1000; i++) {
+    an_ordinary_row(i);
+    assert_true(cli_ephemeral_pm(&ann.cli)->total_bytes <= 65536);
+  }
+  ring_is_exact(&ann, 65536);
+  held = (int)cli_ephemeral_pm(&ann.cli)->count;
+  print_message("the default cap (65536) holds %d ordinary rows\n", held);
+  assert_true(held >= 200);
+  assert_true(held < 1000);
+  /* the newest are the ones left */
+  assert_int_equal(all_rows(&ann, "alexander:mariak", &rows), held);
+  {
+    char oldest[HISTORY_MSGID_LEN];
+
+    snprintf(oldest, sizeof(oldest), "ABAAAAAAAA%04d", 1000 - held + 1);
+    assert_string_equal(rows->msgid, oldest);
+  }
+  history_free_messages(rows);
+
+  /* two guests: a row of theirs is no larger */
+  {
+    struct fake_client guest, other;
+    const char *pair = "GGGGGGGGGGGGGGGGGGGGG1:GGGGGGGGGGGGGGGGGGGGG2";
+    char msgid[HISTORY_MSGID_LEN], ts[HISTORY_TIMESTAMP_LEN];
+
+    user_init(&guest, "guest", NULL, "GGGGGGGGGGGGGGGGGGGGG1", NULL);
+    user_init(&other, "other", NULL, "GGGGGGGGGGGGGGGGGGGGG2", NULL);
+    for (i = 1; i <= 1000; i++) {
+      snprintf(msgid, sizeof(msgid), "ABAAAAAAAA%04d", i);
+      snprintf(ts, sizeof(ts), "17654%05d.123", i);
+      chathistory_ephemeral_store_pair(
+          &guest.cli, &other.cli, "did you see the game last night? what a finish",
+          HISTORY_PRIVMSG, msgid, ts,
+          "+evilnet.github.io/ssid=GGGGGGGGGGGGGGGGGGGGG1"
+          ";+evilnet.github.io/rsid=GGGGGGGGGGGGGGGGGGGGG2");
+    }
+    ring_is_exact(&guest, 65536);
+    ring_is_exact(&other, 65536);
+    assert_int_equal(cli_ephemeral_pm(&guest.cli)->count,
+                     cli_ephemeral_pm(&other.cli)->count);
+    print_message("and %u rows of two guests\n", cli_ephemeral_pm(&guest.cli)->count);
+    assert_true(cli_ephemeral_pm(&guest.cli)->count >= 200);
+    rows = NULL;
+    assert_int_equal(chathistory_ephemeral_rows(&other.cli, pair, &rows),
+                     (int)cli_ephemeral_pm(&other.cli)->count);
+    assert_string_equal(rows->content,
+                        "did you see the game last night? what a finish");
+    history_free_messages(rows);
+    chathistory_ephemeral_purge(&guest.cli);
+    chathistory_ephemeral_purge(&other.cli);
+  }
+}
+
+/* A ring sized to nothing holds nothing: no row is remembered, of either
+ * kind, and no ring is made.  Nor under a cap no row fits. */
 static void a_ring_sized_to_nothing_remembers_nothing(void **state)
 {
   struct HistoryMessage *rows = NULL;
+  struct fake_client guest, other;
+  const char *pair = "GGGGGGGGGGGGGGGGGGGGG1:GGGGGGGGGGGGGGGGGGGGG2";
+  int caps[] = { 0, -1, 1, 40 }, i;
 
-  ring_bytes = 0;
-  ann_remembers("ABAAAAAAAAAAA1", "1700000001.000", "hello");
+  user_init(&guest, "guest", NULL, "GGGGGGGGGGGGGGGGGGGGG1", NULL);
+  user_init(&other, "other", NULL, "GGGGGGGGGGGGGGGGGGGGG2", NULL);
+  for (i = 0; i < 4; i++) {
+    ring_bytes = caps[i];
+    ann_remembers("ABAAAAAAAAAAA1", "1700000001.000", "hello");
+    chathistory_ephemeral_store_pair(&guest.cli, &other.cli, "hi", HISTORY_PRIVMSG,
+                                     "ABAAAAAAAAAAA2", "1700000002.000", NULL);
 
-  assert_int_equal(all_rows(&ann, "ann:bob", &rows), 0);
-  assert_null(rows);
-  assert_true(!cli_ephemeral_pm(&ann.cli) || cli_ephemeral_pm(&ann.cli)->count == 0);
+    assert_int_equal(all_rows(&ann, "ann:bob", &rows), 0);
+    assert_null(rows);
+    assert_null(cli_ephemeral_pm(&ann.cli));
+    assert_int_equal(chathistory_ephemeral_has_target(&guest.cli, pair), 0);
+    assert_null(cli_ephemeral_pm(&guest.cli));
+    assert_null(cli_ephemeral_pm(&other.cli));
+  }
 }
 
 /* A multiline body that fits is kept whole; a longer one keeps the whole
@@ -756,6 +1026,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_type_mask_is_applied_before_the_cut, setup, teardown),
     cmocka_unit_test_setup_teardown(targets_are_each_pair_at_its_newest_row, setup, teardown),
     cmocka_unit_test_setup_teardown(the_cap_holds_and_the_oldest_go_first, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_cap_is_exact_whatever_the_message, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_small_cap_holds_the_rows_that_fit_it, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_lowered_cap_takes_effect_at_the_next_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_default_cap_holds_a_couple_of_hundred_ordinary_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(a_ring_sized_to_nothing_remembers_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(a_multiline_body_keeps_the_whole_lines_that_fit, setup, teardown),
     cmocka_unit_test_setup_teardown(the_purge_takes_both_kinds, setup, teardown),

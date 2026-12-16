@@ -35,29 +35,65 @@
 #include <stddef.h>
 #include <string.h>
 
-/** The least EPHEMERAL_HISTORY_BYTES is read as.  One entry is larger
- * than this (its text and tag buffers are in the entry), and an entry
- * that does not fit the cap is not kept: a setting below one entry's
- * size -- 0 is the plain way to write it -- leaves every ring empty,
- * which is how the ring is switched off. */
-#define EPHEMERAL_RING_MIN_BYTES 2048u
-
+/** The cap of one ring, in bytes.  Nothing fits a cap of 0 (or a
+ * negative one): every ring stays empty, which is how the ring is
+ * switched off. */
 static size_t ring_byte_cap(void)
 {
   int v = feature_int(FEAT_EPHEMERAL_HISTORY_BYTES);
-  if (v < (int)EPHEMERAL_RING_MIN_BYTES)
-    return EPHEMERAL_RING_MIN_BYTES;
-  return (size_t)v;
+  return v > 0 ? (size_t)v : 0;
 }
 
-/** Estimate the in-memory footprint of a new entry.  Used for the
- * byte-cap accounting; doesn't have to be exact, just monotone with
- * actual allocation cost. */
-static size_t entry_bytes(const char *content, const char *tags)
+/** The client tags a row holds: a HistoryMessage's. */
+#define EPM_TAGS_MAX (sizeof(((struct HistoryMessage *)0)->client_tags) - 1)
+
+/** The most an entry keeps of each of its strings: what a HistoryMessage
+ * holds of it (the pair key: what a pair key can be), so that a row reads
+ * back from the ring as long as the store would give it.  These also
+ * bound one entry -- a little over 5 KB when every string is at its
+ * limit -- which is what lets its size and its offsets be 16 bits. */
+static const unsigned short epm_max[EPM_FIELDS] = {
+  HISTORY_MSGID_LEN - 1,       /* EPM_MSGID */
+  HISTORY_TIMESTAMP_LEN - 1,   /* EPM_TIMESTAMP */
+  PM_PAIRKEY_BUFSIZE - 1,      /* EPM_TARGET */
+  CHANNELLEN,                  /* EPM_ORIGINAL_TARGET */
+  HISTORY_SENDER_LEN - 1,      /* EPM_SENDER */
+  ACCOUNTLEN,                  /* EPM_ACCOUNT */
+  HISTORY_CONTENT_LEN - 1,     /* EPM_CONTENT */
+  EPM_TAGS_MAX                 /* EPM_TAGS */
+};
+
+/** The largest entry: the head and every string at its limit. */
+#define EPM_ENTRY_MAX \
+  (offsetof(struct EphemeralPmEntry, text) \
+   + HISTORY_MSGID_LEN + HISTORY_TIMESTAMP_LEN + PM_PAIRKEY_BUFSIZE \
+   + (CHANNELLEN + 1) + HISTORY_SENDER_LEN + (ACCOUNTLEN + 1) \
+   + HISTORY_CONTENT_LEN + (EPM_TAGS_MAX + 1))
+
+/* An entry's size and the offsets of its strings are unsigned short. */
+typedef char epm_entry_fits_16_bits[EPM_ENTRY_MAX <= 65535 ? 1 : -1];
+
+/** A string on its way into an entry: where it is, and how much of it is
+ * kept. */
+struct epm_str {
+  const char *s;
+  size_t len;
+};
+
+/** @a s (NULL: empty) as the string @a field of an entry, cut to what the
+ * field keeps. */
+static void epm_set(struct epm_str *v, enum EphemeralPmField field, const char *s)
 {
-  return sizeof(struct EphemeralPmEntry)
-         + (content ? strlen(content) : 0)
-         + (tags    ? strlen(tags)    : 0);
+  size_t len = s ? strlen(s) : 0;
+
+  v[field].s = s ? s : "";
+  v[field].len = len > epm_max[field] ? epm_max[field] : len;
+}
+
+/** The string @a field of @a e. */
+static const char *epm(const struct EphemeralPmEntry *e, enum EphemeralPmField field)
+{
+  return e->text + e->at[field];
 }
 
 /** Build the canonical "lowerNick:higherNick" pair-key for two
@@ -114,52 +150,65 @@ static void ring_drop_oldest(struct EphemeralPmRing *r)
   MyFree(doomed);
 }
 
-/** Append @a e to @a r and evict oldest entries until the total
- * footprint is under the configured cap.  Takes ownership of @a e. */
-static void ring_append(struct EphemeralPmRing *r, struct EphemeralPmEntry *e)
+/** Drop @a r's oldest entries until it holds no more than @a room bytes. */
+static void ring_trim(struct EphemeralPmRing *r, size_t room)
 {
-  size_t cap = ring_byte_cap();
+  while (r->head && r->total_bytes > room)
+    ring_drop_oldest(r);
+}
+
+/** Put a row on @a holder's ring: the strings @a v (each cut to what its
+ * field keeps, epm_set), as one entry allocated to their length.  The
+ * oldest entries make room before it is linked, so the ring's total is
+ * never above its cap, and the cap counts what the entry really takes:
+ * the allocation.  An entry that alone is larger than the cap is not kept
+ * (the ring still comes down to a cap that was lowered since its last
+ * row), and neither is one that cannot be allocated: the ring has not
+ * been touched by then, so it loses nothing for a row it did not get. */
+static void ring_put(struct Client *holder, int sender_only,
+                     enum HistoryMessageType type, const struct epm_str *v)
+{
+  struct EphemeralPmRing *r = cli_ephemeral_pm(holder);
+  struct EphemeralPmEntry *e;
+  /* No overflow: at most EPM_ENTRY_MAX, every length being cut to its
+   * field's (epm_set). */
+  size_t cap = ring_byte_cap(), bytes = offsetof(struct EphemeralPmEntry, text);
+  size_t at = 0;
+  int i;
+
+  for (i = 0; i < EPM_FIELDS; i++)
+    bytes += v[i].len + 1;
+  if (bytes > cap) {
+    if (r)
+      ring_trim(r, cap);
+    return;
+  }
+  if (!(e = (struct EphemeralPmEntry *)MyMalloc(bytes)))
+    return;
+  if (!(r = ring_get(holder))) {
+    MyFree(e);
+    return;
+  }
+
   e->next = NULL;
+  e->type = type;
+  e->sender_only = sender_only ? 1 : 0;
+  e->bytes = (unsigned short)bytes;
+  for (i = 0; i < EPM_FIELDS; i++) {
+    e->at[i] = (unsigned short)at;
+    memcpy(e->text + at, v[i].s, v[i].len);
+    e->text[at + v[i].len] = '\0';
+    at += v[i].len + 1;
+  }
+
+  ring_trim(r, cap - bytes);
   if (r->tail)
     r->tail->next = e;
   else
     r->head = e;
   r->tail = e;
-  r->total_bytes += e->bytes;
+  r->total_bytes += bytes;
   r->count++;
-  while (r->head && r->total_bytes > cap)
-    ring_drop_oldest(r);
-}
-
-/** Build one entry from the source data; returns NULL if it would
- * exceed the cap on its own (huge single message). */
-static struct EphemeralPmEntry *make_entry(struct Client *sender,
-                                            struct Client *recipient,
-                                            const char *text,
-                                            enum HistoryMessageType type,
-                                            const char *msgid,
-                                            const char *timestamp,
-                                            const char *client_tags)
-{
-  struct EphemeralPmEntry *e;
-  size_t bytes = entry_bytes(text, client_tags);
-  if (bytes > ring_byte_cap())
-    return NULL;
-  e = (struct EphemeralPmEntry *)MyCalloc(1, sizeof(*e));
-  /* ircd_strncpy takes the buffer's size (strlcpy): handed the size less
-   * one, each of these kept a byte less than its field holds. */
-  ircd_strncpy(e->msgid, msgid ? msgid : "", sizeof(e->msgid));
-  ircd_strncpy(e->timestamp, timestamp ? timestamp : "", sizeof(e->timestamp));
-  build_pair_target(sender, recipient, e->target, sizeof(e->target));
-  ircd_strncpy(e->original_target, cli_name(recipient), sizeof(e->original_target));
-  build_sender(sender, e->sender, sizeof(e->sender));
-  e->type = type;
-  if (text)
-    ircd_strncpy(e->content, text, sizeof(e->content));
-  if (client_tags)
-    ircd_strncpy(e->client_tags, client_tags, sizeof(e->client_tags));
-  e->bytes = bytes;
-  return e;
 }
 
 /** Put the row of @a sender's message to @a recipient, two parties
@@ -169,14 +218,20 @@ static void pair_row_put(struct Client *holder, struct Client *sender,
                          enum HistoryMessageType type, const char *msgid,
                          const char *timestamp, const char *client_tags)
 {
-  struct EphemeralPmEntry *e =
-      make_entry(sender, recipient, text, type, msgid, timestamp, client_tags);
+  struct epm_str v[EPM_FIELDS];
+  char pair[PM_PAIRKEY_BUFSIZE], mask[HISTORY_SENDER_LEN];
 
-  if (e) {
-    struct EphemeralPmRing *r = ring_get(holder);
-    if (r) ring_append(r, e);
-    else   MyFree(e);
-  }
+  build_pair_target(sender, recipient, pair, sizeof(pair));
+  build_sender(sender, mask, sizeof(mask));
+  epm_set(v, EPM_MSGID, msgid);
+  epm_set(v, EPM_TIMESTAMP, timestamp);
+  epm_set(v, EPM_TARGET, pair);
+  epm_set(v, EPM_ORIGINAL_TARGET, cli_name(recipient));
+  epm_set(v, EPM_SENDER, mask);
+  epm_set(v, EPM_ACCOUNT, NULL);       /* neither party has one */
+  epm_set(v, EPM_CONTENT, text);
+  epm_set(v, EPM_TAGS, client_tags);
+  ring_put(holder, 0, type, v);
 }
 
 void chathistory_ephemeral_store_pair(struct Client *sender,
@@ -227,9 +282,11 @@ void chathistory_ephemeral_store_silenced(struct Client *sender,
 }
 
 /** How much of the multiline body @a content (lines joined by \x1F) an
- * entry keeps: all of it when it fits, else its whole lines that do --
- * never a cut line (the first line is cut only when it alone is too long,
- * which a line off the wire never is). */
+ * entry keeps: all of it when it fits the text of one row, else its whole
+ * lines that do -- never a cut line, but for a body with no line break in
+ * its first HISTORY_CONTENT_LEN - 1 bytes (a first line longer than that:
+ * lines joined with draft/multiline-concat are one line here), which is
+ * cut there. */
 static size_t multiline_keep(const char *content)
 {
   size_t len = strlen(content), max = HISTORY_CONTENT_LEN - 1, cut;
@@ -248,42 +305,22 @@ void chathistory_sender_remember(struct Client *sender, const char *pair,
                                  const char *content, const char *client_tags,
                                  const char *msgid, const char *timestamp)
 {
-  struct EphemeralPmEntry *e;
-  struct EphemeralPmRing *r;
-  size_t keep, bytes;
+  struct epm_str v[EPM_FIELDS];
 
   if (!sender || !MyConnect(sender) || !pair || !*pair || !sender_mask
       || !msgid || !*msgid || !timestamp || !*timestamp)
     return;
-  if (!content)
-    content = "";
-  if (!client_tags)
-    client_tags = "";
-  keep = type == HISTORY_MULTILINE ? multiline_keep(content) : strlen(content);
-  if (keep > HISTORY_CONTENT_LEN - 1)
-    keep = HISTORY_CONTENT_LEN - 1;
-  /* The same accounting as a pair's row (entry_bytes), on what is kept. */
-  bytes = sizeof(struct EphemeralPmEntry) + keep + strlen(client_tags);
-  if (bytes > ring_byte_cap())
-    return;
-  if (!(r = ring_get(sender)))
-    return;
-
-  e = (struct EphemeralPmEntry *)MyCalloc(1, sizeof(*e));
-  e->sender_only = 1;
-  ircd_strncpy(e->msgid, msgid, sizeof(e->msgid));
-  ircd_strncpy(e->timestamp, timestamp, sizeof(e->timestamp));
-  ircd_strncpy(e->target, pair, sizeof(e->target));
-  ircd_strncpy(e->original_target, original_target ? original_target : "",
-               sizeof(e->original_target));
-  ircd_strncpy(e->sender, sender_mask, sizeof(e->sender));
-  ircd_strncpy(e->account, account ? account : "", sizeof(e->account));
-  e->type = type;
-  memcpy(e->content, content, keep);
-  e->content[keep] = '\0';
-  ircd_strncpy(e->client_tags, client_tags, sizeof(e->client_tags));
-  e->bytes = bytes;
-  ring_append(r, e);
+  epm_set(v, EPM_MSGID, msgid);
+  epm_set(v, EPM_TIMESTAMP, timestamp);
+  epm_set(v, EPM_TARGET, pair);
+  epm_set(v, EPM_ORIGINAL_TARGET, original_target);
+  epm_set(v, EPM_SENDER, sender_mask);
+  epm_set(v, EPM_ACCOUNT, account);
+  epm_set(v, EPM_CONTENT, content);
+  if (type == HISTORY_MULTILINE && content)
+    v[EPM_CONTENT].len = multiline_keep(content);
+  epm_set(v, EPM_TAGS, client_tags);
+  ring_put(sender, 1, type, v);
 }
 
 /** Allocate a HistoryMessage and copy fields from a ring entry.
@@ -298,20 +335,21 @@ static struct HistoryMessage *entry_to_history(const struct EphemeralPmEntry *e)
   /* The buffer's size, not one less (ircd_strncpy is strlcpy): a row
    * reads back as long as it was kept, which is as long as the store
    * would have kept it. */
-  ircd_strncpy(m->msgid, e->msgid, sizeof(m->msgid));
-  ircd_strncpy(m->timestamp, e->timestamp, sizeof(m->timestamp));
-  ircd_strncpy(m->target, e->target, sizeof(m->target));
-  ircd_strncpy(m->original_target, e->original_target, sizeof(m->original_target));
-  ircd_strncpy(m->sender, e->sender, sizeof(m->sender));
+  ircd_strncpy(m->msgid, epm(e, EPM_MSGID), sizeof(m->msgid));
+  ircd_strncpy(m->timestamp, epm(e, EPM_TIMESTAMP), sizeof(m->timestamp));
+  ircd_strncpy(m->target, epm(e, EPM_TARGET), sizeof(m->target));
+  ircd_strncpy(m->original_target, epm(e, EPM_ORIGINAL_TARGET),
+               sizeof(m->original_target));
+  ircd_strncpy(m->sender, epm(e, EPM_SENDER), sizeof(m->sender));
   m->type = e->type;
-  ircd_strncpy(m->content, e->content, sizeof(m->content));
-  ircd_strncpy(m->client_tags, e->client_tags, sizeof(m->client_tags));
+  ircd_strncpy(m->content, epm(e, EPM_CONTENT), sizeof(m->content));
+  ircd_strncpy(m->client_tags, epm(e, EPM_TAGS), sizeof(m->client_tags));
   /* The sender's account: empty for a pair's row (neither party has
    * one), the sender's own for a sender-only row.  dyn_content and
    * raw_content stay zero: the ring has no multiline carrier, and a
    * sender-only multiline row's lines are inline (send_history_message
    * splits a HISTORY_MULTILINE row's content either way). */
-  ircd_strncpy(m->account, e->account, sizeof(m->account));
+  ircd_strncpy(m->account, epm(e, EPM_ACCOUNT), sizeof(m->account));
   return m;
 }
 
@@ -326,7 +364,7 @@ static void sender_rows_of(struct Client *cli, const char *pair,
 
   *head = NULL;
   for (e = r ? r->head : NULL; e; e = e->next) {
-    if (!e->sender_only || 0 != ircd_strcmp(e->target, pair)
+    if (!e->sender_only || 0 != ircd_strcmp(epm(e, EPM_TARGET), pair)
         || !history_type_wanted(type_mask, e->type))
       continue;
     if (!(m = entry_to_history(e)))
@@ -393,7 +431,7 @@ int chathistory_ephemeral_rows(struct Client *cli,
 
   for (e = r->head; e; e = e->next) {
     struct HistoryMessage *m;
-    if (e->sender_only || 0 != ircd_strcmp(e->target, canonical_target))
+    if (e->sender_only || 0 != ircd_strcmp(epm(e, EPM_TARGET), canonical_target))
       continue;
     m = entry_to_history(e);
     if (!m)
@@ -420,7 +458,7 @@ int chathistory_ephemeral_has_target(struct Client *cli,
   if (!r)
     return 0;
   for (e = r->head; e; e = e->next) {
-    if (!e->sender_only && 0 == ircd_strcmp(e->target, canonical_target))
+    if (!e->sender_only && 0 == ircd_strcmp(epm(e, EPM_TARGET), canonical_target))
       return 1;
   }
   return 0;
@@ -444,24 +482,25 @@ static int ring_targets(struct Client *cli, uint64_t lo_ms,
   if (!r)
     return 0;
 
-  /* One row per pair key, at its newest entry.  The ring is small (a byte
-   * cap per client) and its pairs fewer, so a list walk per entry is
+  /* One row per pair key, at its newest entry.  The ring is bounded (a
+   * byte cap per client) and its pairs fewer, so a list walk per entry is
    * fine. */
   for (e = r->head; e; e = e->next) {
     if (!e->sender_only != !sender_only)
       continue;
     for (t = list; t; t = t->next)
-      if (0 == ircd_strcmp(t->target, e->target))
+      if (0 == ircd_strcmp(t->target, epm(e, EPM_TARGET)))
         break;
     if (!t) {
       t = (struct HistoryTarget *)MyCalloc(1, sizeof(*t));
-      ircd_strncpy(t->target, e->target, sizeof(t->target));
+      ircd_strncpy(t->target, epm(e, EPM_TARGET), sizeof(t->target));
       t->next = list;
       list = t;
     }
     if (!t->last_timestamp[0]
-        || history_parse_ms(e->timestamp) > history_parse_ms(t->last_timestamp))
-      ircd_strncpy(t->last_timestamp, e->timestamp, sizeof(t->last_timestamp));
+        || history_parse_ms(epm(e, EPM_TIMESTAMP)) > history_parse_ms(t->last_timestamp))
+      ircd_strncpy(t->last_timestamp, epm(e, EPM_TIMESTAMP),
+                   sizeof(t->last_timestamp));
   }
 
   /* Keep the pairs whose newest entry is above @a lo_ms. */
