@@ -342,15 +342,15 @@ extern int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
  * already holds that it converts (live clearable keys written before the
  * CLEAR, md_floor_converts()) become tombstones at it, as such a row
  * arriving later would; this server's clients are told, and each
- * tombstone is sent to every IRCv3-aware link but @a from (the floor's),
- * so a server that held no version of the key, or a write inside the
- * margin, agrees with this one without waiting for a pull.  An equal
+ * tombstone is sent to every IRCv3-aware link, the one the floor came
+ * from included: a server on either side that held no version of the
+ * key, or a write inside the margin, then agrees with this one without
+ * waiting for a pull (one that held nothing would otherwise take a stale
+ * row inside the margin later, with nothing to lose to).  An equal
  * tombstone stops where it is already held, so this does not cascade.
- * @param[in] from The link the floor came from (NULL: every link).
  * @param[in] sigil '=' for an account, '%' for a channel.
  */
-extern void mdsync_floor_sweep(struct Client *from, char sigil,
-                               const char *target);
+extern void mdsync_floor_sweep(char sigil, const char *target);
 
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
  * @a n account names in @a accounts, send every stored version (live row

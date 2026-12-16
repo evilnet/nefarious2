@@ -2078,13 +2078,13 @@ int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
     if (have && md_stamp_cmp(&ours, st) > 0 && metadata_floor_alive(&ours))
       mdsync_floor_emit(&me, NULL, NULL, sigil, target, &ours, ts);
     if (mdsync_sweep_retry(sigil, target, 0))
-      mdsync_floor_sweep(cptr, sigil, target);
+      mdsync_floor_sweep(sigil, target);
     return 0;
   }
   mdsync_floor_clock(st);
   mdsync_floor_emit(sptr, NULL, cptr, sigil, target, st, ts);
   if (raised == 1)
-    mdsync_floor_sweep(cptr, sigil, target);
+    mdsync_floor_sweep(sigil, target);
   return 1;
 }
 
@@ -2130,7 +2130,7 @@ static int mdsync_sweep_cb(const char *key, const struct md_version *v,
   return 0;
 }
 
-void mdsync_floor_sweep(struct Client *from, char sigil, const char *target)
+void mdsync_floor_sweep(char sigil, const char *target)
 {
   struct mdsync_sweep_ctx c;
   struct mdsync_sweep_key *k, *next;
@@ -2159,7 +2159,9 @@ void mdsync_floor_sweep(struct Client *from, char sigil, const char *target)
         rc = metadata_channel_merge(c.chptr, k->key, &t, &old_vis);
         if (rc == 1) {
           metadata_notify_subscribers(c.chptr->chname, k->key, NULL, old_vis);
-          metadata_emit_channel_versioned(&me, NULL, from, target, k->key,
+          /* To every link, the floor's too: a server on that side that
+           * held no version of the key holds nothing still. */
+          metadata_emit_channel_versioned(&me, NULL, NULL, target, k->key,
                                           &t);
         }
       } else {
@@ -2168,7 +2170,7 @@ void mdsync_floor_sweep(struct Client *from, char sigil, const char *target)
           metadata_account_apply_memory_ex(target, k->key, NULL, k->vis,
                                            NULL, NULL, rc == 1);
         if (rc == 1)
-          metadata_emit_versioned(&me, NULL, from, target, k->key, &t);
+          metadata_emit_versioned(&me, NULL, NULL, target, k->key, &t);
       }
       if (rc < 0)
         c.failed = 1;

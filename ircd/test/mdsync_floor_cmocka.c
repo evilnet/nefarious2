@@ -16,7 +16,7 @@
  *  - a pull answer carries the floor row only with the feature on, ahead
  *    of the rows and outside their cap;
  *  - a floor raised from the wire converts the rows held here that are
- *    older than it, told here and sent to every link but the floor's;
+ *    older than it, told here and sent to every link, the floor's too;
  *  - a floor taken from the wire moves this server's clock (as a taken
  *    row does); one not taken does not;
  *  - a server with no store relays a floor without sweeping (or warning);
@@ -386,8 +386,9 @@ static void a_pull_answer_carries_the_floor_first(void **state)
 }
 
 /* A floor raised from the wire converts the rows held here that are older
- * than it; they are told here, and each tombstone goes to every link but
- * the one the floor came from (review finding 1's second face). */
+ * than it; they are told here, and each tombstone goes to every link,
+ * the one the floor came from included (review finding 1's second
+ * face). */
 static void a_raised_floor_sweeps_the_rows_held(void **state)
 {
   char want[256];
@@ -402,7 +403,7 @@ static void a_raised_floor_sweeps_the_rows_held(void **state)
   is_floor_line(0, "=ann");
   assert_string_equal(sent[1].line, want);
   assert_null(sent[1].to);
-  assert_ptr_equal(sent[1].butone, &link_);       /* not the floor's link */
+  assert_null(sent[1].butone);                    /* the floor's link too */
   assert_ptr_equal(sent[1].from, &me);
   the_channel = &chan_;
   n_merged = n_told = n_sent = 0;
@@ -412,12 +413,56 @@ static void a_raised_floor_sweeps_the_rows_held(void **state)
   assert_int_equal(n_sent, 2);
   snprintf(want, sizeof(want), "%%#c %s bio D", stamp_text);
   assert_string_equal(sent[1].line, want);
-  assert_ptr_equal(sent[1].butone, &link_);
+  assert_null(sent[1].butone);
   account_raise_rc = 0;                           /* not raised: no sweep */
   channel_raise_rc = 0;
   n_merged = 0;
   mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0);
   assert_int_equal(n_merged, 0);
+}
+
+/* The chain A - B - Y, seen from B (this server).  bio of ann is live on
+ * B only: A and Y hold no version of it.  ann sends CLEAR on A, which
+ * holds none of her keys, so all that reaches B is the floor.  B raises
+ * it, relays it to Y and turns bio into a tombstone at the floor -- and
+ * sends that tombstone to every link, A's included.
+ *
+ * With A's link left out, as it was, A held nothing.  A server X that
+ * then links to A with bio stamped inside the floor's margin (set in the
+ * minute before the CLEAR, during a split) is not converted on A, has
+ * nothing there to lose to, and is taken: A and X show a value B and Y
+ * hold deleted, until a pull.  With B's tombstone on A it loses. */
+static void a_sweeps_tombstone_goes_toward_the_floor_too(void **state)
+{
+  struct Client *to_a = &link_;
+  struct md_version tomb, row;
+  char want[256];
+
+  (void)state;
+  have_floor = 1;                                 /* B holds bio, older */
+  assert_int_equal(mdsync_floor_receive(to_a, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(n_merged, 1);
+  assert_string_equal(merged, "bio");
+  assert_int_equal(n_sent, 2);
+  is_floor_line(0, "=ann");                       /* on to Y: A has it */
+  assert_null(sent[0].to);
+  assert_ptr_equal(sent[0].butone, to_a);
+  snprintf(want, sizeof(want), "=ann %s bio D", stamp_text);
+  assert_string_equal(sent[1].line, want);        /* to Y and back to A */
+  assert_null(sent[1].to);
+  assert_null(sent[1].butone);
+  assert_ptr_equal(sent[1].from, &me);
+
+  /* On A, X's row: 30 s under the floor, so the floor leaves it. */
+  tomb = mdsync_floor_row(&st);
+  memset(&row, 0, sizeof(row));
+  row.st.ms = st.ms - 30000;
+  row.st.node = 4;
+  row.value = "x";
+  row.vlen = 1;
+  assert_int_equal(md_floor_converts(&st, &row, 1, 0, 0), 0);
+  assert_int_equal(md_lww_take(NULL, &row), 1);   /* no version held: taken */
+  assert_int_equal(md_lww_take(&tomb, &row), 0);  /* B's tombstone held: kept */
 }
 
 /* Review finding 1: a floor taken from the wire moves this server's clock,
@@ -556,6 +601,7 @@ int main(void)
     cmocka_unit_test_setup(sending_waits_for_the_feature, setup),
     cmocka_unit_test_setup(a_pull_answer_carries_the_floor_first, setup),
     cmocka_unit_test_setup(a_raised_floor_sweeps_the_rows_held, setup),
+    cmocka_unit_test_setup(a_sweeps_tombstone_goes_toward_the_floor_too, setup),
     cmocka_unit_test_setup(a_local_channels_floor_stays_here, setup),
     cmocka_unit_test_setup(a_higher_floor_here_goes_on_instead, setup),
     cmocka_unit_test_setup(a_failed_sweep_is_tried_again, setup),
