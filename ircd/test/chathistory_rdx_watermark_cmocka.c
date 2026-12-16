@@ -25,7 +25,10 @@
  *    catch-up's own left);
  *  - a catch-up takes no request slot out of the reserve on-demand pages
  *    keep (H7): with only the reserve free it asks nothing and its retry
- *    is armed, at the kick and at a continuing round.
+ *    is armed, at the kick and at a continuing round;
+ *  - a slot miss is no failure of the store: its retry comes at the first
+ *    interval every time, and the backed-off interval a failing store has
+ *    reached is neither grown nor reset by it.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -108,12 +111,21 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
   (void)subsys; (void)severity; (void)flags; (void)fmt;
 }
 
-/* The timers are never run: a case drives the round it wants by hand. */
+/* The timers are never run: a case drives the round it wants by hand.
+ * What a store's retry was armed with is kept -- the interval, and the
+ * timer's data, so a case can run the retry's own expiry (retry_expires). */
+static int retry_arms;            /**< retry timers armed */
+static time_t retry_armed_for;    /**< the last one's interval, seconds */
 struct Timer *timer_init(struct Timer *t) { return t; }
 void timer_add(struct Timer *t, EventCallBack cb, void *data, enum TimerType type,
                time_t value)
 {
-  (void)t; (void)cb; (void)data; (void)type; (void)value;
+  if (cb != rdx_retry_cb)
+    return;
+  assert_int_equal(type, TT_RELATIVE);
+  t->t_header.gh_data = data;
+  retry_arms++;
+  retry_armed_for = value;
 }
 void timer_del(struct Timer *t) { (void)t; }
 /* A round whose store left is ended from its timer, moved to now. */
@@ -300,6 +312,20 @@ static struct FedRequest *request_of(int n)
   return req;
 }
 
+/** Store @a idx's retry comes round: the timer's real expiry, which kicks
+ * the catch-up from inside it. */
+static void retry_expires(int idx)
+{
+  struct Event ev;
+
+  assert_non_null(rdx_retry[idx]);
+  assert_true(rdx_retry[idx]->armed);
+  memset(&ev, 0, sizeof ev);
+  ev.ev_type = ET_EXPIRE;
+  ev.ev_gen.gen_timer = &rdx_retry[idx]->timer;
+  rdx_retry_cb(&ev);
+}
+
 /** Its store answers ask @a n with no row: complete (E <reqid> 0), or with
  * more to come (truncated, its newest row at @a last_ms). */
 static void answer(int n, int truncated, uint64_t last_ms)
@@ -333,6 +359,8 @@ static int setup(void **state)
   cli_connect(&store_c) = &conn_c;
   c_linked = 1;
   nasks = nmarks = nsets = ntouches = 0;
+  retry_arms = 0;
+  retry_armed_for = 0;
   timer_chgs = 0;
   for (i = 0; i < MAX_FED_REQUESTS; i++)
     assert_null(fed_requests[i]);
@@ -647,11 +675,10 @@ static void a_catchup_takes_no_slot_out_of_the_reserve(void **state)
   assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
   assert_non_null(rdx_retry[idx]);
   assert_true(rdx_retry[idx]->armed);
-  assert_int_equal(rdx_retry[idx]->delay, RDX_RETRY_FIRST_S);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
 
   fed_requests[0] = NULL;                       /* one past the reserve */
-  rdx_retry[idx]->armed = 0;                    /* its retry comes round */
-  redact_catchup_kick((unsigned int)idx);
+  retry_expires(idx);                           /* its retry comes round */
   assert_int_equal(nasks, 1);
   assert_ptr_equal(asks[0].to, &store_b);
   assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
@@ -659,7 +686,75 @@ static void a_catchup_takes_no_slot_out_of_the_reserve(void **state)
   answer(0, 1, MS(T0 - 5000));                  /* more: the next round */
   assert_int_equal(nasks, 1);                   /* not out of the reserve */
   assert_true(rdx_retry[idx]->armed);
+  assert_int_equal(retry_arms, 2);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
   assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE + 1);
+}
+
+/** A slot miss is not a failing store.  While catch-up legs are queued
+ * every slot freed past the reserve goes to them, so every look the
+ * retry takes during a storm misses: each miss arms the retry at the
+ * first interval again, also from inside the retry's own expiry.  It used
+ * to double each time, to ten minutes, and the catch-up then waited that
+ * long after the storm with redacted rows still served here. */
+static void slot_misses_keep_the_retry_at_the_first_interval(void **state)
+{
+  int idx = (int)base64toint("BB"), i;
+
+  (void)state;
+  for (i = 0; i < MAX_FED_REQUESTS - FED_SLOTS_RESERVE; i++)
+    fed_requests[i] = &busy;
+
+  advertise(&store_b, 1);                       /* the kick: a miss */
+  assert_int_equal(retry_arms, 1);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
+  retry_expires(idx);                           /* a second */
+  assert_int_equal(retry_arms, 2);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
+  retry_expires(idx);                           /* a third */
+  assert_int_equal(retry_arms, 3);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
+  assert_true(rdx_retry[idx]->armed);
+  assert_int_equal(nasks, 0);
+
+  fed_requests[0] = NULL;                       /* the storm is over */
+  retry_expires(idx);
+  assert_int_equal(nasks, 1);                   /* asked 30 s later, not 600 */
+}
+
+/** A failure still backs off: a round that is cut (a timeout) doubles the
+ * store's retry each time.  A slot miss between two failures is retried
+ * at the first interval and leaves the store's backed-off interval where
+ * it was: the next failure goes on doubling from there. */
+static void a_failing_store_still_backs_off_across_a_slot_miss(void **state)
+{
+  int idx = (int)base64toint("BB"), i;
+
+  (void)state;
+  advertise(&store_b, 1);
+  assert_int_equal(nasks, 1);
+  request_of(0)->cut = 1;                       /* it timed out */
+  answer(0, 0, 0);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
+
+  retry_expires(idx);
+  assert_int_equal(nasks, 2);
+  request_of(1)->cut = 1;                       /* and again */
+  answer(1, 0, 0);
+  assert_int_equal(retry_armed_for, 2 * RDX_RETRY_FIRST_S);
+
+  for (i = 0; i < MAX_FED_REQUESTS - FED_SLOTS_RESERVE; i++)
+    fed_requests[i] = &busy;
+  retry_expires(idx);                           /* no slot this time */
+  assert_int_equal(nasks, 2);
+  assert_int_equal(retry_armed_for, RDX_RETRY_FIRST_S);
+
+  fed_requests[0] = NULL;
+  retry_expires(idx);
+  assert_int_equal(nasks, 3);
+  request_of(2)->cut = 1;                       /* a third failure */
+  answer(2, 0, 0);
+  assert_int_equal(retry_armed_for, 4 * RDX_RETRY_FIRST_S);
 }
 
 int main(void)
@@ -678,6 +773,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_old_round_leaves_the_retry_to_the_store_s_return,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_catchup_takes_no_slot_out_of_the_reserve,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(slot_misses_keep_the_retry_at_the_first_interval,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_failing_store_still_backs_off_across_a_slot_miss,
                                     setup, teardown),
   };
 

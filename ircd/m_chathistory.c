@@ -6039,7 +6039,9 @@ static struct FedRequest *find_fed_request(const char *reqid);
 static void free_fed_request(struct FedRequest *req);
 static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t since_ms,
                                                int round, int *slot_miss);
-static void rdx_retry_arm(int idx, int soon, const char *why);
+/** How rdx_retry_arm picks the interval (see there). */
+enum { RDX_ARM_BACKOFF, RDX_ARM_SOON, RDX_ARM_SLOT };
+static void rdx_retry_arm(int idx, int how, const char *why);
 
 /* A CH D row -> a REDACT HistoryMessage on the request (target carried). */
 static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
@@ -6197,15 +6199,16 @@ static void complete_redact_catchup(struct FedRequest *req)
     if (wd == RDX_WM_SET_CONTINUE) {
       int miss = 0;
       if (!start_redact_catchup(rc->store_yxx, rc->last_ms, rc->round + 1, &miss))
-        rdx_retry_arm(idx, 0, miss ? "its next round found no request slot free past the reserve"
-                                   : "its next round could not start");
+        rdx_retry_arm(idx, miss ? RDX_ARM_SLOT : RDX_ARM_BACKOFF,
+                      miss ? "its next round found no request slot free past the reserve"
+                           : "its next round could not start");
     } else {
       switch (rdx_retry_decide(wd, req->fed_truncated)) {
       case RDX_RETRY_BACKOFF:
-        rdx_retry_arm(idx, 0, why);
+        rdx_retry_arm(idx, RDX_ARM_BACKOFF, why);
         break;
       case RDX_RETRY_SOON:
-        rdx_retry_arm(idx, 1, why);
+        rdx_retry_arm(idx, RDX_ARM_SOON, why);
         break;
       case RDX_RETRY_NONE:
       default:
@@ -6320,7 +6323,8 @@ static void redact_catchup_kick(unsigned int store_num)
   wm = history_redact_watermark_get(cli_name(server));   /* its own (H4) */
   if (!start_redact_catchup(yxx,
                             wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
-    rdx_retry_arm((int)store_num, 0, "no request slot free past the reserve");
+    rdx_retry_arm((int)store_num, RDX_ARM_SLOT,
+                  "no request slot free past the reserve");
 }
 
 /* ---- the per-store catch-up retry (W5 Push F, I-3) ------------------ */
@@ -6334,12 +6338,18 @@ static void redact_catchup_kick(unsigned int store_num)
 /* reset by a complete round, dropped when the store leaves                */
 /* (clear_server_ad) or advertises again (ad_store_back kicks at once).    */
 /* No request slot is reserved for the catch-up, and it takes none out of  */
-/* the reserve on-demand pages keep (H7): the retry covers a miss.         */
+/* the reserve on-demand pages keep (H7): the retry covers a miss.  A miss */
+/* says nothing about the store, and while catch-up legs are queued every  */
+/* look misses: it is retried at the first interval each time, and the     */
+/* backoff is left to the failures (a timeout, a cut round, a row not      */
+/* read), neither grown nor reset by it.                                   */
 
 struct RdxRetry {
   struct Timer timer;
   int idx;                 /**< the store's server_ads index */
-  int delay;               /**< the interval last armed, seconds (0: none yet) */
+  int delay;               /**< the backed-off interval a failure last armed,
+                                seconds (0: none since a complete round) */
+  int wait;                /**< the interval the retry was last armed with */
   unsigned char armed;     /**< the timer is queued */
   unsigned char in_cb;     /**< inside its expiry (timer_run holds the timer) */
   unsigned char gone;      /**< the store left: freed at its ET_DESTROY */
@@ -6380,7 +6390,7 @@ static void rdx_retry_cb(struct Event *ev)
       break;   /* gone, or not back yet: its next advertisement kicks */
     log_write(LS_SYSTEM, L_NOTICE, 0,
               "REDACT catch-up from %s: asking again (after %d s)",
-              cli_name(server), rr->delay);
+              cli_name(server), rr->wait);
     rr->in_cb = 1;
     redact_catchup_kick((unsigned int)rr->idx);
     rr->in_cb = 0;
@@ -6395,11 +6405,15 @@ static void rdx_retry_cb(struct Event *ev)
   }
 }
 
-/** Ask store @a idx again later, while it stays linked: at the first
- * interval when @a soon (its last round moved on and left more), else at
- * the next backed-off one.  One retry at a time per store; nothing when it
- * is not linked (its next advertisement kicks).  @a why is logged. */
-static void rdx_retry_arm(int idx, int soon, const char *why)
+/** Ask store @a idx again later, while it stays linked.  @a how:
+ * RDX_ARM_BACKOFF, a failure: at the next backed-off interval;
+ * RDX_ARM_SOON, its last round moved on and left more: at the first
+ * interval, and the backoff starts over; RDX_ARM_SLOT, no request slot
+ * was free for it: at the first interval, the backoff left as it is (a
+ * miss is no failure of the store, however many follow one another).
+ * One retry at a time per store; nothing when it is not linked (its next
+ * advertisement kicks).  @a why is logged. */
+static void rdx_retry_arm(int idx, int how, const char *why)
 {
   struct RdxRetry *rr;
   struct Client *server = rdx_store_up(idx);
@@ -6413,17 +6427,21 @@ static void rdx_retry_arm(int idx, int soon, const char *why)
   }
   if (rr->armed)
     return;
-  rr->delay = soon ? RDX_RETRY_FIRST_S : rdx_retry_next_delay(rr->delay);
+  if (how == RDX_ARM_SLOT)
+    rr->wait = RDX_RETRY_FIRST_S;
+  else
+    rr->wait = rr->delay = how == RDX_ARM_SOON ? RDX_RETRY_FIRST_S
+                                               : rdx_retry_next_delay(rr->delay);
   /* Inside its own expiry timer_run still holds the timer: re-add it
    * without timer_init (GEN_READD re-queues it after the callback). */
   if (rr->in_cb)
-    timer_add(&rr->timer, rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->delay);
+    timer_add(&rr->timer, rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->wait);
   else
-    timer_add(timer_init(&rr->timer), rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->delay);
+    timer_add(timer_init(&rr->timer), rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->wait);
   rr->armed = 1;
   log_write(LS_SYSTEM, L_NOTICE, 0,
             "REDACT catch-up from %s: %s; asking again in %d s while it stays linked",
-            cli_name(server), why, rr->delay);
+            cli_name(server), why, rr->wait);
 }
 
 /** Store @a idx's catch-up completed, or it advertised again (a fresh
