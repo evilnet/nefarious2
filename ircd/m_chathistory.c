@@ -6191,7 +6191,7 @@ static void complete_redact_catchup(struct FedRequest *req)
     if (wd == RDX_WM_SET_CONTINUE) {
       int miss = 0;
       if (!start_redact_catchup(rc->store_yxx, rc->last_ms, rc->round + 1, &miss))
-        rdx_retry_arm(idx, 0, miss ? "its next round found no free request slot"
+        rdx_retry_arm(idx, 0, miss ? "its next round found no request slot free past the reserve"
                                    : "its next round could not start");
     } else {
       switch (rdx_retry_decide(wd, req->fed_truncated)) {
@@ -6251,11 +6251,14 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   for (i = 0; i < MAX_FED_REQUESTS; i++)
     if (!fed_requests[i])
       break;
-  if (i >= MAX_FED_REQUESTS) {
-    /* It used to return here silently (W5 Push F, I-3): the caller now
-     * asks again while the store stays linked (rdx_retry_arm). */
+  if (i >= MAX_FED_REQUESTS || !chathistory_catchup_slot_open()) {
+    /* It leaves the reserve to on-demand pages, as a bouncer catch-up's
+     * legs do (H7): there is one of these per returning store, all at the
+     * moment a restart's reconnect storm begins.  It used to return here
+     * silently (W5 Push F, I-3): the caller now asks again while the store
+     * stays linked (rdx_retry_arm). */
     log_write(LS_SYSTEM, L_NOTICE, 0,
-              "REDACT catch-up from %s (round %d): no free request slot",
+              "REDACT catch-up from %s (round %d): no request slot free past the reserve",
               store_yxx, round);
     if (slot_miss)
       *slot_miss = 1;
@@ -6289,8 +6292,8 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
 /* Trigger: a store just (re)advertised itself -- first sight after our
  * boot, or back after a split -- or its retry came round (rdx_retry_cb).
  * Ask it for what we may have missed since its watermark (60 s slack; 0 =
- * everything, bounded per round).  No free request slot: asked again
- * while it stays linked. */
+ * everything, bounded per round).  No request slot free past the reserve
+ * on-demand pages keep: asked again while it stays linked. */
 static void redact_catchup_kick(unsigned int store_num)
 {
   char yxx[4];
@@ -6311,7 +6314,7 @@ static void redact_catchup_kick(unsigned int store_num)
   wm = history_redact_watermark_get(cli_name(server));   /* its own (H4) */
   if (!start_redact_catchup(yxx,
                             wm > 60000 ? wm - 60000 : 0, 1, &miss) && miss)
-    rdx_retry_arm((int)store_num, 0, "no free request slot");
+    rdx_retry_arm((int)store_num, 0, "no request slot free past the reserve");
 }
 
 /* ---- the per-store catch-up retry (W5 Push F, I-3) ------------------ */
@@ -6324,7 +6327,8 @@ static void redact_catchup_kick(unsigned int store_num)
 /* stays linked: one timer per store, backed off (rdx_retry_next_delay),  */
 /* reset by a complete round, dropped when the store leaves                */
 /* (clear_server_ad) or advertises again (ad_store_back kicks at once).    */
-/* No request slot is reserved for the catch-up: the retry covers a miss.  */
+/* No request slot is reserved for the catch-up, and it takes none out of  */
+/* the reserve on-demand pages keep (H7): the retry covers a miss.         */
 
 struct RdxRetry {
   struct Timer timer;

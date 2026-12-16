@@ -22,7 +22,10 @@
  *    out, moves no mark and arms no retry -- not even for a store back
  *    under the same numeric before the old round ends, by either of the
  *    two marks the departure leaves (the request's store_left, the
- *    catch-up's own left).
+ *    catch-up's own left);
+ *  - a catch-up takes no request slot out of the reserve on-demand pages
+ *    keep (H7): with only the reserve free it asks nothing and its retry
+ *    is armed, at the kick and at a continuing round.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -277,6 +280,9 @@ static void advertise(struct Client *server, int back)
     ad_store_back(server);
 }
 
+/** What fills a request slot somebody else holds. */
+static struct FedRequest busy;
+
 /** The outstanding catch-up asked by ask @a n: the id on the wire is the
  * request's and, after a '.', the numeric of the store asked (fed_wire_id). */
 static struct FedRequest *request_of(int n)
@@ -340,7 +346,9 @@ static int teardown(void **state)
   (void)state;
   c_linked = 1;
   for (i = 0; i < MAX_FED_REQUESTS; i++)
-    if (fed_requests[i]) {
+    if (fed_requests[i] == &busy) {
+      fed_requests[i] = NULL;
+    } else if (fed_requests[i]) {
       fed_requests[i]->timer_active = 0;
       free_fed_request(fed_requests[i]);
     }
@@ -621,6 +629,39 @@ static void an_old_round_leaves_the_retry_to_the_store_s_return(void **state)
   assert_true(the_old_round_arms_a_retry(0, 0));    /* what they prevent */
 }
 
+/** H7: a returning store's catch-up leaves the reserve to pages.  With
+ * only the FED_SLOTS_RESERVE slots free the kick asks nothing, takes no
+ * slot and arms the store's retry; with one more free the retry asks; and
+ * a round that would continue while only the reserve is free (its own slot
+ * is given back after it) arms the retry in place of the next round. */
+static void a_catchup_takes_no_slot_out_of_the_reserve(void **state)
+{
+  int idx = (int)base64toint("BB"), i;
+
+  (void)state;
+  for (i = 0; i < MAX_FED_REQUESTS - FED_SLOTS_RESERVE; i++)
+    fed_requests[i] = &busy;
+
+  advertise(&store_b, 1);                       /* the kick */
+  assert_int_equal(nasks, 0);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+  assert_non_null(rdx_retry[idx]);
+  assert_true(rdx_retry[idx]->armed);
+  assert_int_equal(rdx_retry[idx]->delay, RDX_RETRY_FIRST_S);
+
+  fed_requests[0] = NULL;                       /* one past the reserve */
+  rdx_retry[idx]->armed = 0;                    /* its retry comes round */
+  redact_catchup_kick((unsigned int)idx);
+  assert_int_equal(nasks, 1);
+  assert_ptr_equal(asks[0].to, &store_b);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+
+  answer(0, 1, MS(T0 - 5000));                  /* more: the next round */
+  assert_int_equal(nasks, 1);                   /* not out of the reserve */
+  assert_true(rdx_retry[idx]->armed);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE + 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -635,6 +676,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_round_whose_store_left_ends_at_once,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(an_old_round_leaves_the_retry_to_the_store_s_return,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_catchup_takes_no_slot_out_of_the_reserve,
                                     setup, teardown),
   };
 
