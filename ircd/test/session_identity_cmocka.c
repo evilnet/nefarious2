@@ -143,6 +143,17 @@ static int was_logged(const char *part)
   return 0;
 }
 
+/** How many logged lines contain both @a part and @a also. */
+static int logged_count(const char *part, const char *also)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlogged; i++)
+    if (strstr(logged[i], part) && strstr(logged[i], also))
+      n++;
+  return n;
+}
+
 /* --- the send layer --- */
 
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
@@ -1360,6 +1371,7 @@ static void restarted(struct BouncerSession *s)
   s->hs_oper_granted_at = 0;
   s->hs_oper_kc_id[0] = '\0';
   s->hs_oper_idless_after = 0;
+  s->hs_oper_unstored = 0;
   bounce_restore_identity(s, &row->rec);
 }
 
@@ -1657,6 +1669,69 @@ static void a_grant_that_names_nobody_is_not_labelled_by_a_members_id(void **sta
   assert_string_equal(row->rec.bsr_oper_name, "");
 }
 
+/** A grant the row leaves out goes with nothing else to show for it: the
+ * record in memory keeps it and nobody loses +o, until a restart brings
+ * the session back without it.  So the server says it: once per
+ * decision, naming the account, the grant, whom it was made for and what
+ * the row names -- not at every write of the row, and not for a row that
+ * keeps its grant. */
+static void a_grant_left_out_of_the_row_is_said_once(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_oper_record();
+  const char *said = "left out of the stored record";
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 0;                   /* the cache answered */
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  bounce_session_persist_now(s, 0);
+  bounce_session_persist_now(s, 0);
+  bounce_session_persist_now(s, 0);
+  assert_int_equal(logged_count(said, ""), 1);
+  assert_int_equal(logged_count(said, "session " SID " of xavier"), 1);
+  assert_int_equal(logged_count(said, "grant Admin, made for no Keycloak user"), 1);
+  assert_int_equal(logged_count(said, "names Keycloak id " KC_X), 1);
+  assert_int_equal(logged_count(said, "without +o"), 1);
+
+  /* The user who is there opers: a grant made for the id the row names
+   * is kept, and nothing is said. */
+  nlogged = 0;
+  opered_here(s, dave, "Admin");
+  bounce_session_persist_now(s, 0);
+  assert_string_equal(row_of(SID)->rec.bsr_oper_name, "Admin");
+  assert_int_equal(logged_count(said, ""), 0);
+
+  /* A peer states a grant that names nobody: left out again, a new
+   * decision, said once more. */
+  deliver_bs(far, "O xavier " SID " %lu Other", (unsigned long)CurrentTime);
+  bounce_session_persist_now(s, 0);
+  bounce_session_persist_now(s, 0);
+  assert_string_equal(row_of(SID)->rec.bsr_oper_name, "");
+  assert_int_equal(logged_count(said, "grant Other"), 1);
+  assert_int_equal(logged_count(said, ""), 1);
+}
+
+/** The dropped grant's own time can be later than this server's clock
+ * (the /OPER's server runs ahead).  The taking is remembered as that
+ * time then, so the same grant stated again -- it carries the same time
+ * -- is still not recorded, whatever the clocks. */
+static void a_dropped_grant_dated_after_the_taking_stays_dropped(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+
+  opered_here(s, dave, "Admin");
+  s->hs_oper_granted_at = CurrentTime + 90;     /* stamped by a faster clock */
+  bounce_session_adopt_kc_id(s, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(s->hs_oper_idless_after, CurrentTime + 90);
+
+  deliver_bs(far, "O xavier %s %lu Admin", s->hs_sessid,
+             (unsigned long)CurrentTime + 90);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_true(was_logged("not recorded"));
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -1694,6 +1769,8 @@ int main(void)
     T(a_row_of_an_earlier_build_is_read_as_before),
     T(a_grant_is_sent_with_its_own_user),
     T(a_grant_that_names_nobody_is_not_labelled_by_a_members_id),
+    T(a_grant_left_out_of_the_row_is_said_once),
+    T(a_dropped_grant_dated_after_the_taking_stays_dropped),
   };
 #undef T
 

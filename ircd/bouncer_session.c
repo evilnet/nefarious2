@@ -5097,12 +5097,35 @@ static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
    * login Keycloak did not confirm, which adopted nothing and so dropped
    * nothing, would otherwise turn it into its own at a restart.  Left
    * out, it fails closed at the restart; in memory, and for the
-   * connections that are there, nothing changes. */
+   * connections that are there, nothing changes.
+   *
+   * Which is why it is said here: this is the one way a stored grant
+   * goes with nothing else to show for it (an adoption's drop and a
+   * refused BS O each log), and the oper finds out at a restart that
+   * brings the session back without +o.  Once per decision
+   * (hs_oper_unstored), not at every write of the row: the state comes
+   * from a login or a line (an attach that adopts nothing, a resume by
+   * command, a grant that names nobody), and so does the next one. */
   if (session->hs_oper_name[0]
       && 0 == strcmp(session->hs_oper_kc_id, rec.bsr_kc_id)) {
     ircd_strncpy(rec.bsr_oper_name, session->hs_oper_name,
                  sizeof(rec.bsr_oper_name));
     rec.bsr_oper_granted_at = (int64_t)session->hs_oper_granted_at;
+    session->hs_oper_unstored = 0;
+  } else if (!session->hs_oper_name[0])
+    session->hs_oper_unstored = 0;
+  else if (!session->hs_oper_unstored) {
+    session->hs_oper_unstored = 1;
+    log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s: the oper "
+              "grant %s, made for %s%s, is left out of the stored record, "
+              "which names %s%s (a grant is kept only beside the Keycloak "
+              "id it was made for): a restart of this server brings the "
+              "session back without +o",
+              session->hs_sessid, session->hs_account, session->hs_oper_name,
+              session->hs_oper_kc_id[0] ? "Keycloak id " : "no Keycloak user",
+              session->hs_oper_kc_id,
+              rec.bsr_kc_id[0] ? "Keycloak id " : "no Keycloak id",
+              rec.bsr_kc_id);
   }
 
   /* Server notice mask (v11+): the live one while a socket holds the

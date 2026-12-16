@@ -986,14 +986,37 @@ every server keeps the remembered grant, as before: a restart of the
 server holding the session can still make it an operator.  (It does not
 where such a login became the session's primary carrying an id of its
 own, which BOUNCER RESUME and a login that reclaims a session left
-without a primary do: the stored copy then leaves the grant out.  A login
-that revives a held session, or joins one as a further device, brings no
-id to it.)  The protection needs a confirmed Keycloak id on both sides.
-Second, a server one release older announces a session's id without that
-confirmation.  This server takes it as the session's id all the same and
-forgets its remembered grant of before: the operator stays one, and has
-to OPER again after a restart of the server holding the session.  That is
-the cost of one release of skew.
+without a primary do: the stored copy then leaves the grant out, and the
+server's log says so once.  A login that revives a held session, or joins
+one as a further device, brings no id to it.)  The protection needs a
+confirmed Keycloak id on both sides.  Second, a server one release older
+announces a session's id without that confirmation.  This server takes it
+as the session's id all the same and forgets its remembered grant of
+before: the operator stays one, and has to OPER again after a restart of
+the server holding the session.  Such a server also passes a grant on
+without the name of its user.  Between two servers of this release it
+makes a grant that named its user arrive unnamed: in a burst the far
+server takes it for one made before the id was known and forgets it when
+the session's id follows.  Nothing is taken from the operator; if the
+session has moved to that server since, a restart of it needs an OPER
+again.  That is the cost of one release of skew.
+
+"Made after the session took its id" compares two servers' clocks as they
+are, in whole seconds: the time of the OPER on the server where it was
+given, and the time this server took the id.  A server that held the
+grant when the session took its id is not misled by clocks that differ:
+it remembers the grant's own time, and the grant stated again carries
+that same time.  A server that had nothing to forget then can be: one
+that linked later, the server holding the session after a restart (its
+start stands in), one that an OPER crossed on the wire.  It misjudges an
+unnamed grant only when the clocks differ by more than the time between
+that OPER and its own taking of the id (or its start).  With the OPER's
+server ahead, a grant made before the taking is recorded on that copy as
+if made for the session's user: a stale grant kept there.  With it
+behind, a new OPER that arrives unnamed (given on, or passed on by, a
+server one release older) shortly after the taking is not recorded there:
+an OPER again after a restart, nothing else.  Keep the servers' clocks
+together.
 
 IPCHECK_CLONE_LIMIT
  * Type: integer

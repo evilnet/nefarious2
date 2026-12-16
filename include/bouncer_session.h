@@ -725,6 +725,11 @@ struct BouncerSession {
    * adoption.  0: the record has no id of its own, or was made with one
    * (every grant is then recorded, as before).  In memory only. */
   time_t hs_oper_idless_after;
+  /** 1 once the log has said that the stored row leaves this grant out
+   * (bounce_db_write(): the grant's user is not the id the row names).
+   * It is said once per decision, not at every write of the row: cleared
+   * when a row keeps the grant and when there is none.  In memory only. */
+  unsigned char hs_oper_unstored;
   /* The session's server notice mask.  close_connection() zeroes a
    * held socket's mask but leaves its modes, +s included, so
    * bounce_hold_client() keeps it here for the revive to give back;
