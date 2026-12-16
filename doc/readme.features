@@ -3050,6 +3050,42 @@ defines these operations (listing an account's subscriptions, and
 removing one without its endpoint): the subcommands then move under
 draft/webpush in the specification's form.
 
+WEBPUSH_EXPIRE
+ * Type: integer
+ * Default: 0
+
+How long, in seconds, a web push subscription is kept after its last
+WEBPUSH REGISTER.  0, the default, is never: nothing is swept and no
+subscription is refused for its age.
+
+Set above 0 it turns expiry on.  At start-up and every hour after, the
+server removes its own copy of each subscription whose last REGISTER
+(the arming time, kept in the record and sent with it to the other fork
+servers) is at least this many seconds old.  It tells no other server:
+each ages its own copy by its own clock and its own WEBPUSH_EXPIRE, and
+a subscription another server sends (a registration as it happens, or a
+burst at link time) is not taken when it is already that old here.  A
+subscription whose record carries no arming time (one stored before
+arming times were kept) is never swept until its client registers it
+again.  The first pass after expiry is turned on removes every
+subscription not registered within the last WEBPUSH_EXPIRE seconds,
+however long the server has held it: until then no pass has ever
+removed one.
+
+Turn it on only once the clients in use are known to send WEBPUSH
+REGISTER at every login.  Expiry rests on that: a subscription stays
+alive by being registered again, and a client that registers once and
+never again loses a working subscription WEBPUSH_EXPIRE seconds later,
+with nothing said to it.  The value is the longest a device may stay
+away and still be pushed to when it returns (7776000 is 90 days).  Use
+the same value on every server: a server with a shorter one stops
+pushing to a subscription the others still hold.
+
+A retired VAPID key is kept while subscriptions here reference it; with
+expiry on, one retired for longer than WEBPUSH_EXPIRE is dropped.  STATS
+webpush shows the value in force and how many subscriptions from other
+servers were refused as already expired.
+
 CAP_draft_bouncer
  * Type: boolean
  * Default: FALSE

@@ -326,9 +326,9 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
     keyid = "";
 
   /* Build stored format: "endpoint|p256dh|auth|armed|keyid" -- the arming
-   * timestamp is this REGISTER (clients re-arm on every login; the
-   * expiry sweep removes records not re-armed within
-   * FEAT_WEBPUSH_EXPIRE). */
+   * timestamp is this REGISTER (with FEAT_WEBPUSH_EXPIRE set, the expiry
+   * sweep removes records not re-armed within it: that setting is for
+   * networks whose clients re-arm on every login). */
   snprintf(stored, sizeof(stored), "%s|%s|%s|%lld|%s", endpoint, p256dh, auth,
            (long long)CurrentTime, keyid);
 

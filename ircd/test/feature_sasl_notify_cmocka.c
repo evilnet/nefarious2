@@ -21,6 +21,8 @@
  *    either sends cap-notify clients one CAP NEW or DEL of it when that
  *    changes whether it is offered, after draft/webpush's own, and
  *    nothing otherwise.  send_cap_notify() is recorded.
+ *  - WEBPUSH_EXPIRE is 0 (never) unless it is configured: a server that
+ *    sets nothing sweeps no subscription.
  */
 #include "config.h"
 
@@ -237,6 +239,15 @@ static void webpush_manage_follows_both_switches(void **state)
                       "-draft/webpush -evilnet.github.io/webpush-manage");
 }
 
+/** Subscriptions do not expire unless WEBPUSH_EXPIRE is configured: its
+ * default is 0, which webpush_expired() and the sweep read as never. */
+static void webpush_expiry_is_off_unless_configured(void **state)
+{
+  (void)state;
+
+  assert_int_equal(features[FEAT_WEBPUSH_EXPIRE].def_int, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -244,6 +255,7 @@ int main(void)
     cmocka_unit_test(same_value_notifies_nothing),
     cmocka_unit_test(other_setting_notifies_nothing),
     cmocka_unit_test(webpush_manage_follows_both_switches),
+    cmocka_unit_test(webpush_expiry_is_off_unless_configured),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
