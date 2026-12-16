@@ -247,7 +247,7 @@ kc_webhook_init(const struct kc_webhook_config *config,
     }
     if (cfg_signature_window > replay_window) {
         /* Ids older than twice the old window are already gone (the
-         * ring's own retention, kc_webhook_sig.c). */
+         * ring's own retention, webhook_sig.c). */
         if (replay_window) {
             long long floor_t = (long long)time(NULL) - 2LL * replay_window;
             if (floor_t > replay_floor)

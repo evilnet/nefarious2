@@ -24,6 +24,28 @@
 
 #define SECRET "x3-webhook-secret"
 
+/* --- the clock --- */
+
+/* The listener's time() and the suite's own are this one (the suite is
+ * linked with -Wl,--wrap=time): the real clock plus what a test stepped it
+ * forward by, or the instant a test holds it at.  A step is never taken
+ * back: the listener's replay store, its floor and its log gates outlive
+ * every restart of it, so no later test may see the clock run backwards. */
+static long long clock_step;
+static long long clock_held;           /* nonzero: the clock stands here */
+
+time_t __real_time(time_t *t);
+time_t __wrap_time(time_t *t);
+
+time_t __wrap_time(time_t *t)
+{
+  time_t v = clock_held ? (time_t)clock_held : (time_t)(__real_time(NULL) + clock_step);
+
+  if (t)
+    *t = v;
+  return v;
+}
+
 /* --- fake event loop: remembers callbacks, fires only when told --- */
 
 #define MAX_FDS 64
@@ -313,21 +335,38 @@ static void test_refusals_do_not_flood_the_log(void **s)
 /* Review of #325: a rehash that widens the signature window cannot bring
  * back the ids the narrower one let go (kept twice the window).  A
  * delivery signed before the ring's memory begins is refused; one after
- * it is taken as before. */
+ * it is taken as before.
+ *
+ * The rule only shows on a listener that has been up longer than twice
+ * the narrow window: until then the start floor is the later of the two,
+ * and refuses the same deliveries by itself.  So the clock is stepped:
+ * 1000 s after the suite's first start the window goes from 300 s to
+ * 3000 s, and the store is complete from 600 s before that moment only.
+ * The deliveries signed one second either side of it are both later than
+ * the start floor and inside the new window: only the widening tells them
+ * apart.  Runs last: it leaves a floor later than the start floor, which
+ * test_signed_before_start_is_refused needs to be the one in force. */
 static void test_widened_window_does_not_reopen_replay(void **s)
 {
-  long long now = (long long)time(NULL);
+  long long now, kept_from;
   struct kc_webhook_stats st;
   char sig[128];
   (void)s;
   start_window(0, 300);
+  now = (long long)time(NULL) + 1000;
+  clock_held = now;
   start_window(0, 3000);                 /* the ring kept ids for 600 s */
-  sign(EVENT("widen-old"), now - 900, sig, sizeof(sig));
+  kept_from = now - 600;
+  sign(EVENT("widen-old"), kept_from - 1, sig, sizeof(sig));
   assert_int_equal(post("/", EVENT("widen-old"), sig), 401);
   kc_webhook_stats_get(&st);
   assert_string_equal(st.last_reject_cause, "signed before the replay store");
+  sign(EVENT("widen-kept"), kept_from + 1, sig, sizeof(sig));
+  assert_int_equal(post("/", EVENT("widen-kept"), sig), 200);
   sign(EVENT("widen-new"), now, sig, sizeof(sig));
   assert_int_equal(post("/", EVENT("widen-new"), sig), 200);
+  clock_step = now - (long long)__real_time(NULL);   /* the clock runs on from here */
+  clock_held = 0;
 }
 
 /* Review of #325: an id longer than any Keycloak id is refused, not kept
@@ -358,7 +397,10 @@ static void test_signed_before_start_is_refused(void **s)
   char sig[128];
   (void)s;
   start(0);
-  sign(EVENT("before-start"), now - 5, sig, sizeof(sig));
+  /* 200 s back: inside the signature window (300 s), and before the
+   * suite's first start unless the tests before this one took that long
+   * (at 5 s back, a slow run of them answered 200). */
+  sign(EVENT("before-start"), now - 200, sig, sizeof(sig));
   assert_int_equal(post("/", EVENT("before-start"), sig), 401);
   kc_webhook_stats_get(&st);
   assert_string_equal(st.last_reject_cause, "signed before the replay store");
@@ -533,7 +575,6 @@ int main(void)
     cmocka_unit_test(test_replay_is_refused_after_a_restart),
     cmocka_unit_test(test_signed_event_without_an_id_is_refused),
     cmocka_unit_test(test_refusals_do_not_flood_the_log),
-    cmocka_unit_test(test_widened_window_does_not_reopen_replay),
     cmocka_unit_test(test_overlong_id_is_refused),
     cmocka_unit_test(test_signed_before_start_is_refused),
     cmocka_unit_test(test_exactly_full_first_read_is_parsed),
@@ -542,6 +583,7 @@ int main(void)
     cmocka_unit_test(test_event_not_acted_on_takes_no_slot),
     cmocka_unit_test(test_host_name_is_bound_on_its_ipv4_address),
     cmocka_unit_test(test_ipv6_literal_is_bound),
+    cmocka_unit_test(test_widened_window_does_not_reopen_replay),   /* last: it steps the clock */
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }
