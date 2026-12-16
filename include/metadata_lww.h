@@ -238,7 +238,14 @@ extern int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
  * replaces, and no server stamps a write below its own wall clock (its
  * HLC is the wall clock or ahead of it).  So a write made just AFTER the
  * CLEAR on a server whose wall clock lags the clearing server's by up to
- * this margin is stamped inside it, and stands.  That covers the lag the
+ * this margin is stamped inside it, and the floor does not convert it.
+ * (That is all the margin gives.  An OLDER copy of the same key that
+ * reaches a server holding the floor is converted to a tombstone at the
+ * floor, and that tombstone sorts after such a write and deletes it.
+ * Only a writer the floor itself has reached is safe from that -- its
+ * clock has taken the floor, so its writes are stamped past it -- and
+ * the floor reaches other servers only when it is sent,
+ * METADATA_SEND_CLEAR_FLOOR.)  The margin covers the lag the
  * tree admits by default: FEAT_HLC_MAX_FORWARD_MS (default 60000) is how
  * far ahead of its own wall clock a server lets a peer's wall clock be
  * (rows are taken up to twice that, md_row_from_future(), because the

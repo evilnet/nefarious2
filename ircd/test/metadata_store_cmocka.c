@@ -1953,9 +1953,11 @@ static void a_channel_clear_floor_converts_older_rows(void **state)
  *             less 12 s.
  * The floor is A's wall clock at t0 (metadata_floor_now()), so the row is
  * inside the margin wherever that floor is held: not converted, taken.
+ * (Not converted is all this holds it to: a tombstone made from an older
+ * copy of the key still beats it, metadata_lww.h's margin comment.)
  * Under a floor from A's HLC it was 62 s below the floor and became a
  * tombstone on every server. */
-static void a_set_after_a_clear_on_a_slower_server_survives(void **state)
+static void a_set_after_a_clear_on_a_slower_server_is_not_converted(void **state)
 {
   uint64_t wall = hlc_wall_clock_ms();
   struct md_stamp fast = { wall + 50000, 0, 9 };
@@ -2982,7 +2984,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_loaded_channel_keeps_the_stored_stamps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_write_here_is_the_newest, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_set_after_a_clear_on_a_slower_server_survives, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_set_after_a_clear_on_a_slower_server_is_not_converted, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_does_not_lower_the_floor_in_force, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_before_registration_raises_its_floor_from_the_wall_clock, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_before_registration_with_no_store_sends_its_floor, setup, teardown),

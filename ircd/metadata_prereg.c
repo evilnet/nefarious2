@@ -80,7 +80,13 @@ enum md_prereg_verdict md_prereg_decide(const struct md_version *stored,
       && (w->vlen == 0 || !memcmp(stored->value, w->value, w->vlen)))
     return md_lww_take(stored, w) ? MD_PREREG_STAMP : MD_PREREG_SAME;
 
-  /* A write made after the client's SET (its stamp the newer) stands. */
+  /* A write made after the client's SET (its stamp the newer) stands.
+   * So does a row whose stamp is ahead of this server's clock, taken
+   * from a peer whose clock runs fast: the note means "as if set when it
+   * was accepted", and a stamp ahead of the clock cannot be placed
+   * before or after that moment.  A known limit: the same SET sent after
+   * registration is stamped past such a row and wins
+   * (metadata_account_write). */
   if (stored && !md_lww_take(stored, w))
     return MD_PREREG_SUPERSEDED;
 
