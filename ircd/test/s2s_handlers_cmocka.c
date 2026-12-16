@@ -1247,7 +1247,8 @@ void mdsync_link_eob(struct Client *link)
   (void)link;
 }
 
-/** The M9 notice is asked at every end of burst, relayed ones too. */
+/** The M9 notice is asked at every end of burst that ends a burst,
+ * relayed ones too. */
 void mdsync_legacy_path_notice(struct Client *link)
 {
   legacy_notice_for = link;
@@ -2482,6 +2483,33 @@ static void test_end_of_burst_relayed(void **state)
   assert_ptr_equal(legacy_notice_for, ad);
 }
 
+/* The stock-path notice (M9) is asked once per burst that ends.  A
+ * repeated EB, from a link of our own or relayed, ends no burst and
+ * brings no server: it asks nothing.  (For a server the notice has no
+ * room to remember, each such line told opers again.) */
+static void test_end_of_burst_repeated_asks_the_stock_path_notice_once(void **state)
+{
+  struct Client *ac, *ad;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  ad = behind(ac, "leafb.test", "AD");
+  SetBurst(ac);
+  SetBurst(ad);
+
+  deliver(ms_end_of_burst, ac, ad, "");         /* relayed, ends a burst */
+  assert_int_equal(nlegacy_notices, 1);
+  assert_ptr_equal(legacy_notice_for, ad);
+  deliver(ms_end_of_burst, ac, ad, "");         /* the same line again */
+  assert_int_equal(nlegacy_notices, 1);
+
+  deliver(ms_end_of_burst, ac, ac, "");         /* our link's, ends a burst */
+  assert_int_equal(nlegacy_notices, 2);
+  assert_ptr_equal(legacy_notice_for, ac);
+  deliver(ms_end_of_burst, ac, ac, "");         /* and again */
+  assert_int_equal(nlegacy_notices, 2);
+  assert_int_equal(nviolations, 0);
+}
+
 /* A link ends its burst: the storage ads known here go to it once, at its
  * EB when our burst to it is out (not gated), else at the gate's release
  * (server_release_burst_gate), after the relays the gate dropped. */
@@ -2627,6 +2655,7 @@ int main(void)
     T(test_end_of_burst_from_a_server),
     T(test_end_of_burst_from_a_user),
     T(test_end_of_burst_relayed),
+    T(test_end_of_burst_repeated_asks_the_stock_path_notice_once),
     T(test_end_of_burst_refloods_the_storage_ads),
     T(test_end_of_burst_of_a_gated_link_leaves_the_ads_to_the_release),
     T(test_end_of_burst_that_releases_the_gate_leaves_the_ads_to_it),

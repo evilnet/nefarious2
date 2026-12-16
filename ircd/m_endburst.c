@@ -137,7 +137,11 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
    * whether that release happens below or later. */
   was_gated = MyConnect(sptr) && IsBurstGated(sptr);
   /* A repeated EB (the burst already ended) ends nothing: the storage ads
-   * went once at the first. */
+   * went once at the first, and it brings no server to tell opers of.
+   * The flag is set where a burst starts, for a link of our own
+   * (server_estab) and for a server introduced as bursting behind one
+   * (ms_server), and cleared only below, so it tells the first EB of a
+   * relayed burst from a repeat as well. */
   was_burst = IsBurst(sptr);
 
   sendto_opmask_butone(0, SNO_NETWORK, "Completed net.burst from %C.",
@@ -200,11 +204,15 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
 
   /* M9: a fork server this burst brings in behind a stock one gets no
    * metadata, read markers, presence or history store ads from this side;
-   * say so.  For every EB, relayed ones included: a fork server joining
-   * behind a stock server already linked is told here at its own EB.
-   * Each server is told once per link of its own, so a hub that links
-   * again with the same servers behind it is quiet about them. */
-  mdsync_legacy_path_notice(sptr);
+   * say so.  For every EB that ends a burst, relayed ones included: a
+   * fork server joining behind a stock server already linked is told
+   * here at its own EB.  Not for a repeated EB: it brings no server, and
+   * for a server the notice has no room to remember it would tell opers
+   * again at every such line.  Each server is told once per link of its
+   * own, so a hub that links again with the same servers behind it is
+   * quiet about them. */
+  if (was_burst)
+    mdsync_legacy_path_notice(sptr);
 
   if (MyConnect(sptr)) {
     sendcmdto_one(&me, CMD_END_OF_BURST_ACK, sptr, "");
