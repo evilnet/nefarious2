@@ -1,0 +1,453 @@
+/*
+ * catchup_slots_cmocka.c - bouncer catch-ups sharing the federation
+ * request slots, end to end (H7)
+ *
+ * The reserve rule (m_chathistory.c: chathistory_replay_leg,
+ * start_fed_query_ex), the queue of legs waiting for a slot with its timer
+ * (replay.c) and the timer queue (ircd_events.c) are all the real ones
+ * here, so a case can follow a slot from the request that holds it to the
+ * leg that waits for it: a wait whose deadline is the very second the
+ * requests ahead of it time out is met by the slots they free.
+ *
+ * The three files are included, compiled with -ffunction-sections and
+ * linked with --gc-sections (as chathistory_leg_reserve_cmocka and
+ * replay_slot_cmocka do with theirs).  The store is a table of made-up
+ * rows, the network one storage server (numeric index STORE_IDX) that
+ * never answers unless the case answers for it, and the clients are
+ * NCLIENTS local ones, each in one zeroed channel.  What a client is sent
+ * is kept (sent[]), formatted by the real ircd_snprintf.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "../ircd_events.c"
+#include "../replay.c"
+#include "../m_chathistory.c"
+
+/* ------------------------------------------------------------------ */
+/* The ircd around the catch-ups                                       */
+/* ------------------------------------------------------------------ */
+
+#define T0 ((time_t)1700000000)
+
+time_t CurrentTime = T0;
+int log_inassert;
+struct Client me;
+struct Client *GlobalClientList;
+
+#define STORE_IDX 7
+#define NCLIENTS 56
+
+static struct Client store;       /**< the storage server */
+static struct Connection store_con;
+static struct Client cl[NCLIENTS];
+static struct Connection con[NCLIENTS];
+static struct User usr[NCLIENTS];
+static struct Channel chan;
+static struct Membership memb;
+static int nrows;                 /**< local rows a leg's walk finds */
+static int lines_sent;            /**< CH Q lines to the store */
+
+/** What the clients were sent, in order. */
+#define MAX_SENT 2048
+static struct { struct Client *to; char text[384]; } sent[MAX_SENT];
+static int nsent;
+
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...) {}
+void debug(int level, const char *form, ...) {}
+
+int feature_int(enum Feature feat)
+{
+  if (feat == FEAT_CHATHISTORY_TIMEOUT)
+    return 5;
+  if (feat == FEAT_REPLAY_SENDQ_THRESHOLD)
+    return 0;   /* no sendQ pause */
+  return 100;
+}
+
+int feature_bool(enum Feature feat)
+{
+  return feat == FEAT_CHATHISTORY_FEDERATION;
+}
+
+/* A server numeric is its index in three hex digits here: only this
+ * file's functions read or write one. */
+const char *inttobase64(char *buf, unsigned int v, unsigned int count)
+{
+  sprintf(buf, "%03x", v & 0xfff);
+  return buf;
+}
+
+unsigned int base64toint(const char *s)
+{
+  return (unsigned int)strtoul(s, NULL, 16);
+}
+
+struct Client *FindNServer(const char *numeric)
+{
+  return base64toint(numeric) == STORE_IDX ? &store : NULL;
+}
+
+struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
+{
+  return NULL;   /* no U-lines */
+}
+
+struct Client *findNUser(const char *yxx)
+{
+  int i;
+
+  if (strncmp(yxx, "AB", 2))
+    return NULL;
+  for (i = 0; i < NCLIENTS; i++)
+    if (!strcmp(yxx + 2, cli_yxx(&cl[i])))
+      return &cl[i];
+  return NULL;
+}
+
+struct Client *hSeekClient(const char *name, int mask) { return NULL; }
+struct Channel *hSeekChannel(const char *name) { return &chan; }
+struct Membership *find_member_link(struct Channel *c, const struct Client *p)
+{
+  return &memb;
+}
+void update_write(struct Client *c) {}
+unsigned int get_sendq(struct Client *c) { return 0; }
+const char *bounce_last_hold_reason(struct Client *c) { return NULL; }
+
+static void keep_line(struct Client *to, const char *head, const char *pattern,
+                      va_list vl)
+{
+  int n;
+
+  assert_true(nsent < MAX_SENT);
+  sent[nsent].to = to;
+  n = snprintf(sent[nsent].text, sizeof(sent[0].text), "%s", head);
+  ircd_vsnprintf(0, sent[nsent].text + n, sizeof(sent[0].text) - (size_t)n,
+                 pattern, vl);
+  nsent++;
+}
+
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  char head[32];
+  va_list vl;
+
+  if (to == &store) {
+    lines_sent++;
+    return;
+  }
+  snprintf(head, sizeof(head), "%s ", cmd);
+  va_start(vl, pattern);
+  keep_line(to, head, pattern, vl);
+  va_end(vl);
+}
+
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  keep_line(to, "", pattern, vl);
+  va_end(vl);
+}
+
+/* ---- the store: rows a day old, never received here ---- */
+
+int history_is_available(void) { return 1; }
+uint64_t history_live_floor_ms(void) { return 0; }
+uint64_t history_recv_now_ms(void) { return (uint64_t)CurrentTime * 1000ULL; }
+int history_recv_covers(const char *target, uint64_t lo, uint64_t hi) { return 0; }
+int history_recv_peer_missing(void) { return 0; }
+int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv, int n) { return 0; }
+uint64_t history_trimmed_floor_ms(void) { return 0; }
+time_t stale_limit(void) { return 0; }
+int history_attach_context(const char *target, struct HistoryMessage *rows) { return 0; }
+int presence_filter_messages(struct Client *sptr, const char *target,
+                             struct HistoryMessage **head, int count, int ovr)
+{
+  return count;
+}
+
+struct PresenceQueryFilter *presence_query_filter_open(struct Client *sptr,
+                                                       const char *target,
+                                                       int ovr, int *rc)
+{
+  *rc = 0;
+  return NULL;
+}
+struct HistoryRowFilter *presence_query_filter_hook(struct PresenceQueryFilter *pf)
+{
+  return NULL;
+}
+void presence_query_filter_close(struct PresenceQueryFilter *pf) {}
+
+int history_query_latest_after(const char *target, int limit,
+                               const char *since_ts, const char *since_msgid,
+                               struct HistoryMessage **result,
+                               struct HistoryRowFilter *hook)
+{
+  struct HistoryMessage *head = NULL, **tail = &head;
+  int i;
+
+  for (i = 0; i < nrows && i < limit; i++) {
+    struct HistoryMessage *m = (struct HistoryMessage *)calloc(1, sizeof(*m));
+    assert_non_null(m);
+    snprintf(m->msgid, sizeof(m->msgid), "AB-%d", i + 1);
+    snprintf(m->timestamp, sizeof(m->timestamp), "%lu.000",
+             (unsigned long)(T0 - 86400 + i));
+    m->type = HISTORY_PRIVMSG;
+    snprintf(m->sender, sizeof(m->sender), "ann!a@h");
+    snprintf(m->content, sizeof(m->content), "row %d", i + 1);
+    *tail = m;
+    tail = &m->next;
+  }
+  *result = head;
+  return i;
+}
+
+void history_free_messages(struct HistoryMessage *list)
+{
+  while (list) {
+    struct HistoryMessage *n = list->next;
+    if (list->dyn_content)
+      free(list->dyn_content);
+    free(list);
+    list = n;
+  }
+}
+
+/* "sec.mmm" <-> "Y<sec>.mmm": only each other's inverse matters here. */
+int history_unix_to_iso(const char *unix_ts, char *iso, size_t n)
+{
+  snprintf(iso, n, "Y%s", unix_ts);
+  return 0;
+}
+
+int history_iso_to_unix(const char *iso, char *unix_buf, size_t n)
+{
+  if (iso[0] != 'Y')
+    return -1;
+  snprintf(unix_buf, n, "%s", iso + 1);
+  return 0;
+}
+
+uint64_t history_parse_ms(const char *ts)
+{
+  return (uint64_t)strtoull(ts, NULL, 10) * 1000ULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+static struct ChathistoryAd store_ad;
+static struct FedRequest busy;    /**< what fills a slot taken before */
+
+/** A channel catch-up of client @a i over @a names (NULL-terminated),
+ * rows since a day and a minute ago, installed and started. */
+static struct ReplayState *catchup(int i, const char *const *names)
+{
+  struct ReplayState *rs = (struct ReplayState *)MyCalloc(1, sizeof(*rs));
+  int n = 0;
+
+  while (names[n])
+    n++;
+  rs->phase = REPLAY_PHASE_CHANNELS;
+  rs->chan_names = (char **)MyCalloc((size_t)n, sizeof(char *));
+  for (rs->num_channels = 0; rs->num_channels < n; rs->num_channels++)
+    DupString(rs->chan_names[rs->num_channels], names[rs->num_channels]);
+  rs->replay_limit = 50;
+  rs->framed = 1;   /* the client holds batch */
+  snprintf(rs->since_timestamp, sizeof(rs->since_timestamp), "%lu.000",
+           (unsigned long)(T0 - 86400 - 60));
+  cli_replay(&cl[i]) = rs;
+  replay_continue(&cl[i]);
+  return cli_replay(&cl[i]);
+}
+
+/** The request out for client @a i, or NULL. */
+static struct FedRequest *request_of(int i)
+{
+  char yxx[8];
+  int j;
+
+  snprintf(yxx, sizeof(yxx), "AB%s", cli_yxx(&cl[i]));
+  for (j = 0; j < MAX_FED_REQUESTS; j++)
+    if (fed_requests[j] && fed_requests[j] != &busy
+        && !strcmp(fed_requests[j]->client_yxx, yxx))
+      return fed_requests[j];
+  return NULL;
+}
+
+/** Was client @a i sent a line holding @a text since the case began? */
+static int was_sent(int i, const char *text)
+{
+  int j;
+
+  for (j = 0; j < nsent; j++)
+    if (sent[j].to == &cl[i] && strstr(sent[j].text, text))
+      return 1;
+  return 0;
+}
+
+static int setup(void **state)
+{
+  int i;
+
+  memset(&store, 0, sizeof(store));
+  memset(&store_con, 0, sizeof(store_con));
+  memset(&store_ad, 0, sizeof(store_ad));
+  memset(&chan, 0, sizeof(chan));
+  memset(&memb, 0, sizeof(memb));
+  cli_connect(&store) = &store_con;
+  con_client(&store_con) = &store;
+  cli_status(&store) = STAT_SERVER;
+  inttobase64(cli_yxx(&store), STORE_IDX, 2);
+  strcpy(cli_yxx(&me), "AB");
+  for (i = 0; i < NCLIENTS; i++) {
+    memset(&cl[i], 0, sizeof(cl[i]));
+    memset(&con[i], 0, sizeof(con[i]));
+    memset(&usr[i], 0, sizeof(usr[i]));
+    cli_connect(&cl[i]) = &con[i];
+    con_client(&con[i]) = &cl[i];
+    cli_user(&cl[i]) = &usr[i];
+    usr[i].server = &me;
+    usr[i].channel = &memb;   /* in one channel: the summary is sent */
+    snprintf(cli_yxx(&cl[i]), sizeof(cli_yxx(&cl[i])), "A%c%c",
+             'A' + i / 26, 'A' + i % 26);
+  }
+  store_ad.has_advertisement = 1;
+  store_ad.is_storage_server = 1;
+  store_ad.retention_days = 0;   /* unlimited: it covers every page */
+  server_ads[STORE_IDX] = &store_ad;
+  CurrentTime = T0;
+  nrows = 3;
+  lines_sent = 0;
+  nsent = 0;
+  fed_legs_deferred = fed_legs_unasked = fed_slot_misses = 0;
+  memset(fed_started_why, 0, sizeof(fed_started_why));
+  return 0;
+}
+
+static int teardown(void **state)
+{
+  int i;
+
+  for (i = 0; i < NCLIENTS; i++)
+    replay_forget(&cl[i]);
+  for (i = 0; i < MAX_FED_REQUESTS; i++) {
+    struct FedRequest *req = fed_requests[i];
+
+    if (req && req != &busy && req->timer_active) {
+      req->timer_active = 0;
+      timer_del(&req->timer);   /* its ET_DESTROY frees the request */
+    }
+    fed_requests[i] = NULL;
+  }
+  while (slot_waiters) {   /* what a case left queued */
+    struct SlotWaiter *w = slot_waiters;
+    slot_waiters = w->next;
+    MyFree(w);
+  }
+  slot_waiters_tail = &slot_waiters;
+  if (t_active(&slot_timer))
+    timer_del(&slot_timer);
+  server_ads[STORE_IDX] = NULL;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests                                                               */
+/* ------------------------------------------------------------------ */
+
+/** A wait is met by a slot that the timeout ending it frees.  Second
+ * 1000: 48 catch-up legs take the 48 slots past the reserve, and the
+ * store never answers; a 49th leg waits, its deadline 1005.  Second 1005:
+ * the 48 requests time out and free their slots, and the 49th, looked at
+ * in the same timer run, is asked -- it used to go out as its local rows,
+ * unasked, with 48 slots free. */
+static void a_timeout_at_the_deadline_serves_the_waiter(void **state)
+{
+  static const char *const names[] = { "#a", NULL };
+  struct ReplayState *rs;
+  int i;
+
+  for (i = 0; i < 48; i++) {
+    rs = catchup(i, names);
+    assert_non_null(rs);
+    assert_true(rs->leg_pending);
+    assert_non_null(request_of(i));
+  }
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+  assert_int_equal(lines_sent, 48);
+
+  rs = catchup(48, names);                 /* the 49th */
+  assert_non_null(rs);
+  assert_true(rs->leg_pending);
+  assert_null(request_of(48));
+  assert_int_equal(rs->slot_deadline, T0 + 5);
+  assert_int_equal(fed_legs_deferred, 1);
+  assert_int_equal(lines_sent, 48);
+
+  CurrentTime = T0 + 5;
+  timer_run();
+  for (i = 0; i < 48; i++) {
+    assert_null(request_of(i));            /* timed out, slot given back */
+    assert_null(cli_replay(&cl[i]));       /* its catch-up is done */
+    assert_true(was_sent(i, "evilnet.github.io/chathistory-partial"));
+  }
+  assert_non_null(request_of(48));         /* asked at 1005 */
+  assert_int_equal(lines_sent, 49);
+  assert_int_equal(fed_legs_unasked, 0);
+  assert_ptr_equal(cli_replay(&cl[48]), rs);
+  assert_true(rs->leg_pending);
+  assert_false(was_sent(48, "BATCH"));     /* nothing sent yet */
+  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS - 1);
+
+  CurrentTime = T0 + 10;                   /* its own request times out */
+  timer_run();
+  assert_null(cli_replay(&cl[48]));
+  assert_true(was_sent(48, "evilnet.github.io/chathistory-partial"));
+  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(a_timeout_at_the_deadline_serves_the_waiter, setup, teardown),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* What a catch-up is not meant to reach                               */
+/* ------------------------------------------------------------------ */
+
+static void never(const char *what) __attribute__((noreturn));
+static void never(const char *what)
+{
+  fail_msg("%s reached", what);
+  abort();
+}
+
+void history_free_targets(struct HistoryTarget *p0) { never("history_free_targets"); }
+void history_pm_identity(struct Client *p0, char *p1, size_t p2) { never("history_pm_identity"); }
+int history_pm_identity_matches(struct Client *p0, const char *p1, size_t p2) { never("history_pm_identity_matches"); }
+int history_identity_pm_targets(const char *p0, uint64_t p1, uint64_t p2, int p3, int p4, struct HistoryTarget **p5, history_target_filter_fn p6, void *p7) { never("history_identity_pm_targets"); }
+int history_between_descending(const char *p0, enum HistoryRefType p1, const char *p2, enum HistoryRefType p3, const char *p4) { never("history_between_descending"); }
+int history_msgid_ref_timestamp(const char *p0, const char *p1, char *p2) { never("history_msgid_ref_timestamp"); }
+int history_redact_lookup(struct HistoryRedactLookup *p0, const char *p1, const char *p2, int p3) { never("history_redact_lookup"); }
+void history_redact_lookup_close(struct HistoryRedactLookup *p0) { never("history_redact_lookup_close"); }
+struct HistoryRedactLookup *history_redact_lookup_open(void) { never("history_redact_lookup_open"); }

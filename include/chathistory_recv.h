@@ -199,10 +199,12 @@ extern int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out);
  * SEARCH's parts and REDACT lookups do: @a held says the request was kept
  * out of the reserve (0: not tried yet, or it got a slot).  @a deadline is
  * the leg's absolute end of waiting (unix seconds; 0: it has not waited;
- * < 0: it may not wait at all), @a now the time.  A leg whose wait has run
- * out goes with its local rows, partial, without asking, even with a slot
- * free: it has spent its time.  Else one not held asks; one held waits for
- * a slot, unless it may not wait.
+ * < 0: it may not wait at all), @a now the time.  A leg not held asks,
+ * whatever its deadline: at or past it the leg is tried once more, and a
+ * slot open then is its own -- the timeout that ends a wait is often the
+ * one that frees the slot.  One held waits for a slot, unless it may not
+ * wait or its wait has run out: then it goes with its local rows, partial,
+ * unasked.
  * @return RCV_LEG_ASK, RCV_LEG_WAIT or RCV_LEG_LOCAL. */
 enum { RCV_LEG_LOCAL = -1, RCV_LEG_WAIT = 0, RCV_LEG_ASK = 1 };
 extern int rcv_catchup_leg_slot(int held, int64_t deadline, int64_t now);

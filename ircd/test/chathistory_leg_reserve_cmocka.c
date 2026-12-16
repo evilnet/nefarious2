@@ -7,11 +7,12 @@
  * fewer free a leg that a store would answer is DEFERRED and takes no
  * slot; with one more free it is asked (PENDING) and takes one; an
  * on-demand page (start_fed_query) still gets one of the 16; a leg that
- * only wants its rows' children asked is never held; and a leg past its
- * wait's deadline asks nothing, whatever is free.  The STATS counters of
- * legs that waited and of legs that went unasked for want of a slot are
- * checked on the way.  replay.c's queue and its timer are
- * replay_slot_cmocka's.
+ * only wants its rows' children asked is never held; and a leg at or past
+ * its wait's deadline is tried once more -- asked when a slot past the
+ * reserve is open, its local rows, partial, when it is still held.  The
+ * STATS counters of legs that waited and of legs that went unasked for
+ * want of a slot are checked on the way.  replay.c's queue and its timer
+ * are replay_slot_cmocka's, and the two together catchup_slots_cmocka's.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
@@ -370,20 +371,51 @@ static void a_children_only_leg_is_not_held(void **state)
   assert_int_equal(lines_sent, 1);
 }
 
-/** Past its deadline a leg asks nothing, with every slot free: its local
- * rows, partial, counted as unasked. */
-static void past_the_deadline_nothing_is_asked(void **state)
+/** At its deadline a leg is tried once more: with a slot past the reserve
+ * open (the timeout that ended its wait freed it) it is asked and takes
+ * it, as it would have a second earlier. */
+static void at_the_deadline_a_leg_asks_once(void **state)
+{
+  struct HistoryMessage *out;
+  int flags;
+
+  free_slots(FED_SLOTS_RESERVE + 1);
+  CurrentTime = T0 + 5;
+  assert_int_equal(leg(T0 + 5, &out, &flags), REPLAY_LEG_PENDING);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+  assert_int_equal(lines_sent, 1);
+  assert_int_equal(fed_legs_unasked, 0);
+}
+
+/** So is one past it (a catch-up kept behind the user's own page meanwhile). */
+static void past_the_deadline_a_leg_asks_once(void **state)
+{
+  struct HistoryMessage *out;
+  int flags;
+
+  free_slots(MAX_FED_REQUESTS);
+  CurrentTime = T0 + 60;
+  assert_int_equal(leg(T0 + 5, &out, &flags), REPLAY_LEG_PENDING);
+  assert_int_equal(lines_sent, 1);
+  assert_int_equal(fed_legs_unasked, 0);
+}
+
+/** At its deadline and still held: its local rows, partial, counted as
+ * unasked, and the caller is told it went unasked. */
+static void at_the_deadline_a_leg_still_held_goes_local(void **state)
 {
   struct HistoryMessage *out;
   int flags, n;
 
-  free_slots(MAX_FED_REQUESTS);
+  free_slots(FED_SLOTS_RESERVE);
   CurrentTime = T0 + 5;
   n = leg(T0 + 5, &out, &flags);
   assert_int_equal(n, 3);
   assert_true(flags & REPLAY_PARTIAL);
-  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
+  assert_true(flags & REPLAY_UNASKED);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
   assert_int_equal(lines_sent, 0);
+  assert_int_equal(fed_legs_deferred, 0);
   assert_int_equal(fed_legs_unasked, 1);
   history_free_messages(out);
 }
@@ -399,6 +431,7 @@ static void a_leg_that_may_not_wait_goes_local(void **state)
   n = leg(-1, &out, &flags);
   assert_int_equal(n, 3);
   assert_true(flags & REPLAY_PARTIAL);
+  assert_true(flags & REPLAY_UNASKED);
   assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
   assert_int_equal(lines_sent, 0);
   assert_int_equal(fed_legs_deferred, 0);
@@ -415,7 +448,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_leg_within_its_wait_is_asked, setup, teardown),
     cmocka_unit_test_setup_teardown(a_page_takes_a_reserve_slot, setup, teardown),
     cmocka_unit_test_setup_teardown(a_children_only_leg_is_not_held, setup, teardown),
-    cmocka_unit_test_setup_teardown(past_the_deadline_nothing_is_asked, setup, teardown),
+    cmocka_unit_test_setup_teardown(at_the_deadline_a_leg_asks_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(past_the_deadline_a_leg_asks_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(at_the_deadline_a_leg_still_held_goes_local, setup, teardown),
     cmocka_unit_test_setup_teardown(a_leg_that_may_not_wait_goes_local, setup, teardown),
   };
 

@@ -842,10 +842,10 @@ static void slot_wait(struct Client *sptr, struct ReplayState *rs)
 }
 
 /** The deadline @a rs's next leg passes to chathistory_replay_leg: the
- * one it has when it waits already (a timeout changed meanwhile moves
- * nothing, as for a federated leg), else -1 when it may not wait (an
- * earlier wait of this catch-up ran out, or there is no timeout), else 0
- * (it has not waited). */
+ * one it has when it waits already, reached or not (a timeout changed
+ * meanwhile moves nothing, as for a federated leg), else -1 when it may
+ * not wait (an earlier wait of this catch-up ran out, or there is no
+ * timeout), else 0 (it has not waited). */
 static time_t slot_deadline_for(const struct ReplayState *rs)
 {
   if (rs->slot_deadline > 0)
@@ -855,11 +855,14 @@ static time_t slot_deadline_for(const struct ReplayState *rs)
   return 0;
 }
 
-/** The leg of @a rs is done waiting (asked, local, or skipped): a wait
- * that ran out stops every later leg of this catch-up from waiting. */
-static void slot_wait_done(struct ReplayState *rs)
+/** The leg of @a rs is done waiting (asked, local, or skipped).  @a unasked:
+ * it was still held out of the reserve (REPLAY_UNASKED; for a skipped
+ * target, no slot is open for it now).  A wait that ran out that way stops
+ * every later leg of this catch-up from waiting; one met at its deadline,
+ * by a slot the timeout that ended it freed, does not. */
+static void slot_wait_done(struct ReplayState *rs, int unasked)
 {
-  if (rs->slot_deadline > 0 && CurrentTime >= rs->slot_deadline)
+  if (rs->slot_deadline > 0 && unasked && CurrentTime >= rs->slot_deadline)
     rs->slot_gave_up = 1;
   rs->slot_deadline = 0;
 }
@@ -946,7 +949,8 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
     /* Verify channel still exists and user is still a member */
     chptr = FindChannel(channame);
     if (!chptr || !find_member_link(chptr, sptr)) {
-      slot_wait_done(rs);   /* a wait for it ends with it */
+      /* a wait for it ends with it */
+      slot_wait_done(rs, !chathistory_catchup_slot_open());
       continue;
     }
 
@@ -991,7 +995,7 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
         slot_wait(sptr, rs);
         return -1;
       }
-      slot_wait_done(rs);
+      slot_wait_done(rs, (flags & REPLAY_UNASKED) != 0);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;
@@ -1034,7 +1038,8 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 
     /* Check if this PM target involves us */
     if (!strchr(tgt->target, ':') || !is_pm_target_for_client(tgt->target, sptr)) {
-      slot_wait_done(rs);   /* a wait for it ends with it */
+      /* a wait for it ends with it */
+      slot_wait_done(rs, !chathistory_catchup_slot_open());
       continue;
     }
 
@@ -1057,7 +1062,7 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
         slot_wait(sptr, rs);
         return -1;
       }
-      slot_wait_done(rs);
+      slot_wait_done(rs, (flags & REPLAY_UNASKED) != 0);
       if (count == REPLAY_LEG_PENDING) {
         rs->leg_pending = 1;
         rs->leg_seq = seq;

@@ -536,8 +536,8 @@ extern void history_recv_alive_hold(int held);
  * store the id names, or from one that no longer owed them);
  * then "Federation catch-up legs: waited for a slot N, unasked for want
  * of one N" (bouncer catch-up legs the reserve held out, each once; and
- * legs sent as their local rows, partial, because their wait ran out or
- * they could not wait). */
+ * legs sent as their local rows, partial, because they were still held
+ * out when their wait had run out, or could not wait). */
 extern void chathistory_fed_report(struct Client *to);
 
 #ifdef USE_ROCKSDB
@@ -1103,10 +1103,13 @@ extern void history_report_store_info(struct Client *to);
  * (REPLAY_LEG_DEFERRED, nothing kept): the caller asks again when one
  * frees (replay_fed_slot_freed) or at @a slot_deadline, the leg's one
  * absolute end of waiting (0: it has not waited yet; < 0: it may not
- * wait), past which the leg is its local rows, partial, unasked
+ * wait).  At or past it the leg is tried once more: asked when a slot
+ * past the reserve is open, else its local rows, partial, unasked
  * (rcv_catchup_leg_slot).
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
- * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener.
+ * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener;
+ *   REPLAY_UNASKED (with REPLAY_PARTIAL) when the leg went unasked for
+ *   want of a slot, with no rows too.
  * @return Row count (0 = nothing to replay), -1 on error,
  *   REPLAY_LEG_PENDING or REPLAY_LEG_DEFERRED. */
 extern int chathistory_replay_leg(struct Client *sptr, const char *target,

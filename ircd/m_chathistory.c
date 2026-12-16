@@ -2312,8 +2312,8 @@ static unsigned long fed_started_why[FED_WHY_COUNT];
 static unsigned long fed_slot_misses;
 /** Bouncer catch-up legs that waited for a request slot past the reserve
  * (each once, however often it waited), and legs that went out as their
- * local rows, unasked, for want of one: a wait that ran out, or one that
- * may not wait (chathistory_replay_leg). */
+ * local rows, unasked, for want of one: still held out when the wait had
+ * run out, or when it might not wait (chathistory_replay_leg). */
 static unsigned long fed_legs_deferred, fed_legs_unasked;
 /** Pages federated for their context only whose peers held a row inside
  * the page's own (received) span that this store lacks: a sign that a
@@ -8477,7 +8477,7 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
   struct HistoryMessage *messages = NULL;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
-  int count, complete, partial = 0, why;
+  int count, complete, partial = 0, unasked = 0, why;
 
   *out = NULL;
   *flags = 0;
@@ -8513,12 +8513,11 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
 
     /* A catch-up leg leaves the reserve to on-demand pages: held out of it
      * (fed_start_held), it waits for a slot -- the caller asks again when
-     * one frees or its deadline comes -- and once the wait has run out it
-     * goes with its local rows, partial, without asking
-     * (rcv_catchup_leg_slot). */
-    if (rcv_catchup_leg_slot(0, slot_deadline, CurrentTime) != RCV_LEG_ASK) {
-      fed_legs_unasked++;   /* its wait ran out */
-    } else if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
+     * one frees or its deadline comes.  It is tried whatever its deadline,
+     * so a slot open at or past the deadline is still taken; one still held
+     * then, or that may not wait, goes with its local rows, partial,
+     * unasked (rcv_catchup_leg_slot). */
+    if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
       ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
       fed_start_keep_reserve = 1;
       req = start_fed_query_ex(sptr, target, target, "LATEST", ref, limit,
@@ -8531,7 +8530,8 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
           history_free_messages(messages);
           return REPLAY_LEG_DEFERRED;
         }
-        fed_legs_unasked++;   /* it may not wait */
+        fed_legs_unasked++;   /* its wait ran out, or it may not wait */
+        unasked = 1;
       }
       fed_count(req, why);
       missed = fed_start_missed() || fed_start_held;
@@ -8562,13 +8562,15 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
     count = redact_filter_messages(target, &messages, count, NULL);
     count = presence_filter_messages(sptr, target, &messages, count, 0);
   }
+  if (unasked)   /* told with no rows too: the caller's wait ran out */
+    *flags = REPLAY_UNASKED | (partial ? REPLAY_PARTIAL : 0);
   if (count <= 0 || !messages) {
     if (messages)
       history_free_messages(messages);
     return 0;
   }
   *out = messages;
-  *flags = (complete && !partial ? REPLAY_COMPLETE : 0) | (partial ? REPLAY_PARTIAL : 0);
+  *flags |= (complete && !partial ? REPLAY_COMPLETE : 0) | (partial ? REPLAY_PARTIAL : 0);
   return count;
 }
 

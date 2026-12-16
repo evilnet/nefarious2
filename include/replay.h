@@ -61,6 +61,12 @@ enum ReplayPhase {
  * it.  Always with REPLAY_PARTIAL; a leg that is partial because a store is
  * away (never asked) does not carry it. */
 #define REPLAY_TIMED_OUT 4
+/** chathistory_replay_leg only: the leg wanted the other stores and went
+ * unasked for want of a request slot past the reserve -- still held out
+ * when its wait had run out, or when it might not wait.  With
+ * REPLAY_PARTIAL as its rows carry it, and given with no rows too (the
+ * return is 0 then). */
+#define REPLAY_UNASKED 8
 
 /** chathistory_replay_leg: the leg was federated; its page comes
  * through replay_leg_done (W5 Push F, I-2). */
@@ -114,9 +120,11 @@ struct ReplayState {
   /** The current leg waits for a federation request slot until this
    * absolute time (0: it does not), set once at its first wait.
    * leg_pending is set meanwhile, with a leg_seq of its own that no
-   * federated leg carries; a freed slot or the deadline lets it go on. */
+   * federated leg carries; a freed slot or the deadline lets it go on,
+   * and it is tried once more under this deadline. */
   time_t slot_deadline;
-  /** A wait of this catch-up ran out: no later leg waits for a slot. */
+  /** A wait of this catch-up ran out -- its leg, tried at the deadline,
+   * was still held out and went unasked: no later leg waits for a slot. */
   int slot_gave_up;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
   int pm_fed_legs;
@@ -242,7 +250,8 @@ extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *
  * the caller, which may be walking the request table.  Each goes on when a
  * slot past the reserve is free (chathistory_catchup_slot_open) or its wait is over;
  * the others keep waiting, and a wait that runs out with no slot freed is
- * looked at when it does. */
+ * looked at when it does -- its leg is tried once more then, and takes a
+ * slot that a request timing out in that same second gave back. */
 extern void replay_fed_slot_freed(void);
 
 /** The row types a history page read now for @a sptr may carry, as a bit

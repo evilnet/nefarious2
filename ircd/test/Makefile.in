@@ -163,6 +163,7 @@ CMOCKA_TESTPROGS = \
 	alloc_nomem_cmocka \
 	chathistory_search_job_cmocka \
 	chathistory_leg_reserve_cmocka \
+	catchup_slots_cmocka \
 	persistence_cmocka
 
 CMOCKA_LIBS = -lcmocka
@@ -317,6 +318,7 @@ DEP_SRC = \
 	alloc_nomem_cmocka.c \
 	chathistory_search_job_cmocka.c \
 	chathistory_leg_reserve_cmocka.c \
+	catchup_slots_cmocka.c \
 	persistence_cmocka.c \
 	crdt_hlc_cmocka.c \
 	db_api_cmocka.c \
@@ -1128,6 +1130,20 @@ chathistory_leg_reserve_cmocka.o: ${srcdir}/chathistory_leg_reserve_cmocka.c ../
 
 chathistory_leg_reserve_cmocka: $(CHATHISTORY_LEG_RESERVE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_LEG_RESERVE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# catchup_slots tests - bouncer catch-ups sharing the request slots, end
+# to end: the reserve rule (the real m_chathistory.c), the queue of legs
+# waiting for a slot (the real replay.c) and the timer queue (the real
+# ircd_events.c) in one program, included and garbage-collected; the
+# store, the storage server and the clients are the test's.
+CATCHUP_SLOTS_CMOCKA_OBJS = catchup_slots_cmocka.o \
+	../chathistory_merge.o ../chathistory_ref.o ../chathistory_recv.o \
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o ../stale.o
+catchup_slots_cmocka.o: ${srcdir}/catchup_slots_cmocka.c ../ircd_events.c ../replay.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/catchup_slots_cmocka.c
+
+catchup_slots_cmocka: $(CATCHUP_SLOTS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CATCHUP_SLOTS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
 # chathistory_absence tests - the storage-server absence table and the
 # partial decision over it: an absent store is forgotten after

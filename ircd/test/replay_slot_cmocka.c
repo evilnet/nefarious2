@@ -7,9 +7,11 @@
  * nothing, and the queue's timer never re-arms at a time already past (it
  * used to spin there inside timer_run).  A wait is keyed by its own number:
  * an entry left by a catch-up that is gone never matches a new wait of the
- * same client.  A freed slot lets the first waiter go at once.  A wait that
- * runs out stops every later leg of that catch-up from waiting, and a wait
- * for a target skipped on its retry does not pass to the next one.  Two
+ * same client.  A freed slot lets the first waiter go at once.  At its
+ * deadline a leg is tried once more, under that deadline: a wait that ran
+ * out with the leg still unasked stops every later leg of that catch-up
+ * from waiting, one met at its deadline does not, and a wait for a target
+ * skipped on its retry does not pass to the next one.  Two
  * waiters and one slot go in the order they came, one that waits again
  * behind the one still waiting; a catch-up suspended behind an on-demand
  * page goes on when the page is done; a PM leg waits for its own pair; a
@@ -55,6 +57,7 @@ static char leg_target[MAX_LEGS][32];
 static struct Client *leg_client[MAX_LEGS];
 static time_t leg_deadline[MAX_LEGS];
 static int answer[MAX_LEGS];     /**< what call n answers (0: nothing to replay) */
+static int answer_flags[MAX_LEGS];   /**< and the flags it gives */
 static const char *gone;         /**< a channel that is no longer there */
 
 static void never(const char *what)
@@ -118,7 +121,7 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
   leg_deadline[legs] = slot_deadline;
   leg_client[legs] = sptr;
   *out = NULL;
-  *flags = 0;
+  *flags = answer_flags[legs];
   if (answer[legs] == REPLAY_LEG_PENDING && slot_open > 0)
     slot_open--;
   else if (answer[legs] == REPLAY_LEG_DEFERRED)
@@ -205,6 +208,7 @@ static int setup(void **state)
   slot_open = 0;
   legs = 0;
   memset(answer, 0, sizeof answer);
+  memset(answer_flags, 0, sizeof answer_flags);
   gone = NULL;
   return 0;
 }
@@ -230,7 +234,7 @@ static int teardown(void **state)
 /* ------------------------------------------------------------------ */
 
 /** The deadline is set once: raising the timeout while a leg waits moves
- * nothing, and at the deadline the leg goes on once, unasked -- no spin. */
+ * nothing, and at the deadline the leg goes on once -- no spin. */
 static void a_raised_timeout_moves_no_deadline(void **state)
 {
   static const char *const names[] = { "#a", NULL };
@@ -274,8 +278,8 @@ static void a_lowered_timeout_moves_no_deadline(void **state)
 }
 
 /** No timeout any more while a leg waits: the wait it has keeps its
- * deadline, and at it the leg goes on with its local rows -- it is not
- * asked as a leg that never waited would be. */
+ * deadline, and at it the leg is tried under that deadline -- not as one
+ * that never waited (0), nor as one that may not wait (-1). */
 static void a_timeout_turned_off_keeps_the_deadline(void **state)
 {
   static const char *const names[] = { "#a", NULL };
@@ -288,7 +292,7 @@ static void a_timeout_turned_off_keeps_the_deadline(void **state)
   CurrentTime = T0 + 5;
   timer_run();
   assert_int_equal(legs, 2);
-  assert_int_equal(leg_deadline[1], T0 + 5);     /* not -1: not asked */
+  assert_int_equal(leg_deadline[1], T0 + 5);     /* neither 0 nor -1 */
 }
 
 /** An entry left by a catch-up that is gone never matches the new wait of
@@ -342,7 +346,9 @@ static void a_freed_slot_lets_the_waiter_go(void **state)
   assert_int_equal(leg_deadline[1], T0 + 5);
 }
 
-/** A wait that ran out: the next leg of the catch-up may not wait (-1). */
+/** A wait that ran out -- the leg tried at its deadline and still found no
+ * slot, so it went unasked: the next leg of the catch-up may not wait
+ * (-1). */
 static void after_a_wait_runs_out_no_leg_waits(void **state)
 {
   static const char *const names[] = { "#a", "#b", NULL };
@@ -350,6 +356,7 @@ static void after_a_wait_runs_out_no_leg_waits(void **state)
 
   (void)state;
   answer[0] = REPLAY_LEG_DEFERRED;
+  answer_flags[1] = REPLAY_PARTIAL | REPLAY_UNASKED;   /* #a at its deadline */
   rs = catchup(names);
   replay_continue(&cl);
   CurrentTime = T0 + 5;
@@ -358,6 +365,36 @@ static void after_a_wait_runs_out_no_leg_waits(void **state)
   assert_string_equal(leg_target[2], "#b");
   assert_int_equal(leg_deadline[2], -1);
   (void)rs;
+}
+
+/** A wait met at its very deadline -- the leg tried then got its slot (the
+ * timeout that ended the wait freed one) -- did not run out: the next leg
+ * of the catch-up may wait again, with a deadline of its own. */
+static void a_wait_met_at_its_deadline_is_no_give_up(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* #a waits */
+  answer[1] = REPLAY_LEG_PENDING;      /* #a at its deadline: asked */
+  answer[2] = REPLAY_LEG_DEFERRED;     /* #b waits */
+  rs = catchup(names);
+  replay_continue(&cl);
+  CurrentTime = T0 + 5;
+  slot_open = 1;                       /* the timeout freed one */
+  timer_run();
+  assert_int_equal(legs, 2);
+  assert_int_equal(leg_deadline[1], T0 + 5);
+  assert_true(rs->leg_pending);        /* its request is out */
+  assert_false(rs->slot_gave_up);
+
+  CurrentTime = T0 + 6;
+  replay_leg_done(&cl, rs->leg_seq, "#a", NULL, 0, 0, 0);
+  assert_int_equal(legs, 3);
+  assert_string_equal(leg_target[2], "#b");
+  assert_int_equal(leg_deadline[2], 0);    /* it may wait: not -1 */
+  assert_true(rs->slot_deadline > T0 + 6);
 }
 
 /** No timeout: a leg may not wait at all. */
@@ -393,8 +430,8 @@ static void a_skipped_target_takes_its_wait(void **state)
   assert_int_equal(leg_deadline[1], 0);
 }
 
-/** A target skipped after its wait ran out still ran out: the next leg
- * may not wait. */
+/** A target skipped after its wait ran out, with still no slot open, ran
+ * out: the next leg may not wait. */
 static void a_target_skipped_past_its_wait_still_ran_out(void **state)
 {
   static const char *const names[] = { "#a", "#b", NULL };
@@ -409,6 +446,25 @@ static void a_target_skipped_past_its_wait_still_ran_out(void **state)
   assert_int_equal(legs, 2);
   assert_string_equal(leg_target[1], "#b");
   assert_int_equal(leg_deadline[1], -1);
+}
+
+/** A target skipped at its deadline when a slot is open did not run out
+ * (its leg would have been asked): the next leg is a first try. */
+static void a_target_skipped_at_its_deadline_with_a_slot_open(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;
+  catchup(names);
+  replay_continue(&cl);
+  gone = "#a";
+  CurrentTime = T0 + 5;
+  slot_open = 1;
+  timer_run();
+  assert_int_equal(legs, 2);
+  assert_string_equal(leg_target[1], "#b");
+  assert_int_equal(leg_deadline[1], 0);
 }
 
 /** Two waiters, one slot: the first queued goes first.  Its leg finds no
@@ -492,6 +548,44 @@ static void a_suspended_catchup_goes_on_after_the_page(void **state)
   assert_int_equal(leg_deadline[1], T0 + 5);
 }
 
+/** A catch-up suspended behind an on-demand page that ends after the
+ * wait's deadline: the leg is tried once under that deadline, and a slot
+ * open then is its own -- the catch-up has not given up. */
+static void a_suspended_catchup_past_its_deadline_asks_once(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs, *page;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* #a waits */
+  answer[1] = REPLAY_LEG_PENDING;      /* #a after the page: asked */
+  rs = catchup(names);
+  replay_continue(&cl);
+  page = (struct ReplayState *)calloc(1, sizeof(*page));
+  page->phase = REPLAY_PHASE_SINGLE;
+  page->resume = rs;
+  cli_replay(&cl) = page;              /* the user's own page, in front */
+
+  CurrentTime = T0 + 5;
+  timer_run();                         /* the deadline: not behind the page */
+  assert_int_equal(legs, 1);
+  assert_false(rs->leg_pending);
+
+  CurrentTime = T0 + 7;
+  slot_open = 1;
+  replay_cancel(&cl);                  /* the page is done, past the deadline */
+  assert_ptr_equal(cli_replay(&cl), rs);
+  replay_continue(&cl);
+  assert_int_equal(legs, 2);
+  assert_string_equal(leg_target[1], "#a");
+  assert_int_equal(leg_deadline[1], T0 + 5);
+  assert_true(rs->leg_pending);        /* asked */
+  assert_false(rs->slot_gave_up);
+  replay_leg_done(&cl, rs->leg_seq, "#a", NULL, 0, 0, 0);
+  assert_int_equal(legs, 3);
+  assert_int_equal(leg_deadline[2], 0);    /* #b may wait */
+}
+
 /** A PM leg that waits is the same pair again when it goes on, not the
  * next one. */
 static void a_pm_leg_waits_for_its_own_pair(void **state)
@@ -573,11 +667,14 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_stale_wait_never_matches_a_new_one, setup, teardown),
     cmocka_unit_test_setup_teardown(a_freed_slot_lets_the_waiter_go, setup, teardown),
     cmocka_unit_test_setup_teardown(after_a_wait_runs_out_no_leg_waits, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wait_met_at_its_deadline_is_no_give_up, setup, teardown),
     cmocka_unit_test_setup_teardown(with_no_timeout_no_leg_waits, setup, teardown),
     cmocka_unit_test_setup_teardown(a_skipped_target_takes_its_wait, setup, teardown),
     cmocka_unit_test_setup_teardown(a_target_skipped_past_its_wait_still_ran_out, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_target_skipped_at_its_deadline_with_a_slot_open, setup, teardown),
     cmocka_unit_test_setup_teardown(two_waiters_one_slot_go_in_order, setup, teardown),
     cmocka_unit_test_setup_teardown(a_suspended_catchup_goes_on_after_the_page, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_suspended_catchup_past_its_deadline_asks_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pm_leg_waits_for_its_own_pair, setup, teardown),
     cmocka_unit_test_setup_teardown(a_wait_after_a_granted_one_has_its_own_deadline, setup, teardown),
   };
