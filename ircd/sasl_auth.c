@@ -1477,12 +1477,30 @@ static int sasl_login_apply(struct Client *sptr, const char *account,
        * DIFFERENT id never gets here (step 0).  The network learns it from
        * the next burst -- an unmodified hop drops a same-name AC, so an
        * announcement waits for the hops (deferred-items). */
-      ircd_strncpy(cli_user(sptr)->kc_id, cli_saslkcid(sptr),
-                   sizeof(cli_user(sptr)->kc_id));
-      if (bounce_get_session(sptr))   /* the session, its members, the network */
-        bounce_session_adopt_kc_id(bounce_get_session(sptr), cli_saslkcid(sptr));
-      else
+      struct BouncerSession *session = bounce_get_session(sptr);
+
+      if (!session) {
+        ircd_strncpy(cli_user(sptr)->kc_id, cli_saslkcid(sptr),
+                     sizeof(cli_user(sptr)->kc_id));
         bounce_sync_alias_identity(sptr);
+      } else if (id_live && kc_id && 0 == strcmp(kc_id, cli_saslkcid(sptr))) {
+        /* A session takes an id only from a login that proved it in this
+         * very exchange: Keycloak confirmed it now (a grant, a lookup,
+         * introspection) and it is the id being adopted.  Never the id the
+         * record kept from an earlier login of this connection (step 1
+         * keeps it, with its mark), a cached answer, a token checked
+         * locally or a relayed login that names none: a deleted user's
+         * device, attached to the id-less session of the account's new
+         * owner, would tie that session to its id by logging in again, and
+         * the owner's own logins would then be refused beside it.  The
+         * member's own copy is not written without the adoption either:
+         * a member's id speaks for a session that has none
+         * (bounce_session_kc_id()).  The session, its members, the
+         * network: */
+        ircd_strncpy(cli_user(sptr)->kc_id, cli_saslkcid(sptr),
+                     sizeof(cli_user(sptr)->kc_id));
+        bounce_session_adopt_kc_id(session, cli_saslkcid(sptr));
+      }
     }
   }
 

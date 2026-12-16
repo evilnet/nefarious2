@@ -14762,8 +14762,8 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
    * is (bounce_session_adopt_kc_id).  Only an id Keycloak itself confirmed
    * at this login (cli_saslkcidlive): a cached login of a deleted user
    * would otherwise give its id to the new owner's session, and the new
-   * owner's next confirmed login would end that session as the deleted
-   * user's (#330 review). */
+   * owner's own logins would then be refused beside it as another
+   * user's (BOUNCE_RESUME_REJECT_KC_CONFLICT). */
   if (account_id_valid(login_kc_id) && cli_saslkcidlive(sptr))
     bounce_session_adopt_kc_id(session, login_kc_id);
 

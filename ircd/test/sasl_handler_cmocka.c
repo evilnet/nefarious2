@@ -4193,6 +4193,84 @@ static void reauth_refresh_record(void **state)
   assert_string_equal(cli_user(c)->kc_id, xid);       /* adopted, as before */
 }
 
+/** A same-name re-login of a connection in a bouncer session that has no
+ * Keycloak id gives the session an id only when this very exchange proved
+ * it: Keycloak confirmed it now (introspection, a grant).  A token checked
+ * locally is a claim -- a deleted user's token still passes -- and a
+ * password answered from the cache is no proof at all; nor does the id the
+ * connection's first login carried count, however that login was
+ * confirmed.  Otherwise a deleted user's device, attached to the id-less
+ * session of the account's new owner, would tie that session to its id
+ * by logging in again, and the owner's own logins would be refused beside
+ * it.  The member's own id is not written either: a member's id speaks
+ * for a session that has none (bounce_session_kc_id()).  The re-login
+ * itself succeeds as before. */
+static void relogin_gives_a_session_only_an_id_proved_now(void **state)
+{
+  char xid[ACCOUNT_ID_LEN + 1], data[300];
+  struct Client *p, *a;
+  struct fake *f;
+  int adopts, requests;
+
+  sasl_init_once();
+  reauth_setting = "same";        /* PLAIN may go again, for the same account */
+  user_id("xavier", xid);
+
+  /* The primary of a session with no id, logged in through services. */
+  p = new_logged_in(160, "nn", "xavier", "", 0);
+  f = fake_of(p);
+  fsess.members[0] = p;
+  adopts = fx.adopts;
+
+  token_for("xavier", "xavier");
+  oauth_exchange(p, LOCAL);                     /* a token checked locally */
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  assert_int_equal(fx.adopts, adopts);
+  assert_string_equal(cli_user(p)->kc_id, "");
+
+  first_login(161, "xavier", "xavpw", 1);       /* fills the cache */
+  requests = kc_requests;
+  f->n_numerics = 0;
+  plain_b64("xavier", "xavpw", data);
+  assert_int_equal(authenticate(p, "PLAIN"), 0);
+  assert_int_equal(authenticate(p, data), 0);   /* answered from the cache */
+  assert_int_equal(kc_requests, requests);
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  assert_int_equal(fx.adopts, adopts);
+  assert_string_equal(cli_user(p)->kc_id, "");
+
+  f->n_numerics = 0;
+  oauth_exchange(p, INTROSPECT);                /* Keycloak confirms it now */
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  assert_int_equal(fx.adopts, adopts + 1);
+  assert_string_equal(cli_user(p)->kc_id, xid);
+
+  /* A device whose FIRST login Keycloak confirmed, now in a session with
+   * no id (the alias setup gave it the primary's face, which carries
+   * none).  Its record keeps that id and its mark; a re-login that proves
+   * nothing now does not hand the id to the session. */
+  memset(&fsess, 0, sizeof(fsess));
+  a = new_logged_in(162, "nn", "xavier", xid, 1);
+  cli_user(a)->kc_id[0] = '\0';
+  f = fake_of(a);
+  fsess.members[0] = a;
+  adopts = fx.adopts;
+
+  token_for("xavier", "xavier");
+  oauth_exchange(a, LOCAL);
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  assert_string_equal(cli_saslkcid(a), xid);    /* its own record, kept */
+  assert_int_equal(cli_saslkcidlive(a), 1);
+  assert_int_equal(fx.adopts, adopts);
+  assert_string_equal(cli_user(a)->kc_id, "");
+
+  f->n_numerics = 0;
+  oauth_exchange(a, INTROSPECT);
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
+  assert_int_equal(fx.adopts, adopts + 1);
+  assert_string_equal(cli_user(a)->kc_id, xid);
+}
+
 /** Names the ircd's casemapping folds together but Keycloak does not
  * (rfc1459: [ and {) are different accounts: refused whatever the ids
  * say, and no id is adopted onto the login or its session. */
@@ -6771,6 +6849,7 @@ int main(void)
     cmocka_unit_test_setup(reauth_same_account_refreshes, setup),
     cmocka_unit_test_setup(reauth_id_table, setup),
     cmocka_unit_test_setup(reauth_session_members, setup),
+    cmocka_unit_test_setup(relogin_gives_a_session_only_an_id_proved_now, setup),
     cmocka_unit_test_setup(reauth_while_registration_waits, setup),
     cmocka_unit_test_setup(reauth_after_services_login_refused, setup),
     cmocka_unit_test_setup(reauth_failed_or_aborted_keeps_login, setup),

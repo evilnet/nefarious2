@@ -13,6 +13,9 @@
  * session ends the same way and the caller exits the ghost once it has
  * relayed the change.
  *
+ * A session without a Keycloak id takes the id of a login that joins it
+ * only when Keycloak itself confirmed that id at the login.
+ *
  * An oper grant (BS O) names the Keycloak user of the session it was made
  * on, and a record of another user's session does not take it; a clear
  * names nobody and reaches every record under the session id.  A session
@@ -995,13 +998,24 @@ static void a_clear_reaches_every_record_under_the_session_id(void **state)
 /* A session takes a Keycloak id: the stored grant, and nothing else   */
 /* ------------------------------------------------------------------ */
 
-/** No line of @a tok whose text begins with @a start was sent. */
+/** The lines sent that begin with @a start. */
 static int lines_starting(const char *start)
 {
   int i, n = 0;
 
   for (i = 0; i < nlines; i++)
     if (0 == strncmp(lines[i], start, strlen(start)))
+      n++;
+  return n;
+}
+
+/** The lines sent that contain @a part. */
+static int lines_with(const char *part)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], part))
       n++;
   return n;
 }
@@ -1147,6 +1161,156 @@ static void a_grant_of_another_user_goes_when_the_record_takes_an_id(void **stat
   assert_int_equal(mode_changes, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* A session takes its joining login's id: only a confirmed one        */
+/* ------------------------------------------------------------------ */
+
+/** A record of dave's session that names no primary (its primary went;
+ * the registration's orphan reclaim attaches to it), with no id. */
+static struct BouncerSession *unnamed_record(void)
+{
+  struct BouncerSession *s = MyCalloc(1, sizeof(*s));
+
+  ircd_strncpy(s->hs_account, "xavier", ACCOUNTLEN + 1);
+  ircd_strncpy(s->hs_sessid, SID, BOUNCER_SESSID_LEN);
+  generate_token(s->hs_token);
+  s->hs_state = BOUNCE_ACTIVE;
+  ircd_strncpy(s->hs_origin, cli_yxx(&me), sizeof(s->hs_origin));
+  s->hs_hold_override = -1;
+  s->hs_created = s->hs_last_active = CurrentTime - 600;
+  token_hash_add(s);
+  account_add_session(account_sessions_get(s->hs_account, 1), s);
+  return s;
+}
+
+/** An attach gives a session without a Keycloak id the id of the login
+ * that joins it only when Keycloak itself confirmed that id at the login
+ * (the mark on the connection): a login answered from the cache, or by a
+ * token checked locally, attaches and adopts nothing -- the record keeps
+ * no id of its own and the network is not told one.  (The attaching
+ * client is the session's primary from then on, and its own id still
+ * answers for the session on this server, bounce_session_kc_id(): the
+ * gate withholds the record's id and the announcement, no more.) */
+static void an_attach_adopts_only_a_confirmed_id(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_record();
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 0;                   /* the cache answered */
+  nlines = 0;
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_ptr_equal(s->hs_client, dave);
+  assert_string_equal(s->hs_kc_id, "");
+  assert_int_equal(lines_with("kcid="), 0);
+}
+
+static void an_attach_adopts_a_confirmed_id(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_record();
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 1;                   /* Keycloak confirmed it */
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_ptr_equal(s->hs_client, dave);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_int_equal(lines_with(":kcid=" KC_X), 1);
+}
+
+/** The same at an attach as a device (an alias): the session's primary
+ * is on another server, a login of ours joins it.  The id is read before
+ * the device takes the primary's face, and is adopted only when Keycloak
+ * confirmed it at this login. */
+static void a_device_attach_adopts_only_a_confirmed_id(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  ircd_strncpy(cli_user(phone)->kc_id, KC_X, sizeof(cli_user(phone)->kc_id));
+  cli_saslkcidlive(phone) = 0;                  /* the cache answered */
+  nlines = 0;
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+  assert_true(IsBouncerAlias(phone));
+  assert_string_equal(s->hs_kc_id, "");
+  assert_int_equal(lines_with("kcid="), 0);
+}
+
+/** An oper whose session began with a services login (no Keycloak id); a
+ * device of theirs attaches by SASL on this, the other, server.  The
+ * session takes the device's confirmed id and the network hears the id
+ * alone: no clear goes out, so the primary's server de-opers nobody, and
+ * the oper stays one here too.  (What the primary's server does with the
+ * id: learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper.) */
+static void a_device_attach_elsewhere_leaves_the_oper_an_oper(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  SetOper(dave);
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin");
+  assert_string_equal(s->hs_oper_name, "Admin");
+  ircd_strncpy(cli_user(phone)->kc_id, KC_X, sizeof(cli_user(phone)->kc_id));
+  cli_saslkcidlive(phone) = 1;                  /* Keycloak confirmed it */
+  nlines = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_true(IsBouncerAlias(phone));
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "");     /* our stored copy only */
+  assert_int_equal(line_count("v3 BX U ACAAB :kcid=" KC_X), 1);
+  assert_int_equal(lines_starting("v3 BS O"), 0);
+  assert_true(IsOper(dave));
+  assert_int_equal(mode_changes, 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** The same at a revive: a login that takes over the session's held
+ * ghost gives the session its id only when Keycloak confirmed it at this
+ * login.  Without that nothing answers for the session: the ghost keeps
+ * its own user record, which has no id.  (A confirmed id goes out at the
+ * adoption and again after the revive's BS A.) */
+static void revive_with(int confirmed, const char *expect)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct Client *temp;
+
+  LocalClientArray[4] = NULL;
+  cli_fd(ghost) = -1;
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime - 60;
+
+  temp = local_user("dave2", 5, "xavier");
+  ircd_strncpy(cli_user(temp)->kc_id, KC_X, sizeof(cli_user(temp)->kc_id));
+  cli_saslkcidlive(temp) = confirmed;
+  nlines = 0;
+
+  assert_int_equal(bounce_revive(s, temp), 0);
+  assert_ptr_equal(s->hs_client, ghost);
+  assert_false(IsBouncerHold(ghost));
+  assert_string_equal(s->hs_kc_id, expect);
+  assert_string_equal(bounce_session_kc_id(s), expect);
+  if (expect[0])
+    assert_true(lines_with(":kcid=" KC_X) >= 1);
+  else
+    assert_int_equal(lines_with("kcid="), 0);
+}
+
+static void a_revive_adopts_only_a_confirmed_id(void **state)
+{
+  revive_with(0, "");
+}
+
+static void a_revive_adopts_a_confirmed_id(void **state)
+{
+  revive_with(1, KC_X);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -1167,6 +1331,12 @@ int main(void)
     T(learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper),
     T(a_copy_that_hears_the_id_after_the_grant_keeps_the_grant),
     T(a_grant_of_another_user_goes_when_the_record_takes_an_id),
+    T(an_attach_adopts_only_a_confirmed_id),
+    T(an_attach_adopts_a_confirmed_id),
+    T(a_device_attach_adopts_only_a_confirmed_id),
+    T(a_device_attach_elsewhere_leaves_the_oper_an_oper),
+    T(a_revive_adopts_only_a_confirmed_id),
+    T(a_revive_adopts_a_confirmed_id),
   };
 #undef T
 
