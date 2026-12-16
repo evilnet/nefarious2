@@ -1769,15 +1769,14 @@ struct MetadataEntry *metadata_account_list(const char *account)
   return head;
 }
 
-static time_t tombstone_lifetime(void);
-
-/** metadata_account_clear() and metadata_channel_wipe(): every live row
- * of @a account becomes a tombstone.  @a at_rows stamps each, node 0, at
- * the later of the row's own successor and now less the accepted skew
- * (MD_FLOOR_MARGIN_MS, or a forward bound set wider, short of the
- * lifetime less the stale-data limit).  Otherwise each is stamped from
- * now, past its row. */
-static int md_store_clear(const char *account, int at_rows)
+/** Clear all metadata for an account in LMDB (the deauth wipe), or for a
+ * channel that lost +R: every live row becomes a tombstone, stamped from
+ * this server's clock now, under its own node, and moved past the row's
+ * own stored stamp when that is ahead (md_stamp_beat()).
+ * @param[in] account Account name, or the channel's.
+ * @return 0 on success, -1 on error or with a key left.
+ */
+int metadata_account_clear(const char *account)
 {
   struct db_iter *it;
   struct db_writebatch *wb;
@@ -1810,32 +1809,10 @@ static int md_store_clear(const char *account, int at_rows)
    * round): a row taken from a peer whose clock runs ahead of ours stays
    * ahead of our HLC, and a bare tombstone below it would lose to a stale
    * copy of the very row it deletes.  One reading of the clock for the
-   * whole wipe: the HLC minted once for a clear, the wall clock read once
-   * for a -R. */
-  memset(&base, 0, sizeof(base));
-  if (at_rows) {
-    /* The accepted skew before now -- the floor's margin, or a forward
-     * bound set wider (0, unbounded, keeps the margin): beaten to the
-     * row's successor if the row is newer, else old enough that a write
-     * made after the -R on a server up to that much slower still beats
-     * it.  Never so far back that the tombstone lives less than the
-     * stale-data limit after the -R (the margin at least): a server back
-     * within the limit is still told of the delete.  Node 0. */
-    uint64_t wall = hlc_wall_clock_ms();
-    uint64_t skew = hlc_max_forward_ms();
-    time_t life = tombstone_lifetime(), limit = stale_limit();
-
-    if (skew < MD_FLOOR_MARGIN_MS)
-      skew = MD_FLOOR_MARGIN_MS;
-    if (life > 0) {
-      uint64_t room = life > limit ? (uint64_t)(life - limit) * 1000 : 0;
-
-      if (skew > room)
-        skew = room > MD_FLOOR_MARGIN_MS ? room : MD_FLOOR_MARGIN_MS;
-    }
-    base.ms = wall > skew ? wall - skew : 0;
-  } else
-    base = metadata_stamp_now();
+   * whole wipe, a deauth's and a -R's alike.  (Not done here: a -R
+   * tombstone that a write made after the -R on a slower server still
+   * beats at the next +R.  That is a change of its own.) */
+  base = metadata_stamp_now();
 
   /* Two-pass: iterate to collect matching keys, then delete via a
    * single writebatch.  Mirrors the libmdbx cursor_del-during-scan
@@ -1908,32 +1885,6 @@ static int md_store_clear(const char *account, int at_rows)
               "metadata: the wipe of %s left %d key(s) it could not stamp "
               "past their stored clock", account, skipped);
   return (rc == DB_OK && !skipped) ? 0 : -1;
-}
-
-/** Clear all metadata for an account in LMDB.
- * @param[in] account Account name.
- * @return 0 on success, -1 on error.
- */
-int metadata_account_clear(const char *account)
-{
-  return md_store_clear(account, 0);
-}
-
-/** See include/metadata.h. */
-int metadata_channel_wipe(struct Channel *chptr)
-{
-  if (!chptr || !metadata_lmdb_available)
-    return -1;
-  /* Not from now (M5 fix rounds 4 and 5): a tombstone from our clock
-   * would outlive the registration and beat a write made after the -R
-   * on a slower server at the next +R, but none at all lets a server
-   * that missed the -R bring the old rows back at the next +R.  Each is
-   * stamped at the row's successor or, for an older row, at now less the
-   * accepted skew: it beats a stale copy of the row, lives out the
-   * tombstones' lifetime from the -R, and loses to a write made after
-   * the -R on a server within that skew.  A write made here after the
-   * -R is stamped past it (metadata_channel_write()). */
-  return md_store_clear(chptr->chname, 1);
 }
 
 /** Count persisted metadata keys for an account (or a +R channel), only
@@ -2217,7 +2168,6 @@ struct MetadataEntry *metadata_account_list(const char *account) { return NULL; 
 int metadata_account_has_rows(struct Client *viewer, const char *account) { (void)viewer; (void)account; return 0; }
 int metadata_account_clear(const char *account) { return -1; }
 int metadata_account_forget(const char *name) { (void)name; return -1; }
-int metadata_channel_wipe(struct Channel *chptr) { (void)chptr; return -1; }
 int metadata_account_count_keys(const char *account, int limit) { return 0; }
 int metadata_account_purge_expired(void) { return -1; }
 int metadata_account_foreach_key(void (*cb)(const void *key, size_t klen, void *arg), void *arg) { (void)cb; (void)arg; return -1; }
@@ -4148,8 +4098,9 @@ int metadata_channel_write(struct Channel *chptr, const char *key,
       && md_stamp_beat(&v.st, &cur.st) < 0)
     return -1;   /* no stamp that beats the row: not written (M5) */
   /* Past what the store keeps of a channel no longer registered too: the
-   * -R's tombstones, which come back at the next +R (M5 fix round 4).
-   * The clock alone, and a clock that cannot be read refuses the write:
+   * -R's tombstones, which come back at the next +R.  One left past a
+   * row from a fast peer is ahead of this server's clock (M5).  The
+   * clock alone, and a clock that cannot be read refuses the write:
    * stamped near now it could land below a -R tombstone and be erased at
    * the next +R. */
   if (!chan_stored(chptr) && metadata_lmdb_is_available()

@@ -124,17 +124,46 @@ int history_restamp_incarnation(const char *channel, time_t from, time_t to) { r
 void history_recv_update(struct Channel *chptr) {}
 void bounce_mark_dirty(struct Client *cptr) {}
 void bounce_sync_alias_chanmodes(struct Channel *chptr, struct Client *primary) {}
-int metadata_account_clear(const char *account) { return 0; }
-int metadata_channel_wipe(struct Channel *chptr) { (void)chptr; return 0; }
+/* What the -R hook asks of the metadata store and memory, counted
+ * (minus_r_wipes_the_store_and_clears_memory). */
+static int md_store_open;                /**< metadata_lmdb_is_available() */
+static int md_clears;                    /**< metadata_account_clear() calls */
+static char md_cleared[CHANNELLEN + 1];  /**< ... and the last one's name */
+static int md_unsets;                    /**< unsets told to subscribers */
+
+int metadata_account_clear(const char *account)
+{
+  md_clears++;
+  ircd_strncpy(md_cleared, account, sizeof(md_cleared));
+  return 0;
+}
 int metadata_account_set_permanent(const char *account, const char *key,
                                    const char *value, int visibility) { return 0; }
 void metadata_channel_load(struct Channel *chptr) {}
-int metadata_channel_memory_del(struct Channel *chptr, const char *key) { return 0; }
+int metadata_channel_memory_del(struct Channel *chptr, const char *key)
+{
+  struct MetadataEntry *e, *prev = NULL;
+
+  for (e = chptr->metadata; e; prev = e, e = e->next)
+    if (!strcmp(e->key, key)) {
+      if (prev)
+        prev->next = e->next;
+      else
+        chptr->metadata = e->next;
+      free(e);
+      return 1;
+    }
+  return 0;
+}
 struct MetadataEntry *metadata_channel_memory_drop(struct Channel *chptr) { return 0; }
 void metadata_free_entry_list(struct MetadataEntry *head) {}
-int metadata_lmdb_is_available(void) { return 0; }
+int metadata_lmdb_is_available(void) { return md_store_open; }
 void metadata_notify_subscribers(const char *target, const char *key,
-                                 const char *value, int visibility) {}
+                                 const char *value, int visibility)
+{
+  if (!value)
+    md_unsets++;
+}
 void metadata_notify_subscribers_change(const char *target, const char *key,
                                         const char *value, int visibility,
                                         int old_visibility,
@@ -305,12 +334,53 @@ static void relay_parses_like_the_burst(void **state)
   }
 }
 
+/** One memory row of @a ch (the hook's own notify and delete take it off). */
+static void chan_row(struct Channel *ch, const char *key)
+{
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  ircd_strncpy(e->key, key, sizeof(e->key));
+  e->next = ch->metadata;
+  ch->metadata = e;
+}
+
+/** -R: this server's store rows of the channel go by the store's own wipe
+ * (metadata_account_clear(): a tombstone for each row, from this server's
+ * clock), then memory is cleared with an unset per key.  A server with no
+ * store has no rows to wipe and clears its memory all the same: kept, its
+ * LIST would differ from every other server's, and its next burst would
+ * bring the rows back. */
+static void minus_r_wipes_the_store_and_clears_memory(void **state)
+{
+  struct Channel *ch = chan_new("#Reg");
+
+  md_store_open = 1;
+  md_clears = md_unsets = 0;
+  chan_row(ch, "url");
+  chan_row(ch, "topic2");
+  mode_channel_registered_hook(ch, &peer, 0);
+  assert_int_equal(md_clears, 1);
+  assert_string_equal(md_cleared, "#Reg");
+  assert_null(ch->metadata);
+  assert_int_equal(md_unsets, 2);
+
+  md_store_open = 0;
+  md_clears = md_unsets = 0;
+  chan_row(ch, "url");
+  mode_channel_registered_hook(ch, &peer, 0);
+  assert_int_equal(md_clears, 0);
+  assert_null(ch->metadata);
+  assert_int_equal(md_unsets, 1);
+  free(ch);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(exmodes_in_both_forms),
     cmocka_unit_test(params_line_up),
     cmocka_unit_test(relay_parses_like_the_burst),
+    cmocka_unit_test(minus_r_wipes_the_store_and_clears_memory),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

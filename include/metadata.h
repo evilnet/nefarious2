@@ -254,16 +254,6 @@ extern int metadata_readmarker_foreach(const char *account,
  */
 extern int metadata_account_clear(const char *account);
 
-/** The -R wipe of @a chptr's store rows: each live row becomes a
- * tombstone (node 0) at the later of its own stamp's successor and now
- * less the accepted skew (MD_FLOOR_MARGIN_MS, or a forward bound set
- * wider, short of the lifetime less the stale-data limit), so a stale copy from a
- * server that missed the -R loses to it at the next +R, it lives out
- * the tombstones' lifetime, and a write made after the -R (stamped past
- * it here, metadata_channel_write()) does not lose to it.
- * @return 0 on success, -1 on error, with no store, or with a key left. */
-extern int metadata_channel_wipe(struct Channel *chptr);
-
 /** Purge expired metadata entries from LMDB.
  * Called periodically to enforce METADATA_CACHE_TTL.
  * @return Number of entries purged, or -1 on error.

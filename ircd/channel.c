@@ -5404,10 +5404,10 @@ mode_parse_exmode(struct ParseState *state, int *flag_p)
  * only the load half runs: the restart-hydration path.
  *
  * -R (!adding): wipe THIS node's store rows for the channel
- * (metadata_channel_wipe, a tombstone a little before now or at the
- * row's successor) — THEN
- * clear chptr->metadata with per-key unset notifies, on EVERY node
- * (Task-4 review fix).  Memory rows must not be kept:
+ * (metadata_account_clear: a tombstone for each row, from this node's
+ * clock and past the row's own stamp) — THEN clear chptr->metadata with
+ * per-key unset notifies, on EVERY node, one with no store included
+ * (Task-4 review fix).  Memory must not be kept:
  * the mode relays everywhere, so every node wipes its OWN store rows here,
  * and retained memory would diverge LIST across nodes; worse, a later +R
  * on such a node would re-persist the retained entries via the persist
@@ -5437,9 +5437,8 @@ mode_channel_registered_hook(struct Channel *chptr, struct Client *cptr,
      * back into memory, both by the LWW rule (metadata_channel_load). */
     metadata_channel_load(chptr);
   } else {
-    /* Store wipe, a tombstone for each row (metadata_channel_wipe());
-     * memory cleared below. */
-    metadata_channel_wipe(chptr);
+    /* Store wipe, a tombstone for each row; memory cleared below. */
+    metadata_account_clear(chptr->chname);
   }
 
   if (!adding) {
