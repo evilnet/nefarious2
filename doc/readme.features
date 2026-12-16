@@ -938,12 +938,22 @@ nor goes into one.  It is never refused the login for that:
    replay; other users see it as a second user of the account.  This
    holds for a session that has no room for another device as well: the
    plaintext login takes none of its places.
- - That connection shares the account with the session and nothing
-   else.  It has no part in the account's persistence profiles: its JOIN
-   and PART are an ordinary client's (they change no profile's channel
-   list and no channel of the session's connections), a PART the
-   session's profiles keep from the network is not told to it, and no
-   profile's channel list limits the channels it is shown.
+ - Joining, parting and channel traffic on that connection leave the
+   account's persistence profiles alone: its JOIN and PART are an
+   ordinary client's (they change no profile's channel list and no
+   channel of the session's connections), a PART the session's profiles
+   keep from the network is not told to it, and no profile's channel
+   list limits the channels it is shown.
+   The same holds for a plaintext login whose account has no session:
+   on a server that requires TLS and runs the bouncer, a logged-in
+   plaintext connection in no session never changes the account's
+   profile channel lists by joining or parting and is never filtered by
+   them, for as long as it is connected, whether a session of the
+   account exists, ends or is made meanwhile.
+   Turning BOUNCER_REQUIRE_TLS or the bouncer off while such a
+   connection is on puts it under the account's profiles again, and
+   hides the channels it joined while kept out (they are in no profile's
+   list) until it joins them again.
  - A login made after registration (AuthServ AUTH, SASL on a registered
    connection, a services SVSMODE +r) leaves a plaintext connection where
    it is, beside the session, the same way, and it is told by the same
@@ -955,10 +965,14 @@ nor goes into one.  It is never refused the login for that:
    session and the connection is in none, also when something besides
    TLS stands between a login and that session (its primary cannot be
    reached, or is another identity's, or the session has no room for
-   another device).  A TLS login would not get that session either, so
+   another device, or belongs to another Keycloak user of the same
+   name).  A TLS login would not get that session either, so
    there the NOTE says only that the connection is beside the account's
    session and that sessions take TLS connections only; it does not say
    to reconnect with TLS to use it.
+   No NOTE is sent where the bouncer is off for the connection
+   (BOUNCER_ENABLE off and no bouncer class): no login there goes into a
+   session, TLS or not, so the setting keeps it out of nothing.
  - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
    on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
    PERSISTENCE, a FAIL otherwise), whether it would join the account's

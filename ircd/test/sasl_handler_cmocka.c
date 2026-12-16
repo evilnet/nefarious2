@@ -938,12 +938,20 @@ void metadata_mode_sync_rederive(struct Client *cptr)
 /* The rule for a plaintext login beside its account's session (the real
  * one is bouncer_session.c's, tested in swap_kick_cmocka): asked for a
  * registered connection only here, so that the transcripts of a login
- * before registration stay as they are. */
-void bounce_tls_login_beside(struct Client *cptr, const char *account)
+ * before registration stay as they are.  The line keeps the Keycloak id
+ * the rule was asked with; beside_id_on_client is the id the client
+ * itself carried at that moment. */
+static char beside_id_on_client[ACCOUNT_ID_LEN + 1];
+void bounce_tls_login_beside(struct Client *cptr, const char *account,
+                             const char *kc_id)
 {
   touch(cptr);
-  if (IsUser(cptr))
-    tlog_add("tls beside %s %s", tname(cptr), account);
+  if (IsUser(cptr)) {
+    tlog_add("tls beside %s %s id=%s", tname(cptr), account,
+             kc_id ? kc_id : "(null)");
+    ircd_strncpy(beside_id_on_client, cli_user(cptr)->kc_id,
+                 sizeof(beside_id_on_client));
+  }
 }
 enum reg_throttle_result reg_throttle_check(const struct irc_in_addr *ip,
                                             time_t now, int limit, int period,
@@ -2906,21 +2914,27 @@ static void register_success_is_a_sasl_login(void **state)
  * no device (sasl_complete_login() joins and makes no session); it takes
  * the account's modes, told live; and the rule for a plaintext login
  * beside its account's session is asked (bounce_tls_login_beside()),
- * with the account being logged in to.  This suite builds neither
- * BOUNCER_REQUIRE_TLS nor a session: whether that rule then sends the
- * NOTE is its own test (swap_kick_cmocka, the real bouncer_session.c). */
+ * with the account being logged in to and the Keycloak id that login
+ * brought.  Neither is on the client yet when the rule is asked (inside
+ * the AUTHENTICATE line's answer, before the account is applied): the
+ * NOTE has to be worded for this login's id, since a session of another
+ * Keycloak user of the same name is one a TLS login would not get.  This
+ * suite builds neither BOUNCER_REQUIRE_TLS nor a session: whether that
+ * rule then sends the NOTE, and how it words it for that id, is its own
+ * test (swap_kick_cmocka, the real bouncer_session.c). */
 static void a_login_after_registration_joins_no_session_and_asks_the_beside_rule(void **state)
 {
   struct Client *c;
   struct fake *f;
   struct transcript t;
-  char line[TLOG_LEN];
+  char line[TLOG_LEN], id[ACCOUNT_ID_LEN + 1];
 
   sasl_init_once();
   bed_features = 1;
   c = new_registered(79, "pz");
   f = fake_of(c);
   assert_false(IsSSL(c));
+  strcpy(beside_id_on_client, "unasked");
 
   sasl_login_of(c, "beside1", &t);
 
@@ -2931,8 +2945,13 @@ static void a_login_after_registration_joins_no_session_and_asks_the_beside_rule
   assert_null(bounce_get_session(c));
   snprintf(line, sizeof(line), "mode restore %s 1", cli_name(c));
   assert_true(transcript_has(&t, line));
-  snprintf(line, sizeof(line), "tls beside %s beside1", cli_name(c));
+  snprintf(line, sizeof(line), "tls beside %s beside1 id=%s", cli_name(c),
+           user_id("beside1", id));
   assert_true(transcript_has(&t, line));
+  /* the client had no id of its own when the rule was asked, and carries
+   * the login's now */
+  assert_string_equal(beside_id_on_client, "");
+  assert_string_equal(cli_user(c)->kc_id, id);
 }
 
 /** A labeled AUTHENTICATE that completes the login inside its own line
@@ -2942,7 +2961,7 @@ static void a_login_after_registration_joins_no_session_and_asks_the_beside_rule
 static void a_labeled_login_after_registration_asks_the_beside_rule_inside_its_batch(void **state)
 {
   struct Client *c;
-  char data[300];
+  char data[300], asks[TLOG_LEN], id[ACCOUNT_ID_LEN + 1];
   int i, i903 = -1, asked = -1, iend = -1;
 
   sasl_init_once();
@@ -2956,10 +2975,12 @@ static void a_labeled_login_after_registration_asks_the_beside_rule_inside_its_b
 
   assert_true(ntlog >= 4);
   assert_string_equal(tlog[0], "BATCH + labeled-response bessy2 [label=LB]");
+  snprintf(asks, sizeof(asks), "tls beside bessy2 bessy id=%s",
+           user_id("bessy", id));
   for (i = 1; i < ntlog; i++) {
     if (!strcmp(tlog[i], "903 bessy2"))
       i903 = i;
-    else if (!strcmp(tlog[i], "tls beside bessy2 bessy"))
+    else if (!strcmp(tlog[i], asks))
       asked = i;
     else if (!strcmp(tlog[i], "BATCH - bessy2"))
       iend = i;

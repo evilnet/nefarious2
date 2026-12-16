@@ -589,7 +589,7 @@ static void a_later_plaintext_login_is_told_it_is_beside_once(void **state)
   require_tls = 1;
   /* erin is a registered connection of ours, plaintext, in no session */
 
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
 
   assert_int_equal(notes, 1);
   assert_ptr_equal(note_to, &erin.cli);
@@ -598,7 +598,7 @@ static void a_later_plaintext_login_is_told_it_is_beside_once(void **state)
   assert_non_null(strstr(note_text, "reconnect with TLS"));
 
   /* a second login on the same connection: nothing more */
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   bounce_tls_login_note(&erin.cli, "dave");
   bounce_tls_login_note(&erin.cli, NULL);
   assert_int_equal(notes, 1);
@@ -619,7 +619,7 @@ static void the_note_promises_a_session_only_where_tls_would_get_it(void **state
   a_live_session_of_dave();
   require_tls = 1;
   strcpy(face.user.account, "renamed");
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   assert_int_equal(notes, 1);
   assert_string_equal(note_code, "TLS_REQUIRED");
   assert_non_null(strstr(note_text, "beside your account's bouncer session"));
@@ -654,16 +654,6 @@ static void the_note_promises_a_session_only_where_tls_would_get_it(void **state
   assert_int_equal(notes, 1);
   assert_null(strstr(note_text, "reconnect"));
 
-  /* the bouncer off for this connection: a TLS login here gets no
-   * session either */
-  a_live_session_of_dave();
-  require_tls = 1;
-  bouncer_on = 0;
-  bounce_tls_login_note(&erin.cli, "dave");
-  assert_int_equal(notes, 1);
-  assert_non_null(strstr(note_text, "beside your account's bouncer session"));
-  assert_null(strstr(note_text, "reconnect"));
-
   /* the control: room again, and the promise is back */
   a_live_session_of_dave();
   require_tls = 1;
@@ -685,48 +675,108 @@ static void the_note_promises_a_session_only_where_tls_would_get_it(void **state
   assert_non_null(strstr(note_text, "without a bouncer session"));
 }
 
-/** Nothing where the rule does not apply: the setting off, a TLS
- * connection, an account with no session, a connection not registered
- * yet (register_user() tells that one), another server's user, and a
- * member of the session (its primary; a device). */
+/** A later login is told by the Keycloak id it brought, not by the one an
+ * earlier login left on the connection.  A SASL login on a registered
+ * connection is told inside its AUTHENTICATE line's answer, before its
+ * account and id are on the client (sasl_login_apply()), so the id is
+ * handed over.  A session of another Keycloak user of the same account
+ * name is one a TLS login with this id would be refused: nothing is
+ * promised.  The login's own session is promised, also while the client
+ * still carries the id of the account it is leaving.  A login that
+ * brought no id conflicts with nothing, as at a registration. */
+static void a_later_login_is_told_by_the_keycloak_id_it_brings(void **state)
+{
+  static const char own[] = "AAAAAAAAAAAAAAAAAAAAAA";
+  static const char other[] = "BBBBBBBBBBBBBBBBBBBBBB";
+
+  /* another Keycloak user's session; the client carries no id yet */
+  a_live_session_of_dave();
+  require_tls = 1;
+  strcpy(dave_session.hs_kc_id, other);
+  assert_string_equal(erin.user.kc_id, "");
+  bounce_tls_login_beside(&erin.cli, "dave", own);
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "beside your account's bouncer session"));
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* this login's session; the client still carries another account's id */
+  a_live_session_of_dave();
+  require_tls = 1;
+  strcpy(dave_session.hs_kc_id, own);
+  strcpy(face.user.kc_id, own);
+  strcpy(erin.user.kc_id, other);
+  bounce_tls_login_beside(&erin.cli, "dave", own);
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "reconnect with TLS to use it"));
+
+  /* no id with the login: the one on the client is not read in its place */
+  a_live_session_of_dave();
+  require_tls = 1;
+  strcpy(dave_session.hs_kc_id, own);
+  strcpy(face.user.kc_id, own);
+  strcpy(erin.user.kc_id, other);
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "reconnect with TLS to use it"));
+}
+
+/** Nothing where the rule does not apply: the setting off, the bouncer off
+ * for the connection, a TLS connection, an account with no session, a
+ * connection not registered yet (register_user() tells that one), another
+ * server's user, and a member of the session (its primary; a device). */
 static void a_later_login_is_told_nothing_where_the_rule_does_not_apply(void **state)
 {
   world(0);
+  bouncer_on = 1;
   a_session_of_dave();
 
   require_tls = 0;
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   assert_int_equal(notes, 0);
 
   require_tls = 1;
+  /* The bouncer off for this connection (BOUNCER_ENABLE is off by default
+   * where BOUNCER_REQUIRE_TLS is on): this server still knows the
+   * account's session, as every server of the network does, but no login
+   * here goes into a session, TLS or not.  The setting kept this one out
+   * of nothing: no NOTE, and no line in the log. */
+  bouncer_on = 0;
+  log_kept = 1;
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
+  assert_int_equal(notes, 0);
+  assert_string_equal(last_log, "");
+  assert_false(cli_bnc_tls_noted(&erin.cli));
+  log_kept = 0;
+  bouncer_on = 1;
+
   SetSSL(&erin.cli);
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   assert_int_equal(notes, 0);
   ClearSSL(&erin.cli);
 
-  bounce_tls_login_beside(&erin.cli, "nobody");   /* no session of that account */
-  bounce_tls_login_beside(&erin.cli, "");
-  bounce_tls_login_beside(&erin.cli, NULL);
+  bounce_tls_login_beside(&erin.cli, "nobody", NULL);   /* no session of that account */
+  bounce_tls_login_beside(&erin.cli, "", NULL);
+  bounce_tls_login_beside(&erin.cli, NULL, NULL);
   assert_int_equal(notes, 0);
 
   cli_status(&erin.cli) = STAT_UNKNOWN;           /* not registered yet */
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   assert_int_equal(notes, 0);
   cli_status(&erin.cli) = STAT_USER;
 
-  bounce_tls_login_beside(&survivor.cli, "dave"); /* another server's user */
+  bounce_tls_login_beside(&survivor.cli, "dave", NULL); /* another server's user */
   assert_int_equal(notes, 0);
 
   /* the session's own primary and its device, plaintext from before the
    * setting was on: in the session, not beside it */
   SetAccount(&face.cli);
   strcpy(face.user.account, "dave");
-  bounce_tls_login_beside(&face.cli, "dave");
-  bounce_tls_login_beside(&phone.cli, "dave");
+  bounce_tls_login_beside(&face.cli, "dave", NULL);
+  bounce_tls_login_beside(&phone.cli, "dave", NULL);
   assert_int_equal(notes, 0);
 
   /* and erin, where it does apply, is still told */
-  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_beside(&erin.cli, "dave", NULL);
   assert_int_equal(notes, 1);
 }
 
@@ -956,6 +1006,7 @@ int main(void)
     cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
     cmocka_unit_test(a_later_plaintext_login_is_told_it_is_beside_once),
     cmocka_unit_test(the_note_promises_a_session_only_where_tls_would_get_it),
+    cmocka_unit_test(a_later_login_is_told_by_the_keycloak_id_it_brings),
     cmocka_unit_test(a_later_login_is_told_nothing_where_the_rule_does_not_apply),
     cmocka_unit_test(a_plaintext_registration_is_beside_its_accounts_session),
     cmocka_unit_test(a_login_the_setting_lets_in_is_a_device_or_a_duplicate),

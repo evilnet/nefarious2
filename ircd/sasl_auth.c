@@ -1361,9 +1361,12 @@ static int sasl_login_apply(struct Client *sptr, const char *account,
    * 7).  A plaintext one under BOUNCER_REQUIRE_TLS whose account has a
    * session is told it is beside it, once for the connection: here, so
    * that the NOTE is part of a labeled AUTHENTICATE's answer (inside the
-   * batch opened above), after the 903.  Nothing before registration:
-   * register_user() tells that login. */
-  bounce_tls_login_beside(sptr, cli_saslaccount(sptr));
+   * batch opened above), after the 903.  The client carries neither the
+   * account nor its Keycloak id yet (step 7 puts them there), so both
+   * are handed over as this login proved them: the NOTE is worded for
+   * this id, not for the one a previous login left on the client.
+   * Nothing before registration: register_user() tells that login. */
+  bounce_tls_login_beside(sptr, cli_saslaccount(sptr), cli_saslkcid(sptr));
   if (lb)
     labeled_batch_end(sptr);   /* the answer is 900 + 903 (+ that NOTE) */
 

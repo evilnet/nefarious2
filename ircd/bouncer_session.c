@@ -1108,6 +1108,7 @@ int bounce_tls_kept_out(struct Client *cptr)
 }
 
 static int bounce_choose_read(struct Client *cptr, const char *account,
+                              const char *kc_id,
                               struct BouncerSession **sessions,
                               struct bounce_choose_row *rows,
                               const char *site, int may_end);
@@ -1117,16 +1118,26 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
  *
  * Asked of the chooser and the route rule a registration uses
  * (bounce_choose(), bounce_resume_route()), with TLS allowed, so the NOTE
- * promises what the server would do.  It reads only: nothing is ended or
- * dropped (may_end 0, as a hold turned on reads).
+ * promises what the server would do.  Nothing is ended or dropped (may_end
+ * 0, as a hold turned on reads); like that read, it may fill a session's
+ * empty primary slot from the ghost numeric the session records
+ * (bounce_resolve_hs_client_from_ghost()).
+ *
+ * @a kc_id is the Keycloak id of the login being told, NULL or "" when it
+ * brought none.  It is a parameter because the client does not always
+ * carry it yet: a SASL login on a registered connection is told inside
+ * the AUTHENTICATE line's answer, before its account and id are put on
+ * the client (sasl_login_apply(), step 6 before step 7).
  *
  * @return 0 when the account has no session; 1 when it has one that login
  * would go into (a revive, a device of it, a reclaim, or the wait for
  * one); 2 when it has sessions and that login would go into none (passed
  * over, its primary another identity, no room for a device, another
- * Keycloak user's, or the bouncer off for this connection: no login here
- * goes into a session at all). */
-static int tls_login_would_find(struct Client *cptr, const char *account)
+ * Keycloak user's).  Asked only of a connection the bouncer is on for:
+ * a registration is BESIDE only there (bounce_auto_resume()), and a later
+ * login where it is off is told nothing (bounce_tls_login_beside()). */
+static int tls_login_would_find(struct Client *cptr, const char *account,
+                                const char *kc_id)
 {
   struct BouncerSession *sessions[BOUNCE_CHOOSE_MAX_ROWS];
   struct bounce_choose_row rows[BOUNCE_CHOOSE_MAX_ROWS];
@@ -1135,11 +1146,9 @@ static int tls_login_would_find(struct Client *cptr, const char *account)
 
   if (BadPtr(account))
     return 0;
-  n = bounce_choose_read(cptr, account, sessions, rows, "TLS note", 0);
+  n = bounce_choose_read(cptr, account, kc_id, sessions, rows, "TLS note", 0);
   if (n <= 0)
     return 0;
-  if (!bounce_enabled_for(cptr))
-    return 2;
   bounce_choose(rows, n, 0, &ch);
   switch (bounce_resume_route(&ch)) {
   case BOUNCE_ROUTE_REVIVE:
@@ -1153,15 +1162,17 @@ static int tls_login_would_find(struct Client *cptr, const char *account)
   }
 }
 
-/** See include/bouncer_session.h. */
-void bounce_tls_login_note(struct Client *cptr, const char *account)
+/** The NOTE of bounce_tls_login_note(), worded for a login that brought
+ * the Keycloak id @a kc_id (NULL or "": none). */
+static void tls_login_note(struct Client *cptr, const char *account,
+                           const char *kc_id)
 {
   /* Once for the connection: a second login on it (a services AUTH after
    * a SASL login, a re-authentication) changes nothing it was told. */
   if (!cptr || !MyConnect(cptr) || cli_bnc_tls_noted(cptr))
     return;
   cli_bnc_tls_noted(cptr) = 1;
-  switch (tls_login_would_find(cptr, account)) {
+  switch (tls_login_would_find(cptr, account, kc_id)) {
   case 1:
     send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
               "Connected beside your bouncer session, not in it: the "
@@ -1185,7 +1196,18 @@ void bounce_tls_login_note(struct Client *cptr, const char *account)
 }
 
 /** See include/bouncer_session.h. */
-void bounce_tls_login_beside(struct Client *cptr, const char *account)
+void bounce_tls_login_note(struct Client *cptr, const char *account)
+{
+  /* A registration: the login's Keycloak id is on the client already (the
+   * session decision that left it beside, bounce_auto_resume(), read it
+   * there). */
+  tls_login_note(cptr, account,
+                 cptr && cli_user(cptr) ? cli_user(cptr)->kc_id : NULL);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_tls_login_beside(struct Client *cptr, const char *account,
+                             const char *kc_id)
 {
   /* A registered connection of ours only: a login that completes before
    * registration is told by register_user(), which knows what the
@@ -1193,6 +1215,13 @@ void bounce_tls_login_beside(struct Client *cptr, const char *account)
   if (!cptr || !MyUser(cptr) || BadPtr(account))
     return;
   if (!bounce_tls_refused(cptr))
+    return;
+  /* The bouncer off for it: no login of this connection goes into a
+   * session, TLS or not, so the setting keeps it out of nothing
+   * (bounce_tls_kept_out() says the same).  This server may know the
+   * account's session all the same -- sessions are announced to every
+   * server, whether it runs the bouncer or not. */
+  if (!bounce_enabled_for(cptr))
     return;
   /* In a session all the same (its primary or a device from before the
    * setting was on): not beside one. */
@@ -1204,7 +1233,7 @@ void bounce_tls_login_beside(struct Client *cptr, const char *account)
             "Bouncer: %s logged in to %s on a registered connection, beside "
             "its session: plaintext under BOUNCER_REQUIRE_TLS",
             cli_name(cptr), account);
-  bounce_tls_login_note(cptr, account);
+  tls_login_note(cptr, account, kc_id);
 }
 
 /* ---------------------------------------------------------------- */
@@ -1677,6 +1706,9 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
  *
  * @param[in]  cptr     The login (a registering client, or a live one).
  * @param[in]  account  Its account.
+ * @param[in]  kc_id    The login's Keycloak id, NULL or "" for none: the
+ *                      client's own (cli_user(cptr)->kc_id) wherever the
+ *                      login is on the client already.
  * @param[out] sessions The sessions, row for row.
  * @param[out] rows     The rows.
  * @param[in]  site     Label for a refused resolve's log line.
@@ -1684,6 +1716,7 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
  *                      may end; a hold-on (0): it is refused instead.
  * @return How many rows were filled (at most BOUNCE_CHOOSE_MAX_ROWS). */
 static int bounce_choose_read(struct Client *cptr, const char *account,
+                              const char *kc_id,
                               struct BouncerSession **sessions,
                               struct bounce_choose_row *rows,
                               const char *site, int may_end)
@@ -1709,8 +1742,7 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
              && p && MyConnect(p) && IsBouncerHold(p) && cli_saslkcidlive(cptr);
     r = &rows[n];
     memset(r, 0, sizeof(*r));
-    r->kc = bounce_kc_join(bounce_session_kc_id(s),
-                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL, unused);
+    r->kc = bounce_kc_join(bounce_session_kc_id(s), kc_id, unused);
     r->held = s->hs_state == BOUNCE_HOLDING;
     r->primary = p != NULL;
     r->primary_ours = p && MyUser(p);
@@ -1727,8 +1759,7 @@ static int bounce_choose_read(struct Client *cptr, const char *account,
      * AC M; a SASL re-authentication can no longer change an account,
      * #223) leaves it listed here with a primary of another identity:
      * never joined, revived or aliased into. */
-    r->primary_other = p && !bounce_session_primary_is_identity(s,
-                              cli_user(cptr) ? cli_user(cptr)->kc_id : NULL);
+    r->primary_other = p && !bounce_session_primary_is_identity(s, kc_id);
     /* A peer's BS C made it a moment ago and its BS A, naming the
      * primary, has not come yet (I-1): the chooser waits for it. */
     r->announced = !p && s->hs_state == BOUNCE_ACTIVE && s->hs_announced
@@ -1846,7 +1877,9 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     int n, i, idx, tls_refused = bounce_tls_refused(cptr);
 
   rechoose:
-    n = bounce_choose_read(cptr, account, sessions, rows, "Keycloak-id check", 1);
+    n = bounce_choose_read(cptr, account,
+                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL,
+                           sessions, rows, "Keycloak-id check", 1);
     bounce_choose(rows, n, tls_refused, &ch);
 
     /* Ended only by a login Keycloak itself just confirmed (the row's
@@ -12224,7 +12257,9 @@ static enum bounce_hold_on_plan hold_on_read(struct Client *cptr,
   if (!f.member && !f.foreign_member) {
     f.burst = bounce_links_mid_burst();
     f.tls_refused = bounce_tls_refused(cptr);
-    n = bounce_choose_read(cptr, cli_account(cptr), sessions, rows, "hold on", 0);
+    n = bounce_choose_read(cptr, cli_account(cptr),
+                           cli_user(cptr) ? cli_user(cptr)->kc_id : NULL,
+                           sessions, rows, "hold on", 0);
     bounce_choose(rows, n, f.tls_refused, &f.choice);
     if (f.choice.index >= 0) {
       struct BouncerSession *s = sessions[f.choice.index];

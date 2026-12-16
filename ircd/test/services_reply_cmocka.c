@@ -531,11 +531,14 @@ static int mode_restore_live = -1;
  * asked for, with which account, and whether after the modes. */
 static struct Client *beside_asked;
 static char beside_account[ACCOUNTLEN + 1];
+static char beside_kc_id[ACCOUNT_ID_LEN + 1];
 static int beside_asks, beside_asked_after_modes;
-void bounce_tls_login_beside(struct Client *cptr, const char *account)
+void bounce_tls_login_beside(struct Client *cptr, const char *account,
+                             const char *kc_id)
 {
   beside_asked = cptr;
   ircd_strncpy(beside_account, account, sizeof(beside_account));
+  ircd_strncpy(beside_kc_id, kc_id ? kc_id : "(null)", sizeof(beside_kc_id));
   beside_asks++;
   beside_asked_after_modes = (mode_restored == cptr);
 }
@@ -546,10 +549,13 @@ void metadata_mode_sync_restore(struct Client *cptr, int live)
   beside_asked_after_modes = 0;
 }
 
+/* No AC of this suite carries a Keycloak id, but for the case that sets
+ * this: then whatever stands in the id's place is taken as one. */
+static int ids_valid;
 int account_id_valid(const char *id)
 {
   (void)id;
-  return 0;
+  return ids_valid;
 }
 
 /* sasl_auth.c (not linked): a failed exchange counted toward
@@ -1459,7 +1465,8 @@ static void test_account_r_tells_the_user(void **state)
  * it takes the account's modes, told live, and then the handler asks the
  * rule for a plaintext login beside its account's session
  * (bounce_tls_login_beside()), once, with the account it has just been
- * given.  This suite builds neither BOUNCER_REQUIRE_TLS nor a session:
+ * given and the Keycloak id the AC carried for it (both are on the client
+ * by then).  This suite builds neither BOUNCER_REQUIRE_TLS nor a session:
  * whether that rule then sends the NOTE is its own test (swap_kick_cmocka,
  * the real bouncer_session.c). */
 static void test_account_r_joins_no_session_and_asks_the_beside_rule(void **state)
@@ -1474,8 +1481,12 @@ static void test_account_r_joins_no_session_and_asks_the_beside_rule(void **stat
   mode_restore_live = -1;
   beside_asked = NULL;
   beside_asks = beside_asked_after_modes = 0;
+  beside_kc_id[0] = '\0';
 
-  deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
+  ids_valid = 1;
+  deliver(ms_account, svs, svs, "%s%s R zed 1700000000 "
+          "AAAAAAAAAAAAAAAAAAAAAA", NumNick(c));
+  ids_valid = 0;
 
   assert_true(IsAccount(c));
   assert_string_equal(cli_user(c)->account, "zed");
@@ -1488,6 +1499,8 @@ static void test_account_r_joins_no_session_and_asks_the_beside_rule(void **stat
   assert_int_equal(beside_asks, 1);
   assert_ptr_equal(beside_asked, c);
   assert_string_equal(beside_account, "zed");
+  assert_string_equal(cli_user(c)->kc_id, "AAAAAAAAAAAAAAAAAAAAAA");
+  assert_string_equal(beside_kc_id, "AAAAAAAAAAAAAAAAAAAAAA");
   assert_true(beside_asked_after_modes);
 }
 

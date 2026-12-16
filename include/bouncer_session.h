@@ -2635,13 +2635,24 @@ extern int bounce_tls_refused(struct Client *cptr);
  * one it is registered beside it, without one it was kept from making
  * it.
  *
- * Such a connection shares the account and nothing else with the
- * account's session.  It has no part in the account's persistence
- * profiles: its JOIN and PART are an ordinary user's (m_join(), m_part():
- * nothing is added to or taken from a profile's channel list, no PART is
- * suppressed, no device of the session loses a channel by it), a
- * session's suppressed PART is not told to it, and the delivery filter
- * (persistence_channel_visible()) shows it every channel it is in.
+ * This is the rule for JOIN, PART and delivery, the three places that
+ * read it: such a connection's JOIN and PART are an ordinary user's
+ * (m_join(), m_part(): nothing is added to or taken from a channel list
+ * of the account's persistence profiles, no PART is suppressed, no device
+ * of the session loses a channel by it), a session's suppressed PART is
+ * not told to it, and the delivery filter (persistence_channel_visible())
+ * shows it every channel it is in.
+ *
+ * It is the same for an account with no session, on purpose: a plaintext
+ * connection on a server that requires TLS never writes the account's
+ * profile lists by its JOIN or PART and is never filtered by them,
+ * session or no session, for as long as it is connected.  Were the
+ * session asked here, the answer would change under the connection when
+ * the account's session ends or one is made, and the filter would then
+ * hide every channel it had joined meanwhile, which are in no list.  That
+ * does happen when the setting or the bouncer is turned off while it is
+ * connected (the answer goes to 0): those channels stay hidden from it
+ * until it joins them again (doc/readme.features).
  *
  * Never a member of a session, plaintext as it may be: a primary or a
  * device from before the setting was turned on stays what it was.  Never
@@ -2663,10 +2674,11 @@ extern int bounce_tls_kept_out(struct Client *cptr);
  * and the route rule a registration uses: beside a session that login
  * would go into, "reconnect with TLS to use it"; beside sessions it would
  * go into none of (passed over, a primary of another identity, no room,
- * another Keycloak user's, the bouncer off for this connection), only
- * that it is beside the account's session and that sessions take TLS
- * connections only -- a TLS login there registers alone or is refused;
- * with no session of the account, that it has none.
+ * another Keycloak user's), only that it is beside the account's session
+ * and that sessions take TLS connections only -- a TLS login there
+ * registers alone or is refused; with no session of the account, that it
+ * has none.  It is worded for the Keycloak id the login brought: the
+ * client's own here, the one handed to bounce_tls_login_beside() there.
  *
  * Once for a connection (cli_bnc_tls_noted()): a second call on the same
  * connection sends nothing.
@@ -2681,15 +2693,22 @@ extern void bounce_tls_login_note(struct Client *cptr, const char *account);
  * told what a registration is told, once for the connection: that it is
  * beside the session and why (bounce_tls_login_note()).  Nothing for a
  * client that is not registered yet (register_user() tells that one),
- * for a TLS client, with the setting off, for a member of a session, or
- * for an account with no session.
+ * for a TLS client, with the setting off, with the bouncer off for the
+ * connection (bounce_enabled_for(): the setting keeps it out of nothing
+ * there, though the server may know the account's session), for a member
+ * of a session, or for an account with no session.
  *
  * The caller places it where the line belongs: sasl_auth.c inside the
  * AUTHENTICATE line's labeled batch; an AC from services answers no line
  * of the client's.
  * @param[in] cptr    The client that logged in.
- * @param[in] account The account (the client's own may not be set yet). */
-extern void bounce_tls_login_beside(struct Client *cptr, const char *account);
+ * @param[in] account The account (the client's own may not be set yet).
+ * @param[in] kc_id   That login's Keycloak id, NULL or "" when it brought
+ *                    none (the client's own may not be set yet either:
+ *                    the NOTE is worded for this id, not for one a
+ *                    previous login left on the client). */
+extern void bounce_tls_login_beside(struct Client *cptr, const char *account,
+                                    const char *kc_id);
 
 /** Get the number of sessions for an account. */
 extern int bounce_count(const char *account);

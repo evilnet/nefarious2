@@ -4050,7 +4050,8 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
     /* ... and joins no session: a plaintext one under BOUNCER_REQUIRE_TLS
      * is told it is beside its account's (once for the connection). */
     if (IsAccount(acptr))
-      bounce_tls_login_beside(acptr, cli_account(acptr));
+      bounce_tls_login_beside(acptr, cli_account(acptr),
+                              cli_user(acptr)->kc_id);
   }
 
   /* A -b ends its session last: the end can exit the mode's target (a
