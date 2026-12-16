@@ -1523,8 +1523,9 @@ static struct ChathistoryAd *server_ads[MAX_AD_SERVERS];
  * dropped (stale_absence_forgotten()), so it no longer makes a page
  * partial, no page fans out for it, and it no longer counts as away
  * (store_away_now).  What it stored is stale by then.  Every reader of the
- * table drops it the same way, whenever it is next met (absence_forget),
- * so a store back after the limit finds nothing to close: no interval
+ * table, the boot included, drops it the same way, whenever it is next
+ * met (absence_forget), and the log says so once for each absence; so a
+ * store back after the limit finds nothing to close: no interval
  * covers the time it was away.  A closed interval keeps the floor rule
  * above, however old.  Nothing else changes for an interval younger than
  * the limit. */
@@ -1559,6 +1560,8 @@ struct StoreAbsences {
   time_t back_unread;      /**< when it first came back while the boot's
                             * read was incomplete (absences_unread): its row,
                             * read later, was away until then */
+  time_t forgot;           /**< the start of the absence last logged as
+                            * forgotten (absence_forgotten_log) */
   struct StorageAbsence a[HISTORY_ABSENCES_MAX];
 };
 static struct StoreAbsences *store_absences;
@@ -1665,13 +1668,34 @@ int chathistory_absences_flush(void)
   return left;
 }
 
-/** Is @a a (one interval) a store still away after the stale-data limit
- * @a limit?  Then it is dropped (the table's comment): returns 1. */
-static int absence_forget(struct StorageAbsence *a, time_t limit)
+/** Store @a sa, away since @a start, is forgotten at the stale-data limit
+ * @a limit: say so, once.  While a boot's read stays partial each read
+ * again brings the row's interval back to be forgotten anew (absence_read),
+ * so the one logged last is remembered. */
+static void absence_forgotten_log(struct StoreAbsences *sa, time_t start,
+                                  time_t limit)
+{
+  if (sa->forgot == start)
+    return;
+  sa->forgot = start;
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "chathistory: storage peer %s, away since %lu, is forgotten: not "
+            "back within the stale-data limit (STALE_AFTER, %lu s).  Pages "
+            "are not partial on its account, and none is sent to it for the "
+            "time it was away",
+            sa->name, (unsigned long)start, (unsigned long)limit);
+}
+
+/** Is @a a (one interval of @a sa) a store still away after the stale-data
+ * limit @a limit?  Then it is dropped (the table's comment), and the log
+ * says so: returns 1. */
+static int absence_forget(struct StoreAbsences *sa, struct StorageAbsence *a,
+                          time_t limit)
 {
   if (!stale_absence_forgotten(a->known > a->start ? a->known : a->start,
                                a->end, CurrentTime, limit))
     return 0;
+  absence_forgotten_log(sa, a->start, limit);
   a->start = a->end = a->known = 0;
   return 1;
 }
@@ -1737,17 +1761,18 @@ static int absence_add(struct StorageAbsence *a, time_t start, time_t end,
   return 1;
 }
 
-/** @a a is away from @a since (a SQUIT: now; one read back at boot for a
+/** @a sa is away from @a since (a SQUIT: now; one read back at boot for a
  * store linked then: the last time this server was up), known so since
  * @a known (the stale-data limit runs from there: absence_forget).
  * @return 1 when the table changed. */
-static int absence_open_at(struct StorageAbsence *a, time_t since, time_t known)
+static int absence_open_at(struct StoreAbsences *sa, time_t since, time_t known)
 {
+  struct StorageAbsence *a = sa->a;
   time_t limit = stale_limit();
   int i;
 
   for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
-    (void)absence_forget(&a[i], limit);   /* a forgotten one opens anew */
+    (void)absence_forget(sa, &a[i], limit);   /* a forgotten one opens anew */
   for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
     if (a[i].start && a[i].end == 0)
       return 0;   /* already open */
@@ -1771,7 +1796,7 @@ static void absence_open(struct Client *server)
   if (!absence_store(server))
     return;
   sa = absences_of(cli_name(server), 1);
-  if (absence_open_at(sa->a, CurrentTime, CurrentTime) || sa->linked) {
+  if (absence_open_at(sa, CurrentTime, CurrentTime) || sa->linked) {
     sa->linked = 0;
     absences_save(sa);
   }
@@ -1800,7 +1825,7 @@ static void absence_close(struct Client *server)
   sa = absences_of(cli_name(server), 1);
   changed = !sa->linked || sa->dirty;
   for (i = 0; i < HISTORY_ABSENCES_MAX; i++) {
-    if (absence_forget(&sa->a[i], limit))
+    if (absence_forget(sa, &sa->a[i], limit))
       changed = 1;
     else if (sa->a[i].start && sa->a[i].end == 0) {
       /* The clock went back since it opened: it ends no sooner than it
@@ -1932,7 +1957,7 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
       else if (sa->a[j].end && sa->a[j].end < back)
         sa->a[j].end = back;   /* one closed at the same start: no shorter */
     } else
-      (void)absence_open_at(sa->a, since, boot);
+      (void)absence_open_at(sa, since, boot);
   }
   if (booted)
     sa->dirty = 1;   /* stored by the flush that read it */
@@ -1968,7 +1993,8 @@ static void absences_log_away(const struct StoreAbsences *sa)
 
 void chathistory_boot_absences(void)
 {
-  const struct StoreAbsences *sa;
+  struct StoreAbsences *sa, *next;
+  time_t limit = stale_limit();
   int rows, away = 0, i;
 
   rows = history_recv_absences_each(chathistory_boot_absence);
@@ -1976,6 +2002,20 @@ void chathistory_boot_absences(void)
     absences_unread = 1;
     absences_unread_since = CurrentTime;
     return;
+  }
+  /* An absence already past the stale-data limit (this server was down for
+   * what was left of it) is forgotten here, as every reader of the table
+   * forgets it: the log says so, and the store is neither counted nor
+   * listed as away below. */
+  for (sa = store_absences; sa; sa = next) {
+    int changed = 0;
+
+    next = sa->next;
+    for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+      if (absence_forget(sa, &sa->a[i], limit))
+        changed = 1;
+    if (changed)
+      absences_save(sa);   /* sa is gone once saved empty */
   }
   for (sa = store_absences; sa; sa = sa->next)
     for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
@@ -2076,7 +2116,7 @@ static int absence_overlap(time_t lo, time_t hi, int *open_hit)
     for (i = 0; i < HISTORY_ABSENCES_MAX; i++) {
       if (!a[i].start)
         continue;
-      if (absence_forget(&a[i], limit)) {
+      if (absence_forget(sa, &a[i], limit)) {
         changed = 1;
         continue;
       }

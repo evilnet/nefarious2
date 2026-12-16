@@ -92,20 +92,23 @@ int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv
   return 0;
 }
 
-static int each_partial;          /**< history_recv_absences_each() fails */
+static int each_partial;          /**< history_recv_absences_each() fails:
+                                   * 1 before any row, 2 after the last */
 static time_t each_alive;         /**< ... the heartbeat it reads */
 
 int history_recv_absences_each(void (*cb)(const char *, time_t, const int64_t *, int, time_t))
 {
-  int i;
+  int i, n = 0;
 
-  if (each_partial)
+  if (each_partial == 1)
     return -1;
   for (i = 0; i < ROWS; i++)
-    if (rows[i].present)
+    if (rows[i].present) {
       cb(rows[i].name, rows[i].undecoded ? 1 : rows[i].linked, rows[i].iv,
          rows[i].undecoded ? -1 : rows[i].n, each_alive);
-  return 0;
+      n++;
+    }
+  return each_partial ? -1 : n;
 }
 
 struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
@@ -126,10 +129,33 @@ struct Channel *hSeekChannel(const char *name) { (void)name; return NULL; }
 int feature_int(enum Feature feat) { (void)feat; return 0; }
 int feature_bool(enum Feature feat) { (void)feat; return 0; }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
+
+/* The log: each line as written (the table's lines use plain formats). */
+#define LOG_LINES 32
+static char log_lines[LOG_LINES][320];
+static int log_n;
+
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  (void)subsys; (void)severity; (void)flags; (void)fmt;
+  va_list vl;
+
+  (void)subsys; (void)severity; (void)flags;
+  assert_true(log_n < LOG_LINES);
+  va_start(vl, fmt);
+  vsnprintf(log_lines[log_n++], sizeof log_lines[0], fmt, vl);
+  va_end(vl);
+}
+
+/** How many lines logged so far hold @a part. */
+static int logged(const char *part)
+{
+  int i, n = 0;
+
+  for (i = 0; i < log_n; i++)
+    if (strstr(log_lines[i], part))
+      n++;
+  return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -233,6 +259,7 @@ static int setup(void **state)
   put_count = 0;
   each_partial = 0;
   each_alive = 0;
+  log_n = 0;
   absences_unread = 0;
   absences_unread_since = 0;
   memset(rows, 0, sizeof rows);
@@ -1019,6 +1046,109 @@ static void a_row_that_does_not_decode_is_left_by_the_read_again(void **state)
   assert_true(rows[0].undecoded);
 }
 
+/** The disk holds one more row: store @a name, not linked, away since
+ * @a since. */
+static void away_row(const char *name, time_t since)
+{
+  int i;
+
+  for (i = 0; rows[i].name[0]; i++)
+    ;
+  assert_true(i < ROWS);
+  snprintf(rows[i].name, sizeof rows[i].name, "%s", name);
+  rows[i].present = 1;
+  rows[i].n = 1;
+  rows[i].iv[0] = rows[i].iv[2] = since;
+}
+
+/** Forgetting a store at the stale-data limit says so in the log, once,
+ * by name -- whoever meets its absence first: a page, */
+static void a_forgotten_absence_is_logged_once(void **state)
+{
+  absence_open(&srv_c);
+  CurrentTime = T0 + 14 * DAY;
+  assert_true(store_away_now());
+  assert_int_equal(logged("is forgotten"), 0);
+  CurrentTime = T0 + 14 * DAY + 1;
+  assert_false(store_away_now());
+  assert_false(page_partial(0, 0));
+  assert_int_equal(logged("is forgotten"), 1);
+  assert_int_equal(logged("storage peer c.test, away since 1700000000, is forgotten"), 1);
+}
+
+/** ... its own return, */
+static void a_return_past_the_limit_is_logged(void **state)
+{
+  absence_open(&srv_c);
+  CurrentTime = T0 + 20 * DAY;
+  absence_close(&srv_c);
+  assert_int_equal(logged("storage peer c.test, away since 1700000000, is forgotten"), 1);
+  absence_close(&srv_c);
+  assert_false(store_away_now());
+  assert_int_equal(logged("is forgotten"), 1);
+}
+
+/** ... or its leaving again.  A closed absence that ages out under the
+ * floor is not a store forgotten: nothing is said. */
+static void a_split_after_a_forgotten_one_is_logged(void **state)
+{
+  int open_hit;
+
+  absence_open(&srv_d);                           /* d: away T0 to T0 + 60 */
+  CurrentTime = T0 + 60;
+  absence_close(&srv_d);
+  absence_open(&srv_c);
+  CurrentTime = T0 + 20 * DAY;
+  absence_open(&srv_c);                           /* left again, never back */
+  assert_int_equal(logged("storage peer c.test, away since 1700000060, is forgotten"), 1);
+  live_floor_ms = trimmed_ms = (uint64_t)(T0 + DAY) * 1000ULL;
+  assert_false(overlaps(T0, T0 + 60, &open_hit)); /* d's, aged out */
+  assert_int_equal(logged("is forgotten"), 1);
+}
+
+/** The boot forgets an absence already past the limit (this server was
+ * down for longer than what was left of it), says so, and neither counts
+ * nor lists that store as away; its row goes from the disk. */
+static void the_boot_counts_only_stores_still_away(void **state)
+{
+  away_row("c.test", T0);
+  away_row("d.test", T0 + 15 * DAY - 100);
+  CurrentTime = T0 + 15 * DAY;
+  chathistory_boot_absences();
+  assert_int_equal(logged("absences read: 2 row(s), 1 store(s) away"), 1);
+  assert_int_equal(logged("is away since"), 1);
+  assert_int_equal(logged("storage peer d.test is away since"), 1);
+  assert_int_equal(logged("storage peer c.test, away since 1700000000, is forgotten"), 1);
+  assert_false(rows[row_of("c.test")].present);
+  assert_true(rows[row_of("d.test")].present);
+  assert_true(store_away_now());                  /* d */
+  assert_int_equal(logged("is forgotten"), 1);
+}
+
+/** While a boot read stays partial, each minute's read again brings the
+ * row's interval back, and -- once the read's own "every store is away"
+ * has passed the limit too -- a page forgets it again: said once all the
+ * same. */
+static void a_forgotten_absence_read_again_is_not_logged_again(void **state)
+{
+  int minute, open_hit;
+
+  away_row("c.test", T0);
+  CurrentTime = T0 + 10 * DAY;
+  each_partial = 2;                               /* every row, then an error */
+  chathistory_boot_absences();
+  CurrentTime += 14 * DAY;
+  for (minute = 0; minute < 5; minute++) {
+    CurrentTime += 60;
+    assert_int_equal(chathistory_absences_flush(), 1);
+    assert_non_null(absences_of("c.test", 0));
+    assert_int_equal(absences_of("c.test", 0)->a[0].start, T0);   /* back */
+    assert_false(overlaps(T0, 0, &open_hit));
+    assert_int_equal(absences_of("c.test", 0)->a[0].start, 0);    /* and gone */
+  }
+  assert_int_equal(logged("is forgotten"), 1);
+}
+
 /** A heartbeat later than the boot by more than the HLC may lead the wall
  * clock (the clock stepped back across the restart): a store linked then
  * is away from its link time, not from the boot, so the downtime is
@@ -1181,6 +1311,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_is_left, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_outlives_a_uline, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_is_left_by_the_read_again, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_forgotten_absence_is_logged_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_return_past_the_limit_is_logged, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_split_after_a_forgotten_one_is_logged, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_boot_counts_only_stores_still_away, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_forgotten_absence_read_again_is_not_logged_again, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_past_the_boot_falls_back_to_the_link, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_just_past_the_boot_opens_near_the_boot, setup, teardown),
     cmocka_unit_test_setup_teardown(the_lead_is_bounded_by_the_forward_bound, setup, teardown),
