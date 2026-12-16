@@ -23,7 +23,10 @@
  *    account has;
  *  - an answer that leaves markers out logs one line that says what it
  *    left out: the rows read and the markers sent, and for a walk that
- *    stopped at its bound that it goes in target-name order.
+ *    stopped at its bound that it goes in target-name order;
+ *  - a row the store holds that is no marker (a timestamp too long for
+ *    one: a server's MR line is stored as it came) counts against the
+ *    walk's bound like any other, and the line says how many there were.
  *
  * metadata_sync.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -118,10 +121,13 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
 /* The store an answer reads: no rows, no CLEAR floor, and the read
  * markers the case sets -- n_markers of them, target "#t<i>", at the
  * timestamp marker_ts(i).  Walked in target order, as the store does,
- * until the callback asks it to stop. */
+ * until the callback asks it to stop.  Ahead of them sort n_unreadable
+ * rows that are no marker (a timestamp too long for one), handed over
+ * with no target and no timestamp, as the store does. */
 static int n_markers;
+static int n_unreadable;
 static int marker_ts_of(int i);
-static int markers_visited;
+static int markers_visited;       /* the rows the walk read */
 
 int metadata_account_foreach_version(const char *account,
     int (*cb)(const char *key, const struct md_version *v, void *arg),
@@ -138,6 +144,11 @@ int metadata_readmarker_foreach(const char *account,
   int i;
   (void)account;
   markers_visited = 0;
+  for (i = 0; i < n_unreadable; i++) {
+    markers_visited++;
+    if (cb(NULL, NULL, arg) != 0)
+      return markers_visited;
+  }
   for (i = 0; i < n_markers; i++) {
     snprintf(target, sizeof(target), "#t%05d", i);
     snprintf(ts, sizeof(ts), "%010d.000", marker_ts_of(i));
@@ -263,6 +274,7 @@ static int setup(void **state)
   n_sent = 0;
   n_warned = 0;
   warned[0] = '\0';
+  n_unreadable = 0;
   return 0;
 }
 
@@ -592,6 +604,45 @@ static void a_whole_answer_logs_nothing(void **state)
   assert_int_equal(n_warned, 1);
 }
 
+/** A row that is no marker counts against the walk's bound like any
+ * other row read.  6000 of them sort ahead of 5000 markers: the walk
+ * ends at its bound all the same -- the 6000 and the first 2192 markers,
+ * the newest 256 of which are sent -- and the line says how many rows
+ * could not be sent.  (Uncounted, the walk read all 11000.) */
+static void a_row_that_is_no_marker_counts_against_the_bound(void **state)
+{
+  (void)state;
+  link_up(&b);
+  n_unreadable = 6000;
+  answer("Ann", 5000, 0);
+  assert_int_equal(markers_visited, MDSYNC_MAX_MARKER_VISIT + 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  assert_string_equal(sent[0].line, "Ann #t01936 0001001936.000");
+  assert_string_equal(sent[MDSYNC_MAX_MARKERS - 1].line,
+                      "Ann #t02191 0001002191.000");
+  assert_string_equal(sent[MDSYNC_MAX_MARKERS].line, ". 7");
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "stopped at its bound"));
+  assert_non_null(strstr(warned, " 256 sent"));
+  assert_non_null(strstr(warned, " 6000 could not be sent"));
+}
+
+/** Under both bounds too, an answer that holds back a row that is no
+ * marker says so: every marker went, and three rows did not. */
+static void rows_that_are_no_marker_are_logged(void **state)
+{
+  (void)state;
+  link_up(&b);
+  n_unreadable = 3;
+  answer("Ann", 10, 0);
+  assert_int_equal(markers_visited, 13);
+  assert_int_equal(n_sent, 10 + 1);
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "13 rows read"));
+  assert_non_null(strstr(warned, " 10 sent"));
+  assert_non_null(strstr(warned, " 3 could not be sent"));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -608,6 +659,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_stopped_walk_says_what_it_left_out, setup, teardown),
     cmocka_unit_test_setup_teardown(a_cut_answer_says_how_many_it_read_and_sent, setup, teardown),
     cmocka_unit_test_setup_teardown(a_whole_answer_logs_nothing, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_that_is_no_marker_counts_against_the_bound, setup, teardown),
+    cmocka_unit_test_setup_teardown(rows_that_are_no_marker_are_logged, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

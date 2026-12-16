@@ -1451,10 +1451,18 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
  * target-name, order) and leaves picking the newest to the caller, the
  * same "iterate everything, caller bounds/selects" shape as
  * metadata_account_foreach_version.
+ *
+ * A row that is no marker -- a timestamp of 32 bytes or more, a target
+ * longer than CHANNELLEN -- is handed to @a cb too, with @a target and
+ * @a ts both NULL: the caller bounds the walk by counting its calls, so
+ * a row passed over here in silence would be a row read that no bound
+ * counts.  Only a server can store one: ms_markread() stores the
+ * timestamp of an MR line as it came, and metadata_readmarker_set() does
+ * not look at its length.
  * @param[in] account Account name.
- * @param[in] cb Called once per marker; a nonzero return stops the walk.
+ * @param[in] cb Called once per row; a nonzero return stops the walk.
  * @param[in] arg Opaque pointer passed through to @a cb.
- * @return the number of markers visited, or -1 on error.
+ * @return the number of rows visited, or -1 on error.
  */
 int metadata_readmarker_foreach(const char *account,
                                 int (*cb)(const char *target, const char *ts, void *arg),
@@ -1488,23 +1496,26 @@ int metadata_readmarker_foreach(const char *account,
     char targetbuf[CHANNELLEN + 1];
     char tsbuf[32];
     size_t tpartlen;
+    int readable;
 
     if (klen < (size_t)prefixlen || memcmp(kbuf, prefix, (size_t)prefixlen) != 0)
       break;
 
+    /* No marker: a target no channel or nick has (no handler stores
+     * one), or a timestamp too long to be one (a server's MR line can
+     * store that: nothing on the way checks it).  Counted and handed
+     * over as such, not passed over. */
     tpartlen = klen - (size_t)prefixlen;
-    if (tpartlen >= sizeof(targetbuf))
-      continue;   /* defensive only: targets are channel/nick names */
-    memcpy(targetbuf, (const char *)kbuf + prefixlen, tpartlen);
-    targetbuf[tpartlen] = '\0';
-
-    if (vlen >= sizeof(tsbuf))
-      continue;   /* defensive only: metadata_readmarker_get enforces this bound on write */
-    memcpy(tsbuf, vbuf, vlen);
-    tsbuf[vlen] = '\0';
+    readable = tpartlen < sizeof(targetbuf) && vlen < sizeof(tsbuf);
+    if (readable) {
+      memcpy(targetbuf, (const char *)kbuf + prefixlen, tpartlen);
+      targetbuf[tpartlen] = '\0';
+      memcpy(tsbuf, vbuf, vlen);
+      tsbuf[vlen] = '\0';
+    }
 
     visited++;
-    if (cb(targetbuf, tsbuf, arg) != 0) {
+    if (cb(readable ? targetbuf : NULL, readable ? tsbuf : NULL, arg) != 0) {
       db_iter_close(it);
       return visited;
     }

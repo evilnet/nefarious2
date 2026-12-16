@@ -11,6 +11,10 @@
  *    listed row that decodes PUBLIC counts (owner, 2026-12-02: a stranger
  *    is not told that an account holding only private rows exists), in
  *    the same one walk, which then steps past the private rows.
+ *  - metadata_readmarker_foreach(): a row it cannot hand over as a
+ *    marker (a timestamp or a target too long for one) is handed over
+ *    without them, in its place in the walk, so that a caller bounding
+ *    the walk counts every row read.
  *  - metadata_account_purge_expired(): each purge it runs is governed by
  *    its own setting -- the tombstones by METADATA_TOMBSTONE_TTL, whatever
  *    METADATA_CACHE_TTL says.
@@ -352,6 +356,87 @@ static void it_stops_at_the_first_row(void **state)
   assert_int_equal(steps, 0);
   assert_int_equal(listed("gus"), 1);
   assert_int_equal(steps, 50);
+}
+
+/* ------------------------------------------------------------------ */
+/* metadata_readmarker_foreach                                         */
+/* ------------------------------------------------------------------ */
+
+/** What a walk of an account's read markers was handed, in order: the
+ * target and timestamp, or neither for a row that is no marker. */
+static struct {
+  char target[CHANNELLEN + 1];
+  char ts[32];
+  int unreadable;
+} walked[8];
+static int n_walked;
+static int walk_stop_at;          /**< the call to stop at, 0 = none */
+
+static int marker_walk_cb(const char *target, const char *ts, void *arg)
+{
+  assert_true(n_walked < 8);
+  memset(&walked[n_walked], 0, sizeof(walked[0]));
+  if (!ts) {
+    assert_null(target);
+    walked[n_walked].unreadable = 1;
+  } else {
+    ircd_strncpy(walked[n_walked].target, target, sizeof(walked[0].target));
+    ircd_strncpy(walked[n_walked].ts, ts, sizeof(walked[0].ts));
+  }
+  n_walked++;
+  return walk_stop_at && n_walked >= walk_stop_at;
+}
+
+/** Ann's markers on #a and #c, and between and after them two rows that
+ * are no marker: a timestamp of 40 bytes, stored the way a server's MR
+ * line stores one (metadata_readmarker_set() does not look at it), and a
+ * target longer than any channel or nick. */
+static void markers_with_unreadable_rows(void)
+{
+  char longts[41], longtarget[CHANNELLEN + 2];
+
+  memset(longts, '9', sizeof(longts) - 1);
+  longts[sizeof(longts) - 1] = '\0';
+  memset(longtarget, 'z', sizeof(longtarget) - 1);
+  longtarget[0] = '#';
+  longtarget[sizeof(longtarget) - 1] = '\0';
+
+  assert_int_equal(metadata_readmarker_set("ann", "#a", "1700000001.000"), 0);
+  assert_int_equal(metadata_readmarker_set("ann", "#b", longts), 0);
+  assert_int_equal(metadata_readmarker_set("ann", "#c", "1700000003.000"), 0);
+  put_raw("readmarkers", "ann", longtarget, "1700000004.000", 14);
+  assert_int_equal(metadata_readmarker_set("anna", "#a", "1700000009.000"), 0);
+}
+
+/** A row that is no marker is handed over all the same, with no target
+ * and no timestamp, where it sorts: the walk's caller bounds the walk by
+ * counting what it is handed, and a row passed over in silence was a row
+ * read that no bound saw. */
+static void the_marker_walk_hands_over_a_row_it_cannot_read(void **state)
+{
+  markers_with_unreadable_rows();
+  n_walked = 0;
+  walk_stop_at = 0;
+  assert_int_equal(metadata_readmarker_foreach("ann", marker_walk_cb, NULL), 4);
+  assert_int_equal(n_walked, 4);
+  assert_string_equal(walked[0].target, "#a");
+  assert_string_equal(walked[0].ts, "1700000001.000");
+  assert_int_equal(walked[1].unreadable, 1);
+  assert_string_equal(walked[2].target, "#c");
+  assert_string_equal(walked[2].ts, "1700000003.000");
+  assert_int_equal(walked[3].unreadable, 1);
+}
+
+/** The walk stops when it is told to at such a row, as at any other. */
+static void the_marker_walk_stops_at_a_row_it_cannot_read(void **state)
+{
+  markers_with_unreadable_rows();
+  n_walked = 0;
+  walk_stop_at = 2;
+  assert_int_equal(metadata_readmarker_foreach("ann", marker_walk_cb, NULL), 2);
+  assert_int_equal(n_walked, 2);
+  assert_string_equal(walked[0].target, "#a");
+  assert_int_equal(walked[1].unreadable, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1951,6 +2036,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(without_a_store_there_are_none, setup, teardown),
     cmocka_unit_test_setup_teardown(an_overlong_name_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(it_stops_at_the_first_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_marker_walk_hands_over_a_row_it_cannot_read, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstones_are_purged_with_the_cache_expiry_off, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them, setup, teardown),
     cmocka_unit_test_setup_teardown(cache_rows_go_by_the_cache_ttl, setup, teardown),

@@ -235,10 +235,14 @@ extern int metadata_readmarker_set(const char *account, const char *target, cons
 /** Visit every read marker stored for an account: its target name and
  * timestamp string, in key (target-name) order -- it does not sort or
  * bound by timestamp itself; a caller wanting the newest N decides that.
+ * A stored row that is no marker (a timestamp of 32 bytes or more, a
+ * target longer than CHANNELLEN) is handed to @a cb with @a target and
+ * @a ts both NULL, so a caller that bounds the walk by its calls counts
+ * every row read: @a cb must expect it.
  * @param[in] account Account name.
- * @param[in] cb Called once per marker; a nonzero return stops the walk.
+ * @param[in] cb Called once per row; a nonzero return stops the walk.
  * @param[in] arg Opaque pointer passed through to @a cb.
- * @return the number of markers visited, or -1 on error.
+ * @return the number of rows visited, or -1 on error.
  */
 extern int metadata_readmarker_foreach(const char *account,
                        int (*cb)(const char *target, const char *ts, void *arg),
