@@ -447,6 +447,52 @@ static void without_a_store_a_remote_login_keeps_its_mode_keys(void **state)
   assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
 }
 
+/** No store: a remote client's introduction keeps what its N gave it.
+ * When register_user() runs for one, its memory holds the entries its
+ * N's mode letters noted and nothing else (set_nick_name(): make_client,
+ * set_user_mode, register_user).  register_user() asks the load for no
+ * scrub; this holds the load to keeping them either way, so that what an
+ * introduced user's modes say here does not hang on that one argument
+ * (register_user() itself is out of a unit suite's reach). */
+static void without_a_store_an_introduction_keeps_what_its_n_gave(void **state)
+{
+  static const struct { const char *key, *value; int vis; } n_gave[] = {
+    { "umode.invisible", "1", METADATA_VIS_PRIVATE },
+    { "chathistory.pm", "0", METADATA_VIS_PUBLIC },
+    { "draft/persistence/hold", "1", METADATA_VIS_PRIVATE },
+  };
+  int scrub;
+
+  metadata_lmdb_shutdown();
+  for (scrub = 0; scrub <= 1; scrub++) {
+    struct Client c, server;
+    struct Connection conn;
+    struct MetadataEntry *e;
+    size_t i, n = 0;
+
+    memset(&c, 0, sizeof(c));
+    memset(&conn, 0, sizeof(conn));
+    cli_connect(&c) = &conn;
+    con_client(&conn) = &server;     /* reached through a link: remote */
+    for (i = 0; i < sizeof(n_gave) / sizeof(n_gave[0]); i++)
+      memory_holds(&c, n_gave[i].key, n_gave[i].value, n_gave[i].vis);
+
+    metadata_load_account_ex(&c, "ann", scrub);
+
+    for (e = cli_metadata(&c); e; e = e->next)
+      n++;
+    assert_int_equal(n, sizeof(n_gave) / sizeof(n_gave[0]));
+    for (i = 0; i < sizeof(n_gave) / sizeof(n_gave[0]); i++) {
+      e = memory_of(&c, n_gave[i].key);
+      assert_non_null(e);
+      assert_string_equal(e->value, n_gave[i].value);
+      assert_int_equal(e->visibility, n_gave[i].vis);
+    }
+    metadata_free_client(&c);
+  }
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
+}
+
 /** A name longer than any key prefix the store builds has none. */
 static void an_overlong_name_has_none(void **state)
 {
@@ -2157,6 +2203,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(without_a_store_a_login_drops_the_keys_set_before_it, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_store_a_remote_login_drops_its_keys, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_store_a_remote_login_keeps_its_mode_keys, setup, teardown),
+    cmocka_unit_test_setup_teardown(without_a_store_an_introduction_keeps_what_its_n_gave, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_without_rows_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_with_only_tombstones_has_none, setup, teardown),
     cmocka_unit_test_setup_teardown(a_server_managed_row_counts, setup, teardown),
