@@ -13,8 +13,8 @@
  *  - a CLEAR's own floor is sent only with METADATA_SEND_CLEAR_FLOOR
  *    (receiving and relaying do not wait for it); then to every link, or
  *    to the one given;
- *  - a pull answer carries the floor row only with the feature on, ahead
- *    of the rows and outside their cap;
+ *  - a pull answer carries the floor row only with the feature on, after
+ *    the rows and outside their cap;
  *  - a floor raised from the wire converts the rows held here that are
  *    older than it, told here and sent to every link, the floor's too;
  *  - a floor taken from the wire moves this server's clock (as a taken
@@ -369,7 +369,12 @@ static void sending_waits_for_the_feature(void **state)
   is_floor_line(1, "%#c");
 }
 
-static void a_pull_answer_carries_the_floor_first(void **state)
+/* A pull answer carries the account's floor after its rows, as a CLEAR
+ * sends its floor after its deletes: at a heal the puller holds the stale
+ * keys and the answer carries their deletes, so with the floor first the
+ * puller would sweep each key, send that tombstone on, and then write and
+ * send the delete as well.  Outside the rows' cap either way. */
+static void a_pull_answer_carries_the_floor_after_its_rows(void **state)
 {
   char *accounts[1] = { "ann" };
   (void)state;
@@ -380,9 +385,11 @@ static void a_pull_answer_carries_the_floor_first(void **state)
   n_sent = 0;
   send_floor = 1;
   mdsync_answer_pull(&link_, 3, 'R', accounts, 1);
-  assert_int_equal(n_sent, 3);
-  is_floor_line(0, "=ann");                       /* before the rows */
-  assert_ptr_equal(sent[0].to, &link_);
+  assert_int_equal(n_sent, 3);                    /* bio, the floor, MD . */
+  assert_non_null(strstr(sent[0].line, " bio "));
+  is_floor_line(1, "=ann");                       /* after the rows */
+  assert_ptr_equal(sent[1].to, &link_);
+  assert_non_null(strstr(sent[2].line, ". 3"));
 }
 
 /* A floor raised from the wire converts the rows held here that are older
@@ -599,7 +606,7 @@ int main(void)
     cmocka_unit_test_setup(a_floor_already_here_stops, setup),
     cmocka_unit_test_setup(without_a_floor_kept_here_it_is_relayed, setup),
     cmocka_unit_test_setup(sending_waits_for_the_feature, setup),
-    cmocka_unit_test_setup(a_pull_answer_carries_the_floor_first, setup),
+    cmocka_unit_test_setup(a_pull_answer_carries_the_floor_after_its_rows, setup),
     cmocka_unit_test_setup(a_raised_floor_sweeps_the_rows_held, setup),
     cmocka_unit_test_setup(a_sweeps_tombstone_goes_toward_the_floor_too, setup),
     cmocka_unit_test_setup(a_local_channels_floor_stays_here, setup),

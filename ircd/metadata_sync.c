@@ -1119,11 +1119,6 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
     struct md_stamp floor;
     int j;
 
-    /* The CLEAR floor first, outside the row cap (M4): the rows after it
-     * that it converts are converted as they arrive. */
-    if (metadata_account_floor_get(accounts[i], &floor))
-      mdsync_floor_send(link, '=', accounts[i], &floor);
-
     if (rows) {
       rows->link = link;
       rows->account = accounts[i];
@@ -1150,6 +1145,17 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
       }
       MyFree(rows);
     }
+
+    /* The CLEAR floor after the rows, outside their cap (M4), as a CLEAR
+     * sends its floor after its deletes and a burst after the channel's
+     * rows: the puller's sweep then converts only what the rows above did
+     * not already settle.  Sent first, the floor would turn each stale key
+     * the puller holds into a tombstone at the floor, sent on, and the
+     * delete that follows in this answer would be written and sent on as
+     * well.  The rows need no floor ahead of them: this server swept its
+     * own when it took the floor. */
+    if (metadata_account_floor_get(accounts[i], &floor))
+      mdsync_floor_send(link, '=', accounts[i], &floor);
 
     if (scope == 'A')
       mdsync_send_markers(link, accounts[i]);
