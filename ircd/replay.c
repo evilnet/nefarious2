@@ -798,6 +798,13 @@ static unsigned long replay_leg_counter;
 /* (slot_queued_ahead).  A slot is never open with a live entry queued and */
 /* no pass due: a freed slot arms the pass at once                         */
 /* (replay_fed_slot_freed), and so does a pass that leaves both.           */
+/* The pass runs no catch-up.  It tries the waiting leg of a head that has */
+/* a slot open -- the slot must be that leg's before another can ask --    */
+/* and nothing after it (slot_pass_yields).  Every catch-up it lets go     */
+/* goes on from its client's own writable event, as one that a full sendQ  */
+/* paused does: N waits ending in one second are then N events between     */
+/* the loop's other work, not N catch-ups run to their end in one timer    */
+/* callback.                                                               */
 
 struct SlotWaiter {
   struct SlotWaiter *next;
@@ -808,9 +815,9 @@ struct SlotWaiter {
 static struct SlotWaiter *slot_waiters;
 static struct SlotWaiter **slot_waiters_tail = &slot_waiters;
 static struct Timer slot_timer;
-/** The catch-up whose waiting leg the pass is letting go at the head of
- * the queue, for the length of that call only: nobody waits ahead of
- * that leg. */
+/** The catch-up whose waiting leg the pass is trying at the head of the
+ * queue, for the length of that call only: nobody waits ahead of that
+ * leg, and the call ends with it. */
 static const struct ReplayState *slot_serving;
 
 static void slot_timer_cb(struct Event *ev);
@@ -872,6 +879,16 @@ static int slot_queued_ahead(const struct ReplayState *rs)
     if (slot_waiter_state(w, NULL))
       return 1;
   return 0;
+}
+
+/** Is @a rs being continued from inside the queue's pass with its waiting
+ * leg dealt with (asked, local or skipped)?  Then the call ends here: the
+ * rest of the catch-up -- its other channels, its PM list and pairs -- is
+ * not the pass's to run, however that leg came out.  The pass has asked
+ * for the client's writable event, which goes on from where this stops. */
+static int slot_pass_yields(const struct ReplayState *rs)
+{
+  return rs == slot_serving && rs->slot_deadline <= 0;
 }
 
 /** The current leg of @a rs waits for a slot: hold the catch-up and queue
@@ -992,12 +1009,19 @@ static void slot_timer_cb(struct Event *ev)
       rs->leg_pending = 0;
       rs->leg_seq = 0;
       if (rs == cli_replay(sptr)) {
-        /* One let go at its deadline behind an entry that still waits is
-         * not the head: it is tried as any leg outside the queue. */
-        slot_serving = head ? rs : NULL;
+        /* It goes on from its own writable event (one kept behind the
+         * user's own page: when the page is done)... */
         update_write(sptr);
-        replay_continue(sptr);
-        slot_serving = NULL;
+        /* ...but for the head with a slot open, whose waiting leg is
+         * tried here and now, and that leg alone.  One let go because its
+         * wait is over with no slot for it is tried from its event as any
+         * leg outside the queue: still held then, it goes local and its
+         * catch-up runs on there, not in this callback. */
+        if (head && chathistory_catchup_slot_open()) {
+          slot_serving = rs;
+          replay_continue(sptr);
+          slot_serving = NULL;
+        }
       }
     }
   }
@@ -1040,7 +1064,9 @@ static void replay_open_unasked_batch(struct Client *sptr, struct ReplayState *r
  * Queries history for each channel, skipping channels with no missed messages.
  * @return 1 if a new batch was started (an empty one for a leg that went
  * unasked with no rows), 0 if channels exhausted, -1 when a channel's leg
- * was federated (rs->leg_pending; replay_leg_done resumes).
+ * was federated (rs->leg_pending; replay_leg_done resumes), waits for a
+ * slot, or is the next one after the leg the queue's pass tried
+ * (slot_pass_yields; the client's writable event resumes).
  */
 static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 {
@@ -1051,6 +1077,8 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
     struct Channel *chptr;
     int count;
 
+    if (slot_pass_yields(rs))
+      return -1;
     rs->chan_index++;
 
     /* Verify channel still exists and user is still a member */
@@ -1140,7 +1168,9 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 /** Advance to the next PM target in a bouncer replay.
  * @return 1 if a new batch was started (an empty one for a leg that went
  * unasked with no rows), 0 if PMs exhausted, -1 when the pair's leg was
- * federated (rs->leg_pending; replay_leg_done resumes).
+ * federated (rs->leg_pending; replay_leg_done resumes), waits for a slot,
+ * or is the next one after the leg the queue's pass tried
+ * (slot_pass_yields; the client's writable event resumes).
  */
 static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 {
@@ -1149,6 +1179,8 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
     struct HistoryMessage *messages = NULL;
     int count;
 
+    if (slot_pass_yields(rs))
+      return -1;
     rs->pm_cursor = tgt->next;
 
     /* Check if this PM target involves us */
@@ -1361,7 +1393,7 @@ void replay_continue(struct Client *sptr)
       int next = replay_next_channel(sptr, rs);
 
       if (next < 0)
-        return;   /* a federated leg is out: replay_leg_done resumes */
+        return;   /* a leg is out or waits, or the pass's one is done */
       if (next) {
         /* New batch opened — send messages */
         if (!replay_send_messages(sptr, rs))
@@ -1377,7 +1409,10 @@ void replay_continue(struct Client *sptr)
         continue;  /* Try next channel */
       }
 
-      /* Channels exhausted — move to PMs */
+      /* Channels exhausted — move to PMs.  Not inside the queue's pass:
+       * the PM list is read from the client's own writable event. */
+      if (slot_pass_yields(rs))
+        return;
       if (feature_bool(FEAT_CHATHISTORY_PRIVATE) && IsAccount(sptr)) {
         char identity[S2S_SESSID_BUFSIZE];
         uint64_t since_ms = history_parse_ms(rs->since_timestamp);
@@ -1405,7 +1440,7 @@ void replay_continue(struct Client *sptr)
       int next = replay_next_pm(sptr, rs);
 
       if (next < 0)
-        return;   /* a federated leg is out: replay_leg_done resumes */
+        return;   /* a leg is out or waits, or the pass's one is done */
       if (next) {
         /* New batch opened — send messages */
         if (!replay_send_messages(sptr, rs))

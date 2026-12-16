@@ -23,7 +23,11 @@
  * had at its first wait: a later wait is cut to what is left, and with
  * nothing left no leg waits.  A leg that went unasked for want of a slot
  * and has no row here is an empty batch tagged partial, and the summary
- * then never says "No missed messages".
+ * then never says "No missed messages".  The queue's timer pass runs no
+ * catch-up itself: it tries the waiting leg of a head that has a slot open
+ * and stops there, and a catch-up let go with no slot goes on from its
+ * client's own writable event (a case calls replay_continue for it, as
+ * s_bsd.c's handler does).
  *
  * This includes the real ircd_events.c (the timer queue) and replay.c,
  * compiled with -ffunction-sections and linked with --gc-sections.
@@ -117,7 +121,16 @@ struct Channel *hSeekChannel(const char *name)
 { return gone && !strcmp(name, gone) ? NULL : &chan; }
 struct Membership *find_member_link(struct Channel *c, const struct Client *p)
 { (void)c; (void)p; return &memb; }
-void update_write(struct Client *c) { (void)c; }
+/** Writable interest asked for cl / cl2 (s_bsd.c sets it from
+ * replay_wants_write; here the calls are counted). */
+static int write_asked, write_asked2;
+void update_write(struct Client *c)
+{
+  if (c == &cl)
+    write_asked++;
+  else if (c == &cl2)
+    write_asked2++;
+}
 unsigned int get_sendq(struct Client *c) { (void)c; return 0; }
 
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
@@ -280,6 +293,7 @@ static int setup(void **state)
   gone = NULL;
   left = NULL;
   nraw = ncmd = 0;
+  write_asked = write_asked2 = 0;
   return 0;
 }
 
@@ -321,7 +335,11 @@ static void a_raised_timeout_moves_no_deadline(void **state)
   timeout = 60;
   CurrentTime = T0 + 5;
   timer_run();
-  assert_int_equal(legs, 2);                     /* once: no spin */
+  timer_run();
+  assert_int_equal(legs, 1);                     /* let go once: no spin */
+  assert_null(slot_waiters);
+  replay_continue(&cl);                          /* its writable event */
+  assert_int_equal(legs, 2);
   assert_string_equal(leg_target[1], "#a");
   assert_int_equal(leg_deadline[1], T0 + 5);     /* the same deadline */
 }
@@ -341,8 +359,13 @@ static void a_lowered_timeout_moves_no_deadline(void **state)
   CurrentTime = T0 + 5;
   timer_run();
   assert_int_equal(legs, 1);                     /* still waiting */
+  assert_non_null(slot_waiters);
+  replay_continue(&cl);                          /* an event meanwhile: nothing */
+  assert_int_equal(legs, 1);
   CurrentTime = T0 + 60;
   timer_run();
+  assert_null(slot_waiters);
+  replay_continue(&cl);
   assert_int_equal(legs, 2);
   assert_int_equal(leg_deadline[1], T0 + 60);
 }
@@ -361,6 +384,7 @@ static void a_timeout_turned_off_keeps_the_deadline(void **state)
   timeout = 0;
   CurrentTime = T0 + 5;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 2);
   assert_int_equal(leg_deadline[1], T0 + 5);     /* neither 0 nor -1 */
 }
@@ -392,6 +416,7 @@ static void a_stale_wait_never_matches_a_new_one(void **state)
   assert_true(rs->leg_pending);
   CurrentTime = T0 + 8;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 3);
   assert_int_equal(leg_deadline[2], T0 + 8);
 }
@@ -431,6 +456,7 @@ static void after_a_wait_runs_out_no_leg_waits(void **state)
   replay_continue(&cl);
   CurrentTime = T0 + 5;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 3);
   assert_string_equal(leg_target[2], "#b");
   assert_int_equal(leg_deadline[2], -1);
@@ -495,6 +521,8 @@ static void a_skipped_target_takes_its_wait(void **state)
   slot_open = 1;
   replay_fed_slot_freed();
   timer_run();
+  assert_int_equal(legs, 1);                     /* #b is not the pass's */
+  replay_continue(&cl);
   assert_int_equal(legs, 2);
   assert_string_equal(leg_target[1], "#b");
   assert_int_equal(leg_deadline[1], 0);
@@ -513,6 +541,7 @@ static void a_target_skipped_past_its_wait_still_ran_out(void **state)
   gone = "#a";
   CurrentTime = T0 + 5;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 2);
   assert_string_equal(leg_target[1], "#b");
   assert_int_equal(leg_deadline[1], -1);
@@ -532,6 +561,7 @@ static void a_target_skipped_at_its_deadline_with_a_slot_open(void **state)
   CurrentTime = T0 + 5;
   slot_open = 1;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 2);
   assert_string_equal(leg_target[1], "#b");
   assert_int_equal(leg_deadline[1], 0);
@@ -651,11 +681,12 @@ static void a_stale_entry_is_nobody_ahead(void **state)
   assert_ptr_equal(slot_waiters_tail, &slot_waiters);
 }
 
-/** A leg that the pass lets go at the head of the queue finds nothing to
- * ask after all, and its catch-up's next leg is a first try inside the
- * pass: it waits behind the legs the pass has not reached yet, which are
- * then served in their turn. */
-static void a_next_leg_in_the_pass_waits_behind_the_rest(void **state)
+/** A head the pass lets go with a slot open is tried for its waiting leg
+ * and no further.  Here that leg finds nothing to ask after all: the slot
+ * stays open and is the next entry's, and the catch-up's own next leg is
+ * not the pass's to run -- it is tried from the client's writable event,
+ * a first try like any other. */
+static void a_head_is_tried_for_its_waiting_leg_alone(void **state)
 {
   static const char *const a[] = { "#a", "#b", NULL };
   static const char *const c[] = { "#c", NULL };
@@ -664,8 +695,8 @@ static void a_next_leg_in_the_pass_waits_behind_the_rest(void **state)
   answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a */
   answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #c */
   answer[2] = 0;                       /* cl, #a at its turn: nothing to ask */
-  answer[3] = REPLAY_LEG_DEFERRED;     /* cl, #b: behind cl2 */
-  answer[4] = REPLAY_LEG_PENDING;      /* cl2, #c */
+  answer[3] = REPLAY_LEG_PENDING;      /* cl2, #c: the slot cl left */
+  answer[4] = REPLAY_LEG_DEFERRED;     /* cl, #b from its own event: no slot */
   catchup_of(&cl, a);
   replay_continue(&cl);
   catchup_of(&cl2, c);
@@ -674,19 +705,103 @@ static void a_next_leg_in_the_pass_waits_behind_the_rest(void **state)
 
   CurrentTime = T0 + 1;
   slot_open = 1;
+  write_asked = 0;
   replay_fed_slot_freed();
   timer_run();
-  assert_int_equal(legs, 5);
+  assert_int_equal(legs, 4);             /* #b was not read in the pass */
   assert_string_equal(leg_target[2], "#a");
   assert_int_equal(leg_queued[2], 0);    /* the head */
-  assert_string_equal(leg_target[3], "#b");
-  assert_int_equal(leg_queued[3], 1);    /* cl2 still waits ahead */
-  assert_ptr_equal(leg_client[4], &cl2);
-  assert_int_equal(leg_queued[4], 0);    /* the head now */
+  assert_ptr_equal(leg_client[3], &cl2);
+  assert_int_equal(leg_queued[3], 0);    /* the head now */
   assert_int_equal(slot_open, 0);        /* cl2 took the slot */
-  assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);
+  assert_null(slot_waiters);
+  assert_false(cli_replay(&cl)->leg_pending);
+  assert_true(write_asked > 0);          /* cl's own event is asked for */
+
+  replay_continue(&cl);                  /* cl's writable event */
+  assert_int_equal(legs, 5);
+  assert_string_equal(leg_target[4], "#b");
+  assert_int_equal(leg_deadline[4], 0);  /* a first try */
+  assert_int_equal(leg_queued[4], 0);    /* nobody waits now */
+  assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);   /* it waits */
   assert_null(slot_waiters->next);
   assert_ptr_equal(slot_waiters_tail, &slot_waiters->next);
+}
+
+/** A waiter let go at its deadline with no slot open is not run inside the
+ * timer pass: the pass takes its entry off, asks for its writable event and
+ * returns.  The catch-up goes on from that event, as one that a full sendQ
+ * paused does: its leg is tried under the deadline it had, is still held,
+ * and the catch-up gives up and runs to its end there. */
+static void a_waiter_with_no_slot_goes_on_from_its_own_event(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;
+  answer_flags[1] = REPLAY_PARTIAL | REPLAY_UNASKED;   /* #a, still held */
+  rs = catchup(names);
+  replay_continue(&cl);
+  write_asked = 0;
+
+  CurrentTime = T0 + 5;
+  timer_run();
+  assert_int_equal(legs, 1);             /* no leg inside the pass */
+  assert_null(slot_waiters);
+  assert_ptr_equal(cli_replay(&cl), rs); /* not run, not dropped */
+  assert_false(rs->leg_pending);
+  assert_int_equal(rs->slot_deadline, T0 + 5);
+  assert_int_equal(write_asked, 1);
+  timer_run();                           /* nothing queued: nothing more */
+  assert_int_equal(legs, 1);
+
+  replay_continue(&cl);                  /* its writable event */
+  assert_int_equal(legs, 3);
+  assert_string_equal(leg_target[1], "#a");
+  assert_int_equal(leg_deadline[1], T0 + 5);
+  assert_string_equal(leg_target[2], "#b");
+  assert_int_equal(leg_deadline[2], -1); /* it gave up */
+  assert_null(cli_replay(&cl));
+}
+
+/** Two waiters whose wait ends in the same second, one slot open: only the
+ * head, which gets the slot, is continued inside the pass.  The other is
+ * let go to its own writable event, and finishes there. */
+static void only_the_head_with_a_slot_goes_on_inside_the_pass(void **state)
+{
+  static const char *const a[] = { "#a", NULL };
+  static const char *const b[] = { "#b", NULL };
+  struct ReplayState *rs1, *rs2;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a */
+  answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #b */
+  answer[2] = REPLAY_LEG_PENDING;      /* cl at the deadline: the slot */
+  answer_flags[3] = REPLAY_PARTIAL | REPLAY_UNASKED;   /* cl2 from its event */
+  rs1 = catchup_of(&cl, a);
+  replay_continue(&cl);
+  rs2 = catchup_of(&cl2, b);
+  replay_continue(&cl2);
+  write_asked2 = 0;
+
+  CurrentTime = T0 + 5;
+  slot_open = 1;
+  timer_run();
+  assert_int_equal(legs, 3);             /* one continuation in the pass */
+  assert_ptr_equal(leg_client[2], &cl);
+  assert_int_equal(leg_queued[2], 0);
+  assert_true(rs1->leg_pending);         /* its request is out */
+  assert_null(slot_waiters);
+  assert_ptr_equal(cli_replay(&cl2), rs2);
+  assert_false(rs2->leg_pending);
+  assert_int_equal(write_asked2, 1);
+
+  replay_continue(&cl2);                 /* its writable event */
+  assert_int_equal(legs, 4);
+  assert_ptr_equal(leg_client[3], &cl2);
+  assert_int_equal(leg_deadline[3], T0 + 5);
+  assert_null(cli_replay(&cl2));         /* finished */
 }
 
 /** A leg let go at its deadline while a leg ahead of it still waits (a
@@ -710,6 +825,8 @@ static void at_its_deadline_behind_a_waiter_a_leg_is_told_so(void **state)
 
   CurrentTime = T0 + 5;
   timer_run();
+  assert_int_equal(legs, 2);             /* let go, not run in the pass */
+  replay_continue(&cl2);                 /* its writable event */
   assert_int_equal(legs, 3);
   assert_ptr_equal(leg_client[2], &cl2);
   assert_int_equal(leg_deadline[2], T0 + 5);
@@ -816,9 +933,11 @@ static void a_pm_leg_waits_for_its_own_pair(void **state)
   slot_open = 1;
   replay_fed_slot_freed();
   timer_run();
-  assert_int_equal(legs, 3);
+  assert_int_equal(legs, 2);               /* the pair that waited, alone */
   assert_string_equal(leg_target[1], "ann:bob");
   assert_int_equal(leg_deadline[1], T0 + 5);
+  replay_continue(&cl);                    /* the next from its own event */
+  assert_int_equal(legs, 3);
   assert_string_equal(leg_target[2], "ann:cat");
   assert_int_equal(leg_deadline[2], 0);    /* a wait of its own */
 }
@@ -855,9 +974,11 @@ static void a_wait_after_a_granted_one_has_its_own_deadline(void **state)
 
   CurrentTime = T0 + 5;                   /* #a's old deadline: nothing */
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 3);
   CurrentTime = T0 + 9;
   timer_run();
+  replay_continue(&cl);
   assert_int_equal(legs, 4);
   assert_int_equal(leg_deadline[3], T0 + 9);
 }
@@ -988,6 +1109,8 @@ static void a_wait_is_charged_what_it_lasted(void **state)
   slot_open = 1;
   replay_fed_slot_freed();
   timer_run();
+  assert_int_equal(legs, 3);             /* #c is not the pass's to read */
+  replay_continue(&cl);
   assert_int_equal(legs, 4);
   assert_string_equal(leg_target[3], "#c");
   assert_int_equal(rs->slot_deadline, T0 + 63 + 2);   /* 10 - 5 - 3 */
@@ -1108,7 +1231,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(two_waiters_one_slot_go_in_order, setup, teardown),
     cmocka_unit_test_setup_teardown(a_first_try_is_told_of_the_queue, setup, teardown),
     cmocka_unit_test_setup_teardown(a_stale_entry_is_nobody_ahead, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_next_leg_in_the_pass_waits_behind_the_rest, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_head_is_tried_for_its_waiting_leg_alone, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_waiter_with_no_slot_goes_on_from_its_own_event, setup, teardown),
+    cmocka_unit_test_setup_teardown(only_the_head_with_a_slot_goes_on_inside_the_pass, setup, teardown),
     cmocka_unit_test_setup_teardown(at_its_deadline_behind_a_waiter_a_leg_is_told_so, setup, teardown),
     cmocka_unit_test_setup_teardown(a_suspended_catchup_goes_on_after_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(a_suspended_catchup_past_its_deadline_asks_once, setup, teardown),

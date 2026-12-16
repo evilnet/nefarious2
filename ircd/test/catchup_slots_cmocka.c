@@ -11,7 +11,10 @@
  * slots go to the legs in the order they came -- a catch-up's next leg, or
  * a new catch-up's first, takes none while another waits, and an entry
  * left by a catch-up that is gone holds nobody back.  What the client is
- * sent for legs that went unasked is checked on the real lines.
+ * sent for legs that went unasked is checked on the real lines.  And the
+ * queue's timer pass runs no catch-up itself: it tries the head's waiting
+ * leg, and every other catch-up it lets go continues from that client's
+ * own writable event (writable_events below stands for the event loop).
  *
  * The three files are included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_leg_reserve_cmocka and
@@ -59,6 +62,8 @@ static struct Channel chan;
 static struct Membership memb;
 static int nrows;                 /**< local rows a leg's walk finds */
 static int lines_sent;            /**< CH Q lines to the store */
+static int page_reads;            /**< legs' walks of the store */
+static int wants_write[NCLIENTS]; /**< the writable interest of each client */
 
 /** What the clients were sent, in order. */
 #define MAX_SENT 2048
@@ -124,7 +129,13 @@ struct Membership *find_member_link(struct Channel *c, const struct Client *p)
 {
   return &memb;
 }
-void update_write(struct Client *c) {}
+/* Writable interest as s_bsd.c's update_write sets it for a replay (no
+ * sendQ here): on while the client has one that is not waiting. */
+void update_write(struct Client *c)
+{
+  if (c >= cl && c < cl + NCLIENTS)
+    wants_write[c - cl] = replay_wants_write(c);
+}
 unsigned int get_sendq(struct Client *c) { return 0; }
 const char *bounce_last_hold_reason(struct Client *c) { return NULL; }
 
@@ -204,6 +215,7 @@ int history_query_latest_after(const char *target, int limit,
   struct HistoryMessage *head = NULL, **tail = &head;
   int i;
 
+  page_reads++;
   for (i = 0; i < nrows && i < limit; i++) {
     struct HistoryMessage *m = (struct HistoryMessage *)calloc(1, sizeof(*m));
     assert_non_null(m);
@@ -306,6 +318,23 @@ static void store_answers(int i)
   complete_fed_request(req);
 }
 
+/** The event loop's turn: every client with writable interest gets its
+ * writable event, as s_bsd.c's handler serves a replay (replay_continue).
+ * @return how many events there were. */
+static int writable_events(void)
+{
+  int i, n = 0;
+
+  for (i = 0; i < NCLIENTS; i++)
+    if (wants_write[i]) {
+      n++;
+      if (cli_replay(&cl[i]))
+        replay_continue(&cl[i]);
+      update_write(&cl[i]);   /* as send_queued leaves it */
+    }
+  return n;
+}
+
 /** Take (@a take) or give back the first free or busy slot, as a page of
  * somebody else would. */
 static void page_slot(int take)
@@ -371,6 +400,8 @@ static int setup(void **state)
   CurrentTime = T0;
   nrows = 3;
   lines_sent = 0;
+  page_reads = 0;
+  memset(wants_write, 0, sizeof(wants_write));
   nsent = 0;
   fed_legs_deferred = fed_legs_unasked = fed_slot_misses = 0;
   memset(fed_started_why, 0, sizeof(fed_started_why));
@@ -589,7 +620,9 @@ static void unasked_legs_with_nothing_here_are_told_to_the_client(void **state)
   assert_int_equal(nsent, 0);
 
   CurrentTime = T0 + 5;
-  timer_run();                                     /* still held: local */
+  timer_run();                                     /* let go, still held */
+  assert_int_equal(nsent, 0);
+  assert_int_equal(writable_events(), 1);          /* and goes local */
   assert_null(cli_replay(&cl[0]));
   assert_int_equal(fed_legs_unasked, 2);           /* #a ran out, #b may not wait */
   assert_int_equal(lines_sent, 0);
@@ -614,12 +647,108 @@ static void unasked_legs_with_rows_here_are_their_rows(void **state)
   catchup(0, names);
   CurrentTime = T0 + 5;
   timer_run();
+  assert_int_equal(writable_events(), 1);
   assert_null(cli_replay(&cl[0]));
   assert_int_equal(fed_legs_unasked, 2);
   assert_int_equal(count_sent(0, "evilnet.github.io/chathistory-partial"), 2);
   assert_int_equal(count_sent(0, "row 1"), 2);
   assert_true(was_sent(0, "Replayed 6 message(s) from 2 channel(s)"));
   assert_false(was_sent(0, "No missed messages"));
+}
+
+/** The timer pass runs no catch-up that got no slot.  40 catch-ups of
+ * three channels wait behind pages that hold every slot past the reserve,
+ * and one slot frees in the second their wait ends.  The pass tries the
+ * head, which gets it: one page read, one request.  The other 39 are let
+ * go and nothing of them runs inside the timer run -- it used to run each
+ * to its end there, 39 x 3 page reads with no return to the event loop.
+ * Each then goes on from its own writable event, and finishes. */
+static void a_pass_runs_no_catchup_that_got_no_slot(void **state)
+{
+  static const char *const names[] = { "#a", "#b", "#c", NULL };
+  int i;
+
+  for (i = 0; i < 48; i++)
+    page_slot(1);
+  for (i = 0; i < 40; i++)
+    assert_true(catchup(i, names)->leg_pending);
+  assert_int_equal(fed_legs_deferred, 40);
+  page_reads = 0;
+
+  CurrentTime = T0 + 5;
+  page_slot(0);                              /* one slot, at the deadline */
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(page_reads, 1);           /* the head's leg, no other */
+  assert_int_equal(lines_sent, 1);
+  assert_non_null(request_of(0));
+  assert_null(slot_waiters);                 /* nobody is left queued */
+  for (i = 1; i < 40; i++) {
+    assert_non_null(cli_replay(&cl[i]));     /* not run, not dropped */
+    assert_false(cli_replay(&cl[i])->leg_pending);
+    assert_int_equal(cli_replay(&cl[i])->chan_index, 0);
+    assert_true(wants_write[i]);             /* its own event will come */
+    assert_int_equal(count_sent(i, ""), 0);
+  }
+  assert_int_equal(fed_legs_unasked, 0);
+
+  /* The event loop's turn: the 39, and the head, whose event finds its
+   * request out and does nothing. */
+  assert_int_equal(writable_events(), 40);
+  assert_int_equal(page_reads, 1 + 39 * 3);
+  for (i = 1; i < 40; i++) {
+    assert_null(cli_replay(&cl[i]));         /* finished: local, partial */
+    assert_null(request_of(i));
+    assert_int_equal(count_sent(i, "evilnet.github.io/chathistory-partial"), 3);
+    assert_true(was_sent(i, "Replayed 9 message(s) from 3 channel(s)"));
+    assert_false(wants_write[i]);
+  }
+  assert_int_equal(fed_legs_unasked, 39 * 3);
+  assert_int_equal(lines_sent, 1);
+  assert_true(cli_replay(&cl[0])->leg_pending);   /* the head's request is out */
+}
+
+/** A head the pass tries with a slot open is run for its one waiting leg
+ * and no further, whatever that leg comes to.  Here the store is gone by
+ * the time the slots free, so no leg has anyone to ask and no slot is
+ * taken: each of the 10 waiters is tried in turn, one page read each, and
+ * the two channels each has left are read from its own writable event --
+ * the pass used to run all 30 legs. */
+static void a_head_is_run_for_its_waiting_leg_alone(void **state)
+{
+  static const char *const names[] = { "#a", "#b", "#c", NULL };
+  int i;
+
+  for (i = 0; i < 48; i++)
+    page_slot(1);
+  for (i = 0; i < 10; i++)
+    assert_true(catchup(i, names)->leg_pending);
+  page_reads = 0;
+
+  CurrentTime = T0 + 2;
+  server_ads[STORE_IDX] = NULL;              /* the store left */
+  for (i = 0; i < 48; i++)
+    page_slot(0);                            /* and the pages ended */
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(page_reads, 10);          /* one leg each */
+  assert_int_equal(lines_sent, 0);
+  assert_null(slot_waiters);
+  for (i = 0; i < 10; i++) {
+    assert_non_null(cli_replay(&cl[i]));
+    assert_int_equal(cli_replay(&cl[i])->chan_index, 1);
+    assert_int_equal(count_sent(i, " chathistory #a"), 1);
+    assert_int_equal(count_sent(i, " chathistory #b"), 0);
+    assert_true(wants_write[i]);
+  }
+
+  assert_int_equal(writable_events(), 10);
+  assert_int_equal(page_reads, 30);
+  for (i = 0; i < 10; i++) {
+    assert_null(cli_replay(&cl[i]));
+    assert_true(was_sent(i, "Replayed 9 message(s) from 3 channel(s)"));
+  }
+  assert_int_equal(fed_legs_unasked, 0);     /* nobody to ask: not for want of a slot */
 }
 
 int main(void)
@@ -631,6 +760,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_gone_catchups_entry_holds_nobody_back, setup, teardown),
     cmocka_unit_test_setup_teardown(unasked_legs_with_nothing_here_are_told_to_the_client, setup, teardown),
     cmocka_unit_test_setup_teardown(unasked_legs_with_rows_here_are_their_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_pass_runs_no_catchup_that_got_no_slot, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_head_is_run_for_its_waiting_leg_alone, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

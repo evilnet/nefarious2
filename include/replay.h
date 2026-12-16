@@ -266,7 +266,10 @@ extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *
  * free (chathistory_catchup_slot_open), any of them when its wait is over;
  * the others keep waiting, and a wait that runs out with no slot freed is
  * looked at when it does -- its leg is tried once more then, and takes a
- * slot that a request timing out in that same second gave back. */
+ * slot that a request timing out in that same second gave back.  The pass
+ * runs no catch-up: it tries the waiting leg of a head that has a slot
+ * open and nothing after it, and a catch-up let go for any other reason
+ * goes on from its client's own writable event. */
 extern void replay_fed_slot_freed(void);
 
 /** The row types a history page read now for @a sptr may carry, as a bit
