@@ -153,6 +153,8 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   struct Membership *member;
   char event_msgid[64] = "";
   uint64_t event_ms = 0;
+  /* The line came from a server with an event's id and time in its tag */
+  int tagged = IsServer(cptr) && cli_s2s_msgid(cptr)[0];
 
   /* Ok, so what are we supposed to get rid of? */
   for (; *control; control++) {
@@ -176,25 +178,38 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
 		MODEBUF_DEST_OPMODE  | /* Treat it like an OPMODE */
 		MODEBUF_DEST_HACK4));  /* Generate a HACK(4) notice */
 
-  /* The event's msgid (H9), taken before anything can flush: the line's
-   * own when it came tagged, else minted here -- from a client, services
-   * or an older server.  Every MODE line it shows takes an id made from
-   * it and from what that line shows, and every hidden member's reveal
-   * JOIN one made from it and the member (modebuf_event); the relay below
-   * carries it on.  So every server that has the event's id shows and
-   * stores each line and each JOIN under one msgid.  A hop that drops
-   * the tag (a server from before H9) starts a new event for the servers
-   * past it; with P10 message tags off, every server mints its own. */
-  if (feature_bool(FEAT_MSGID)) {
-    if (IsServer(cptr) && cli_s2s_msgid(cptr)[0]) {
-      ircd_strncpy(event_msgid, cli_s2s_msgid(cptr), sizeof(event_msgid));
-      event_ms = cli_s2s_time_ms(cptr);
-    } else {
-      generate_msgid(event_msgid, sizeof(event_msgid));
-      event_ms = msgid_decode_time_ms(event_msgid);
-    }
-    modebuf_event(&mbuf, event_msgid, event_ms);
+  /* The event's msgid and time (H9), taken before anything can flush.
+   *
+   * A line that came tagged brings them.  Every MODE line it shows takes
+   * an id made from the event's and from what that line shows, and every
+   * hidden member's reveal JOIN one made from it and the member
+   * (modebuf_event); the relay below carries the same tag on.  So every
+   * server the tag reaches shows and stores each line and each JOIN
+   * under one msgid.
+   *
+   * No server sends that tag yet.  This release reads it and passes it
+   * on, and does not tag a CLEARMODE where it starts -- an oper's here,
+   * or a line that came untagged from services or an older server: a
+   * fork server one release older puts every MODE line it cuts a tagged
+   * CLEARMODE into under the tag's one msgid, and keeps one row of
+   * them, where it mints an id per line for an untagged one.  So where
+   * the event starts its id is minted for this server's own lines and
+   * goes no further.  The cost: until the origin tags (the release after
+   * this one), each server mints its own event id for a CLEARMODE, and
+   * its MODE rows and the reveal JOINs of a CLEARMODE -D still differ
+   * from server to server, as they did before.
+   *
+   * With FEAT_MSGID off nothing is named here; a tag that came is still
+   * passed on. */
+  if (tagged) {
+    ircd_strncpy(event_msgid, cli_s2s_msgid(cptr), sizeof(event_msgid));
+    event_ms = cli_s2s_time_ms(cptr);
+  } else if (feature_bool(FEAT_MSGID)) {
+    generate_msgid(event_msgid, sizeof(event_msgid));
+    event_ms = msgid_decode_time_ms(event_msgid);
   }
+  if (feature_bool(FEAT_MSGID))
+    modebuf_event(&mbuf, event_msgid, event_ms);
 
   modebuf_mode(&mbuf, MODE_DEL | (del_mode & chptr->mode.mode));
   modebuf_mode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
@@ -332,11 +347,17 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   log_write(LS_OPERMODE, L_INFO, LOG_NOSNOTICE, "%#C CLEARMODE %H %s", sptr,
 	    chptr, control_buf);
 
-  /* Then send it */
+  /* Then send it: under the tag it came with, else untagged (see the
+   * event's comment above).  Both calls belong to the tagged line alone:
+   * asking for tags with none armed makes the send layer mint one
+   * (format_s2s_tags), and an older server reads that as it reads any
+   * tag.  The release after this one arms the event's id here for every
+   * CLEARMODE, and changes nothing else. */
   if (!IsLocalChannel(chptr->chname)) {
-    if (event_msgid[0] && event_ms)
+    if (tagged) {
       sendcmdto_set_s2s_tags(event_ms, event_msgid);
-    sendcmdto_want_s2s_tags(1);   /* a relay passes the line's own on */
+      sendcmdto_want_s2s_tags(1);
+    }
     sendcmdto_serv_butone(sptr, CMD_CLEARMODE, cptr, "%H %s", chptr,
 			  control_buf);
   }

@@ -22,10 +22,12 @@
  *    under.
  *  - A TOPIC from another server whose time parse.c replaced: the JOIN is
  *    before the TOPIC, under the derived id, in each channel it names.
- *  - CLEARMODE #c D, tagged, untagged and with FEAT_MSGID off (the REAL
- *    m_clearmode.c too): the MODE's and the reveal JOIN's ids made from
- *    the event's, the relay's tag, the rows, the membership's JOIN
+ *  - CLEARMODE #c D, tagged, untagged, an oper's own and with FEAT_MSGID
+ *    off (the REAL m_clearmode.c too): the MODE's and the reveal JOIN's
+ *    ids made from the event's, the rows, the membership's JOIN
  *    restamped; and with the line's time replaced, the JOIN before it.
+ *    The relay carries a tag only when the line came with one, and then
+ *    that one: this release does not tag a CLEARMODE where it starts.
  *  - A hidden member's JOIN stores no row; a QUIT's or a NICK's row is
  *    not stored where the member is hidden or a zombie.
  */
@@ -590,7 +592,7 @@ static void replaced_time_join_before_its_topic(void **state)
 }
 
 /* ------------------------------------------------------------------ */
-/* CLEARMODE: one event, one id on every server (H9)                    */
+/* CLEARMODE: one event id for a line that came tagged (H9)             */
 /* ------------------------------------------------------------------ */
 
 static struct fake_client dev;
@@ -634,11 +636,38 @@ static void clearmode_from_peer(const char *event, uint64_t line_ms)
   cli_s2s_time_ms(&peer) = 0;
 }
 
+/** The relay of a CLEARMODE of #c was built once, as the plain line
+ * @a plain, with no tagged form of it beside it: what every link gets,
+ * a tag-aware one too. */
+static void assert_relay_untagged(const char *plain)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++) {
+    if (!strcmp(lines[i], plain))
+      n++;
+    else
+      assert_null(strstr(lines[i], " CM #c "));
+  }
+  assert_int_equal(n, 1);
+}
+
+/** The time (epoch ms) in a server line's tag region, @A<time_7>. */
+static uint64_t s2s_ms_of(const char *line)
+{
+  char t7[8];
+
+  assert_non_null(line);
+  assert_int_equal(strncmp(line, "@A", 2), 0);
+  ircd_strncpy(t7, line + 2, sizeof(t7));
+  return base64toint_64(t7);
+}
+
 /** A tagged CLEARMODE: its MODE takes the id made from the line's and
  * the text it shows, the JOIN it reveals the one made from the line's
- * and the member, 1 ms before it; the relay carries the line's id on;
- * the store keeps those two rows; and the member and its device here
- * have the reveal's JOIN as theirs from now on. */
+ * and the member, 1 ms before it; the relay carries the line's id and
+ * time on; the store keeps those two rows; and the member and its device
+ * here have the reveal's JOIN as theirs from now on. */
 static void clearmode_tagged_one_event(void **state)
 {
   uint64_t now = hlc_wall_clock_ms();
@@ -662,6 +691,7 @@ static void clearmode_tagged_one_event(void **state)
   relay = line_with("AC CM #c D", "", 0);
   assert_non_null(relay);
   assert_string_equal(id_of(relay), event);
+  assert_true(s2s_ms_of(relay) == now);
 
   assert_int_equal(nrows, 2);
   assert_int_equal(rows[0].type, HISTORY_JOIN);
@@ -678,23 +708,24 @@ static void clearmode_tagged_one_event(void **state)
               && dm->join_tv.tv_usec == hm->join_tv.tv_usec);
 }
 
-/** An untagged CLEARMODE (services, or a server from before H9): the
- * event's id is minted here before anything flushes, its MODE and JOIN
- * are made from it, and the relay carries it, so the servers past us
- * show the same ids. */
-static void clearmode_untagged_minted_here(void **state)
+/** An untagged CLEARMODE (services, or an older server): the event's id
+ * is minted here before anything flushes, and this server's MODE and
+ * JOIN are made from it.  It stays here: the relay is the plain line, as
+ * it arrived, so each server past us mints its own.  (Receiver first: a
+ * fork server one release older puts every MODE line it cuts a tagged
+ * CLEARMODE into under the tag's one msgid.) */
+static void clearmode_untagged_relayed_untagged(void **state)
 {
   struct Membership *hm, *dm;
   char want[16], event[16];
-  const char *mode_line, *join_line, *relay;
+  const char *mode_line, *join_line;
 
   clearmode_world(&hm, &dm);
+  /* the id the event's mint is about to return */
+  ircd_strncpy(event, generate_msgid_ahead(), sizeof(event));
   clearmode_from_peer(NULL, 0);
 
-  relay = line_with("AC CM #c D", "", 0);
-  assert_non_null(relay);
-  assert_int_equal(strncmp(relay, "@A", 2), 0);
-  ircd_strncpy(event, id_of(relay), sizeof(event));
+  assert_relay_untagged("AC CM #c D");
   mode_line = line_with(" MODE #c ", "-D", 0);
   join_line = line_with("hiddennick!", " JOIN #c", 0);
   assert_true(msgid_derive_chunk(want, sizeof(want), event, "#c", "-D"));
@@ -704,31 +735,85 @@ static void clearmode_untagged_minted_here(void **state)
   assert_true(ms_of(mode_line) == msgid_decode_time_ms(event));
 }
 
+/** An oper's CLEARMODE on this server: the same -- the event's id is
+ * minted here for this server's MODE and JOIN, and the line leaves
+ * untagged. */
+static void clearmode_oper_relayed_untagged(void **state)
+{
+  struct Membership *hm, *dm;
+  char chname[] = "#c", control[] = "D";
+  char *parv[] = { "", chname, control, NULL };
+  char want[16], event[16];
+  const char *mode_line, *join_line;
+
+  clearmode_world(&hm, &dm);
+  user_init(&actor, &me, "oper", "AAB");
+  SetFlag(&actor.cli, FLAG_OPER);
+  SetPriv(&actor.cli, PRIV_OPMODE);
+  ircd_strncpy(event, generate_msgid_ahead(), sizeof(event));
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_relay_untagged("ABAAB CM #c D");
+  mode_line = line_with(" MODE #c ", "-D", 0);
+  join_line = line_with("hiddennick!", " JOIN #c", 0);
+  assert_true(msgid_derive_chunk(want, sizeof(want), event, "#c", "-D"));
+  assert_string_equal(id_of(mode_line), want);
+  assert_string_equal(id_of(join_line), derived(event, "#c", &hid1));
+  assert_false(IsDelayedJoin(hm));
+  assert_string_equal(hm->join_msgid, derived(event, "#c", &hid1));
+}
+
 /** With FEAT_MSGID off nothing is named here: the lines to clients carry
- * no msgid, and the relay is the plain line.  (Toward a tag-aware link
- * it gets the send layer's own fresh tag, as every relay that asks for
- * tags does with no id of its own -- KICK, TOPIC.) */
+ * no msgid, and the relay of an untagged line is the plain line alone --
+ * no tag of the send layer's own making either. */
 static void clearmode_msgid_off_untagged(void **state)
 {
   struct Membership *hm, *dm;
-  int i, relays = 0, modes = 0;
+  int i, modes = 0;
 
   clearmode_world(&hm, &dm);
   msgid_off = 1;
   clearmode_from_peer(NULL, 0);
 
+  assert_relay_untagged("AC CM #c D");
   for (i = 0; i < nlines; i++) {
     assert_null(strstr(lines[i], "msgid="));
-    if (!strcmp(lines[i], "AC CM #c D"))
-      relays++;
     if (strstr(lines[i], " MODE #c -D"))
       modes++;
   }
-  assert_int_equal(relays, 1);
   assert_true(modes > 0);
   assert_false(IsDelayedJoin(hm));
   /* nothing to restamp with: the member keeps its JOIN's */
   assert_string_equal(hm->join_msgid, "hiddentimeid01");
+}
+
+/** With FEAT_MSGID off a tagged line is still passed on as it came: the
+ * relay carries the line's own id and time, never one minted here. */
+static void clearmode_msgid_off_tagged_keeps_its_tag(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *hm, *dm;
+  char event[16], t7[8];
+  const char *relay;
+  int i;
+
+  clearmode_world(&hm, &dm);
+  msgid_off = 1;
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  clearmode_from_peer(event, now);
+
+  relay = line_with("AC CM #c D", "", 0);
+  assert_non_null(relay);
+  assert_string_equal(id_of(relay), event);
+  assert_true(s2s_ms_of(relay) == now);
+  assert_null(line_with("AC CM #c D", "", 1));
+  for (i = 0; i < nlines; i++)
+    assert_null(strstr(lines[i], "msgid="));
+  assert_false(IsDelayedJoin(hm));
 }
 
 /** A tagged CLEARMODE whose time parse.c replaced (its msgid 5 minutes
@@ -813,8 +898,10 @@ int main(void)
     cmocka_unit_test_setup(mode_split_join_named_after_its_mode, setup),
     cmocka_unit_test_setup(replaced_time_join_before_its_topic, setup),
     cmocka_unit_test_setup(clearmode_tagged_one_event, setup),
-    cmocka_unit_test_setup(clearmode_untagged_minted_here, setup),
+    cmocka_unit_test_setup(clearmode_untagged_relayed_untagged, setup),
+    cmocka_unit_test_setup(clearmode_oper_relayed_untagged, setup),
     cmocka_unit_test_setup(clearmode_msgid_off_untagged, setup),
+    cmocka_unit_test_setup(clearmode_msgid_off_tagged_keeps_its_tag, setup),
     cmocka_unit_test_setup(clearmode_replaced_time_join_before_its_mode, setup),
     cmocka_unit_test_setup(hidden_join_stores_no_row, setup),
     cmocka_unit_test_setup(member_event_rows_skip_hidden_and_zombie, setup),

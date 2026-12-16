@@ -3599,8 +3599,11 @@ modebuf_mode_uint(struct ModeBuf *mbuf, unsigned int mode, unsigned int uint)
 /** Name the event this ModeBuf's lines show: each MODE line takes an id
  * made from @a msgid and what it shows (msgid_derive_chunk), at @a ms,
  * and every member its -D reveals gets a JOIN made from @a msgid
- * (RevealDelayedJoin).  For a caller that relays the line with that id
- * (CLEARMODE), so that every server shows one event under the same ids. */
+ * (RevealDelayedJoin).  For a caller whose line carries that id from
+ * server to server (a CLEARMODE that came tagged), so that every server
+ * the tag reaches shows one event under the same ids; an event named
+ * where it starts (a CLEARMODE's origin does not tag yet, m_clearmode.c)
+ * has these ids on that server alone. */
 void
 modebuf_event(struct ModeBuf *mbuf, const char *msgid, uint64_t ms)
 {
