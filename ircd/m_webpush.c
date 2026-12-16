@@ -634,6 +634,13 @@ static struct {
   time_t last_ok_at;
 } wp_delivery;
 
+/* Records a peer sent that this server did not take, for STATS webpush:
+ * a refusal is the rule working, and a count that keeps growing is the
+ * one sign of a peer that keeps sending what this server will not hold. */
+static struct {
+  unsigned long expired;     /* already past WEBPUSH_EXPIRE by our clock */
+} wp_refused;
+
 /** Context for async push notification delivery callback. */
 struct notify_ctx {
   char account[256];
@@ -1442,7 +1449,10 @@ static const char *webpush_wire_keyid(int parc, char *parv[])
 
 /** Store a subscription received from a peer.  The record keeps the
  * newer of the arming times we hold and the one the peer sent (a peer
- * without one is stamped now), so a burst never re-arms a record. */
+ * without one is stamped now), so a burst never re-arms a record.  A
+ * record that is already expired by this server's clock and lifetime
+ * (WEBPUSH_EXPIRE) is not stored: each server ages its own copy, and a
+ * peer's burst must not bring back what the sweep here removed. */
 static void webpush_store_receive(const char *account, const char *endpoint,
                                   const char *p256dh, const char *auth_secret,
                                   long long armed, const char *keyid)
@@ -1466,6 +1476,13 @@ static void webpush_store_receive(const char *account, const char *endpoint,
    * outlive the expiry window): now. */
   if (armed <= 0 || armed > (long long)CurrentTime + 86400)
     armed = (long long)CurrentTime;
+  /* Expired here already (never with WEBPUSH_EXPIRE 0): the sweep would
+   * remove it at its next pass, and until then it would be pushed to. */
+  if (webpush_expired(armed, CurrentTime,
+                      (long long)feature_int(FEAT_WEBPUSH_EXPIRE))) {
+    wp_refused.expired++;
+    return;
+  }
   if (webpush_store_get(account, endpoint, existing, sizeof(existing)) == 0
       && webpush_armed_at(existing) >= armed)
     return;   /* ours is at least as fresh */
@@ -2195,9 +2212,12 @@ static int sweep_iter_cb(const char *account, const char *stored, void *data)
 
   ctx->reaped++;
   webpush_subs_cache_invalidate(account);
-  /* Peers hold their own copy; without this they keep it and burst it
-   * back at the next link. */
-  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s", account, endpoint);
+  /* Nothing is sent: this is our copy, aged by our clock.  A peer ages
+   * its own (the arming time travelled with the record), and a copy it
+   * bursts back after ours is gone is refused as expired
+   * (webpush_store_receive()).  Sent on, as it once was, the first server
+   * to see a record expire removed it everywhere, and a server whose
+   * clock stepped forward expired every server's subscriptions. */
   log_write(LS_SYSTEM, L_DEBUG, 0,
             "WebPush: swept stale subscription for %s (armed %lld)",
             account, armed);
@@ -2276,10 +2296,11 @@ static void wp_prune(time_t now, long long expire)
   }
 }
 
-/** Periodic maintenance: remove subscriptions not re-armed (via
- * WEBPUSH REGISTER) within FEAT_WEBPUSH_EXPIRE seconds, count which
- * keys the survivors reference, rotate when due, prune the ring.  Also
- * the retry path for a setup that found the store unavailable. */
+/** Periodic maintenance: remove this server's copy of each subscription
+ * not re-armed (via WEBPUSH REGISTER) within FEAT_WEBPUSH_EXPIRE seconds
+ * (no peer is told: sweep_iter_cb()), count which keys the survivors
+ * reference, rotate when due, prune the ring.  Also the retry path for a
+ * setup that found the store unavailable. */
 static void webpush_maintenance(struct Event *ev)
 {
   struct sweep_ctx ctx;
@@ -2310,7 +2331,8 @@ static void webpush_maintenance(struct Event *ev)
             ctx.checked, ctx.reaped, ctx.unbound);
   if (ctx.reaped > 0)
     log_write(LS_SYSTEM, L_INFO, 0,
-              "WEBPUSH: expired %d subscription(s) not re-armed within %d seconds",
+              "WEBPUSH: expired %d subscription(s) not re-armed within %d seconds "
+              "(this server's copies; peers age their own)",
               ctx.reaped, feature_int(FEAT_WEBPUSH_EXPIRE));
 
   wp_rotate_if_due(ctx.now);
@@ -2463,6 +2485,10 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
                "W :  Last suppressed: %s, %lld s ago",
                wp_suppress.last_reason, (long long)(CurrentTime - wp_suppress.last_at));
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+             "W :  Expiry: %d s without a REGISTER (0 = never); records from peers "
+             "refused since boot: %lu already expired here",
+             feature_int(FEAT_WEBPUSH_EXPIRE), wp_refused.expired);
+  send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "W :  Current key: %s", cur ? cur->id : "(none)");
   /* Fresh counts: the hourly maintenance figures would lag a REGISTER
    * made since. */
@@ -2608,8 +2634,8 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     const char *keyid = webpush_wire_keyid(parc, parv);
 
     /* A burst is a peer's copy: it must never re-arm a record we hold
-     * with a newer stamp, or every relink would resurrect what the
-     * sweep removed. */
+     * with a newer stamp, and one that is expired here is not taken, or
+     * every relink would resurrect what the sweep removed. */
     webpush_store_receive(account, endpoint, p256dh, auth_secret, armed, keyid);
 
     /* Relay onward: the servers behind us never see the linking

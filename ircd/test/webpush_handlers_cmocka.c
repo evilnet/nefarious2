@@ -527,6 +527,7 @@ static int setup(void **state)
   wp_ring_loaded = 1;
 
   memset(wp_subs_cache, 0, sizeof(wp_subs_cache));
+  memset(&wp_refused, 0, sizeof(wp_refused));
   forget();
   return 0;
 }
@@ -1089,7 +1090,10 @@ static void a_peers_removal_is_applied_and_relayed(void **state)
  * ==================================================================== */
 
 /** With a lifetime set, the pass removes each record not re-armed within
- * it; a younger one and one that carries no arming time stay. */
+ * it; a younger one and one that carries no arming time stay.  It removes
+ * this server's copy and tells no peer: each server ages its own copy by
+ * its own clock, so one server's clock stepping forward costs that server
+ * its copies and nobody else theirs. */
 static void the_sweep_removes_what_was_not_re_armed(void **state)
 {
   (void)state;
@@ -1103,6 +1107,48 @@ static void the_sweep_removes_what_was_not_re_armed(void **state)
   assert_false(holds("alice", EP1));
   assert_true(holds("alice", EP2));
   assert_true(holds("bob", EP1));
+  assert_int_equal(nsent, 0);
+}
+
+/** A peer's record that is already expired by this server's clock and
+ * lifetime is not taken, so a burst cannot bring back what the sweep
+ * removed; it is still relayed, for a server behind this one judges it by
+ * its own.  One second younger, or with no lifetime set here, it is
+ * taken. */
+static void an_expired_record_from_a_peer_is_not_taken(void **state)
+{
+  char line[LINE];
+  (void)state;
+
+  feat_expire = 1000;
+  have("alice", EP1, NOW - 1000);
+  maintenance();
+  assert_false(holds("alice", EP1));
+
+  snprintf(line, sizeof(line), "B alice " EP1 " PPPP AAAA %lld " KEYID, NOW - 1000);
+  wp(peer1, line);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(sent_count_to(peer2), 1);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(wp_refused.expired, 1);
+
+  snprintf(line, sizeof(line), "R alice " EP1 " PPPP AAAA %lld " KEYID, NOW - 1000);
+  wp(peer1, line);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(wp_refused.expired, 2);
+
+  snprintf(line, sizeof(line), "B alice " EP1 " PPPP AAAA %lld " KEYID, NOW - 999);
+  wp(peer1, line);
+  assert_true(holds("alice", EP1));
+
+  /* A record that carries no arming time is stamped now, as before. */
+  wp(peer1, "B alice " EP2 " PPPP AAAA 0 " KEYID);
+  assert_true(holds("alice", EP2));
+
+  feat_expire = 0;
+  wp(peer1, "B bob " EP1 " PPPP AAAA 1000 " KEYID);
+  assert_true(holds("bob", EP1));
+  assert_int_equal(wp_refused.expired, 2);
 }
 
 /** With no lifetime (0) the pass removes nothing, however old. */
@@ -1163,6 +1209,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_peers_copy_never_re_arms_backwards, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_removes_what_was_not_re_armed, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_expired_record_from_a_peer_is_not_taken, setup, teardown),
     cmocka_unit_test_setup_teardown(no_lifetime_no_sweep, setup, teardown),
     cmocka_unit_test_setup_teardown(forgetting_an_account, setup, teardown),
   };
