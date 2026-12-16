@@ -2033,7 +2033,10 @@ When disabled channel mode +Z is less restrictive in that it allows
 the +A and +U keys to bypass it and can be set whilst non-SSL users
 are present on the channel. When enabled only services can join a
 channel with channel mode +Z and channel mode +Z cannot be set on a
-channel while non-SSL users are present.
+channel while non-SSL users are present.  A bouncer session's plaintext
+connection that is in the channel only as a device of its primary (it is
+not in NAMES or WHO) does not count: it does not hold the mode back, and
+leaves the channel when +Z is set, with or without this setting.
 
 MAX_BOUNCE
  * Type: integer

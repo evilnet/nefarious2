@@ -46,7 +46,8 @@
  * And +Z with a session's plaintext devices in the channel (#165): a
  * MODE +Z takes each plaintext device's alias membership out, on its own
  * server with a PART and a NOTICE, and leaves the primary, its TLS
- * devices and everybody else in.
+ * devices and everybody else in.  CHMODE_Z_STRICT refuses +Z for a
+ * plaintext member the channel can see, never for a hidden device.
  */
 #include "config.h"
 
@@ -189,6 +190,7 @@ int log_inassert;
 static int join_on_removedelay;
 static int msgid_off;
 static int chmode_z;      /* FEAT_CHMODE_Z: a TLS user may set +Z */
+static int z_strict;      /* FEAT_CHMODE_Z_STRICT */
 int feature_bool(enum Feature feat)
 {
   switch (feat) {
@@ -196,6 +198,8 @@ int feature_bool(enum Feature feat)
     return !msgid_off;
   case FEAT_CHMODE_Z:
     return chmode_z;
+  case FEAT_CHMODE_Z_STRICT:
+    return z_strict;
   case FEAT_CHATHISTORY_STORE:
   case FEAT_P10_MESSAGE_TAGS:
   case FEAT_CAP_server_time:
@@ -539,7 +543,7 @@ static int setup(void **state)
   hlc_init(1);
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
-  chmode_z = 0;
+  chmode_z = z_strict = 0;
   msgid_off = store_on = nrows = 0;
   memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
@@ -2265,6 +2269,60 @@ static void new_plaintext_device_leaves_its_plus_z_channels_only(void **state)
   assert_int_equal(lines_having(" PART #"), 1);
 }
 
+/** CHMODE_Z_STRICT and a plaintext device nobody can see: +Z is set, and
+ * the device leaves as it does without the setting.  (The refusal named
+ * "a non-SSL bouncer connection", which the op could do nothing about.) */
+static void strict_plus_z_takes_a_hidden_plaintext_device_out(void **state)
+{
+  struct Channel *z = chan_new("#z", 0, 0);
+  char chname[] = "#z", modes[] = "+Z";
+  char *parv[] = { "", chname, modes, NULL };
+
+  session_world();
+  really_join(z, &watcher, 0);
+  really_join(z, &prim, CHFL_CHANOP);
+  really_join(z, &dev, CHFL_ALIAS | CHFL_CHANOP);
+  chmode_z = z_strict = 1;
+  assert_int_equal(z->nonsslusers, 0);
+
+  m_mode(&prim.cli, &prim.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_true(z->mode.exmode & EXMODE_SSLONLY);
+  assert_null(find_member_link(z, &dev.cli));
+  assert_int_equal(lines_for(&dev, " PART #z :"), 1);
+  assert_non_null(find_member_link(z, &prim.cli));
+}
+
+/** CHMODE_Z_STRICT and a plaintext member the channel sees: +Z is
+ * refused, as before there were devices, and nobody leaves. */
+static void strict_plus_z_refused_for_a_plaintext_member(void **state)
+{
+  struct Channel *z = chan_new("#z", 0, 0);
+  char chname[] = "#z", modes[] = "+Z";
+  char *parv[] = { "", chname, modes, NULL };
+
+  session_world();
+  user_init(&actor, &me, "plain", "AAB");
+  really_join(z, &watcher, 0);
+  really_join(z, &prim, CHFL_CHANOP);
+  really_join(z, &dev, CHFL_ALIAS | CHFL_CHANOP);
+  really_join(z, &actor, 0);
+  chmode_z = z_strict = 1;
+  assert_int_equal(z->nonsslusers, 1);
+
+  m_mode(&prim.cli, &prim.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CANNOTCHANGECHANMODE);
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  assert_non_null(find_member_link(z, &dev.cli));
+  assert_non_null(find_member_link(z, &actor.cli));
+  assert_int_equal(lines_having(" PART #z"), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2320,6 +2378,8 @@ int main(void)
     cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
     cmocka_unit_test_setup(plus_z_drops_a_plaintext_device_alone, setup),
     cmocka_unit_test_setup(new_plaintext_device_leaves_its_plus_z_channels_only, setup),
+    cmocka_unit_test_setup(strict_plus_z_takes_a_hidden_plaintext_device_out, setup),
+    cmocka_unit_test_setup(strict_plus_z_refused_for_a_plaintext_member, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
