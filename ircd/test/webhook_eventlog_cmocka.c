@@ -301,6 +301,89 @@ static void test_name_is_account(void **state)
   assert_false(webhook_name_is_account(NULL));
 }
 
+/* Second review of the fix-ups to #327: a name that can be an account's
+ * and still cannot be one name of a comma list.  An account's name is
+ * whatever logged in under it; the relay's name slot is split on commas by
+ * every receiver. */
+static void test_name_is_listable(void **state)
+{
+  char at[ACCOUNTLEN + 1], over[ACCOUNTLEN + 2];
+
+  (void)state;
+  memset(at, 'a', ACCOUNTLEN);
+  at[ACCOUNTLEN] = '\0';
+  memset(over, 'a', ACCOUNTLEN + 1);
+  over[ACCOUNTLEN + 1] = '\0';
+  assert_true(webhook_name_is_listable("alice"));
+  assert_true(webhook_name_is_listable("fine_name-1"));
+  assert_true(webhook_name_is_listable(at));
+  assert_false(webhook_name_is_listable(over));          /* no account's */
+  assert_false(webhook_name_is_listable(""));
+  assert_false(webhook_name_is_listable(NULL));
+  assert_false(webhook_name_is_listable("a,b"));         /* read as a and b */
+  assert_false(webhook_name_is_listable(","));
+  assert_false(webhook_name_is_listable("alice,"));
+  assert_false(webhook_name_is_listable("has space"));   /* two parameters */
+  assert_false(webhook_name_is_listable("colon:inside"));
+  assert_false(webhook_name_is_listable("ctrl\x01" "char"));
+  assert_false(webhook_name_is_listable("del\x7f"));
+}
+
+/* The relay's name slot is made of the names that can stand in it: one
+ * that cannot is left out whole -- wherever it came from (the positive
+ * cache and a logged-in client give the account's name as it is) -- and
+ * the others keep their order with one comma between them.  With none
+ * left the slot is "*", and the relay names its subject by the id alone. */
+static void test_relay_names_leave_out_what_cannot_be_listed(void **state)
+{
+  char names[WH_RELAY_MAX_NAMES][ACCOUNTLEN + 1];
+  char buf[WH_EVENTLOG_NAMES_LEN];
+  int left = -1;
+
+  (void)state;
+  snprintf(names[0], sizeof(names[0]), "alice");
+  snprintf(names[1], sizeof(names[1]), "a,b");
+  snprintf(names[2], sizeof(names[2]), "bob");
+  assert_string_equal(webhook_relay_names(names, 3, buf, sizeof(buf), &left), "alice,bob");
+  assert_int_equal(left, 1);
+
+  /* The first one left out: no comma is left standing in front. */
+  snprintf(names[0], sizeof(names[0]), "a,b");
+  snprintf(names[1], sizeof(names[1]), "bob");
+  snprintf(names[2], sizeof(names[2]), "c:d");
+  snprintf(names[3], sizeof(names[3]), "carol");
+  assert_string_equal(webhook_relay_names(names, 4, buf, sizeof(buf), &left), "bob,carol");
+  assert_int_equal(left, 2);
+
+  /* Nothing that can be listed: the slot says so, it is not empty. */
+  assert_string_equal(webhook_relay_names(names, 1, buf, sizeof(buf), &left), "*");
+  assert_int_equal(left, 1);
+  assert_string_equal(webhook_relay_names(names, 0, buf, sizeof(buf), &left), "*");
+  assert_int_equal(left, 0);
+  assert_string_equal(webhook_relay_names(names, 1, buf, sizeof(buf), NULL), "*");
+}
+
+/* Every name the log can carry fits the slot whole; where the buffer has
+ * no room for a name it is left out, never cut: a cut name is another
+ * account's. */
+static void test_relay_names_are_never_cut(void **state)
+{
+  char names[WH_RELAY_MAX_NAMES][ACCOUNTLEN + 1];
+  char buf[WH_EVENTLOG_NAMES_LEN], small[ACCOUNTLEN + 4];
+  int i, left = -1;
+
+  (void)state;
+  for (i = 0; i < WH_RELAY_MAX_NAMES; i++) {
+    memset(names[i], 'a' + i, ACCOUNTLEN);
+    names[i][ACCOUNTLEN] = '\0';
+  }
+  assert_int_equal(strlen(webhook_relay_names(names, WH_RELAY_MAX_NAMES, buf, sizeof(buf), &left)),
+                   WH_RELAY_MAX_NAMES * (ACCOUNTLEN + 1) - 1);
+  assert_int_equal(left, 0);
+  /* Room for one name and a little of the next. */
+  assert_string_equal(webhook_relay_names(names, 2, small, sizeof(small), &left), names[0]);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -316,6 +399,9 @@ int main(void)
     cmocka_unit_test(test_valid_id_and_kind),
     cmocka_unit_test(test_entry_carries_kind_id_and_name),
     cmocka_unit_test(test_name_is_account),
+    cmocka_unit_test(test_name_is_listable),
+    cmocka_unit_test(test_relay_names_leave_out_what_cannot_be_listed),
+    cmocka_unit_test(test_relay_names_are_never_cut),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

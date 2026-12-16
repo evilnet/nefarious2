@@ -74,11 +74,11 @@ extern int webhook_event_acted_on(const struct kc_webhook_event *ev);
  * or removed credential: a root userId, and a username on a change only):
  * its user id in compact form, and its name when that can stand in the
  * name slot of the CI relay.  That slot is a comma list of account names,
- * so a name webhook_username_usable() refuses (a comma among them) or one
- * longer than an account name can be (webhook_name_is_account()) is left
- * out: out->username is NULL, and the event is applied and relayed by its
- * id alone (CI * <id> <event> P), which every server purges by.  out->kind
- * is not used.
+ * so a name that cannot be one name of it (webhook_name_is_listable(): a
+ * comma, a colon, a space or control byte, longer than an account name
+ * can be) is left out: out->username is NULL, and the event is applied
+ * and relayed by its id alone (CI * <id> <event> P), which every server
+ * purges by.  out->kind is not used.
  * @return 1 when @a out names the user (an id, a name, or both), 0 when
  * neither: then there is nobody to purge. */
 extern int webhook_credential_subject(const struct kc_webhook_event *ev,

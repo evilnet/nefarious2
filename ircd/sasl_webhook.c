@@ -58,7 +58,13 @@ static struct sasl_webhook_stats wh_stats;
  * A name longer than ACCOUNTLEN is no account's (a login refuses one, see
  * sasl_handle_plain()): it is left out, not cut to ACCOUNTLEN, which would
  * name the account that has its first ACCOUNTLEN bytes and log that one
- * out or kill it instead. */
+ * out or kill it instead.
+ *
+ * The list is the accounts this server acts on, so a name is taken as it
+ * is, whatever bytes it holds: the positive cache and a logged-in client
+ * give an account's own name.  What of the list may go on a relay is
+ * names_join()'s to say, not this function's: a name refused here would
+ * keep its sessions through a delete or a disable. */
 static int names_add(char names[][ACCOUNTLEN + 1], int n, int max,
                      const char *name)
 {
@@ -85,22 +91,27 @@ static int names_add(char names[][ACCOUNTLEN + 1], int n, int max,
   return n;
 }
 
-/** The relay's name slot: the resolved names comma-joined, "*" when none. */
+/** The relay's name slot: the resolved names comma-joined, "*" when none.
+ * Every list of names this server puts on a CI line or keeps for a
+ * catch-up is made here, and only of names that can be one name of a comma
+ * list (webhook_relay_names(), webhook_name_is_listable()): an account
+ * whose own name holds a comma -- it is in \a names from the positive
+ * cache or from a client carrying the id -- would be read by every peer as
+ * two other accounts.  It is left off the list and stays in \a names: this
+ * server still acts on it, and a peer that holds a session of it finds it
+ * by the Keycloak id the relay carries, the way this server did. */
 static const char *names_join(char names[][ACCOUNTLEN + 1], int n, char *buf, size_t size)
 {
-  size_t used = 0;
-  int i;
+  int left_out = 0;
+  const char *list = webhook_relay_names(names, n, buf, size, &left_out);
 
-  if (n <= 0)
-    return "*";
-  buf[0] = '\0';
-  for (i = 0; i < n; i++) {
-    int w = snprintf(buf + used, size - used, "%s%s", i ? "," : "", names[i]);
-    if (w < 0 || (size_t)w >= size - used)
-      break;
-    used += (size_t)w;
-  }
-  return buf;
+  if (left_out)
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "WEBHOOK: %d of %d account names not put on the relay's name list (a comma, "
+              "a colon, a space or a control byte cannot stand in a comma list); acted on "
+              "here, and found by the event's Keycloak id on a server that holds a "
+              "session of it", left_out, n);
+  return list;
 }
 
 /** The applied-events log is sized from WEBHOOK_EVENTLOG_SIZE on first use;
@@ -555,6 +566,7 @@ static void deauth_subject(const struct WebhookSubject *s, const char *event_id,
   char names[WH_SUBJECT_MAX_NAMES][ACCOUNTLEN + 1];
   char dropped[WH_SUBJECT_MAX_NAMES][ACCOUNTLEN + 1];
   char joined[WH_EVENTLOG_NAMES_LEN];
+  const char *list;
   int do_kill = feature_bool(kill_feature);
   int n = 0, nd = 0, i;
 
@@ -576,12 +588,15 @@ static void deauth_subject(const struct WebhookSubject *s, const char *event_id,
     n = names_add(names, n, WH_SUBJECT_MAX_NAMES, dropped[i]);
   n = subject_account_names(s, names, n, WH_SUBJECT_MAX_NAMES);
   wh_stats.cache_invalidations++;
-  relay_event(names_join(names, n, joined, sizeof(joined)), s->kc_id, event_id,
-              webhook_relay_kind_for(s->kind));
+  /* The relay carries the names that can stand in its list (names_join());
+   * the walk below takes every one. */
+  list = names_join(names, n, joined, sizeof(joined));
+  relay_event(list, s->kc_id, event_id, webhook_relay_kind_for(s->kind));
   /* The entry was recorded before the names were known (the dedupe comes
-   * first); a catch-up must carry them too. */
+   * first); a catch-up must carry them too ("*", none to list, leaves the
+   * entry as it was recorded). */
   if (event_id)
-    webhook_eventlog_set_names(event_id, n ? joined : NULL);
+    webhook_eventlog_set_names(event_id, list);
 
   /* Deauth is not implementable under legacy accounts: the legacy AC
    * grammar has no unregister form, so peers cannot be told, while the

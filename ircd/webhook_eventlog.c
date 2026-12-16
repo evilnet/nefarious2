@@ -247,3 +247,47 @@ int webhook_name_is_account(const char *name)
 {
   return name && name[0] && strlen(name) <= ACCOUNTLEN;
 }
+
+int webhook_name_is_listable(const char *name)
+{
+  size_t i;
+
+  if (!webhook_name_is_account(name))
+    return 0;
+  for (i = 0; name[i]; i++) {
+    unsigned char c = (unsigned char)name[i];
+    if (c <= ' ' || c == ':' || c == ',' || c == 0x7f)
+      return 0;
+  }
+  return 1;
+}
+
+const char *webhook_relay_names(char names[][ACCOUNTLEN + 1], int n,
+                                char *buf, size_t size, int *left_out)
+{
+  size_t used = 0;
+  int i, out = 0;
+
+  if (left_out)
+    *left_out = 0;
+  if (!buf || !size)
+    return "*";
+  buf[0] = '\0';
+  for (i = 0; i < n; i++) {
+    int w;
+
+    if (!webhook_name_is_listable(names[i])) {
+      out++;
+      continue;
+    }
+    w = snprintf(buf + used, size - used, "%s%s", used ? "," : "", names[i]);
+    if (w < 0 || (size_t)w >= size - used) {
+      buf[used] = '\0';         /* no room: what was written of it is taken back */
+      break;
+    }
+    used += (size_t)w;
+  }
+  if (left_out)
+    *left_out = out;
+  return used ? buf : "*";
+}

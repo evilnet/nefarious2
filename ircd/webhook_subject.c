@@ -35,7 +35,10 @@ static const char *user_subpath(const struct kc_webhook_event *ev)
  * colon, no DEL, no comma (the slot is a comma list, which every receiver
  * splits: "a,b" would be read as the accounts a and b), and at most
  * WH_USERNAME_MAX bytes (32: above every account length the fork carries
- * and below any token limit).  Anything else is not a name. */
+ * and below any token limit).  Anything else is not a name.  The bytes
+ * refused are the ones webhook_name_is_listable() refuses (the rule for a
+ * relay's list, webhook_eventlog.c); the cmocka suite holds the two to
+ * each other. */
 #define WH_USERNAME_MAX 32
 int webhook_username_usable(const char *u)
 {
@@ -183,7 +186,7 @@ int webhook_credential_subject(const struct kc_webhook_event *ev,
     return 0;
   if (ev->user_id)
     (void)account_id_from_uuid(ev->user_id, out->kc_id);
-  if (webhook_username_usable(ev->username) && webhook_name_is_account(ev->username))
+  if (webhook_name_is_listable(ev->username))
     out->username = ev->username;
   return out->kc_id[0] || out->username;
 }

@@ -116,4 +116,24 @@ extern int webhook_relay_parse(int parc, char *parv[], struct WebhookRelay *out)
  * first ACCOUNTLEN bytes. */
 extern int webhook_name_is_account(const char *name);
 
+/** Can \a name stand as one name of a CI relay's name slot?  The slot is a
+ * comma list of account names that travels as one P10 parameter, and every
+ * receiver splits it on the commas ("a,b" is read as the accounts a and
+ * b): so an account's name (webhook_name_is_account()) with no comma, no
+ * colon, no byte at or below space and no DEL.  The one rule for a name
+ * this server puts on a relay, whatever gave the name: the event's
+ * payload, the login cache, a logged-in client. */
+extern int webhook_name_is_listable(const char *name);
+
+/** The name slot of a CI relay for the \a n account names resolved for an
+ * event: the ones that can stand in it (webhook_name_is_listable())
+ * comma-joined into \a buf, "*" when there is none.  A name that cannot is
+ * left out whole, never cut or escaped, and so is one \a buf has no room
+ * for; \a left_out (may be NULL) is set to how many were left out for what
+ * they hold.  A name left out is still an account's: the caller acts on it
+ * here, and a server that does not hold the name finds the account by the
+ * Keycloak id the relay carries beside the list. */
+extern const char *webhook_relay_names(char names[][ACCOUNTLEN + 1], int n,
+                                       char *buf, size_t size, int *left_out);
+
 #endif /* INCLUDED_webhook_eventlog_h */

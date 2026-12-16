@@ -277,6 +277,17 @@ static void test_username_rule(void **state)
    * the accounts a and b. */
   assert_false(webhook_username_usable("a,b"));
   assert_false(webhook_username_usable(","));
+  /* The bytes this refuses in a payload's name are the bytes the relay's
+   * list refuses in any name (webhook_name_is_listable()): one rule, for
+   * every byte there is. */
+  {
+    char name[4] = "a?b";
+    int c;
+    for (c = 1; c < 256; c++) {
+      name[1] = (char)c;
+      assert_int_equal(webhook_username_usable(name), webhook_name_is_listable(name));
+    }
+  }
 }
 
 /* A credential event's subject: the id always, the name only when it can
