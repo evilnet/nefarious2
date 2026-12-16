@@ -535,10 +535,13 @@ extern void history_recv_alive_hold(int held);
  * refused: reply lines for a request of ours from a server other than the
  * store the id names, or from one that no longer owed them);
  * then "Federation catch-up legs: waited for a slot N, unasked for want
- * of one N" (bouncer catch-up legs the reserve held out, each once; and
- * legs sent as their local rows, partial -- an empty partial batch when
- * there are none -- because they were still held out when their wait had
- * run out, or could not wait). */
+ * of one N, children unasked for want of one N" (bouncer catch-up legs
+ * the reserve or the queue of waiting legs held out, each once; legs sent
+ * as their local rows, partial -- an empty partial batch when there are
+ * none -- because they were still held out when their wait had run out,
+ * or could not wait; and legs no store covered whose rows' children alone
+ * were to be asked and were not: those do not wait and are not
+ * partial). */
 extern void chathistory_fed_report(struct Client *to);
 
 #ifdef USE_ROCKSDB

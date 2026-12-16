@@ -11,10 +11,11 @@
  * its wait's deadline is tried once more -- asked when a slot past the
  * reserve is open, its local rows, partial, when it is still held.  A
  * leg told that another waits ahead of it takes no slot at all, however
- * many are free.  The STATS counters of legs that waited and of legs that
- * went unasked for want of a slot are checked on the way.  replay.c's
- * queue and its timer are replay_slot_cmocka's, and the two together
- * catchup_slots_cmocka's.
+ * many are free.  The STATS counters of legs that waited, of legs that
+ * went unasked for want of a slot and of legs whose rows' children alone
+ * went unasked are checked on the way, and the STATS line that reports
+ * them.  replay.c's queue and its timer are replay_slot_cmocka's, and the
+ * two together catchup_slots_cmocka's.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
@@ -115,6 +116,24 @@ void timer_chg(struct Timer *t, enum TimerType type, time_t value) {}
 
 static int slots_freed;   /**< replay_fed_slot_freed() calls */
 void replay_fed_slot_freed(void) { slots_freed++; }
+
+/* ---- STATS chathistory: the lines chathistory_fed_report sends ---- */
+
+static char report[4][256];
+static int nreport;
+
+int send_reply(struct Client *to, int reply, ...)
+{
+  const char *fmt;
+  va_list vl;
+
+  assert_true(nreport < 4);
+  va_start(vl, reply);
+  fmt = va_arg(vl, const char *);   /* SND_EXPLICIT: the pattern follows */
+  vsnprintf(report[nreport++], sizeof(report[0]), fmt, vl);
+  va_end(vl);
+  return 0;
+}
 
 /* ---- the store: rows a day old, never received here ---- */
 
@@ -265,6 +284,8 @@ static int setup(void **state)
   lines_sent = 0;
   slots_freed = 0;
   fed_legs_deferred = fed_legs_unasked = fed_slot_misses = 0;
+  fed_legs_kids_unasked = 0;
+  nreport = 0;
   memset(fed_started_why, 0, sizeof(fed_started_why));
   return 0;
 }
@@ -399,7 +420,9 @@ static void a_page_takes_a_reserve_slot(void **state)
 }
 
 /** A leg no store covers, that would only ask a store for its rows'
- * children, is not held: it is its local rows, not partial. */
+ * children, is not held: it is its local rows, not partial.  It is
+ * counted, on its own: it is neither a leg that waited nor one sent
+ * partial, and before the reserve it was asked. */
 static void a_children_only_leg_is_not_held(void **state)
 {
   struct HistoryMessage *out;
@@ -417,6 +440,8 @@ static void a_children_only_leg_is_not_held(void **state)
   assert_int_equal(lines_sent, 0);
   assert_int_equal(fed_legs_deferred, 0);
   assert_int_equal(fed_legs_unasked, 0);
+  assert_int_equal(fed_legs_kids_unasked, 1);
+  assert_false(flags & REPLAY_UNASKED);   /* its page is whole */
   history_free_messages(out);
 
   /* Behind the queue it takes no slot either, and does not wait. */
@@ -427,12 +452,24 @@ static void a_children_only_leg_is_not_held(void **state)
   assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
   assert_int_equal(lines_sent, 0);
   assert_int_equal(fed_legs_deferred, 0);
+  assert_int_equal(fed_legs_kids_unasked, 2);
   history_free_messages(out);
 
   /* The same leg with a slot past the reserve: its children are asked. */
   free_slots(FED_SLOTS_RESERVE + 1);
   assert_int_equal(leg(0, &out, &flags), REPLAY_LEG_PENDING);
   assert_int_equal(lines_sent, 1);
+  assert_int_equal(fed_legs_kids_unasked, 2);
+
+  /* STATS chathistory shows all three, each under its own name. */
+  fed_legs_deferred = 7;
+  fed_legs_unasked = 5;
+  chathistory_fed_report(&requester);
+  assert_int_equal(nreport, 3);
+  assert_string_equal(report[1],
+                      "H :  Federation catch-up legs: waited for a slot 7, "
+                      "unasked for want of one 5, "
+                      "children unasked for want of one 2");
 }
 
 /** At its deadline a leg is tried once more: with a slot past the reserve

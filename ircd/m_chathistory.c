@@ -2318,6 +2318,11 @@ static unsigned long fed_slot_misses;
  * local rows, unasked, for want of one: still held out when the wait had
  * run out, or when it might not wait (chathistory_replay_leg). */
 static unsigned long fed_legs_deferred, fed_legs_unasked;
+/** Legs no store covered whose rows' children a store would have been
+ * asked for, and were not, for want of a slot (start_fed_query_ex): such a
+ * leg does not wait and is not partial, so it is in neither figure above;
+ * its page lacks only context a peer may hold. */
+static unsigned long fed_legs_kids_unasked;
 /** Pages federated for their context only whose peers held a row inside
  * the page's own (received) span that this store lacks: a sign that a
  * receive window claimed what this server did not receive
@@ -2365,8 +2370,9 @@ void chathistory_fed_report(struct Client *to)
              fed_replies_refused);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "H :  Federation catch-up legs: waited for a slot %lu, "
-             "unasked for want of one %lu",
-             fed_legs_deferred, fed_legs_unasked);
+             "unasked for want of one %lu, "
+             "children unasked for want of one %lu",
+             fed_legs_deferred, fed_legs_unasked, fed_legs_kids_unasked);
   send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
              "H :  Federation children: asked %lu (lines %lu), rows %lu, "
              "dropped %lu, unanswered %lu, second asks %lu (cut %lu)",
@@ -7569,10 +7575,13 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
 
   /* A catch-up leg leaves the reserve to on-demand pages, and every slot
    * to the legs waiting ahead of it.  Held only when a store covers the
-   * page: children alone are not worth a wait. */
+   * page: children alone are not worth a wait, and are counted as left
+   * unasked. */
   if (fed_start_keep_reserve
       && (fed_start_behind_queue || !chathistory_catchup_slot_open())) {
     fed_start_held = server_count > 0;
+    if (!fed_start_held)
+      fed_legs_kids_unasked++;
     if (kids)
       MyFree(kids);
     return NULL;
