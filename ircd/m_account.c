@@ -453,6 +453,11 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
        * line, after the AC above (push-2 final fix wave, I-1).  A no-op
        * for a remote user and after a logout (no account). */
       metadata_mode_sync_restore(acptr, 1);
+      /* ... and joins no session.  A plaintext one under
+       * BOUNCER_REQUIRE_TLS is told it is beside its account's, as a
+       * registration is (once for the connection). */
+      if (IsAccount(acptr))
+        bounce_tls_login_beside(acptr, cli_account(acptr));
       return 0;
     } else if (type == 'C' || type == 'H' || type == 'S') {
       /* LOC requests, forward them and ignore them */
@@ -626,6 +631,9 @@ int ms_account(struct Client* cptr, struct Client* sptr, int parc,
     /* Our connection's login: the account's modes (push-2 final fix
      * wave, I-1), as the extended form above. */
     metadata_mode_sync_restore(acptr, 1);
+    /* ... and the plaintext login's NOTE, as there. */
+    if (IsAccount(acptr))
+      bounce_tls_login_beside(acptr, cli_account(acptr));
   }
 
   return 0;

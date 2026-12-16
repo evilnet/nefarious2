@@ -4045,8 +4045,13 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
    * its M line (push-2 final fix wave, I-1) -- after this command's own
    * M line and rows, so a letter of this command, already written, is
    * what the account's row says. */
-  if (account_login)
+  if (account_login) {
     metadata_mode_sync_restore(acptr, 1);
+    /* ... and joins no session: a plaintext one under BOUNCER_REQUIRE_TLS
+     * is told it is beside its account's (once for the connection). */
+    if (IsAccount(acptr))
+      bounce_tls_login_beside(acptr, cli_account(acptr));
+  }
 
   /* A -b ends its session last: the end can exit the mode's target (a
    * held ghost leaves with its session), and nothing above may touch the

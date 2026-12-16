@@ -589,6 +589,10 @@ struct Connection
   struct LOCInfo*     con_loc;       /**< Login-on-connect information */
   char                con_label[64]; /**< Current command label for labeled-response */
   unsigned char       con_label_responded; /**< Whether a response was sent for current label */
+  unsigned char       con_bnc_tls_noted;   /**< Told, once, why BOUNCER_REQUIRE_TLS
+                                            *   keeps this connection out of every
+                                            *   bouncer session
+                                            *   (bounce_tls_login_note()) */
   /** The batches open on this connection's current answer, outermost
    * first (send.c, send_batch_start(): the nesting model). */
   struct BatchFrame   con_batch[BATCH_NEST_MAX];
@@ -912,6 +916,8 @@ struct Client {
 #define cli_label(cli)		con_label(cli_connect(cli))
 /** Check if labeled response was sent for this command */
 #define cli_label_responded(cli)	con_label_responded(cli_connect(cli))
+/** Whether the connection has had its NOTE BOUNCER TLS_REQUIRED. */
+#define cli_bnc_tls_noted(cli)	con_bnc_tls_noted(cli_connect(cli))
 /** The innermost batch open on the client's current answer ("" = none):
  * the batch its lines are tagged with.  Read-only; batches are opened and
  * ended only by send_batch_start()/send_batch_end() (send.c). */
@@ -1316,6 +1322,8 @@ struct Client {
 #define con_label(con)		((con)->con_label)
 /** Check if labeled response was sent for this command. */
 #define con_label_responded(con)	((con)->con_label_responded)
+/** Whether the connection has had its NOTE BOUNCER TLS_REQUIRED. */
+#define con_bnc_tls_noted(con)	((con)->con_bnc_tls_noted)
 /** Get the current batch reference ID. */
 /** Get the batch sequence number. */
 #define con_batch_seq(con)	((con)->con_batch_seq)

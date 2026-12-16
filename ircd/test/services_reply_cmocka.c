@@ -526,10 +526,24 @@ void metadata_load_account_ex(struct Client *cptr, const char *account, int scru
  * in: for whom, and live (told to it) or not. */
 static struct Client *mode_restored;
 static int mode_restore_live = -1;
+/* The rule for a plaintext login beside its account's session (the real
+ * one is bouncer_session.c's, tested in swap_kick_cmocka): who it was
+ * asked for, with which account, and whether after the modes. */
+static struct Client *beside_asked;
+static char beside_account[ACCOUNTLEN + 1];
+static int beside_asks, beside_asked_after_modes;
+void bounce_tls_login_beside(struct Client *cptr, const char *account)
+{
+  beside_asked = cptr;
+  ircd_strncpy(beside_account, account, sizeof(beside_account));
+  beside_asks++;
+  beside_asked_after_modes = (mode_restored == cptr);
+}
 void metadata_mode_sync_restore(struct Client *cptr, int live)
 {
   mode_restored = cptr;
   mode_restore_live = live;
+  beside_asked_after_modes = 0;
 }
 
 int account_id_valid(const char *id)
@@ -1438,15 +1452,17 @@ static void test_account_r_tells_the_user(void **state)
   assert_int_equal(load_scrub, 1);   /* ours, logging in: its keys go */
 }
 
-/* BOUNCER_REQUIRE_TLS and a login services make later (AUTH to AuthServ)
- * on a registered plaintext connection whose account has a session: the
- * connection is logged in where it is, beside the session.  It is not
- * refused -- no server can refuse a login services made; exit_client()
- * fails this suite -- it becomes no device (this handler runs no session
- * chooser at all), and it takes the account's modes, told live.  That is
- * the answer registration gives a plaintext SASL login too
- * (bouncer_wire_cmocka: BOUNCE_ROUTE_BESIDE). */
-static void test_account_r_of_a_plaintext_user_is_beside_its_session(void **state)
+/* A login services make later (AUTH to AuthServ) on a registered
+ * connection of ours runs no session chooser: the connection is logged
+ * in where it is.  It is not refused -- no server can refuse a login
+ * services made; exit_client() fails this suite -- it becomes no device,
+ * it takes the account's modes, told live, and then the handler asks the
+ * rule for a plaintext login beside its account's session
+ * (bounce_tls_login_beside()), once, with the account it has just been
+ * given.  This suite builds neither BOUNCER_REQUIRE_TLS nor a session:
+ * whether that rule then sends the NOTE is its own test (swap_kick_cmocka,
+ * the real bouncer_session.c). */
+static void test_account_r_joins_no_session_and_asks_the_beside_rule(void **state)
 {
   struct Client *svs, *c;
   (void)state;
@@ -1456,6 +1472,8 @@ static void test_account_r_of_a_plaintext_user_is_beside_its_session(void **stat
   assert_false(IsSSL(c));
   mode_restored = NULL;
   mode_restore_live = -1;
+  beside_asked = NULL;
+  beside_asks = beside_asked_after_modes = 0;
 
   deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
 
@@ -1467,6 +1485,10 @@ static void test_account_r_of_a_plaintext_user_is_beside_its_session(void **stat
   assert_ptr_equal(mode_restored, c);
   assert_int_equal(mode_restore_live, 1);
   assert_self_notified_once(c);
+  assert_int_equal(beside_asks, 1);
+  assert_ptr_equal(beside_asked, c);
+  assert_string_equal(beside_account, "zed");
+  assert_true(beside_asked_after_modes);
 }
 
 /* An account change: the same. */
@@ -2082,7 +2104,7 @@ int main(void)
     T(test_loc_cookie_0_server_port),
     T(test_loc_cookie_0_deny),
     T(test_account_r_tells_the_user),
-    T(test_account_r_of_a_plaintext_user_is_beside_its_session),
+    T(test_account_r_joins_no_session_and_asks_the_beside_rule),
     T(test_account_m_tells_the_user),
     T(test_account_r_keeps_the_origin_time),
     T(test_account_r_untagged_mints_one_event),

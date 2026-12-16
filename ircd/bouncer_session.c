@@ -1094,6 +1094,11 @@ int bounce_tls_refused(struct Client *cptr)
 /** See include/bouncer_session.h. */
 void bounce_tls_login_note(struct Client *cptr, int beside)
 {
+  /* Once for the connection: a second login on it (a services AUTH after
+   * a SASL login, a re-authentication) changes nothing it was told. */
+  if (!cptr || !MyConnect(cptr) || cli_bnc_tls_noted(cptr))
+    return;
+  cli_bnc_tls_noted(cptr) = 1;
   if (beside)
     send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
               "Connected beside your bouncer session, not in it: the "
@@ -1103,6 +1108,29 @@ void bounce_tls_login_note(struct Client *cptr, int beside)
     send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
               "Connected without a bouncer session: bouncer sessions "
               "require a TLS connection");
+}
+
+/** See include/bouncer_session.h. */
+void bounce_tls_login_beside(struct Client *cptr, const char *account)
+{
+  /* A registered connection of ours only: a login that completes before
+   * registration is told by register_user(), which knows what the
+   * registration made of it. */
+  if (!cptr || !MyUser(cptr) || BadPtr(account))
+    return;
+  if (!bounce_tls_refused(cptr))
+    return;
+  /* In a session all the same (its primary or a device from before the
+   * setting was on): not beside one. */
+  if (IsBouncerAlias(cptr) || bounce_get_session(cptr))
+    return;
+  if (!bounce_has_sessions(account))
+    return;   /* nothing to be beside: a later login makes no session */
+  log_write(LS_USER, L_INFO, 0,
+            "Bouncer: %s logged in to %s on a registered connection, beside "
+            "its session: plaintext under BOUNCER_REQUIRE_TLS",
+            cli_name(cptr), account);
+  bounce_tls_login_note(cptr, 1);
 }
 
 /* ---------------------------------------------------------------- */
@@ -1967,7 +1995,16 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
        * login of an account with no session does.  What "would collide
        * with its primary" is the nick alone: register_user() answers 433
        * when this login asked for the session's own nick, and tells it why
-       * it has no session once it registers (bounce_tls_login_note()). */
+       * it has no session once it registers (bounce_tls_login_note()).
+       * The same for sessions no login can go into (one passed over, one
+       * whose primary is another identity): the rule keeps this
+       * connection out of every session whatever else stands in the way,
+       * so it is beside them and told the same.  A passed-over answer
+       * names no session: the account's first stands for it. */
+      if (!session && n > 0)
+        session = sessions[0];
+      if (!session)
+        return 0;   /* (never: BESIDE is answered only with a session left) */
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: %s for %s registers in no session, beside session "
                 "%s: plaintext under BOUNCER_REQUIRE_TLS", cli_name(cptr),

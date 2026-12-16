@@ -1568,10 +1568,13 @@ enum bounce_resume_route {
   BOUNCE_ROUTE_REJECT_KC,        /**< refuse: another Keycloak user's */
   BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room */
   BOUNCE_ROUTE_BESIDE,           /**< a plaintext login under
-                                  *   BOUNCER_REQUIRE_TLS (#308), where a
-                                  *   TLS login would go into a session:
-                                  *   register in no session, beside that
-                                  *   one, and be told why.  Never a
+                                  *   BOUNCER_REQUIRE_TLS (#308) whose
+                                  *   account has a session -- one a TLS
+                                  *   login would go into, with room or
+                                  *   without, or one no login can join
+                                  *   (passed over, another identity's):
+                                  *   register in no session, beside it,
+                                  *   and be told why.  Never a
                                   *   refusal: a login that services make
                                   *   on a connected client (an AUTH, SASL
                                   *   after registration) cannot be

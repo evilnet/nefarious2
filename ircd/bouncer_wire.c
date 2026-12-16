@@ -807,8 +807,14 @@ static enum bounce_resume_route route_of(enum bounce_choose_kind kind,
   case BOUNCE_CHOOSE_FULL:         return BOUNCE_ROUTE_REJECT_DUPLICATE;
   /* Kept out of the session, not refused: it registers beside it. */
   case BOUNCE_CHOOSE_TLS:           return BOUNCE_ROUTE_BESIDE;
-  case BOUNCE_CHOOSE_UNREACHABLE:   break;
-  case BOUNCE_CHOOSE_FOREIGN:       break;   /* never another identity */
+  case BOUNCE_CHOOSE_UNREACHABLE:
+  case BOUNCE_CHOOSE_FOREIGN:       /* never another identity */
+    /* Sessions are left and none takes this login: it registers on its
+     * own.  A plaintext login under BOUNCER_REQUIRE_TLS is beside them as
+     * it is beside a session it would have gone into, and is told so the
+     * same way: whatever else stands in the way, the rule keeps this
+     * connection out of every session. */
+    return tls_refused ? BOUNCE_ROUTE_BESIDE : BOUNCE_ROUTE_PLAIN;
   case BOUNCE_CHOOSE_WAIT:          return BOUNCE_ROUTE_DEFER;
   }
   return BOUNCE_ROUTE_PLAIN;

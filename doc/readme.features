@@ -938,9 +938,16 @@ nor goes into one.  It is never refused the login for that:
    holds for a session that has no room for another device as well: the
    plaintext login takes none of its places.
  - A login made after registration (AuthServ AUTH, SASL on a registered
-   connection) leaves a plaintext connection where it is, beside the
-   session, the same way.  No server can refuse a login services made,
-   which is why every route gives this one answer.
+   connection, a services SVSMODE +r) leaves a plaintext connection where
+   it is, beside the session, the same way, and it is told by the same
+   NOTE (inside the labeled-response batch of a labeled AUTHENTICATE).
+   No server can refuse a login services made, which is why every route
+   gives this one answer.
+ - The NOTE is sent once for a connection: a second login on the same
+   connection repeats nothing.  It is sent wherever the account has a
+   session and the connection is in none, also when something besides
+   TLS stands between a login and that session (its primary cannot be
+   reached, or is another identity's).
  - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
    on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
    PERSISTENCE, a FAIL otherwise), whether it would join the account's

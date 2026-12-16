@@ -1357,8 +1357,15 @@ static int sasl_login_apply(struct Client *sptr, const char *account,
     send_reply(sptr, RPL_SASLSUCCESS);
   } else
     SetFlag(sptr, FLAG_REGLOGIN);
+  /* A login on a registered connection joins and makes no session (step
+   * 7).  A plaintext one under BOUNCER_REQUIRE_TLS whose account has a
+   * session is told it is beside it, once for the connection: here, so
+   * that the NOTE is part of a labeled AUTHENTICATE's answer (inside the
+   * batch opened above), after the 903.  Nothing before registration:
+   * register_user() tells that login. */
+  bounce_tls_login_beside(sptr, cli_saslaccount(sptr));
   if (lb)
-    labeled_batch_end(sptr);   /* the answer is 900 + 903 */
+    labeled_batch_end(sptr);   /* the answer is 900 + 903 (+ that NOTE) */
 
   /* 7. Post-registration account update: a registered client's first
    * login ('R'), or a re-authentication of a logged-in client, which step 0

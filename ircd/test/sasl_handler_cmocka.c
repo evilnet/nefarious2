@@ -935,6 +935,16 @@ void metadata_mode_sync_restore(struct Client *cptr, int live)
 { touch(cptr); fx.mode_syncs++; tlog_add("mode restore %s %d", tname(cptr), live); }
 void metadata_mode_sync_rederive(struct Client *cptr)
 { touch(cptr); fx.mode_syncs++; tlog_add("mode rederive %s", tname(cptr)); }
+/* The rule for a plaintext login beside its account's session (the real
+ * one is bouncer_session.c's, tested in swap_kick_cmocka): asked for a
+ * registered connection only here, so that the transcripts of a login
+ * before registration stay as they are. */
+void bounce_tls_login_beside(struct Client *cptr, const char *account)
+{
+  touch(cptr);
+  if (IsUser(cptr))
+    tlog_add("tls beside %s %s", tname(cptr), account);
+}
 enum reg_throttle_result reg_throttle_check(const struct irc_in_addr *ip,
                                             time_t now, int limit, int period,
                                             int global_limit)
@@ -2891,14 +2901,15 @@ static void register_success_is_a_sasl_login(void **state)
   }
 }
 
-/** BOUNCER_REQUIRE_TLS and SASL completed after registration on a
- * plaintext connection whose account has a session: the connection is
- * logged in where it is, beside the session -- 903, never an exit; it
- * becomes no device (sasl_complete_login() joins and makes no session);
- * and it takes the account's modes, told live.  The answer registration
- * gives a plaintext SASL login too (bouncer_wire_cmocka:
- * BOUNCE_ROUTE_BESIDE), and the only one a later login can be given. */
-static void a_plaintext_login_after_registration_is_beside_its_session(void **state)
+/** SASL completed after registration runs no session chooser: the
+ * connection is logged in where it is -- 903, never an exit; it becomes
+ * no device (sasl_complete_login() joins and makes no session); it takes
+ * the account's modes, told live; and the rule for a plaintext login
+ * beside its account's session is asked (bounce_tls_login_beside()),
+ * with the account being logged in to.  This suite builds neither
+ * BOUNCER_REQUIRE_TLS nor a session: whether that rule then sends the
+ * NOTE is its own test (swap_kick_cmocka, the real bouncer_session.c). */
+static void a_login_after_registration_joins_no_session_and_asks_the_beside_rule(void **state)
 {
   struct Client *c;
   struct fake *f;
@@ -2920,6 +2931,43 @@ static void a_plaintext_login_after_registration_is_beside_its_session(void **st
   assert_null(bounce_get_session(c));
   snprintf(line, sizeof(line), "mode restore %s 1", cli_name(c));
   assert_true(transcript_has(&t, line));
+  snprintf(line, sizeof(line), "tls beside %s beside1", cli_name(c));
+  assert_true(transcript_has(&t, line));
+}
+
+/** A labeled AUTHENTICATE that completes the login inside its own line
+ * (a positive-cache hit) on a registered connection: the rule is asked
+ * inside the line's labeled batch, after the 903 and before the batch
+ * ends, so its NOTE is part of the labeled answer. */
+static void a_labeled_login_after_registration_asks_the_beside_rule_inside_its_batch(void **state)
+{
+  struct Client *c;
+  char data[300];
+  int i, i903 = -1, asked = -1, iend = -1;
+
+  sasl_init_once();
+  first_login(82, "bessy", "bessypw", 1);
+  c = new_registered(83, "bessy2");
+  plain_b64("bessy", "bessypw", data);
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  next_line(c, "LB");
+  ntlog = 0;
+  assert_int_equal(authenticate(c, data), 0);
+
+  assert_true(ntlog >= 4);
+  assert_string_equal(tlog[0], "BATCH + labeled-response bessy2 [label=LB]");
+  for (i = 1; i < ntlog; i++) {
+    if (!strcmp(tlog[i], "903 bessy2"))
+      i903 = i;
+    else if (!strcmp(tlog[i], "tls beside bessy2 bessy"))
+      asked = i;
+    else if (!strcmp(tlog[i], "BATCH - bessy2"))
+      iend = i;
+  }
+  assert_true(i903 > 0);
+  assert_int_equal(asked, i903 + 1);
+  assert_int_equal(iend, asked + 1);
+  assert_int_equal(cli_labeled_batch(c), 0);
 }
 
 /** REGISTER's success landing while the client's own SASL exchange is in
@@ -6863,7 +6911,8 @@ int main(void)
     cmocka_unit_test_setup(flow_sasl_then_register_answer, setup),
     cmocka_unit_test_setup(register_answer_after_login_to_the_same_account, setup),
     cmocka_unit_test_setup(register_success_is_a_sasl_login, setup),
-    cmocka_unit_test_setup(a_plaintext_login_after_registration_is_beside_its_session, setup),
+    cmocka_unit_test_setup(a_login_after_registration_joins_no_session_and_asks_the_beside_rule, setup),
+    cmocka_unit_test_setup(a_labeled_login_after_registration_asks_the_beside_rule_inside_its_batch, setup),
     cmocka_unit_test_setup(register_success_mid_sasl_keeps_the_exchange_hold, setup),
     cmocka_unit_test_setup(authenticate_after_register_success_is_as_after_903, setup),
     cmocka_unit_test_setup(register_without_location_looks_up_the_id, setup),

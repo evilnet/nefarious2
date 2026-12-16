@@ -2631,11 +2631,31 @@ extern int bounce_tls_refused(struct Client *cptr);
  * every session (bounce_auto_resume()'s BOUNCE_RESUME_PLAINTEXT), why it
  * has none and what to do: NOTE BOUNCER TLS_REQUIRED.  Called by
  * register_user() once the login is certain to register, inside the
- * labeled batch of the line that completed registration.
+ * labeled batch of the line that completed registration, and by
+ * bounce_tls_login_beside() for a later login.
+ *
+ * Once for a connection (cli_bnc_tls_noted()): a second call on the same
+ * connection sends nothing.
  * @param[in] cptr   The client, registering in no session.
  * @param[in] beside Non-zero when the account has a session it is
  *                   registering beside; zero when it has none. */
 extern void bounce_tls_login_note(struct Client *cptr, int beside);
+/** A login to @a account has completed on @a cptr, a registered
+ * connection of ours (a services AUTH, SASL after registration, an
+ * SVSMODE +r).  Such a login joins and makes no session, TLS or not; a
+ * plaintext one under BOUNCER_REQUIRE_TLS whose account has a session is
+ * told what a registration is told, once for the connection: that it is
+ * beside the session and why (bounce_tls_login_note()).  Nothing for a
+ * client that is not registered yet (register_user() tells that one),
+ * for a TLS client, with the setting off, for a member of a session, or
+ * for an account with no session.
+ *
+ * The caller places it where the line belongs: sasl_auth.c inside the
+ * AUTHENTICATE line's labeled batch; an AC from services answers no line
+ * of the client's.
+ * @param[in] cptr    The client that logged in.
+ * @param[in] account The account (the client's own may not be set yet). */
+extern void bounce_tls_login_beside(struct Client *cptr, const char *account);
 
 /** Get the number of sessions for an account. */
 extern int bounce_count(const char *account);
@@ -2691,8 +2711,10 @@ extern struct BouncerSession *bounce_find_best_held(const char *account);
  * goes on as for BOUNCE_RESUME_NONE and, once the login registers, tells
  * it why (bounce_tls_login_note()).  *out_session is the session it
  * registers beside -- the one a TLS login would have gone into, held or
- * live, here or on another server (bounce_choose()'s TLS) -- or NULL when
- * the account has none; the caller attaches it to neither.  A login that
+ * live, here or on another server, with room or without
+ * (bounce_choose()'s TLS), or where no login can go into the sessions
+ * left, one of those (the route BESIDE) -- or NULL when the account has
+ * none; the caller attaches it to neither.  A login that
  * asked for that session's own nick is answered ERR_NICKNAMEINUSE by the
  * caller's nick check, as any route other than the alias attach is. */
 #define BOUNCE_RESUME_PLAINTEXT 10

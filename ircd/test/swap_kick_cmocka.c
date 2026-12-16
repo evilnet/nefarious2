@@ -20,6 +20,11 @@
  * the channel, except a plaintext device into a +Z channel, which is
  * told 469 and stays out (#165).
  *
+ * And the rule for a login made on a registered plaintext connection
+ * under BOUNCER_REQUIRE_TLS (bounce_tls_login_beside): told once that it
+ * is beside its account's session, and nothing where the rule does not
+ * apply (#308).
+ *
  * This includes the REAL bouncer_session.c, compiled with
  * -ffunction-sections and linked with --gc-sections, so the program keeps
  * bounce_swap_kick() and what it calls; and the real m_burst.c, built the
@@ -46,8 +51,13 @@
 struct Client me, his;
 int log_inassert;
 
-static int msgid_off;
-int feature_bool(enum Feature feat) { return feat == FEAT_MSGID && !msgid_off; }
+static int msgid_off, require_tls;
+int feature_bool(enum Feature feat)
+{
+  if (feat == FEAT_BOUNCER_REQUIRE_TLS)
+    return require_tls;
+  return feat == FEAT_MSGID && !msgid_off;
+}
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...) {}
 
@@ -196,6 +206,21 @@ void do_names(struct Client *sptr, struct Channel *chptr, int filter)
   echo_note('N');
 }
 
+/* A NOTE: to whom, its code and its text. */
+static int notes;
+static struct Client *note_to;
+static char note_code[32], note_text[200];
+void send_note(struct Client *to, const char *command, const char *code,
+               const char *context, const char *description)
+{
+  assert_string_equal(command, "BOUNCER");
+  assert_null(context);
+  notes++;
+  note_to = to;
+  ircd_strncpy(note_code, code, sizeof(note_code));
+  ircd_strncpy(note_text, description, sizeof(note_text));
+}
+
 /* A BX V: the line toward the other servers, the device and the channel
  * it names, the filing, and the JOIN or PART its own socket is shown. */
 static struct Channel *chan;
@@ -327,6 +352,11 @@ static void world(unsigned int face_status)
   echo_time_sets = 0;
   last_reply = 0;
   last_reply_to = NULL;
+  require_tls = 0;
+  notes = 0;
+  note_to = NULL;
+  note_code[0] = note_text[0] = '\0';
+  memset(accountHash, 0, sizeof(accountHash));
   bxv_device = &tablet.cli;
   bxv_lines = filed = shown = 0;
   filed_who = NULL;
@@ -485,6 +515,92 @@ static void bx_v_plus_files_a_plaintext_device_without_plus_z(void **state)
   assert_int_equal(last_reply, 0);
 }
 
+/* The account "dave" has one session, whose primary is the face. */
+static struct AccountSessions dave_sessions;
+static struct BouncerSession dave_session;
+static void a_session_of_dave(void)
+{
+  memset(&dave_sessions, 0, sizeof(dave_sessions));
+  memset(&dave_session, 0, sizeof(dave_session));
+  strcpy(dave_sessions.as_account, "dave");
+  strcpy(dave_session.hs_account, "dave");
+  dave_session.hs_client = &face.cli;
+  dave_sessions.as_sessions = &dave_session;
+  dave_sessions.as_count = 1;
+  accountHash[account_hash("dave")] = &dave_sessions;
+}
+
+/** A login made on a registered plaintext connection under
+ * BOUNCER_REQUIRE_TLS, to an account that has a session: told it is
+ * beside the session and why -- once for the connection, whatever logs in
+ * on it again. */
+static void a_later_plaintext_login_is_told_it_is_beside_once(void **state)
+{
+  world(0);
+  require_tls = 1;
+  a_session_of_dave();
+  /* erin is a registered connection of ours, plaintext, in no session */
+
+  bounce_tls_login_beside(&erin.cli, "dave");
+
+  assert_int_equal(notes, 1);
+  assert_ptr_equal(note_to, &erin.cli);
+  assert_string_equal(note_code, "TLS_REQUIRED");
+  assert_non_null(strstr(note_text, "beside your bouncer session"));
+  assert_non_null(strstr(note_text, "reconnect with TLS"));
+
+  /* a second login on the same connection: nothing more */
+  bounce_tls_login_beside(&erin.cli, "dave");
+  bounce_tls_login_note(&erin.cli, 1);
+  bounce_tls_login_note(&erin.cli, 0);
+  assert_int_equal(notes, 1);
+}
+
+/** Nothing where the rule does not apply: the setting off, a TLS
+ * connection, an account with no session, a connection not registered
+ * yet (register_user() tells that one), another server's user, and a
+ * member of the session (its primary; a device). */
+static void a_later_login_is_told_nothing_where_the_rule_does_not_apply(void **state)
+{
+  world(0);
+  a_session_of_dave();
+
+  require_tls = 0;
+  bounce_tls_login_beside(&erin.cli, "dave");
+  assert_int_equal(notes, 0);
+
+  require_tls = 1;
+  SetSSL(&erin.cli);
+  bounce_tls_login_beside(&erin.cli, "dave");
+  assert_int_equal(notes, 0);
+  ClearSSL(&erin.cli);
+
+  bounce_tls_login_beside(&erin.cli, "nobody");   /* no session of that account */
+  bounce_tls_login_beside(&erin.cli, "");
+  bounce_tls_login_beside(&erin.cli, NULL);
+  assert_int_equal(notes, 0);
+
+  cli_status(&erin.cli) = STAT_UNKNOWN;           /* not registered yet */
+  bounce_tls_login_beside(&erin.cli, "dave");
+  assert_int_equal(notes, 0);
+  cli_status(&erin.cli) = STAT_USER;
+
+  bounce_tls_login_beside(&survivor.cli, "dave"); /* another server's user */
+  assert_int_equal(notes, 0);
+
+  /* the session's own primary and its device, plaintext from before the
+   * setting was on: in the session, not beside it */
+  SetAccount(&face.cli);
+  strcpy(face.user.account, "dave");
+  bounce_tls_login_beside(&face.cli, "dave");
+  bounce_tls_login_beside(&phone.cli, "dave");
+  assert_int_equal(notes, 0);
+
+  /* and erin, where it does apply, is still told */
+  bounce_tls_login_beside(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -496,6 +612,8 @@ int main(void)
     cmocka_unit_test(bx_v_plus_keeps_a_plaintext_device_out_of_plus_z),
     cmocka_unit_test(bx_v_plus_files_a_tls_device_into_plus_z),
     cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
+    cmocka_unit_test(a_later_plaintext_login_is_told_it_is_beside_once),
+    cmocka_unit_test(a_later_login_is_told_nothing_where_the_rule_does_not_apply),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

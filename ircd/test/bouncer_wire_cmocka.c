@@ -3120,6 +3120,26 @@ static void registration_routes(void **s)
   c.kind = BOUNCE_CHOOSE_FOREIGN;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
   assert_int_equal(bounce_resume_route(NULL), BOUNCE_ROUTE_PLAIN);
+
+  /* A plaintext login under BOUNCER_REQUIRE_TLS that registers on its own
+   * while its account has a session is beside that session whatever else
+   * stood in the way -- a session it would have gone into, one passed
+   * over, one of another identity -- so it is told once, the same way.
+   * In no session with nothing to be beside: only when the account has
+   * none. */
+  c.tls_refused = 1;
+  c.kind = BOUNCE_CHOOSE_UNREACHABLE;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
+  c.kind = BOUNCE_CHOOSE_FOREIGN;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
+  c.kind = BOUNCE_CHOOSE_TLS;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
+  c.kind = BOUNCE_CHOOSE_NONE;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
+  c.kind = BOUNCE_CHOOSE_KC_REFUSE;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_KC);
+  c.kind = BOUNCE_CHOOSE_WAIT;
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_DEFER);
 }
 
 /* One row out of a small grid: every state a session of the account can
@@ -3260,9 +3280,21 @@ static void registration_and_hold_on_agree(void **s)
           break;
         case BOUNCE_ROUTE_BESIDE:
           /* Beside the session at registration; its own request to hold
-           * a session is still refused, for TLS. */
-          assert_true(plan == BOUNCE_HOLD_REFUSE_TLS
-                      || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
+           * a session is still refused: for TLS where a TLS login would
+           * go into the session (or be refused for room), and where no
+           * login can go into the sessions left, for what stands in the
+           * way there (as a TLS client's hold-on is). */
+          assert_true(tls);
+          if (f.choice.kind == BOUNCE_CHOOSE_TLS)
+            assert_true(plan == BOUNCE_HOLD_REFUSE_TLS
+                        || (f.choice.end_stale
+                            && plan == BOUNCE_HOLD_REFUSE_KC));
+          else
+            assert_true(plan == BOUNCE_HOLD_REFUSE_UNREACHABLE
+                        || plan == BOUNCE_HOLD_REFUSE_FULL
+                        || ((f.choice.end_stale
+                             || f.choice.kind == BOUNCE_CHOOSE_FOREIGN)
+                            && plan == BOUNCE_HOLD_REFUSE_KC));
           break;
         case BOUNCE_ROUTE_DEFER:
           /* Both wait for an announced primary (fix round 3, I-1); a
@@ -3274,7 +3306,9 @@ static void registration_and_hold_on_agree(void **s)
         case BOUNCE_ROUTE_RECLAIM:
         case BOUNCE_ROUTE_PLAIN:
           /* A plaintext login under REQUIRE_TLS with no session registers
-           * in none; its +b is refused for TLS (#308). */
+           * in none; its +b is refused for TLS (#308).  A TLS login that
+           * no session takes registers on its own. */
+          assert_true(tls ? f.choice.kind == BOUNCE_CHOOSE_NONE : 1);
           assert_true(plan == BOUNCE_HOLD_REFUSE_UNREACHABLE
                       || plan == BOUNCE_HOLD_REFUSE_FULL
                       || (f.choice.kind == BOUNCE_CHOOSE_NONE && tls
@@ -3292,7 +3326,7 @@ static void registration_and_hold_on_agree(void **s)
            * both paths as well.) */
           assert_true(f.choice.kind == BOUNCE_CHOOSE_FOREIGN
                       || f.choice.kind == BOUNCE_CHOOSE_KC_REFUSE);
-          assert_true(route == BOUNCE_ROUTE_PLAIN
+          assert_true(route == (tls ? BOUNCE_ROUTE_BESIDE : BOUNCE_ROUTE_PLAIN)
                       || route == BOUNCE_ROUTE_REJECT_KC);
           assert_int_equal(plan, BOUNCE_HOLD_REFUSE_KC);
         }
@@ -3358,8 +3392,20 @@ static void a_plaintext_login_is_beside_never_refused_for_tls(void **s)
         assert_int_equal(plain.index, tls.index);
       } else if (tls_route == BOUNCE_ROUTE_CREATE)
         assert_int_equal(plain_route, BOUNCE_ROUTE_PLAIN);
+      else if (tls_route == BOUNCE_ROUTE_PLAIN)
+        /* sessions are left and none takes a login: beside them */
+        assert_int_equal(plain_route, BOUNCE_ROUTE_BESIDE);
       else
         assert_int_equal(plain_route, tls_route);
+      /* In no session with nothing to be beside only when the account
+       * has no session left; otherwise beside, deferred, or refused for
+       * another Keycloak user's session. */
+      assert_true((plain_route == BOUNCE_ROUTE_PLAIN)
+                  == (plain.kind == BOUNCE_CHOOSE_NONE));
+      assert_true(plain_route == BOUNCE_ROUTE_PLAIN
+                  || plain_route == BOUNCE_ROUTE_BESIDE
+                  || plain_route == BOUNCE_ROUTE_DEFER
+                  || plain_route == BOUNCE_ROUTE_REJECT_KC);
       /* what is ended or dropped first does not depend on TLS */
       assert_true(plain.end_stale == tls.end_stale);
       assert_true(plain.discard == tls.discard);
