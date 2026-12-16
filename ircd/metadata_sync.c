@@ -765,6 +765,38 @@ static void mdsync_pull_key(char *out, const char *account);
 static void mdsync_send_pull(struct Client *link, unsigned long seq,
                              char scope, const char * const *accounts, int n);
 
+/** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
+ * "MR account target ts" (the channel's canonical spelling when the target
+ * names a live channel).  The one place a pull answer's markers come
+ * from, for both forms of the request: the names form
+ * (mdsync_answer_pull) and the fingerprinted one (mdsync_answer_item). */
+static void mdsync_send_markers(struct Client *link, const char *account)
+{
+  /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
+   * mdsync_marker)) is too much to put on the stack. */
+  struct mdsync_marker_arg *ma =
+    (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
+  int j;
+
+  if (!ma)
+    return;
+  ma->link = link;
+  ma->account = account;
+  ma->count = 0;
+  ma->capped = 0;
+
+  metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
+
+  for (j = 0; j < ma->count; j++) {
+    struct Channel *chptr = FindChannel(ma->markers[j].target);
+    const char *display = chptr ? chptr->chname : ma->markers[j].target;
+
+    sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
+                 account, display, ma->markers[j].ts);
+  }
+  MyFree(ma);
+}
+
 /** Review b4: may this server pull @a account back from @a link now --
  * not pulled back from it within MDSYNC_PULL_INTERVAL?  Records it when
  * so.  Per link, and not the attach-pull table (M7 fix round): an attach
@@ -851,32 +883,8 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
       MyFree(rows);
     }
 
-    if (scope == 'A') {
-      /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
-       * mdsync_marker)) is too much to put on the stack once per
-       * account in this loop. */
-      struct mdsync_marker_arg *ma =
-        (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
-      int j;
-
-      if (!ma)
-        continue;
-      ma->link = link;
-      ma->account = accounts[i];
-      ma->count = 0;
-      ma->capped = 0;
-
-      metadata_readmarker_foreach(accounts[i], mdsync_marker_cb, ma);
-
-      for (j = 0; j < ma->count; j++) {
-        struct Channel *chptr = FindChannel(ma->markers[j].target);
-        const char *display = chptr ? chptr->chname : ma->markers[j].target;
-
-        sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
-                     accounts[i], display, ma->markers[j].ts);
-      }
-      MyFree(ma);
-    }
+    if (scope == 'A')
+      mdsync_send_markers(link, accounts[i]);
   }
 
   sendcmdto_one(&me, CMD_METADATA, link, ". %lu", seq);
@@ -903,36 +911,6 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
   }
 }
 
-
-/** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
- * "MR account target ts" (the channel's canonical spelling when the target
- * names a live channel). */
-static void mdsync_send_markers(struct Client *link, const char *account)
-{
-  /* Heap-allocated: ~59KB (MDSYNC_MAX_MARKERS * sizeof(struct
-   * mdsync_marker)) is too much to put on the stack. */
-  struct mdsync_marker_arg *ma =
-    (struct mdsync_marker_arg *)MyMalloc(sizeof(struct mdsync_marker_arg));
-  int j;
-
-  if (!ma)
-    return;
-  ma->link = link;
-  ma->account = account;
-  ma->count = 0;
-  ma->capped = 0;
-
-  metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
-
-  for (j = 0; j < ma->count; j++) {
-    struct Channel *chptr = FindChannel(ma->markers[j].target);
-    const char *display = chptr ? chptr->chname : ma->markers[j].target;
-
-    sendcmdto_one(&me, CMD_MARKREAD, link, "%s %s %s",
-                 account, display, ma->markers[j].ts);
-  }
-  MyFree(ma);
-}
 
 /** One page of a pull answer for one account, as its walk fills it. */
 struct mdsync_page {
