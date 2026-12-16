@@ -21,7 +21,9 @@
  * none -- and an entry whose client or catch-up is gone is nobody.  All
  * the waits of one catch-up together last at most twice the timeout it
  * had at its first wait: a later wait is cut to what is left, and with
- * nothing left no leg waits.
+ * nothing left no leg waits.  A leg that went unasked for want of a slot
+ * and has no row here is an empty batch tagged partial, and the summary
+ * then never says "No missed messages".
  *
  * This includes the real ircd_events.c (the timer queue) and replay.c,
  * compiled with -ffunction-sections and linked with --gc-sections.
@@ -159,10 +161,64 @@ void send_gap_marker(struct Client *s, const char *t, const char *b, const char 
 void send_history_message(struct Client *s, struct HistoryMessage *m, const char *t,
                           const char *ob, const char *ts, const char *c)
 { (void)s; (void)m; (void)t; (void)ob; (void)ts; (void)c; }
+/* What the client is sent: the raw lines as formatted (replay.c's take
+ * strings alone), and the patterns of the rest. */
+#define MAX_OUT 32
+static char raw_line[MAX_OUT][256];
+static int nraw;
+static const char *cmd_pattern[MAX_OUT];
+static int ncmd;
+
 void sendcmdto_one(struct Client *f, const char *c, const char *t, struct Client *to,
                    const char *p, ...)
-{ (void)f; (void)c; (void)t; (void)to; (void)p; }
-void sendrawto_one(struct Client *to, const char *p, ...) { (void)to; (void)p; }
+{
+  (void)f; (void)c; (void)t; (void)to;
+  if (ncmd < MAX_OUT)
+    cmd_pattern[ncmd++] = p;
+}
+void sendrawto_one(struct Client *to, const char *p, ...)
+{
+  va_list ap;
+
+  (void)to;
+  if (nraw >= MAX_OUT)
+    return;
+  va_start(ap, p);
+  vsnprintf(raw_line[nraw++], sizeof raw_line[0], p, ap);
+  va_end(ap);
+}
+
+/** How many raw lines hold @a text. */
+static int raw_with(const char *text)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nraw; i++)
+    if (strstr(raw_line[i], text))
+      n++;
+  return n;
+}
+
+/** How many of the other lines' patterns hold @a text. */
+static int cmd_with(const char *text)
+{
+  int i, n = 0;
+
+  for (i = 0; i < ncmd; i++)
+    if (strstr(cmd_pattern[i], text))
+      n++;
+  return n;
+}
+
+/* No stored row names a PM pair's other party here, and nobody is in the
+ * caller's ring: a pair is named by its other half when that is a name. */
+int history_query_latest(const char *target, enum HistoryRefType ref_type,
+                         const char *reference, int limit,
+                         struct HistoryMessage **result, struct HistoryRowFilter *hook)
+{ (void)target; (void)ref_type; (void)reference; (void)limit; (void)hook; *result = NULL; return 0; }
+int chathistory_ephemeral_has_target(struct Client *c, const char *t) { (void)c; (void)t; return 0; }
+size_t client_find_by_session_id(const char *s, struct Client **out, size_t max)
+{ (void)s; (void)out; (void)max; return 0; }
 struct Client *hSeekClient(const char *n, int m) { (void)n; (void)m; return NULL; }
 
 /* ------------------------------------------------------------------ */
@@ -223,6 +279,7 @@ static int setup(void **state)
   memset(leg_queued, 0, sizeof leg_queued);
   gone = NULL;
   left = NULL;
+  nraw = ncmd = 0;
   return 0;
 }
 
@@ -936,6 +993,104 @@ static void a_wait_is_charged_what_it_lasted(void **state)
   assert_int_equal(rs->slot_deadline, T0 + 63 + 2);   /* 10 - 5 - 3 */
 }
 
+/** A leg that went unasked for want of a slot and has no row here is told
+ * to the client: an empty chathistory batch tagged partial, as an
+ * on-demand page with no rows gets, and a summary that does not say "No
+ * missed messages".  A leg that was not held and has nothing sends
+ * nothing, as before. */
+static void an_unasked_leg_with_no_rows_is_an_empty_partial_batch(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  timeout = 0;                         /* no leg may wait */
+  answer_flags[0] = REPLAY_PARTIAL | REPLAY_UNASKED;   /* #a: held, nothing here */
+  usr.channel = &memb;                 /* in a channel: a summary is sent */
+  rs = catchup(names);
+  rs->framed = 1;                      /* the client holds batch */
+  replay_continue(&cl);
+  assert_int_equal(legs, 2);
+  assert_int_equal(nraw, 1);           /* one opener: #a's, none for #b */
+  assert_int_equal(raw_with("evilnet.github.io/chathistory-partial"), 1);
+  assert_int_equal(raw_with(" chathistory #a"), 1);
+  assert_int_equal(raw_with("draft/chathistory-end"), 0);
+  assert_int_equal(cmd_with("-%s"), 1);              /* and its end */
+  assert_int_equal(cmd_with("Session resumed"), 1);
+  assert_int_equal(cmd_with("No missed messages"), 0);
+  assert_int_equal(cmd_with("could not be asked"), 1);
+  assert_null(cli_replay(&cl));
+}
+
+/** With every leg asked, or not wanting the other stores, and nothing to
+ * replay, the summary is "No missed messages" and no batch is sent. */
+static void no_missed_messages_when_no_leg_went_unasked(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  usr.channel = &memb;
+  rs = catchup(names);
+  rs->framed = 1;
+  replay_continue(&cl);
+  assert_int_equal(legs, 2);
+  assert_int_equal(nraw, 0);
+  assert_int_equal(cmd_with("-%s"), 0);
+  assert_int_equal(cmd_with("No missed messages"), 1);
+}
+
+/** A client without batch cannot be sent an empty batch; its summary still
+ * does not say "No missed messages". */
+static void an_unasked_leg_of_an_unframed_client_shows_in_the_summary(void **state)
+{
+  static const char *const names[] = { "#a", NULL };
+
+  (void)state;
+  timeout = 0;
+  answer_flags[0] = REPLAY_PARTIAL | REPLAY_UNASKED;
+  usr.channel = &memb;
+  catchup(names);
+  replay_continue(&cl);
+  assert_int_equal(nraw, 0);
+  assert_int_equal(cmd_with("-%s"), 0);
+  assert_int_equal(cmd_with("No missed messages"), 0);
+  assert_int_equal(cmd_with("could not be asked"), 1);
+}
+
+/** A PM pair's leg that went unasked with no row here: its empty batch is
+ * named as TARGETS names the pair, not by the storage key; a pair nobody
+ * can be named for (the other half a session id) gets no batch, and still
+ * counts for the summary. */
+static void an_unasked_pm_leg_with_no_rows_is_named_like_its_target(void **state)
+{
+  static const char *const names[] = { NULL };
+  static struct HistoryTarget t1, t2;
+  struct ReplayState *rs;
+
+  (void)state;
+  memset(&t1, 0, sizeof t1);
+  memset(&t2, 0, sizeof t2);
+  strcpy(t1.target, "ann:bob");
+  strcpy(t2.target, "ann:0123456789abcdefghijkl");   /* a session id */
+  t1.next = &t2;
+  timeout = 0;
+  answer_flags[0] = REPLAY_PARTIAL | REPLAY_UNASKED;
+  answer_flags[1] = REPLAY_PARTIAL | REPLAY_UNASKED;
+  usr.channel = &memb;
+  rs = catchup(names);
+  rs->framed = 1;
+  rs->phase = REPLAY_PHASE_PMS;
+  rs->pm_cursor = &t1;
+  replay_continue(&cl);
+  assert_int_equal(legs, 2);
+  assert_int_equal(nraw, 1);
+  assert_int_equal(raw_with("evilnet.github.io/chathistory-partial"), 1);
+  assert_int_equal(raw_with(" chathistory bob"), 1);
+  assert_int_equal(raw_with("ann:"), 0);             /* never the key */
+  assert_int_equal(cmd_with("No missed messages"), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -962,6 +1117,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_catchup_waits_two_timeouts_in_all, setup, teardown),
     cmocka_unit_test_setup_teardown(the_budget_is_set_at_the_first_wait, setup, teardown),
     cmocka_unit_test_setup_teardown(a_wait_is_charged_what_it_lasted, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unasked_leg_with_no_rows_is_an_empty_partial_batch, setup, teardown),
+    cmocka_unit_test_setup_teardown(no_missed_messages_when_no_leg_went_unasked, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unasked_leg_of_an_unframed_client_shows_in_the_summary, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unasked_pm_leg_with_no_rows_is_named_like_its_target, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

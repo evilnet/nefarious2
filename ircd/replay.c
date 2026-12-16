@@ -1013,10 +1013,34 @@ static void slot_timer_cb(struct Event *ev)
               chathistory_catchup_slot_open() ? CurrentTime : next);
 }
 
+/** A leg went unasked for want of a request slot and has no row here.
+ * The client is told with an empty batch for @a name tagged partial, as an
+ * on-demand page with no rows is (replay_start_batch): sent nothing, it
+ * would take a target this server received nothing of for one with nothing
+ * missed.  A client without batch gets no line (replay_open_batch); the
+ * summary tells it.  @a is_pm: @a name is a PM pair's other party. */
+static void replay_open_unasked_batch(struct Client *sptr, struct ReplayState *rs,
+                                      const char *name, int is_pm)
+{
+  rs->messages = NULL;
+  rs->current = NULL;
+  rs->type_mask = chathistory_type_mask(sptr);
+  ircd_strncpy(rs->target, name, sizeof(rs->target));
+  if (is_pm)
+    ircd_strncpy(rs->other_nick, name, sizeof(rs->other_nick));
+  else
+    rs->other_nick[0] = '\0';
+  rs->is_pm = is_pm;
+  rs->is_partial = 1;
+  rs->is_last_page = 0;
+  replay_open_batch(sptr, rs);
+}
+
 /** Advance to the next channel in a bouncer replay.
  * Queries history for each channel, skipping channels with no missed messages.
- * @return 1 if a new batch was started, 0 if channels exhausted, -1 when a
- * channel's leg was federated (rs->leg_pending; replay_leg_done resumes).
+ * @return 1 if a new batch was started (an empty one for a leg that went
+ * unasked with no rows), 0 if channels exhausted, -1 when a channel's leg
+ * was federated (rs->leg_pending; replay_leg_done resumes).
  */
 static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 {
@@ -1085,8 +1109,14 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
         rs->leg_seq = seq;
         return -1;
       }
-      if (count <= 0 || !messages)
-        continue;
+      if (flags & REPLAY_UNASKED)
+        rs->legs_unasked++;
+      if (count <= 0 || !messages) {
+        if (!(flags & REPLAY_UNASKED))
+          continue;
+        replay_open_unasked_batch(sptr, rs, channame, 0);
+        return 1;
+      }
       rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
       rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
     }
@@ -1108,8 +1138,9 @@ static int replay_next_channel(struct Client *sptr, struct ReplayState *rs)
 }
 
 /** Advance to the next PM target in a bouncer replay.
- * @return 1 if a new batch was started, 0 if PMs exhausted, -1 when the
- * pair's leg was federated (rs->leg_pending; replay_leg_done resumes).
+ * @return 1 if a new batch was started (an empty one for a leg that went
+ * unasked with no rows), 0 if PMs exhausted, -1 when the pair's leg was
+ * federated (rs->leg_pending; replay_leg_done resumes).
  */
 static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
 {
@@ -1154,8 +1185,20 @@ static int replay_next_pm(struct Client *sptr, struct ReplayState *rs)
         rs->pm_fed_legs++;
         return -1;
       }
-      if (count <= 0 || !messages)
-        continue;
+      if (flags & REPLAY_UNASKED)
+        rs->legs_unasked++;
+      if (count <= 0 || !messages) {
+        char name[NICKLEN + 1];
+
+        /* No row of the page names the other party: the pair is named as
+         * TARGETS names it (its newest stored rows), and gets no batch
+         * when nobody can be named. */
+        if (!(flags & REPLAY_UNASKED)
+            || !replay_pm_display_nick(sptr, tgt->target, name, sizeof(name)))
+          continue;
+        replay_open_unasked_batch(sptr, rs, name, 1);
+        return 1;
+      }
       rs->is_partial = (flags & REPLAY_PARTIAL) != 0;
       rs->is_last_page = (flags & REPLAY_COMPLETE) && !rs->is_partial;
     }
@@ -1211,7 +1254,14 @@ static void replay_send_summary(struct Client *sptr, struct ReplayState *rs)
 
     for (member = cli_user(sptr)->channel; member; member = member->next_channel)
       total_chans++;
-    if (total_chans > 0) {
+    if (total_chans > 0 && rs->legs_unasked > 0) {
+      /* Never "No missed messages": for those legs nobody was asked. */
+      sendcmdto_one(&me, CMD_NOTICE, sptr,
+                    "%C :Session resumed. You are in %d channel(s). Nothing to "
+                    "replay from this server; the other servers could not be "
+                    "asked about %d conversation(s).",
+                    sptr, total_chans, rs->legs_unasked);
+    } else if (total_chans > 0) {
       sendcmdto_one(&me, CMD_NOTICE, sptr,
                     "%C :Session resumed. You are in %d channel(s). No missed messages.",
                     sptr, total_chans);

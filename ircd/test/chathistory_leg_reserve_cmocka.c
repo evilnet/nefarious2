@@ -503,6 +503,28 @@ static void a_leg_that_may_not_wait_goes_local(void **state)
   history_free_messages(out);
 }
 
+/** A leg that goes unasked for want of a slot with no row here returns
+ * nothing, and still tells its caller: the client is shown an empty
+ * partial batch for it (replay.c). */
+static void an_unasked_leg_with_no_rows_still_says_so(void **state)
+{
+  struct HistoryMessage *out;
+  int flags;
+
+  nrows = 0;
+  free_slots(FED_SLOTS_RESERVE);
+  assert_int_equal(leg(-1, &out, &flags), 0);
+  assert_null(out);
+  assert_true(flags & REPLAY_UNASKED);
+  assert_true(flags & REPLAY_PARTIAL);
+  assert_int_equal(fed_legs_unasked, 1);
+
+  /* Asked, it says nothing of the kind. */
+  free_slots(FED_SLOTS_RESERVE + 1);
+  assert_int_equal(leg(-1, &out, &flags), REPLAY_LEG_PENDING);
+  assert_int_equal(flags, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -518,6 +540,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(past_the_deadline_a_leg_asks_once, setup, teardown),
     cmocka_unit_test_setup_teardown(at_the_deadline_a_leg_still_held_goes_local, setup, teardown),
     cmocka_unit_test_setup_teardown(a_leg_that_may_not_wait_goes_local, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unasked_leg_with_no_rows_still_says_so, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

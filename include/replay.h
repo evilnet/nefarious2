@@ -136,6 +136,10 @@ struct ReplayState {
   time_t slot_budget_left;
   int slot_budget_set;
   time_t slot_wait_began;
+  /** Legs of this catch-up that went unasked for want of a request slot
+   * (REPLAY_UNASKED), with rows here or not: with any, the summary never
+   * says "No missed messages". */
+  int legs_unasked;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
   int pm_fed_legs;
   /** A federated PM leg of this catch-up came back REPLAY_TIMED_OUT: no

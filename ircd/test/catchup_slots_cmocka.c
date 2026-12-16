@@ -10,7 +10,8 @@
  * requests ahead of it time out is met by the slots they free; and the
  * slots go to the legs in the order they came -- a catch-up's next leg, or
  * a new catch-up's first, takes none while another waits, and an entry
- * left by a catch-up that is gone holds nobody back.
+ * left by a catch-up that is gone holds nobody back.  What the client is
+ * sent for legs that went unasked is checked on the real lines.
  *
  * The three files are included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_leg_reserve_cmocka and
@@ -319,15 +320,22 @@ static void page_slot(int take)
   fail_msg("no slot to %s", take ? "take" : "give back");
 }
 
-/** Was client @a i sent a line holding @a text since the case began? */
-static int was_sent(int i, const char *text)
+/** How many lines holding @a text client @a i was sent since the case
+ * began. */
+static int count_sent(int i, const char *text)
 {
-  int j;
+  int j, n = 0;
 
   for (j = 0; j < nsent; j++)
     if (sent[j].to == &cl[i] && strstr(sent[j].text, text))
-      return 1;
-  return 0;
+      n++;
+  return n;
+}
+
+/** Was client @a i sent a line holding @a text since the case began? */
+static int was_sent(int i, const char *text)
+{
+  return count_sent(i, text) > 0;
 }
 
 static int setup(void **state)
@@ -563,6 +571,57 @@ static void a_gone_catchups_entry_holds_nobody_back(void **state)
   assert_int_equal(fed_legs_deferred, 1);        /* only the first waited */
 }
 
+/** What the client sees of legs that went unasked.  Every slot past the
+ * reserve is held by pages for the whole case.  With nothing stored here
+ * for either channel -- a device attaching on a server that received
+ * nothing of them -- the catch-up waits out its one wait, and each leg is
+ * an empty batch tagged partial; the summary does not say "No missed
+ * messages".  It used to send no line at all and say just that. */
+static void unasked_legs_with_nothing_here_are_told_to_the_client(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  int i;
+
+  nrows = 0;
+  for (i = 0; i < 48; i++)
+    page_slot(1);
+  assert_true(catchup(0, names)->leg_pending);     /* #a waits */
+  assert_int_equal(nsent, 0);
+
+  CurrentTime = T0 + 5;
+  timer_run();                                     /* still held: local */
+  assert_null(cli_replay(&cl[0]));
+  assert_int_equal(fed_legs_unasked, 2);           /* #a ran out, #b may not wait */
+  assert_int_equal(lines_sent, 0);
+  assert_int_equal(count_sent(0, "evilnet.github.io/chathistory-partial"), 2);
+  assert_int_equal(count_sent(0, " chathistory #a"), 1);
+  assert_int_equal(count_sent(0, " chathistory #b"), 1);
+  assert_int_equal(count_sent(0, "BATCH -"), 2);
+  assert_int_equal(count_sent(0, "draft/chathistory-end"), 0);
+  assert_true(was_sent(0, "Session resumed"));
+  assert_false(was_sent(0, "No missed messages"));
+}
+
+/** The same legs with rows here go out as before: the rows, in a batch
+ * tagged partial, and a summary that counts them. */
+static void unasked_legs_with_rows_here_are_their_rows(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  int i;
+
+  for (i = 0; i < 48; i++)
+    page_slot(1);
+  catchup(0, names);
+  CurrentTime = T0 + 5;
+  timer_run();
+  assert_null(cli_replay(&cl[0]));
+  assert_int_equal(fed_legs_unasked, 2);
+  assert_int_equal(count_sent(0, "evilnet.github.io/chathistory-partial"), 2);
+  assert_int_equal(count_sent(0, "row 1"), 2);
+  assert_true(was_sent(0, "Replayed 6 message(s) from 2 channel(s)"));
+  assert_false(was_sent(0, "No missed messages"));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -570,6 +629,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_next_leg_takes_no_slot_ahead_of_the_queue, setup, teardown),
     cmocka_unit_test_setup_teardown(a_storm_is_served_in_the_order_it_queued, setup, teardown),
     cmocka_unit_test_setup_teardown(a_gone_catchups_entry_holds_nobody_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(unasked_legs_with_nothing_here_are_told_to_the_client, setup, teardown),
+    cmocka_unit_test_setup_teardown(unasked_legs_with_rows_here_are_their_rows, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -586,6 +647,9 @@ static void never(const char *what)
   abort();
 }
 
+int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
+size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { never("client_find_by_session_id"); }
+int history_query_latest(const char *p0, enum HistoryRefType p1, const char *p2, int p3, struct HistoryMessage **p4, struct HistoryRowFilter *p5) { never("history_query_latest"); }
 void history_free_targets(struct HistoryTarget *p0) { never("history_free_targets"); }
 void history_pm_identity(struct Client *p0, char *p1, size_t p2) { never("history_pm_identity"); }
 int history_pm_identity_matches(struct Client *p0, const char *p1, size_t p2) { never("history_pm_identity_matches"); }

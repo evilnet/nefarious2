@@ -8574,7 +8574,7 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
     count = redact_filter_messages(target, &messages, count, NULL);
     count = presence_filter_messages(sptr, target, &messages, count, 0);
   }
-  if (unasked)   /* told with no rows too: the caller's wait ran out */
+  if (unasked)   /* told with no rows too: an empty partial batch then */
     *flags = REPLAY_UNASKED | (partial ? REPLAY_PARTIAL : 0);
   if (count <= 0 || !messages) {
     if (messages)

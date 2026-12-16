@@ -536,8 +536,9 @@ extern void history_recv_alive_hold(int held);
  * store the id names, or from one that no longer owed them);
  * then "Federation catch-up legs: waited for a slot N, unasked for want
  * of one N" (bouncer catch-up legs the reserve held out, each once; and
- * legs sent as their local rows, partial, because they were still held
- * out when their wait had run out, or could not wait). */
+ * legs sent as their local rows, partial -- an empty partial batch when
+ * there are none -- because they were still held out when their wait had
+ * run out, or could not wait). */
 extern void chathistory_fed_report(struct Client *to);
 
 #ifdef USE_ROCKSDB
@@ -1110,7 +1111,8 @@ extern void history_report_store_info(struct Client *to);
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener;
  *   REPLAY_UNASKED (with REPLAY_PARTIAL) when the leg went unasked for
- *   want of a slot, with no rows too.
+ *   want of a slot, with no rows too: the caller then sends an empty
+ *   batch tagged partial.
  * @return Row count (0 = nothing to replay), -1 on error,
  *   REPLAY_LEG_PENDING or REPLAY_LEG_DEFERRED. */
 extern int chathistory_replay_leg(struct Client *sptr, const char *target,
