@@ -168,8 +168,12 @@ extern void hm_splice_context(struct HistoryMessage *merged,
 /** hm_splice_context() for children that are rows of this server (the
  * requester's own reactions, chathistory_ephemeral.h), where a msgid is a
  * message: a child is freed as already there only when @a merged holds
- * its msgid, never because it resembles a row (hm_merge_by_id says why).
- * The rest is hm_splice_context's. */
+ * its msgid, never because it resembles a row (hm_merge_by_id says why),
+ * and a child that stays goes among its parent's children at its place
+ * by time and then msgid -- where history_attach_context would have hung
+ * it had it been stored -- not after them all.  Call it on a page whose
+ * children are this store's (before another store's are spliced: those
+ * follow, in no order of their own).  The rest is hm_splice_context's. */
 extern void hm_splice_context_by_id(struct HistoryMessage *merged,
                                     struct HistoryMessage *ctx_list);
 

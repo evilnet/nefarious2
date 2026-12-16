@@ -3049,10 +3049,12 @@ static void page_join(struct PageJoin *pj, const struct PageAsk *a, int limit,
 
 /** Hang the requester's own sender-only reactions on the rows of @a page
  * they react to, where a stored reaction is shown: after its parent, as
- * context (history_attach_context does that for the store's; a reaction
- * that is a row of the page already is not repeated; one that only
- * resembles a row -- another reaction of the same millisecond -- is its
- * own message, hm_splice_context_by_id).
+ * context, at its place by time among the store's reactions to that row
+ * (history_attach_context hangs the store's, oldest first: call this
+ * after it, and before the reactions of other stores are spliced; a
+ * reaction that is a row of the page already is not repeated; one that
+ * only resembles a row -- another reaction of the same millisecond -- is
+ * its own message, hm_splice_context_by_id).
  * A reaction is later than its parent, so the ones of this page are among
  * the sender-only rows after the page's oldest row. */
 static void page_splice_sender_context(struct Client *sptr, const char *pair,
@@ -7511,9 +7513,14 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
    * then splice the remote-only children (dedup against the local
    * attach by msgid). */
   history_attach_context(req->target, merged);
-  hm_splice_context(merged, fed_ctx);
+  /* The requester's own reactions next, each at its place by time among
+   * the children this store attached: they stand for stored ones, which
+   * the attach would have hung there, and the peers' children follow a
+   * store's own (one of theirs that is the same reaction under another
+   * msgid is then taken for it, as it is for a stored one). */
   page_splice_sender_context(client, req->target, req->type_mask, &req->ask,
                              merged);
+  hm_splice_context(merged, fed_ctx);
   /* A REDACT lost with its target unknown: the page fails closed. */
   fed_close_page(req, &merged);
   return merged;

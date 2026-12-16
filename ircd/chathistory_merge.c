@@ -656,7 +656,9 @@ const char *hm_context_parent(const struct HistoryMessage *m, char *buf,
 }
 
 /** hm_splice_context and hm_splice_context_by_id: one splice, told which
- * child the page already holds (@a by_id: only one under its msgid). */
+ * child the page already holds (@a by_id: only one under its msgid) and
+ * where a new one goes among its parent's children (@a by_id: at its
+ * place by time and msgid; else after them all). */
 static void hm_splice_rule(struct HistoryMessage *merged,
                            struct HistoryMessage *ctx_list, int by_id)
 {
@@ -690,9 +692,14 @@ static void hm_splice_rule(struct HistoryMessage *merged,
     }
 
     if (parent) {
-      /* Insert after the parent's existing context run */
+      /* After the parent's existing context run: the children of another
+       * store follow this one's.  A row of this server (@a by_id) goes
+       * where the store's walk would have hung it had it been stored:
+       * before the first child that is later than it (time, then msgid,
+       * the reply index's order). */
       struct HistoryMessage *ins = parent;
-      while (ins->next && ins->next->is_context)
+      while (ins->next && ins->next->is_context
+             && (!by_id || hm_row_cmp(ins->next, ctx) <= 0))
         ins = ins->next;
       ctx->next = ins->next;
       ins->next = ctx;

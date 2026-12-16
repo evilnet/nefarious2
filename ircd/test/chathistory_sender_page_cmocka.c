@@ -874,6 +874,22 @@ static void store_sends(struct FedRequest *req, const char *msgid, int from,
                   nicks[from], text, NULL);
 }
 
+/** A reaction the store holds reaches @a req as a context child (a CH C
+ * that declares it, then its row): @a msgid, to the message @a parent,
+ * timed by its id as store_sends() times a row. */
+static void store_sends_reaction(struct FedRequest *req, const char *msgid,
+                                 int from, const char *react, const char *parent)
+{
+  char ts[HISTORY_TIMESTAMP_LEN], tags[128];
+
+  snprintf(ts, sizeof(ts), "%lu.000", (unsigned long)(T0 - 100 + atoi(msgid + 1)));
+  snprintf(tags, sizeof(tags), "+draft/react=%s;+reply=%s", react, parent);
+  hm_leg_declare(&req->leg, parent, msgid, tags, cli_yxx(&store));
+  add_fed_message(req, &store, msgid, ts, HISTORY_TAGMSG,
+                  from == ANN ? "ann!user@host.test" : "bob!user@host.test",
+                  nicks[from], "", tags);
+}
+
 /** The store's last line: the request ends and answers its client. */
 static void store_is_done(struct FedRequest *req)
 {
@@ -1651,7 +1667,7 @@ static void lines_sent(struct Client *to, char *out, size_t size)
 }
 
 /** What a storage server linked for ann_reads_the_same() does. */
-enum { NO_PEER, PEER_HOLDS_NOTHING, PEER_HOLDS_M0 };
+enum { NO_PEER, PEER_HOLDS_NOTHING, PEER_HOLDS_M0, PEER_HOLDS_REACTIONS };
 
 /** ann types "CHATHISTORY @a line" where every message of @a v was
  * delivered and stored, and where bob silenced her: she is sent the same,
@@ -1679,6 +1695,12 @@ static void ann_reads_the_same(const struct said *v, int n, const char *line,
     if (req) {
       if (peer == PEER_HOLDS_M0)
         store_sends(req, "m0", BOB, "zero");
+      if (peer == PEER_HOLDS_REACTIONS) {
+        /* to m1: one of bob's only the store holds, and one of ann's at
+         * the second of her r2, the same but for its msgid */
+        store_sends_reaction(req, "r9", BOB, "z", "m1");
+        store_sends_reaction(req, "r2x", ANN, "a", "m1");
+      }
       store_is_done(req);
     }
     lines_sent(&cl[ANN], page[w], sizeof(page[w]));
@@ -1822,6 +1844,66 @@ static void messages_of_one_millisecond_read_the_same(void **state)
   }
 }
 
+/* The reactions to a message read in the order they were made, hers that
+ * never reached bob among his: on the page as rows, and hung on their
+ * message when the page holds only it (hers went after every stored one,
+ * whatever their time).  A federated page the same, where a peer's
+ * reactions follow. */
+static void reactions_read_in_the_order_they_were_made(void **state)
+{
+  static const struct said reacts[] = {
+    { "m1", BOB, HISTORY_PRIVMSG, "one", NULL, 0 },
+    { "r2", ANN, HISTORY_TAGMSG, "", "+draft/react=a;+reply=m1", 1 },
+    { "r3", BOB, HISTORY_TAGMSG, "", "+draft/react=b;+reply=m1", 0 },
+    { "r4", ANN, HISTORY_TAGMSG, "", "+draft/react=c;+reply=m1", 1 },
+    { "r5", BOB, HISTORY_TAGMSG, "", "+draft/react=d;+reply=m1", 0 },
+    { "r5b", ANN, HISTORY_TAGMSG, "", "+draft/react=e;+reply=m1", 1 },
+    { "m6", ANN, HISTORY_PRIVMSG, "six", NULL, 1 },
+    { "r7", ANN, HISTORY_TAGMSG, "", "+draft/react=f;+reply=m6", 1 },
+    { "r8", BOB, HISTORY_TAGMSG, "", "+draft/react=g;+reply=m1", 0 },
+  };
+  static const char *const by_react[] = {
+    "BEFORE bob msgid=r2 5", "AROUND bob msgid=m1 1", "BEFORE bob msgid=r3 5",
+    "BEFORE bob msgid=r4 2", "BETWEEN bob msgid=r2 msgid=m6 2",
+    "AFTER bob msgid=r5 2", "AROUND bob msgid=r4 3", "BEFORE bob msgid=r8 1",
+  };
+  int n = (int)(sizeof(reacts) / sizeof(reacts[0]));
+  size_t i;
+
+  /* the page of m1 alone: its reactions hang on it, oldest first */
+  they_said(reacts, n, 1);
+  chathistory(ANN, "BEFORE bob msgid=r2 5");
+  assert_string_equal(rows_sent(ANN), "m1 r2+ r3+ r4+ r5+ r5b+ r8+");
+  teardown(NULL);
+  setup(NULL);
+
+  ann_reads_every_page_the_same(reacts, n, NO_PEER);
+  ann_reads_every_page_the_same(reacts, n, PEER_HOLDS_M0);
+  for (i = 0; i < sizeof(by_react) / sizeof(by_react[0]); i++) {
+    ann_reads_the_same(reacts, n, by_react[i], NO_PEER);
+    ann_reads_the_same(reacts, n, by_react[i], PEER_HOLDS_NOTHING);
+  }
+
+  /* A storage server's reactions to m1 follow this server's, hers among
+   * them; one of its own that is her r2 under another msgid is taken for
+   * her r2, as it is for a stored one. */
+  they_said(reacts, n, 1);
+  a_store_is_linked();
+  chathistory(ANN, "BEFORE bob msgid=r2 5");
+  {
+    struct FedRequest *req = request_of(ANN);
+
+    assert_non_null(req);
+    store_sends_reaction(req, "r9", BOB, "z", "m1");
+    store_sends_reaction(req, "r2x", ANN, "a", "m1");
+    store_is_done(req);
+  }
+  assert_string_equal(rows_sent(ANN), "m1 r2+ r3+ r4+ r5+ r5b+ r8+ r9+");
+  ann_reads_every_page_the_same(reacts, n, PEER_HOLDS_REACTIONS);
+  for (i = 0; i < sizeof(by_react) / sizeof(by_react[0]); i++)
+    ann_reads_the_same(reacts, n, by_react[i], PEER_HOLDS_REACTIONS);
+}
+
 /* A message with as many client-only tags as a row holds reads back with
  * every byte of them. */
 static void a_message_with_full_tags_reads_the_same(void **state)
@@ -1919,6 +2001,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(every_federated_page_is_the_page_of_the_delivered_conversation, setup, teardown),
     cmocka_unit_test_setup_teardown(a_page_the_silenced_rows_fill_exactly_is_a_full_page, setup, teardown),
     cmocka_unit_test_setup_teardown(messages_of_one_millisecond_read_the_same, setup, teardown),
+    cmocka_unit_test_setup_teardown(reactions_read_in_the_order_they_were_made, setup, teardown),
     cmocka_unit_test_setup_teardown(a_message_with_full_tags_reads_the_same, setup, teardown),
     cmocka_unit_test_setup_teardown(a_multiline_row_reads_the_same, setup, teardown),
     cmocka_unit_test_setup_teardown(conversations_silenced_at_their_ends_read_the_same, setup, teardown),

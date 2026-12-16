@@ -1277,6 +1277,40 @@ static void test_splice_by_id_keeps_same_ms_twins(void **s)
   history_free_messages(merged);
 }
 
+/* A requester's own child takes its place among the children its parent
+ * already has, by time and then msgid, where the store's walk would have
+ * hung it had it been stored (it went after all of them, whatever its
+ * time).  The children of other stores still go after the run. */
+static void test_splice_by_id_places_a_child_by_time(void **s)
+{
+  struct HistoryMessage *merged, *c;
+
+  (void)s;
+  /* P has stored children at 3 and 5; Q has one at 7 */
+  merged = chain(5, row("P", "1.000", ""), ctx_row("C3", "3.000", "P"),
+                 ctx_row("C5", "5.000", "P"), row("Q", "6.000", ""),
+                 ctx_row("D7", "7.000", "Q"));
+  hm_splice_context_by_id(merged,
+                          chain(6, ctx_row("O4", "4.000", "P"),   /* between */
+                                ctx_row("O2", "2.000", "P"),      /* first */
+                                ctx_row("O9", "9.000", "P"),      /* last */
+                                ctx_row("C3a", "3.000", "P"),     /* a tie: by msgid */
+                                ctx_row("C2z", "3.000", "P"),
+                                ctx_row("O8", "8.000", "Q")));
+  assert_string_equal(ids(merged), "P O2 C2z C3 C3a O4 C5 O9 Q D7 O8");
+  for (c = merged; c; c = c->next)
+    assert_int_equal(c->is_context, strcmp(c->msgid, "P") && strcmp(c->msgid, "Q"));
+  history_free_messages(merged);
+
+  /* the federated rule, for the same children: after the run */
+  merged = chain(3, row("P", "1.000", ""), ctx_row("C3", "3.000", "P"),
+                 ctx_row("C5", "5.000", "P"));
+  hm_splice_context(merged, chain(2, ctx_row("O4", "4.000", "P"),
+                                  ctx_row("O2", "2.000", "P")));
+  assert_string_equal(ids(merged), "P C3 C5 O4 O2");
+  history_free_messages(merged);
+}
+
 /* ---- W5 Task 15: redaction and context on history pages ---- */
 
 /* A row of @a type; a REDACT's content names @a target_msgid. */
@@ -3034,6 +3068,7 @@ int main(void)
     cmocka_unit_test(test_splice_after_context_run),
     cmocka_unit_test(test_splice_drops_dup_and_orphan),
     cmocka_unit_test(test_splice_by_id_keeps_same_ms_twins),
+    cmocka_unit_test(test_splice_by_id_places_a_child_by_time),
     cmocka_unit_test(test_merge_adopts_tags_from_duplicate),
     cmocka_unit_test(test_page_latest),
     cmocka_unit_test(test_page_before_after),
