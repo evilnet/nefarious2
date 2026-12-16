@@ -124,6 +124,17 @@ static void md_hlc_adopt(const struct md_stamp *st, uint64_t bound)
   hlc_global_receive(&r, bound, NULL);
 }
 
+/** See include/metadata.h. */
+struct md_stamp metadata_floor_now(void)
+{
+  struct md_stamp st;
+
+  st.ms = hlc_wall_clock_ms();
+  st.logical = 0;
+  st.node = hlc_global()->node_id;
+  return st;
+}
+
 #ifdef USE_ROCKSDB
 #include "db_cursor.h"
 #include "db_env.h"
@@ -3133,6 +3144,9 @@ int metadata_prereg_record_clear(struct Client *cptr, const struct md_stamp *st)
     return -1;
   memset(marker, 0, sizeof(*marker));
   marker->st = *st;
+  /* Its floor, read now: the wall clock when the CLEAR was accepted
+   * (metadata_floor_now()), raised when registration ends. */
+  marker->floor = metadata_floor_now();
   md_prereg_note_clear(&cli_metadata_prereg(cptr), marker, prereg_note_free);
   return 0;
 }
@@ -3290,6 +3304,8 @@ struct prereg_merge_ctx {
   int memory_rows;            /**< Read a key with no store row from memory
                                *   (a revive CLEAR's walk of the ghost's
                                *   memory only) */
+  struct md_stamp clear_floor; /**< The noted CLEAR's floor (the wall
+                               *   clock when it was accepted) */
   int mode_keys;              /**< A mode-synced key was applied */
 };
 
@@ -3441,8 +3457,11 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
   struct prereg_merge_ctx *c = arg;
 
   /* The floor first: a row older than the CLEAR that a peer answers the
-   * login's pull with (or bursts later) is taken as a tombstone at it. */
-  metadata_account_floor_raise(c->account, st);
+   * login's pull with (or bursts later) is taken as a tombstone at it.
+   * The floor the note kept, from the wall clock when the CLEAR was
+   * accepted; @a st, the HLC's, is for the deletes. */
+  (void)st;
+  metadata_account_floor_raise(c->account, &c->clear_floor);
   metadata_account_clear_keys(c->account, each, each_arg);
   /* Then, on a revive only, what the ghost holds in memory with no row in
    * the store: its memory is the session's, as a CLEAR after registration
@@ -3568,7 +3587,7 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
     nostore_row, nostore_store, prereg_apply, prereg_send, prereg_refuse,
     prereg_no_row_is_state, nostore_clear_keys, prereg_counts
   };
-  struct MetadataPrereg *list = cli_metadata_prereg(cptr);
+  struct MetadataPrereg *list = cli_metadata_prereg(cptr), *n;
   struct prereg_merge_ctx c;
   int store = metadata_lmdb_is_available();
   int max_value = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
@@ -3588,6 +3607,11 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
   c.revive = (path == MD_REG_REVIVE);
   c.memory_rows = 0;
   c.mode_keys = 0;
+  /* The CLEAR that counts is the last one noted (md_prereg_merge()). */
+  memset(&c.clear_floor, 0, sizeof(c.clear_floor));
+  for (n = list; n; n = n->next)
+    if (n->clear)
+      c.clear_floor = n->floor;
   if (max_value < 0)
     max_value = 0;
 

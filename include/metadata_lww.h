@@ -207,29 +207,32 @@ extern int md_floor_in_force(const struct md_stamp *floor, uint64_t now_s,
                              uint64_t ttl_s);
 
 /** How much older than the floor a row must be before the floor converts
- * it (review c1): a writer whose clock lags the CLEAR's by up to this
- * much, and has seen no newer stamp, can stamp a write made just AFTER
- * the CLEAR below the CLEAR's stamp, and that write still stands.  Rows
- * from a split -- what the floor is for -- are far older.
+ * it (review c1).  A CLEAR raises its floor from the clearing server's
+ * wall clock (metadata_floor_now()), never from its HLC or from a row it
+ * replaces, and no server stamps a write below its own wall clock (its
+ * HLC is the wall clock or ahead of it).  So a write made just AFTER the
+ * CLEAR on a server whose wall clock lags the clearing server's by up to
+ * this margin is stamped inside it, and stands.  That covers the lag the
+ * tree admits by default: FEAT_HLC_MAX_FORWARD_MS (default 60000) is how
+ * far ahead of its own wall clock a server lets a peer's wall clock be
+ * (rows are taken up to twice that, md_row_from_future(), because the
+ * writer's HLC may lead its wall clock by the bound as well; that lead is
+ * no longer in the floor).  Rows from a split -- what the floor is for --
+ * are far older.
  *
- * It does not cover every lag the tree admits.  A CLEAR raises its floor
- * from the HLC, never from a row it replaces, and the HLC may sit
- * FEAT_HLC_MAX_FORWARD_MS (default 60000) ahead of the clearing server's
- * wall clock (it adopts a peer within that bound); a writer within the
- * bound behind that wall clock stamps from its own, and rows are taken
- * up to twice the bound ahead (md_row_from_future()).  So two servers
- * that exchange rows can have clocks up to twice the bound apart, and a
- * write made after the CLEAR by a server lagging it by more than this
- * margin is turned into a tombstone at the floor -- on every server,
- * since the writer takes the tombstone too.  The window is that lag less
- * the margin: up to 60 s after the CLEAR at the 2x edge.  Not decided:
- * a wider margin, or a floor raised from the wall clock.
+ * What it does not cover: a forward bound set wider than this margin (or
+ * 0, unbounded) admits wall clocks further apart, and a write made after
+ * the CLEAR on a server lagging by more than the margin is turned into a
+ * tombstone at the floor.
  *
  * What the margin gives up: a key this server never held, written on
  * another server within this margin BEFORE the CLEAR, survives the CLEAR
- * (a key this server held is deleted by the CLEAR's own tombstone, which
- * any older row loses to).  A constant, not the feature: the floor's
- * decision must not move with a REHASH. */
+ * -- and for longer when the writer's HLC led its wall clock: by that
+ * lead, so up to the margin plus one forward bound.  (A key this server
+ * held is deleted by the CLEAR's own tombstone, stamped from the HLC and
+ * past the row, which any older row loses to; a tombstone is not judged
+ * by the floor.)  A constant, not the feature: the floor's decision must
+ * not move with a REHASH. */
 #define MD_FLOOR_MARGIN_MS 60000
 
 /** Does the floor turn @a in into a tombstone at the floor's stamp?  Only

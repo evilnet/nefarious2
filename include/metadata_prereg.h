@@ -61,6 +61,10 @@ struct MetadataPrereg {
                                          *   stamp, before the notes after
                                          *   it apply */
   struct md_stamp st;                   /**< When its SET (CLEAR) was accepted */
+  struct md_stamp floor;                /**< A CLEAR: the floor it raises, the
+                                         *   wall clock when it was accepted
+                                         *   (the ircd's, metadata_floor_now();
+                                         *   the merge here does not read it) */
   struct MetadataPrereg *next;          /**< Next write */
 };
 
@@ -151,9 +155,10 @@ struct md_prereg_ops {
   /** A CLEAR at @a st: call @a each with every live user key of the
    * account in the store (and its visibility) -- the keys a CLEAR after
    * login deletes from the store -- once the walk is over, so @a each may
-   * write the store.  The ircd also records the account's CLEAR floor at
-   * @a st here.  NULL: no store (a CLEAR deletes nothing of the
-   * account's). */
+   * write the store.  The ircd also records the account's CLEAR floor
+   * here, at the stamp the note kept for it (MetadataPrereg.floor, the
+   * wall clock when the CLEAR was accepted; @a st is the deletes').
+   * NULL: no store (a CLEAR deletes nothing of the account's). */
   void (*clear_keys)(void *ctx, const struct md_stamp *st,
                      void (*each)(void *arg, const char *key, int vis),
                      void *arg);

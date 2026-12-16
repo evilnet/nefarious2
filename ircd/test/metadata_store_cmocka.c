@@ -1747,6 +1747,112 @@ static void a_channel_clear_floor_converts_older_rows(void **state)
   drop_chan(c);
 }
 
+/* The CLEAR floor against a slower server.  P runs 50 s fast and this
+ * server, A, adopted it: A's HLC is its wall clock + 50 s.  B's wall
+ * clock is 15 s behind A's, and B's HLC is its wall clock (A's time reads
+ * 65 s ahead there and is refused for the clock).
+ *   t0:       CLEAR of ann on A.
+ *   t0 + 3 s: ann sets bio on B, stamped from B's clock: A's wall clock
+ *             less 12 s.
+ * The floor is A's wall clock at t0 (metadata_floor_now()), so the row is
+ * inside the margin wherever that floor is held: not converted, taken.
+ * Under a floor from A's HLC it was 62 s below the floor and became a
+ * tombstone on every server. */
+static void a_set_after_a_clear_on_a_slower_server_survives(void **state)
+{
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp fast = { wall + 50000, 0, 9 };
+  struct md_stamp floor, hlc, f;
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "p");
+  v.st = fast;
+  assert_int_equal(metadata_account_merge("pat", "url", &v), 1);  /* A adopts P */
+  hlc = metadata_stamp_now();
+  assert_true(hlc.ms >= wall + 50000);
+
+  floor = metadata_floor_now();                            /* t0: the CLEAR */
+  assert_true(floor.ms >= wall && floor.ms <= hlc_wall_clock_ms());
+  assert_int_equal(floor.logical, 0);
+  assert_int_equal(floor.node, 5);
+  metadata_account_floor_raise("ann", &floor);
+
+  v = live_at(floor.ms + 3000 - 15000, "mine");            /* t0 + 3 s, on B */
+  assert_int_equal(metadata_floor_converts("ann", "bio", &v, &f), 0);
+  assert_int_equal(metadata_account_merge("ann", "bio", &v), 1);
+  assert_int_equal(metadata_account_get_version("ann", "bio", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(out.tombstone, 0);
+  assert_string_equal(buf, "mine");
+  /* Any other server judges the row by the same floor. */
+  assert_int_equal(md_floor_converts(&floor, &v, 1, (uint64_t)CurrentTime, 0), 0);
+  /* What a floor from the HLC did to it. */
+  assert_int_equal(md_floor_converts(&hlc, &v, 1, (uint64_t)CurrentTime, 0), 1);
+  /* The floor read mints nothing: the HLC still leads. */
+  assert_true(metadata_stamp_now().ms >= wall + 50000);
+}
+
+/* A CLEAR never lowers the floor in force: one taken from a server whose
+ * wall clock is ahead of ours stays where it is, and still decides. */
+static void a_clear_does_not_lower_the_floor_in_force(void **state)
+{
+  struct md_stamp higher = { hlc_wall_clock_ms() + 30000, 0, 9 };
+  struct md_stamp floor, f;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  metadata_account_floor_raise("bea", &higher);
+  floor = metadata_floor_now();
+  assert_true(md_stamp_cmp(&floor, &higher) < 0);
+  metadata_account_floor_raise("bea", &floor);
+  assert_int_equal(metadata_account_floor_get("bea", &f), 1);
+  assert_int_equal(md_stamp_cmp(&f, &higher), 0);
+}
+
+/* A CLEAR before registration: its floor is the wall clock's when the
+ * CLEAR was accepted too, not the stamp its deletes carry (the HLC's,
+ * here 50 s ahead), and not the clock at the end of registration. */
+static void a_clear_before_registration_raises_its_floor_from_the_wall_clock(void **state)
+{
+  struct Client *c = new_registering();
+  struct User user;
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp fast = { wall + 50000, 0, 9 };
+  struct md_stamp st, f;
+  struct md_version v;
+
+  (void)state;
+  max_forward = 60000;
+  hlc_init(5);
+  v = live_at(0, "p");
+  v.st = fast;
+  assert_int_equal(metadata_account_merge("pat", "url", &v), 1);
+
+  memset(&user, 0, sizeof(user));
+  cli_user(c) = &user;
+  cli_from(c) = c;
+  st = metadata_stamp_now();
+  assert_true(st.ms >= wall + 50000);
+  assert_int_equal(metadata_prereg_record_clear(c, &st), 0);
+
+  /* Registration ends, logged in and metadata-aware. */
+  ircd_strncpy(user.account, "cy", sizeof(user.account));
+  SetAccount(c);
+  CapSet(cli_active(c), CAP_DRAFT_METADATA2);
+  CapSet(cli_active(c), CAP_BATCH);
+  assert_int_equal(metadata_registration_check(c, MD_REG_FRESH), 1);
+  assert_int_equal(metadata_account_floor_get("cy", &f), 1);
+  assert_true(f.ms >= wall && f.ms <= hlc_wall_clock_ms());
+  assert_true(f.ms < st.ms);
+  cli_user(c) = NULL;
+  drop_registering(c);
+}
+
 /* A channel's tombstones are bounded (review, 2026-11-24): past the key
  * ceiling (4x METADATA_MAX_KEYS, at least 80) the oldest goes. */
 static void a_channels_tombstones_are_bounded(void **state)
@@ -2637,6 +2743,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_loaded_channel_keeps_the_stored_stamps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_write_here_is_the_newest, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_set_after_a_clear_on_a_slower_server_survives, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clear_does_not_lower_the_floor_in_force, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clear_before_registration_raises_its_floor_from_the_wall_clock, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channels_tombstones_are_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(fingerprint_same_rows_any_write_order, setup, teardown),

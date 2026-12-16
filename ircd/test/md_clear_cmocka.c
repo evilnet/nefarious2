@@ -1,0 +1,391 @@
+/*
+ * md_clear_cmocka.c - METADATA CLEAR on the server that runs it: the
+ * stamps of its floor and of its deletes.
+ *
+ *  - The floor is raised from this server's wall clock
+ *    (metadata_floor_now()), read once per CLEAR, not from its HLC: the
+ *    HLC may run up to HLC_MAX_FORWARD_MS ahead of the wall clock (it
+ *    adopts a peer within that bound), and a floor that far ahead turns
+ *    a key set just after the CLEAR on a slower server into a tombstone
+ *    (the margin, MD_FLOOR_MARGIN_MS, is measured from the wall clock).
+ *  - The deletes are not judged by the floor and stay on the HLC: each is
+ *    a tombstone stamped now, moved past the row it deletes, so it beats
+ *    a row that was itself stamped from an HLC ahead of the wall clock.
+ *
+ * This includes the real m_metadata.c, compiled with -ffunction-sections
+ * and linked with --gc-sections (as md_receive_cmocka does), with the
+ * real metadata_lww.c; the store, the clocks and the wire are stubbed
+ * here and record what the CLEAR asked of them.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcomment"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "../m_metadata.c"
+#pragma GCC diagnostic pop
+
+/* ------------------------------------------------------------------ */
+/* The ircd around metadata_cmd_clear()                                */
+/* ------------------------------------------------------------------ */
+
+time_t CurrentTime;
+struct Client me;
+int log_inassert;
+
+#define NODE 5
+
+/* The two clocks.  The wall clock, and an HLC that adopted a peer 50 s
+ * fast: every stamp it mints is that far ahead. */
+static uint64_t wall_ms = 1700000000000ULL;
+static uint64_t hlc_lead_ms = 50000;
+static unsigned int hlc_minted;
+static int floors_read;
+
+struct md_stamp metadata_stamp_now(void)
+{
+  struct md_stamp st;
+
+  st.ms = wall_ms + hlc_lead_ms;
+  st.logical = (uint16_t)hlc_minted++;
+  st.node = NODE;
+  return st;
+}
+
+struct md_stamp metadata_floor_now(void)
+{
+  struct md_stamp st;
+
+  floors_read++;
+  st.ms = wall_ms;
+  st.logical = 0;
+  st.node = NODE;
+  return st;
+}
+
+/* What the CLEAR did, in order. */
+enum what { W_FLOOR = 1, W_DELETE };
+struct event {
+  enum what what;
+  char key[METADATA_KEY_LEN];
+  struct md_stamp st;
+};
+static struct event events[16];
+static int nevents;
+
+static void note(enum what what, const char *key, const struct md_stamp *st)
+{
+  assert_true(nevents < (int)(sizeof(events) / sizeof(events[0])));
+  events[nevents].what = what;
+  ircd_strncpy(events[nevents].key, key ? key : "", sizeof(events[0].key));
+  if (st)
+    events[nevents].st = *st;
+  else
+    memset(&events[nevents].st, 0, sizeof(events[0].st));
+  nevents++;
+}
+
+static const struct event *event_of(enum what what, const char *key)
+{
+  int i;
+
+  for (i = 0; i < nevents; i++)
+    if (events[i].what == what && (!key || !strcmp(events[i].key, key)))
+      return &events[i];
+  return NULL;
+}
+
+/* The store. */
+static int have_store = 1;
+int metadata_lmdb_is_available(void) { return have_store; }
+
+void metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+{
+  (void)account;
+  note(W_FLOOR, NULL, tc);
+}
+
+void metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+{
+  (void)chptr;
+  note(W_FLOOR, NULL, st);
+}
+
+int metadata_account_stamp_past(const char *account, const char *key,
+                                struct md_stamp *st)
+{
+  (void)account; (void)key; (void)st;
+  return 0;
+}
+
+int metadata_client_write(struct Client *src, struct Client *target,
+                          const char *key, const char *value, int vis)
+{
+  (void)src; (void)target; (void)vis;
+  assert_null(value);
+  note(W_DELETE, key, NULL);
+  return 0;
+}
+
+void metadata_account_clear_keys(const char *account,
+                                 void (*each)(void *arg, const char *key, int vis),
+                                 void *arg)
+{
+  (void)account; (void)each; (void)arg;   /* no row beyond memory's */
+}
+
+int metadata_account_write(struct Client *src, const char *account,
+                           const char *key, const char *value, int vis)
+{
+  (void)src; (void)account; (void)key; (void)value; (void)vis;
+  return 0;
+}
+
+int metadata_channel_merge(struct Channel *chptr, const char *key,
+                           const struct md_version *in, int *old_vis)
+{
+  (void)chptr;
+  assert_true(in->tombstone);
+  if (old_vis)
+    *old_vis = METADATA_VIS_PUBLIC;
+  note(W_DELETE, key, &in->st);
+  return 1;
+}
+
+/* The targets. */
+static struct Client user;
+static struct Connection user_con;
+static struct User user_user;
+static struct Channel *chan;
+
+struct MetadataEntry *metadata_list_client(struct Client *cptr)
+{
+  return cli_metadata(cptr);
+}
+
+struct MetadataEntry *metadata_list_channel(struct Channel *chptr)
+{
+  return chptr->metadata;
+}
+
+int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
+                              int private_key)
+{
+  (void)writer; (void)chptr; (void)private_key;
+  return 1;
+}
+
+int metadata_key_is_server_managed(const char *key)
+{
+  (void)key;
+  return 0;
+}
+
+struct Channel *hSeekChannel(const char *name)
+{
+  return (chan && !strcmp(name, chan->chname)) ? chan : NULL;
+}
+
+struct Client *hSeekClient(const char *name, int TMask)
+{
+  (void)name; (void)TMask;
+  return NULL;
+}
+
+struct Membership *find_channel_member(struct Client *cptr, struct Channel *chptr)
+{
+  (void)cptr; (void)chptr;
+  return NULL;
+}
+
+/* The replies and the wire: nothing here reads them. */
+int send_batch_start(struct Client *to, const char *type)
+{ (void)to; (void)type; return 0; }
+void send_batch_end(struct Client *to) { (void)to; }
+int send_reply(struct Client *to, int reply, ...)
+{ (void)to; (void)reply; return 0; }
+void send_fail(struct Client *to, const char *command, const char *code,
+               const char *context, const char *description)
+{
+  (void)to; (void)command; (void)context; (void)description;
+  fail_msg("the CLEAR failed: %s", code);
+}
+void send_fail_ctx(struct Client *to, const char *command, const char *code,
+                   const char *description, const char *ctx_pattern, ...)
+{
+  (void)to; (void)command; (void)description; (void)ctx_pattern;
+  fail_msg("the CLEAR failed: %s", code);
+}
+void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
+                                     struct Client *butone, const char *chname,
+                                     const char *key, const struct md_version *v)
+{ (void)src; (void)one; (void)butone; (void)chname; (void)key; (void)v; }
+void metadata_client_memory_set(struct Client *cptr, const char *key,
+                                const char *value, int vis)
+{ (void)cptr; (void)key; (void)value; (void)vis; }
+int metadata_prereg_record_clear(struct Client *cptr, const struct md_stamp *st)
+{ (void)cptr; (void)st; return 0; }
+
+/* The subscribers' notification (the real metadata_notify_subscribers()):
+ * nobody is connected here. */
+struct Client *GlobalClientList;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+int HighestFd = -1;
+struct Membership *find_member_link(struct Channel *chptr,
+                                    const struct Client *cptr)
+{ (void)chptr; (void)cptr; return NULL; }
+int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
+                            struct Channel *chptr, int visibility)
+{ (void)viewer; (void)owner; (void)chptr; (void)visibility; return 0; }
+int metadata_sub_check(struct Client *cptr, const char *key)
+{ (void)cptr; (void)key; return 0; }
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{ (void)to; (void)pattern; }
+
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{ (void)subsys; (void)severity; (void)flags; (void)fmt; }
+void debug(int level, const char *form, ...) { (void)level; (void)form; }
+
+/* ------------------------------------------------------------------ */
+
+static struct MetadataEntry *row(struct MetadataEntry *next, const char *key,
+                                 uint64_t ms, uint16_t logical)
+{
+  struct MetadataEntry *e = calloc(1, sizeof(*e));
+
+  ircd_strncpy(e->key, key, sizeof(e->key));
+  e->st.ms = ms;
+  e->st.logical = logical;
+  e->st.node = 9;
+  e->next = next;
+  return e;
+}
+
+static void free_rows(struct MetadataEntry *e)
+{
+  while (e) {
+    struct MetadataEntry *next = e->next;
+
+    free(e);
+    e = next;
+  }
+}
+
+static int setup(void **state)
+{
+  (void)state;
+  nevents = 0;
+  hlc_minted = 0;
+  floors_read = 0;
+  have_store = 1;
+  memset(&user, 0, sizeof(user));
+  memset(&user_con, 0, sizeof(user_con));
+  memset(&user_user, 0, sizeof(user_user));
+  cli_connect(&user) = &user_con;
+  con_client(&user_con) = &user;
+  cli_user(&user) = &user_user;
+  cli_status(&user) = STAT_USER;
+  cli_from(&user) = &user;
+  ircd_strncpy(cli_name(&user), "ann", sizeof(cli_name(&user)));
+  ircd_strncpy(user_user.account, "ann", sizeof(user_user.account));
+  chan = calloc(1, sizeof(*chan) + sizeof("#chan"));
+  strcpy(chan->chname, "#chan");
+  return 0;
+}
+
+static int teardown(void **state)
+{
+  (void)state;
+  free_rows(cli_metadata(&user));
+  cli_metadata(&user) = NULL;
+  free_rows(chan->metadata);
+  free(chan);
+  chan = NULL;
+  return 0;
+}
+
+static void clear(const char *target)
+{
+  char t[64], sub[] = "CLEAR", cmd[] = "METADATA";
+  char *parv[4];
+
+  ircd_strncpy(t, target, sizeof(t));
+  parv[0] = cmd;
+  parv[1] = t;
+  parv[2] = sub;
+  parv[3] = NULL;
+  assert_int_equal(metadata_cmd_clear(&user, 3, parv), 0);
+}
+
+/* An account's CLEAR on a server whose HLC runs 50 s ahead of its wall
+ * clock: the floor is the wall clock's, read once. */
+static void an_account_floor_is_raised_from_the_wall_clock(void **state)
+{
+  const struct event *floor;
+
+  (void)state;
+  cli_metadata(&user) = row(NULL, "bio", wall_ms - 1000, 0);
+  clear("*");
+  floor = event_of(W_FLOOR, NULL);
+  assert_non_null(floor);
+  assert_true(floor->st.ms == wall_ms);
+  assert_int_equal(floor->st.node, NODE);
+  assert_int_equal(floors_read, 1);
+  assert_non_null(event_of(W_DELETE, "bio"));
+}
+
+/* A channel's CLEAR, the same clocks, over one row written a second ago
+ * and one taken from a fast peer (110 s ahead of the wall clock): the
+ * floor is the wall clock's, and each delete is the HLC's, the second
+ * moved past its row -- a tombstone is not judged by the floor, and one
+ * at the wall clock would lose to the rows this server itself stamped
+ * while its HLC ran ahead. */
+static void a_channel_clear_keeps_its_deletes_on_the_hlc(void **state)
+{
+  const struct event *floor, *near, *far;
+  struct md_stamp far_row = { wall_ms + 110000, 4, 9 };
+
+  (void)state;
+  chan->metadata = row(row(NULL, "far", far_row.ms, far_row.logical),
+                       "near", wall_ms - 1000, 0);
+  clear("#chan");
+  floor = event_of(W_FLOOR, NULL);
+  near = event_of(W_DELETE, "near");
+  far = event_of(W_DELETE, "far");
+  assert_non_null(floor);
+  assert_non_null(near);
+  assert_non_null(far);
+  assert_true(floor->st.ms == wall_ms);
+  assert_int_equal(floors_read, 1);
+  assert_true(near->st.ms == wall_ms + hlc_lead_ms);
+  assert_int_equal(near->st.node, NODE);
+  assert_true(md_stamp_cmp(&far->st, &far_row) > 0);
+  assert_true(far->st.ms == far_row.ms);
+  assert_int_equal(far->st.node, NODE);
+  /* one HLC stamp for the whole CLEAR */
+  assert_int_equal(hlc_minted, 1);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(an_account_floor_is_raised_from_the_wall_clock,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_channel_clear_keeps_its_deletes_on_the_hlc,
+                                    setup, teardown),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

@@ -152,6 +152,7 @@ CMOCKA_TESTPROGS = \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
 	md_receive_cmocka \
+	md_clear_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -299,6 +300,7 @@ DEP_SRC = \
 	ml_discard_cmocka.c \
 	md_batch_fail_cmocka.c \
 	md_receive_cmocka.c \
+	md_clear_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
@@ -1477,6 +1479,16 @@ MD_RECEIVE_CMOCKA_OBJS = md_receive_cmocka.o metadata_lww_test.o ../ircd_string.
 	../ircd_alloc.o
 md_receive_cmocka: $(MD_RECEIVE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_RECEIVE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_clear tests - METADATA CLEAR on the server that runs it: the floor is
+# raised from the wall clock, the deletes are stamped from the HLC, past
+# the rows they delete.  Includes ../m_metadata.c, as md_receive_cmocka.
+md_clear_cmocka.o: ${srcdir}/md_clear_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_clear_cmocka.c
+
+MD_CLEAR_CMOCKA_OBJS = md_clear_cmocka.o metadata_lww_test.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
+md_clear_cmocka: $(MD_CLEAR_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_CLEAR_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor

@@ -390,7 +390,9 @@ extern int metadata_prereg_record(struct Client *cptr, const char *key,
 
 /** Note a before-connect CLEAR of @a cptr, stamped @a st (the time it
  * was accepted): every earlier note goes, and the CLEAR is the only note
- * until later writes are noted after it (md_prereg_note_clear()).
+ * until later writes are noted after it (md_prereg_note_clear()).  The
+ * note keeps the CLEAR's floor too, read here from the wall clock
+ * (metadata_floor_now()); the merge at the end of registration raises it.
  * @return 0, or -1 on allocation failure (nothing changed). */
 extern int metadata_prereg_record_clear(struct Client *cptr,
                                         const struct md_stamp *st);
@@ -950,6 +952,16 @@ extern void metadata_client_memory_set(struct Client *cptr, const char *key,
  * md_stamp shape the metadata_lww.h codec and store use.
  */
 extern struct md_stamp metadata_stamp_now(void);
+
+/** The stamp a CLEAR made now raises its floor to: this server's wall
+ * clock (hlc_wall_clock_ms(), read here: once per CLEAR), logical 0, this
+ * server's node.  Not its HLC (metadata_stamp_now()), which may run up to
+ * HLC_MAX_FORWARD_MS ahead of the wall clock: the floor's margin
+ * (MD_FLOOR_MARGIN_MS) is measured from the wall clock, the least a
+ * writer near this server stamps from.  Raising a floor never lowers the
+ * one in force (md_floor_raises()).  Mints nothing: a CLEAR's deletes
+ * are stamped from the HLC, past the rows they delete. */
+extern struct md_stamp metadata_floor_now(void);
 
 /** Move the caller's stamp *@a st for a local write of @a account's (or a
  * channel's) @a key past the stored row's stamp (md_stamp_beat()), so the

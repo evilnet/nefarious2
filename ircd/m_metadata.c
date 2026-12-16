@@ -1487,9 +1487,11 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
   /* The account's CLEAR floor, stamped before the deletes below (owner,
    * 2026-11-13): a value written before this CLEAR that reaches this server
    * later -- a pull answer, a burst, a relay from a server the deletes did
-   * not reach -- is taken as a tombstone at it (ms_metadata_stamped()). */
+   * not reach -- is taken as a tombstone at it (ms_metadata_stamped()).
+   * From the wall clock, not the HLC (metadata_floor_now()), and never
+   * below the floor already in force (the raise only goes up). */
   if (cli_user(target_client)->account[0] && metadata_lmdb_is_available()) {
-    struct md_stamp tc = metadata_stamp_now();
+    struct md_stamp tc = metadata_floor_now();
 
     metadata_account_floor_raise(cli_user(target_client)->account, &tc);
   }
@@ -1554,17 +1556,21 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
   }
 
   /* Channel target from here on (a user's CLEAR returned above).  One
-   * stamp for the whole CLEAR (metadata audit 2026-11-23 item 1): each
-   * key the channel holds becomes a tombstone at it -- in memory, in a +R
-   * channel's store under that stamp, and on the wire, so every server
-   * converges on the deletes and a stale copy elsewhere cannot come back
-   * -- and the channel's CLEAR floor rises to it, so a key set elsewhere
-   * before the CLEAR goes when it reaches this server
-   * (metadata_channel_floor_converts()).  The requester gets a
-   * `metadata` batch with one RPL_KEYNOTSET per cleared key (#605). */
+   * stamp for the whole CLEAR's deletes (metadata audit 2026-11-23 item
+   * 1): each key the channel holds becomes a tombstone at it, or past the
+   * key's own row -- in memory, in a +R channel's store under that
+   * stamp, and on the wire, so every server converges on the deletes and
+   * a stale copy elsewhere cannot come back.  And the channel's CLEAR
+   * floor rises, so a key set elsewhere before the CLEAR goes when it
+   * reaches this server (metadata_channel_floor_converts()): to the wall
+   * clock, read before the deletes are stamped, not to their stamp
+   * (metadata_floor_now(); never below the floor already in force).  The
+   * requester gets a `metadata` batch with one RPL_KEYNOTSET per cleared
+   * key (#605). */
   {
     struct MetadataEntry *entry;
-    struct md_stamp floor = metadata_stamp_now();
+    struct md_stamp floor = metadata_floor_now();
+    struct md_stamp now = metadata_stamp_now();
     struct clear_key {
       char key[METADATA_KEY_LEN];
       int vis;
@@ -1593,8 +1599,11 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
         /* Each delete its own stamp, past that key's row (M5 fix round):
          * one key's far-ahead row must not lend its time to the others'
          * tombstones, which would then beat writes made elsewhere after
-         * the CLEAR.  A key nothing sorts after is left. */
-        keys[n].st = floor;
+         * the CLEAR.  A key nothing sorts after is left.  From the HLC,
+         * not the floor's wall clock: a tombstone is not judged by the
+         * floor, and must beat the rows this server stamped while its
+         * HLC ran ahead. */
+        keys[n].st = now;
         if (md_stamp_beat(&keys[n].st, &entry->st) < 0)
           continue;
         n++;
