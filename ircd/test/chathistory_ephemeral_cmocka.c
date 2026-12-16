@@ -311,6 +311,83 @@ static void a_gap_row(void **state)
   history_free_messages(rows);
 }
 
+/** @a buf filled to its last byte but one with @a c. */
+static const char *filled(char *buf, size_t size, char c)
+{
+  memset(buf, c, size - 1);
+  buf[size - 1] = '\0';
+  return buf;
+}
+
+/* A row whose fields are as long as a stored row's may be reads back
+ * whole -- the 511 bytes of tags, the 4095 of text, the full sender mask
+ * -- as the store gives its row back, not a byte shorter (the copies out
+ * of the ring were handed the buffer's size less one). */
+static void a_row_at_its_fields_limits_reads_back_whole(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  static char text[HISTORY_CONTENT_LEN], tags[sizeof(rows->client_tags)];
+  static char mask[HISTORY_SENDER_LEN], msgid[HISTORY_MSGID_LEN];
+  static char to[sizeof(rows->original_target)], pair[PM_PAIRKEY_BUFSIZE];
+  static char ts[HISTORY_TIMESTAMP_LEN], account[ACCOUNTLEN + 1];
+
+  ring_bytes = 1 << 20;
+  filled(text, sizeof(text), 't');
+  filled(tags, sizeof(tags), 'g');
+  filled(mask, sizeof(mask), 's');
+  filled(msgid, sizeof(msgid), 'i');
+  filled(to, sizeof(to), 'o');
+  filled(pair, sizeof(pair), 'p');
+  filled(account, sizeof(account), 'a');
+  snprintf(ts, sizeof(ts), "1700000001.00000000");   /* 19 bytes */
+
+  chathistory_sender_remember(&ann.cli, pair, to, mask, account, HISTORY_PRIVMSG,
+                              text, tags, msgid, ts);
+
+  assert_int_equal(all_rows(&ann, pair, &rows), 1);
+  assert_string_equal(rows->content, text);
+  assert_string_equal(rows->client_tags, tags);
+  assert_string_equal(rows->sender, mask);
+  assert_string_equal(rows->msgid, msgid);
+  assert_string_equal(rows->original_target, to);
+  assert_string_equal(rows->target, pair);
+  assert_string_equal(rows->timestamp, ts);
+  assert_string_equal(rows->account, account);
+  history_free_messages(rows);
+}
+
+/* So does a row of two parties without an account. */
+static void a_pairs_row_at_its_fields_limits_reads_back_whole(void **state)
+{
+  struct HistoryMessage *rows = NULL;
+  struct fake_client guest, other;
+  static char text[HISTORY_CONTENT_LEN], tags[sizeof(rows->client_tags)];
+  static char msgid[HISTORY_MSGID_LEN], ts[HISTORY_TIMESTAMP_LEN];
+  const char *pair = "GGGGGGGGGGGGGGGGGGGGG1:GGGGGGGGGGGGGGGGGGGGG2";
+
+  ring_bytes = 1 << 20;
+  user_init(&guest, "guest", NULL, "GGGGGGGGGGGGGGGGGGGGG1", NULL);
+  user_init(&other, "other", NULL, "GGGGGGGGGGGGGGGGGGGGG2", NULL);
+  filled(text, sizeof(text), 't');
+  filled(tags, sizeof(tags), 'g');
+  filled(msgid, sizeof(msgid), 'i');
+  snprintf(ts, sizeof(ts), "1700000001.00000000");
+
+  chathistory_ephemeral_store_pair(&guest.cli, &other.cli, text, HISTORY_PRIVMSG,
+                                   msgid, ts, tags);
+
+  assert_int_equal(chathistory_ephemeral_rows(&other.cli, pair, &rows), 1);
+  assert_string_equal(rows->content, text);
+  assert_string_equal(rows->client_tags, tags);
+  assert_string_equal(rows->msgid, msgid);
+  assert_string_equal(rows->timestamp, ts);
+  assert_string_equal(rows->sender, "guest!user@host.test");
+  assert_string_equal(rows->original_target, "other");
+  history_free_messages(rows);
+  chathistory_ephemeral_purge(&guest.cli);
+  chathistory_ephemeral_purge(&other.cli);
+}
+
 /* ------------------------------------------------------------------ */
 /* The two kinds of row                                                */
 /* ------------------------------------------------------------------ */
@@ -671,6 +748,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_remote_sender_keeps_nothing_here, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_without_an_account, setup, teardown),
     cmocka_unit_test_setup_teardown(a_gap_row, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_at_its_fields_limits_reads_back_whole, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_pairs_row_at_its_fields_limits_reads_back_whole, setup, teardown),
     cmocka_unit_test_setup_teardown(the_two_kinds_never_show_as_one_another, setup, teardown),
     cmocka_unit_test_setup_teardown(a_silenced_message_of_a_pair_without_accounts, setup, teardown),
     cmocka_unit_test_setup_teardown(a_page_is_cut_by_the_stores_rules, setup, teardown),

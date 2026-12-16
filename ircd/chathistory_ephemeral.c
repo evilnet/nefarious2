@@ -86,7 +86,7 @@ static void build_sender(const struct Client *cli, char *out, size_t outsz)
                   cli_user(cli)->username,
                   cli_user(cli)->host);
   else
-    ircd_strncpy(out, cli_name(cli), outsz - 1);
+    ircd_strncpy(out, cli_name(cli), outsz);
 }
 
 /** Allocate the ring on first use.  Returns the (possibly new) ring;
@@ -146,16 +146,18 @@ static struct EphemeralPmEntry *make_entry(struct Client *sender,
   if (bytes > ring_byte_cap())
     return NULL;
   e = (struct EphemeralPmEntry *)MyCalloc(1, sizeof(*e));
-  ircd_strncpy(e->msgid, msgid ? msgid : "", sizeof(e->msgid) - 1);
-  ircd_strncpy(e->timestamp, timestamp ? timestamp : "", sizeof(e->timestamp) - 1);
+  /* ircd_strncpy takes the buffer's size (strlcpy): handed the size less
+   * one, each of these kept a byte less than its field holds. */
+  ircd_strncpy(e->msgid, msgid ? msgid : "", sizeof(e->msgid));
+  ircd_strncpy(e->timestamp, timestamp ? timestamp : "", sizeof(e->timestamp));
   build_pair_target(sender, recipient, e->target, sizeof(e->target));
-  ircd_strncpy(e->original_target, cli_name(recipient), sizeof(e->original_target) - 1);
+  ircd_strncpy(e->original_target, cli_name(recipient), sizeof(e->original_target));
   build_sender(sender, e->sender, sizeof(e->sender));
   e->type = type;
   if (text)
-    ircd_strncpy(e->content, text, sizeof(e->content) - 1);
+    ircd_strncpy(e->content, text, sizeof(e->content));
   if (client_tags)
-    ircd_strncpy(e->client_tags, client_tags, sizeof(e->client_tags) - 1);
+    ircd_strncpy(e->client_tags, client_tags, sizeof(e->client_tags));
   e->bytes = bytes;
   return e;
 }
@@ -293,14 +295,17 @@ static struct HistoryMessage *entry_to_history(const struct EphemeralPmEntry *e)
       (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
   if (!m)
     return NULL;
-  ircd_strncpy(m->msgid, e->msgid, sizeof(m->msgid) - 1);
-  ircd_strncpy(m->timestamp, e->timestamp, sizeof(m->timestamp) - 1);
-  ircd_strncpy(m->target, e->target, sizeof(m->target) - 1);
-  ircd_strncpy(m->original_target, e->original_target, sizeof(m->original_target) - 1);
-  ircd_strncpy(m->sender, e->sender, sizeof(m->sender) - 1);
+  /* The buffer's size, not one less (ircd_strncpy is strlcpy): a row
+   * reads back as long as it was kept, which is as long as the store
+   * would have kept it. */
+  ircd_strncpy(m->msgid, e->msgid, sizeof(m->msgid));
+  ircd_strncpy(m->timestamp, e->timestamp, sizeof(m->timestamp));
+  ircd_strncpy(m->target, e->target, sizeof(m->target));
+  ircd_strncpy(m->original_target, e->original_target, sizeof(m->original_target));
+  ircd_strncpy(m->sender, e->sender, sizeof(m->sender));
   m->type = e->type;
-  ircd_strncpy(m->content, e->content, sizeof(m->content) - 1);
-  ircd_strncpy(m->client_tags, e->client_tags, sizeof(m->client_tags) - 1);
+  ircd_strncpy(m->content, e->content, sizeof(m->content));
+  ircd_strncpy(m->client_tags, e->client_tags, sizeof(m->client_tags));
   /* The sender's account: empty for a pair's row (neither party has
    * one), the sender's own for a sender-only row.  dyn_content and
    * raw_content stay zero: the ring has no multiline carrier, and a
