@@ -18,7 +18,10 @@
  * wait that got its slot ends, and the next has its own deadline.  First
  * come, first served: a leg is told when another waits ahead of it -- a
  * first try behind every live waiter, the one the pass serves behind
- * none -- and an entry whose client or catch-up is gone is nobody.
+ * none -- and an entry whose client or catch-up is gone is nobody.  All
+ * the waits of one catch-up together last at most twice the timeout it
+ * had at its first wait: a later wait is cut to what is left, and with
+ * nothing left no leg waits.
  *
  * This includes the real ircd_events.c (the timer queue) and replay.c,
  * compiled with -ffunction-sections and linked with --gc-sections.
@@ -802,6 +805,137 @@ static void a_wait_after_a_granted_one_has_its_own_deadline(void **state)
   assert_int_equal(leg_deadline[3], T0 + 9);
 }
 
+/** A catch-up whose waits are met still waits at most two timeouts in
+ * all: here 4 s, then 4 s, so the third wait is cut to the 2 s left, and
+ * once that is spent -- met at its deadline -- no later leg may wait. */
+static void a_catchup_waits_two_timeouts_in_all(void **state)
+{
+  static const char *const names[] = { "#a", "#b", "#c", "#d", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* #a waits */
+  answer[1] = REPLAY_LEG_PENDING;      /* #a asked after 4 s */
+  answer[2] = REPLAY_LEG_DEFERRED;     /* #b waits */
+  answer[3] = REPLAY_LEG_PENDING;      /* #b asked after 4 s */
+  answer[4] = REPLAY_LEG_DEFERRED;     /* #c waits: 2 s left */
+  answer[5] = REPLAY_LEG_PENDING;      /* #c asked at its deadline */
+  rs = catchup(names);
+  replay_continue(&cl);
+  assert_int_equal(rs->slot_deadline, T0 + 5);
+
+  CurrentTime = T0 + 4;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(legs, 2);
+  replay_leg_done(&cl, rs->leg_seq, "#a", NULL, 0, 0, 0);
+  assert_int_equal(legs, 3);
+  assert_int_equal(leg_deadline[2], 0);
+  assert_int_equal(rs->slot_deadline, T0 + 9);     /* a whole timeout */
+
+  CurrentTime = T0 + 8;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(legs, 4);
+  replay_leg_done(&cl, rs->leg_seq, "#b", NULL, 0, 0, 0);
+  assert_int_equal(legs, 5);
+  assert_int_equal(leg_deadline[4], 0);
+  assert_int_equal(rs->slot_deadline, T0 + 10);    /* the 2 s left */
+
+  CurrentTime = T0 + 10;
+  slot_open = 1;
+  timer_run();
+  assert_int_equal(legs, 6);
+  assert_int_equal(leg_deadline[5], T0 + 10);
+  assert_false(rs->slot_gave_up);                  /* met, not run out */
+  replay_leg_done(&cl, rs->leg_seq, "#c", NULL, 0, 0, 0);
+  assert_int_equal(legs, 7);
+  assert_string_equal(leg_target[6], "#d");
+  assert_int_equal(leg_deadline[6], -1);           /* nothing left */
+}
+
+/** The budget is twice the timeout at the catch-up's first wait, and a
+ * timeout changed later moves it no more than it moves a deadline: raised,
+ * the next wait is what is left; lowered, the next wait is the new
+ * timeout, never more. */
+static void the_budget_is_set_at_the_first_wait(void **state)
+{
+  static const char *const names[] = { "#a", "#b", "#c", NULL };
+  struct ReplayState *rs;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* #a waits: the budget is 10 s */
+  answer[1] = REPLAY_LEG_PENDING;      /* #a asked after 1 s */
+  answer[2] = REPLAY_LEG_DEFERRED;     /* #b waits */
+  answer[3] = REPLAY_LEG_PENDING;      /* #b asked after 3 s */
+  answer[4] = REPLAY_LEG_DEFERRED;     /* #c waits */
+  rs = catchup(names);
+  replay_continue(&cl);
+
+  CurrentTime = T0 + 1;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  timeout = 60;                          /* a rehash */
+  replay_leg_done(&cl, rs->leg_seq, "#a", NULL, 0, 0, 0);
+  assert_int_equal(legs, 3);
+  assert_int_equal(rs->slot_deadline, T0 + 1 + 9); /* what is left, not 60 */
+
+  CurrentTime = T0 + 4;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  timeout = 2;                           /* another */
+  replay_leg_done(&cl, rs->leg_seq, "#b", NULL, 0, 0, 0);
+  assert_int_equal(legs, 5);
+  assert_int_equal(rs->slot_deadline, T0 + 4 + 2); /* the timeout, of 6 left */
+}
+
+/** A wait is charged for as long as it lasted and no longer: one whose
+ * catch-up was kept behind the user's own page long past the deadline has
+ * spent its own length; one that ends with its target skipped has spent
+ * what it lasted. */
+static void a_wait_is_charged_what_it_lasted(void **state)
+{
+  static const char *const names[] = { "#a", "#b", "#c", NULL };
+  struct ReplayState *rs, *page;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* #a waits */
+  answer[1] = REPLAY_LEG_PENDING;      /* #a after the page: asked */
+  answer[2] = REPLAY_LEG_DEFERRED;     /* #b waits */
+  answer[3] = REPLAY_LEG_DEFERRED;     /* #c waits */
+  rs = catchup(names);
+  replay_continue(&cl);
+  page = (struct ReplayState *)calloc(1, sizeof(*page));
+  page->phase = REPLAY_PHASE_SINGLE;
+  page->resume = rs;
+  cli_replay(&cl) = page;
+
+  CurrentTime = T0 + 5;
+  timer_run();                           /* let go at its deadline */
+  CurrentTime = T0 + 60;
+  slot_open = 1;
+  replay_cancel(&cl);                    /* the page ends a minute later */
+  replay_continue(&cl);
+  assert_int_equal(legs, 2);
+  replay_leg_done(&cl, rs->leg_seq, "#a", NULL, 0, 0, 0);
+  assert_int_equal(legs, 3);
+  assert_int_equal(leg_deadline[2], 0);            /* 5 s spent, not 60 */
+  assert_int_equal(rs->slot_deadline, T0 + 65);
+
+  gone = "#b";                           /* skipped after 3 s of its wait */
+  CurrentTime = T0 + 63;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(legs, 4);
+  assert_string_equal(leg_target[3], "#c");
+  assert_int_equal(rs->slot_deadline, T0 + 63 + 2);   /* 10 - 5 - 3 */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -825,6 +959,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_suspended_catchup_past_its_deadline_asks_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pm_leg_waits_for_its_own_pair, setup, teardown),
     cmocka_unit_test_setup_teardown(a_wait_after_a_granted_one_has_its_own_deadline, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_catchup_waits_two_timeouts_in_all, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_budget_is_set_at_the_first_wait, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wait_is_charged_what_it_lasted, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

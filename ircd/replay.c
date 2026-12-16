@@ -81,6 +81,14 @@ static int is_pm_target_for_client(const char *target, struct Client *cptr)
  * store that is away is not asked and costs no wait: a leg that is partial
  * only for that stops nothing. */
 #define REPLAY_PM_FED_LEGS_MAX 16
+/** How long one catch-up may wait for request slots, all its legs
+ * together, in CHATHISTORY_TIMEOUTs (as the timeout is at its first wait).
+ * One wait lasts a timeout at most, and one that runs out ends the waiting
+ * (ReplayState.slot_gave_up); this bounds a catch-up whose waits are each
+ * met in time, which could otherwise wait a timeout for every channel.
+ * Past it a leg that finds no slot is its local rows, partial -- nothing
+ * else depends on the figure. */
+#define REPLAY_SLOT_WAIT_TIMEOUTS 2
 
 /* Recover the counterparty DISPLAY nick from the batch's messages.
  * `me` tiebreak uses current nick — display-only (access already
@@ -867,13 +875,25 @@ static int slot_queued_ahead(const struct ReplayState *rs)
 }
 
 /** The current leg of @a rs waits for a slot: hold the catch-up and queue
- * the client.  Its deadline is set once, at its first wait. */
+ * the client.  Its deadline is set once, at its first wait: a timeout
+ * from now, or what the catch-up has left to wait when that is less.  What
+ * the catch-up may wait in all is set once too, at its first wait. */
 static void slot_wait(struct Client *sptr, struct ReplayState *rs)
 {
   struct SlotWaiter *w = (struct SlotWaiter *)MyCalloc(1, sizeof(*w));
 
-  if (!rs->slot_deadline)
-    rs->slot_deadline = CurrentTime + feature_int(FEAT_CHATHISTORY_TIMEOUT);
+  if (!rs->slot_deadline) {
+    time_t len = feature_int(FEAT_CHATHISTORY_TIMEOUT);
+
+    if (!rs->slot_budget_set) {
+      rs->slot_budget_left = REPLAY_SLOT_WAIT_TIMEOUTS * len;
+      rs->slot_budget_set = 1;
+    }
+    if (len > rs->slot_budget_left)
+      len = rs->slot_budget_left;
+    rs->slot_wait_began = CurrentTime;
+    rs->slot_deadline = CurrentTime + len;
+  }
   rs->leg_pending = 1;
   rs->leg_seq = ++replay_leg_counter;
   ircd_snprintf(0, w->yxx, sizeof(w->yxx), "%s%s", NumNick(sptr));
@@ -887,13 +907,15 @@ static void slot_wait(struct Client *sptr, struct ReplayState *rs)
 /** The deadline @a rs's next leg passes to chathistory_replay_leg: the
  * one it has when it waits already, reached or not (a timeout changed
  * meanwhile moves nothing, as for a federated leg), else -1 when it may
- * not wait (an earlier wait of this catch-up ran out, or there is no
- * timeout), else 0 (it has not waited). */
+ * not wait (an earlier wait of this catch-up ran out, its waits together
+ * have lasted all they may, or there is no timeout), else 0 (it has not
+ * waited). */
 static time_t slot_deadline_for(const struct ReplayState *rs)
 {
   if (rs->slot_deadline > 0)
     return rs->slot_deadline;
-  if (rs->slot_gave_up || feature_int(FEAT_CHATHISTORY_TIMEOUT) <= 0)
+  if (rs->slot_gave_up || feature_int(FEAT_CHATHISTORY_TIMEOUT) <= 0
+      || (rs->slot_budget_set && rs->slot_budget_left <= 0))
     return -1;
   return 0;
 }
@@ -912,8 +934,17 @@ static int slot_open_for(const struct ReplayState *rs)
  * by a slot the timeout that ended it freed, does not. */
 static void slot_wait_done(struct ReplayState *rs, int unasked)
 {
-  if (rs->slot_deadline > 0 && unasked && CurrentTime >= rs->slot_deadline)
-    rs->slot_gave_up = 1;
+  if (rs->slot_deadline > 0) {
+    /* What the wait lasted comes off what the catch-up may still wait: to
+     * its deadline at most, however long after it the leg was tried (a
+     * catch-up kept behind the user's own page). */
+    time_t end = CurrentTime < rs->slot_deadline ? CurrentTime : rs->slot_deadline;
+
+    if (end > rs->slot_wait_began)
+      rs->slot_budget_left -= end - rs->slot_wait_began;
+    if (unasked && CurrentTime >= rs->slot_deadline)
+      rs->slot_gave_up = 1;
+  }
   rs->slot_deadline = 0;
 }
 

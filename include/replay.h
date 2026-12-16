@@ -127,6 +127,15 @@ struct ReplayState {
   /** A wait of this catch-up ran out -- its leg, tried at the deadline,
    * was still held out and went unasked: no later leg waits for a slot. */
   int slot_gave_up;
+  /** The seconds this catch-up may still wait for slots, all its legs
+   * together: REPLAY_SLOT_WAIT_TIMEOUTS times CHATHISTORY_TIMEOUT as it
+   * was at the catch-up's first wait (slot_budget_set; a timeout changed
+   * later moves nothing), less what its waits have lasted since
+   * (slot_wait_began: when the current one began).  A wait is never longer
+   * than what is left, and with nothing left no later leg waits. */
+  time_t slot_budget_left;
+  int slot_budget_set;
+  time_t slot_wait_began;
   /** PM legs this catch-up has federated (REPLAY_PM_FED_LEGS_MAX). */
   int pm_fed_legs;
   /** A federated PM leg of this catch-up came back REPLAY_TIMED_OUT: no
