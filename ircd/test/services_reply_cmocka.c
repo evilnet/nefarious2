@@ -685,6 +685,14 @@ int sasl_reauth_refused(struct Client *sptr, const char *account,
   return 1;
 }
 
+/* Has the ircd applied a login to the client (sasl_auth.c, not linked):
+ * registered with an account, or past registration's auth stage. */
+int sasl_logged_in(struct Client *cptr)
+{
+  return cli_user(cptr) && IsAccount(cptr) && cli_user(cptr)->account[0]
+         && (IsRegistered(cptr) || !cli_auth(cptr));
+}
+
 int auth_sasl_done(struct AuthRequest *auth)
 {
   (void)auth;
@@ -1299,6 +1307,33 @@ static void test_sasl_ds_without_l_keeps_the_identity_whole(void **state)
   assert_int_equal(nlogins, 2);
   assert_string_equal(logged_as[1], "yvonne");
   assert_string_equal(logged_id[1], "");
+}
+
+/* The same success for a client whose login is applied already (it is
+ * registered: a re-authentication relayed to services): the exchange
+ * named nothing and proved nothing about the Keycloak id, so the
+ * completion is handed the id as it stands and NO mark of this exchange.
+ * The login's record keeps the mark it has (sasl_login_apply() step 1);
+ * what must not happen is a bouncer session taking the id as proved
+ * now, on a mark from an earlier login (step 7 asks the exchange's own). */
+static void test_sasl_ds_without_l_proves_no_id_for_a_login_in_place(void **state)
+{
+  struct Client *svs, *c;
+  (void)state;
+  svs = services_link();
+  c = local_client("xav", 7, 0);
+  ircd_strncpy(cli_user(c)->account, "xavier", ACCOUNTLEN + 1);
+  SetAccount(c);
+  sasl_identity_set(c, "xavier", 1600000000, "AAAAAAAAAAAAAAAAAAAAAA", 1);
+  SetSASLComplete(c);
+  SetSASLReauth(c);
+  cli_saslcookie(c) = 813;
+  cli_saslstart(c) = CurrentTime;
+  deliver(ms_sasl, svs, svs, "AB AB!7.813 D S");
+  assert_int_equal(nlogins, 1);
+  assert_string_equal(logged_as[0], "xavier");
+  assert_string_equal(logged_id[0], "AAAAAAAAAAAAAAAAAAAAAA");
+  assert_int_equal(logged_live[0], 0);
 }
 
 /* ====================================================================
@@ -2006,6 +2041,7 @@ int main(void)
     T(test_sasl_relay_ends_clear_the_reauth_mark),
     T(test_sasl_relay_ds_without_l),
     T(test_sasl_ds_without_l_keeps_the_identity_whole),
+    T(test_sasl_ds_without_l_proves_no_id_for_a_login_in_place),
     T(test_loc_cookie_0_request_not_sent),
     T(test_loc_cookie_0_server_port),
     T(test_loc_cookie_0_deny),

@@ -3384,8 +3384,13 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
    * (the transition), else given to this connection when it carries none.
    * A different one never attaches (bounce_auto_resume's gate).  Adopted
    * only from a login Keycloak itself confirmed (cli_saslkcidlive), as an
-   * alias attach does. */
-  if (cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id)
+   * alias attach does -- and only from a login: a client that is on the
+   * network already (@a announce, BOUNCER RESUME <token>) registered some
+   * time ago, no exchange proves its id now and its mark can be older
+   * than the deletion of its Keycloak user, so a resume by command
+   * adopts nothing.  The session stays without an id of its own until a
+   * login that proves one joins it. */
+  if (!announce && cli_user(cptr) && account_id_valid(cli_user(cptr)->kc_id)
       && MyConnect(cptr) && cli_saslkcidlive(cptr))
     bounce_session_adopt_kc_id(session, cli_user(cptr)->kc_id);
   bounce_session_fill_member_ids(session);

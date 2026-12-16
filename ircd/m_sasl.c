@@ -351,7 +351,14 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
        * services named in L (no id: the wire from X3 carries none), else,
        * with no L, the identity as it stands, whole -- its name, timestamp,
        * Keycloak id and its mark: a second exchange beside a login keeps
-       * that login exactly as it was, never its name without its id.  Its
+       * that login exactly as it was, never its name without its id.  The
+       * mark is passed only while no login is applied yet (before
+       * registration the record is written from what is passed here): for
+       * a login in place (sasl_logged_in()) this exchange is a refresh
+       * that named nothing and proved nothing about the id, so it brings
+       * no mark of its own -- the record keeps the one it has
+       * (sasl_login_apply() step 1), and a bouncer session takes no id on
+       * a mark from an earlier login (step 7).  Its
        * result says whether acptr survived the registration it resumed;
        * cptr is the server link, so it must not be returned from here, and
        * nothing touches acptr after it. */
@@ -366,7 +373,7 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
         ircd_strncpy(named, cli_saslaccount(acptr), sizeof(named));
         named_ts = cli_saslacccreate(acptr);
         ircd_strncpy(named_id, cli_saslkcid(acptr), sizeof(named_id));
-        named_live = cli_saslkcidlive(acptr);
+        named_live = sasl_logged_in(acptr) ? 0 : cli_saslkcidlive(acptr);
       }
       cli_saslnamed(acptr)[0] = '\0';
       cli_saslnamedts(acptr) = 0;

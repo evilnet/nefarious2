@@ -14,7 +14,8 @@
  * relayed the change.
  *
  * A session without a Keycloak id takes the id of a login that joins it
- * only when Keycloak itself confirmed that id at the login.
+ * only when Keycloak itself confirmed that id at the login; a resume by
+ * command (BOUNCER RESUME <token>) is no login and gives it none.
  *
  * An oper grant (BS O) names the Keycloak user of the session it was made
  * on, and a record of another user's session does not take it; a clear
@@ -1311,6 +1312,29 @@ static void a_revive_adopts_a_confirmed_id(void **state)
   revive_with(1, KC_X);
 }
 
+/* ------------------------------------------------------------------ */
+/* A resume by command is no login                                     */
+/* ------------------------------------------------------------------ */
+
+/** BOUNCER RESUME <token> attaches a connection that registered some time
+ * ago.  No login is part of it, and the mark on the connection can be
+ * older than the deletion of its Keycloak user: the session takes no id
+ * from it, confirmed mark or not.  It stays without one until a login
+ * that proves an id joins it. */
+static void a_resume_by_command_adopts_nothing(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_record();
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 1;                   /* confirmed, once */
+  nlines = 0;
+  assert_int_equal(bounce_attach(s, dave, 1), 0);
+  assert_ptr_equal(s->hs_client, dave);
+  assert_string_equal(s->hs_kc_id, "");
+  assert_int_equal(lines_with("kcid="), 0);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -1337,6 +1361,7 @@ int main(void)
     T(a_device_attach_elsewhere_leaves_the_oper_an_oper),
     T(a_revive_adopts_only_a_confirmed_id),
     T(a_revive_adopts_a_confirmed_id),
+    T(a_resume_by_command_adopts_nothing),
   };
 #undef T
 

@@ -952,6 +952,16 @@ again and again, or one that connects after a takeover, may be sent
 backlog it was sent before, or that another of the session's devices
 received live.  There is no separate replay clock.
 
+A bouncer session belongs to one Keycloak user.  A session made by a
+login that carried a Keycloak id keeps that id.  One made without (a
+services login, a record from before the id was kept) takes the id of the
+first login that joins it and that Keycloak itself confirmed in that very
+login: a password or token grant, a user lookup, an introspection.  A
+password answered from the cache, a token checked locally, a login relayed
+through services and BOUNCER RESUME give a session no id: it stays without
+one of its own until a confirmed login joins it.  A login under another
+id than the session's does not join it.
+
 IPCHECK_CLONE_LIMIT
  * Type: integer
  * Default: 4
