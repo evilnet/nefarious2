@@ -213,7 +213,7 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
     modebuf_event(&mbuf, event_msgid, event_ms);
 
   modebuf_mode(&mbuf, MODE_DEL | (del_mode & chptr->mode.mode));
-  modebuf_mode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
+  modebuf_exmode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
   chptr->mode.mode &= ~del_mode; /* and of course actually delete them */
   {
     unsigned int old_exmode = chptr->mode.exmode;

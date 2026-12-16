@@ -2658,6 +2658,28 @@ static void clearmode_z_tagged_names_the_join_after_its_line(void **state)
   assert_true(echoes[0].ms == now - 1);
 }
 
+/** CLEARMODE #z Z tells the channel the letter it took: Z is an extended
+ * mode, whose bit is the one +t has among the plain modes, and the line
+ * said -t. */
+static void clearmode_z_says_the_letter_it_took(void **state)
+{
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", control[] = "Z";
+  char *parv[] = { "", chname, control, NULL };
+
+  user_init(&actor, &me, "oper", "AAB");
+  SetFlag(&actor.cli, FLAG_OPER);
+  SetPriv(&actor.cli, PRIV_OPMODE);
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  assert_non_null(line_with(" MODE #z -Z", "", 0));
+  assert_null(any_line(" MODE #z -t"));
+}
+
 /** A CLEARMODE that does not name Z, in a +Z channel: nobody returns. */
 static void clearmode_of_other_modes_returns_nobody(void **state)
 {
@@ -2830,6 +2852,7 @@ int main(void)
     cmocka_unit_test_setup(minus_z_from_a_server_names_the_join_after_its_line, setup),
     cmocka_unit_test_setup(clearmode_z_returns_the_devices, setup),
     cmocka_unit_test_setup(clearmode_z_tagged_names_the_join_after_its_line, setup),
+    cmocka_unit_test_setup(clearmode_z_says_the_letter_it_took, setup),
     cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
     cmocka_unit_test_setup(a_login_beside_a_session_asking_for_its_nick_gets_433, setup),
   };
