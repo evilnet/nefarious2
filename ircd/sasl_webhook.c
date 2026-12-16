@@ -7,13 +7,17 @@
  * (webhook_listener.c).
  *
  * Events handled:
- *   - Password change  → invalidate auth caches for user (by name)
+ *   - Credential changed or removed (the SPI's user events) → auth caches
+ *                        purged, by the name when it is given and by the
+ *                        user's Keycloak id
  *   - Account delete   → caches purged + sessions deauthed (or local sockets
  *                        killed), the subject resolved by its Keycloak id
  *   - Account disable  → same, from an update carrying enabled:false
- *   - Admin reset      → caches purged by Keycloak id
- *   - Cert revoked     → log
- *   - Session logout   → log (future: revoke OAUTHBEARER tokens)
+ *   - Account enable   → the negative cache purged by name
+ *   - Admin reset, credential removed by an admin → caches purged by
+ *                        Keycloak id
+ * Everything else (a login or logout, a token refresh, a created or edited
+ * user, a group) is noted and not acted on: nef_webhook_acts_on().
  * A USER admin event names its subject only by the uuid in resourcePath;
  * the decision is include/webhook_subject.h.
  *
@@ -696,7 +700,8 @@ static void handle_user_event(const struct kc_webhook_event *event)
 
 /* The SPI sends LOGIN, LOGOUT and LOGIN_ERROR as USER_SESSION with the
  * operation ACTION, and only when it is set to send every event: nothing
- * here acts on them.  They are counted and logged. */
+ * here acts on them.  They are counted and logged, when the listener asks
+ * about them (nef_webhook_acts_on()); they are never queued. */
 static void handle_session_event(const struct kc_webhook_event *event)
 {
   const char *username = event->username;

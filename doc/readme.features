@@ -1630,6 +1630,34 @@ connection class's default -- none is kept from the old account -- and a
 persistence profile attached under the old account is dropped.  The
 change joins or makes no bouncer session.
 
+SASL_POSCACHE_TTL
+  * Type: integer
+  * Default: 300
+
+With SASL_LOCAL, the number of seconds this server remembers that
+Keycloak accepted a name and password (the positive login cache).  A PLAIN
+login with the same name and password within that time is answered from
+the cache and Keycloak is not asked; 0 turns the cache off, and every
+login is asked.  Only PLAIN logins are remembered, in memory, as a keyed
+hash (never the password), and only when Keycloak's answer carried the
+user's id.
+
+The cache answers a password without asking Keycloak.  It was designed to
+be used in one of two ways: with the Keycloak webhook (a Webhook block,
+see doc/example.conf), which removes an account's entries, on every
+server, when its password or another credential is changed or removed
+and when the account is deleted or disabled; or with a short TTL.  With
+neither -- no webhook reaching this server, and a TTL that is not short --
+a password that was changed or removed in Keycloak, or that of a deleted
+or disabled account, keeps logging in here until its entry expires.  A
+network that does not run the webhook should set a short TTL, or 0.
+
+A login for which Keycloak gave no user id (its client lacks the openid
+scope; the log says so) is not remembered: the webhook names the user of a
+removed credential, an admin's password reset and a delete by id only, so
+such an entry could not be removed.  That realm has no positive cache, and
+every login is a request to Keycloak.
+
 KEYCLOAK_ISSUER
   * Type: string
   * Default: (none)

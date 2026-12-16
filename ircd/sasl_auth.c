@@ -1716,7 +1716,16 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
       sasl_warn_no_id(session->authcid, token && token->id_token);
 
     if (session->cred_hash_valid) {
-      /* Only an answer that came with the user's id is kept.  A removed
+      /* The positive cache answers a later login with this name and
+       * password without asking Keycloak.  It was designed to be used
+       * with the webhook, which purges an account's entries when the
+       * account or one of its credentials changes
+       * (sasl_cache_invalidate_user(), sasl_cache_invalidate_id()), or
+       * else with a short SASL_POSCACHE_TTL.  With neither, a changed or
+       * removed password keeps working until the entry expires
+       * (doc/readme.features, SASL_POSCACHE_TTL).
+       *
+       * Only an answer that came with the user's id is kept.  A removed
        * credential, an admin's password reset and a delete name the user
        * by id alone (sasl_cache_invalidate_id()), so an entry without one
        * could not be purged by them and would go on answering the old
