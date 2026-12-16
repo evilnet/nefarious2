@@ -256,12 +256,15 @@ const char *relay_channel_text(struct Client *sptr, struct Channel *chptr,
 
 /** The checks a local user's PRIVMSG or NOTICE to another user passes,
  * in the order the relay makes them: the sender's target limit (not
- * toward a channel service), the target's SILENCE list, +R (account-only:
- * the sender must be logged in or an oper), +D (private-deaf: opers
- * only), +q (common channels only) and the sender's own restriction to
- * common channels.  A message to oneself passes +R, +D and +q.  Made
- * once per message -- once per multiline batch, about the target user
- * (its devices are served after, not checked again).
+ * toward a channel service), +R (account-only: the sender must be logged
+ * in or an oper), +D (private-deaf: opers only), +q (common channels
+ * only) and the sender's own restriction to common channels, and last
+ * the target's SILENCE list.  A message to oneself passes +R, +D and +q
+ * (the very same connection: a device writing to its session's nick does
+ * not) and is never silenced, nor is one between a session's own
+ * connections (is_silenced_private()).  Made once per message -- once
+ * per multiline batch, about the target user (its devices are served
+ * after, not checked again).
  *
  * Refused by the target limit (ERR_TARGETTOOFAST, from
  * check_target_limit) alike for both commands; by +R, +D or +q, answered
@@ -312,7 +315,9 @@ int relay_private_refused(struct Client *sptr, struct Client *acptr,
 
   /* SILENCE last: a sender +R, +D or +q would refuse gets that refusal
    * whether or not it is also silenced, so the answer never tells it
-   * apart (#227).  A message to oneself is never silenced. */
+   * apart (#227).  A message to oneself or within a bouncer session is
+   * never silenced, and a device that sends is matched as its primary
+   * (is_silenced_private(), is_silenced()). */
   if (is_silenced_private(sptr, acptr))
     return RELAY_PRIVATE_SILENCED;
   return 0;

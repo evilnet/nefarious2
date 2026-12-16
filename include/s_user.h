@@ -187,8 +187,11 @@ extern int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
  * sender's server and the target's judge one face.  A handler on the
  * receiving server hands in the primary for another server's device (a
  * mask is then sent back toward the primary); the sender's server hands
- * in the device, and nothing is sent back for it.  TAGMSG to a user asks
- * this (m_tagmsg(), ms_tagmsg()).
+ * in the device, and nothing is sent back for it.  Every private-message
+ * path asks this, on the sender's server and on the target's: PRIVMSG
+ * and NOTICE (relay_private_refused(), the user@server forms, the
+ * receiving relay), a multiline batch, TAGMSG, INVITE and
+ * CPRIVMSG/CNOTICE.  Channel messages and web push ask is_silenced().
  * @param[in] sptr The sender.
  * @param[in] acptr The target user.
  * @return Non-zero when the message is silenced. */
