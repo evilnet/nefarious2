@@ -82,19 +82,38 @@ const char *feature_str(enum Feature feat) { (void)feat; return ""; }
 
 struct Sent {
   struct Client *to;            /* the local connection the line went to */
+  int answer;                   /* sent as part of a labelled answer */
   char text[LINE];
 };
 
 static struct Sent sent[MAXREC];
 static int nsent;
 static int nwarnings;           /* log lines at L_WARNING or worse */
+static int ndefers;             /* labeled_batch_defer() calls */
+static int defer_at;            /* lines sent when the last one was made */
 
-static void record_sent(struct Client *to, const char *text)
+/** Record a line.  @a answer: it went out through a helper that puts it
+ * in the labelled answer of the command being handled (send_fail(),
+ * sendrawto_one_answer()), not through sendrawto_one(), which sends it
+ * bare and leaves the label to be ACKed after it. */
+static void record_sent(struct Client *to, int answer, const char *text)
 {
   assert_true(nsent < MAXREC);
   sent[nsent].to = to;
+  sent[nsent].answer = answer;
   snprintf(sent[nsent].text, LINE, "%s", text);
   nsent++;
+}
+
+/** How many of the lines that went to @a to were sent outside the
+ * labelled answer. */
+static int bare_count_to(struct Client *to)
+{
+  int i, count = 0;
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to && !sent[i].answer)
+      count++;
+  return count;
 }
 
 /** How many lines went to @a to. */
@@ -122,6 +141,8 @@ static void forget(void)
 {
   nsent = 0;
   nwarnings = 0;
+  ndefers = 0;
+  defer_at = -1;
 }
 
 /* ====================================================================
@@ -144,7 +165,56 @@ void sendrawto_one(struct Client *to, const char *pattern, ...)
   va_start(vl, pattern);
   ircd_vsnprintf(NULL, buf, sizeof(buf), pattern, vl);
   va_end(vl);
-  record_sent(to, buf);
+  record_sent(to, 0, buf);
+}
+
+/* The real one puts the answer's @batch or @label in front; the line is
+ * the same. */
+void sendrawto_one_answer(struct Client *to, const char *pattern, ...)
+{
+  char buf[LINE];
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(NULL, buf, sizeof(buf), pattern, vl);
+  va_end(vl);
+  record_sent(to, 1, buf);
+}
+
+/* The real ones format ":<server> FAIL <command> <code> [<context>]
+ * :<description>" behind the answer's tags. */
+void send_fail(struct Client *to, const char *command, const char *code,
+               const char *context, const char *description)
+{
+  char buf[LINE];
+
+  if (context && *context)
+    snprintf(buf, sizeof(buf), ":%s FAIL %s %s %s :%s", cli_name(&me), command,
+             code, context, description);
+  else
+    snprintf(buf, sizeof(buf), ":%s FAIL %s %s :%s", cli_name(&me), command,
+             code, description);
+  record_sent(to, 1, buf);
+}
+
+void send_fail_ctx(struct Client *to, const char *command, const char *code,
+                   const char *description, const char *context_fmt, ...)
+{
+  char ctx[LINE];
+  va_list vl;
+
+  va_start(vl, context_fmt);
+  ircd_vsnprintf(NULL, ctx, sizeof(ctx), context_fmt, vl);
+  va_end(vl);
+  send_fail(to, command, code, ctx, description);
+}
+
+int labeled_batch_defer(struct Client *sptr)
+{
+  (void)sptr;
+  ndefers++;
+  defer_at = nsent;
+  return 0;
 }
 
 /* As the real one: every IRCv3-aware link except the one @a one is
@@ -169,7 +239,7 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
     va_start(vd.vd_args, pattern);
     ircd_snprintf(NULL, buf, sizeof(buf), "%s %v", tok, &vd);
     va_end(vd.vd_args);
-    record_sent(lp->value.cptr, buf);
+    record_sent(lp->value.cptr, 0, buf);
   }
 }
 
@@ -184,7 +254,7 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   va_start(vd.vd_args, pattern);
   ircd_snprintf(NULL, buf, sizeof(buf), "%s %v", tok, &vd);
   va_end(vd.vd_args);
-  record_sent(cli_from(to), buf);
+  record_sent(cli_from(to), 0, buf);
 }
 
 int send_reply(struct Client *to, int reply, ...)
@@ -791,6 +861,52 @@ static void unregister_all_sends_only_what_it_removed(void **state)
   assert_int_equal(sent_count_to(peer1), 1);
 }
 
+/** Every line WEBPUSH sends its caller is part of the command's answer
+ * (so a labelled command gets it under its label, several lines as one
+ * labelled batch, and no ACK behind them), and the answer is opened
+ * before the first of them. */
+static void every_line_is_part_of_the_answer(void **state)
+{
+  struct Client *a = user("a", "alice"), *n = user("n", NULL);
+  static const char *const forms[][3] = {
+    { "REGISTER", EP1, KEYS },                          /* the echo */
+    { "REGISTER", "http://not.https/x", KEYS },         /* a FAIL */
+    { "REGISTER", EP2, KEYS },                          /* over the cap */
+    { "LIST", NULL, NULL },                             /* two lines */
+    { "UNREGISTER", "0123456789abcdef", NULL },         /* no such id */
+    { "UNREGISTER", EP1, NULL },                        /* the echo */
+    { "UNREGISTER", "*", NULL },
+    { "FROB", NULL, NULL },                             /* unknown */
+  };
+  size_t i;
+  (void)state;
+
+  feat_max_registrations = 1;
+  for (i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+    webpush(a, forms[i][0], forms[i][1], forms[i][2]);
+    if (sent_count_to(a) < 1 || bare_count_to(a) != 0)
+      fail_msg("WEBPUSH %s %s: %d line(s), %d outside the answer",
+               forms[i][0], forms[i][1] ? forms[i][1] : "",
+               sent_count_to(a), bare_count_to(a));
+    if (ndefers != 1 || defer_at != 0)
+      fail_msg("WEBPUSH %s: answer opened %d time(s), after %d line(s)",
+               forms[i][0], ndefers, defer_at);
+  }
+
+  /* The refusals made before a subcommand is looked at carry the label
+   * themselves. */
+  webpush(n, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(n), 1);
+  assert_int_equal(bare_count_to(n), 0);
+  webpush(a, NULL, NULL, NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_int_equal(bare_count_to(a), 0);
+  CapClr(cli_active(a), CAP_DRAFT_WEBPUSH);
+  webpush(a, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_int_equal(bare_count_to(a), 0);
+}
+
 /* ====================================================================
  * WP from a fork server
  * ==================================================================== */
@@ -954,6 +1070,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(unregister_by_id_and_all, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_error_is_not_a_short_list, setup, teardown),
     cmocka_unit_test_setup_teardown(unregister_all_sends_only_what_it_removed, setup, teardown),
+    cmocka_unit_test_setup_teardown(every_line_is_part_of_the_answer, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_registration_is_stored_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_record_with_a_separator_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),

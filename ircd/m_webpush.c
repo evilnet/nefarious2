@@ -110,7 +110,9 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 /** Maximum auth secret length (base64) */
 #define WEBPUSH_MAX_AUTH 32
 
-/** Send a FAIL response using standard-replies format.
+/** Send a FAIL response using standard-replies format, as part of the
+ * answer to the WEBPUSH line being handled (send_fail(): under its label
+ * when it has one).
  * @param[in] sptr Client to send to.
  * @param[in] code Error code.
  * @param[in] context Context (subcommand).
@@ -119,8 +121,7 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 static void send_webpush_fail(struct Client *sptr, const char *code,
                               const char *context, const char *message)
 {
-  sendrawto_one(sptr, ":%s FAIL WEBPUSH %s %s :%s", cli_name(&me),
-                code, context ? context : "*", message);
+  send_fail(sptr, "WEBPUSH", code, context ? context : "*", message);
 }
 
 /** Check if an endpoint URL is valid (HTTPS only, no internal IPs:
@@ -283,9 +284,12 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
         return 0;
       }
       if (held >= max) {
-        sendrawto_one(sptr, ":%s FAIL WEBPUSH MAX_REGISTRATIONS REGISTER %s "
-                      ":This account already has %d push registrations",
-                      cli_name(&me), endpoint, max);
+        char why[64];
+
+        ircd_snprintf(0, why, sizeof(why),
+                      "This account already has %d push registrations", max);
+        send_fail_ctx(sptr, "WEBPUSH", "MAX_REGISTRATIONS", why,
+                      "REGISTER %s", endpoint);
         return 0;
       }
     }
@@ -324,7 +328,7 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
                         (long long)CurrentTime, keyid[0] ? keyid : "-");
 
   /* Echo success to client per spec */
-  sendrawto_one(sptr, ":%s WEBPUSH REGISTER %s", cli_name(&me), endpoint);
+  sendrawto_one_answer(sptr, ":%s WEBPUSH REGISTER %s", cli_name(&me), endpoint);
 
   log_write(LS_SYSTEM, L_INFO, 0,
             "WEBPUSH: %s!%s@%s registered endpoint for account %s",
@@ -356,7 +360,7 @@ static void webpush_unregister_one(struct Client *sptr, const char *endpoint)
                         cli_user(sptr)->account, endpoint);
 
   /* Echo success to client per spec (silently succeeds even if not registered) */
-  sendrawto_one(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
+  sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
 
   log_write(LS_SYSTEM, L_INFO, 0,
             "WEBPUSH: %s!%s@%s unregistered endpoint for account %s",
@@ -434,7 +438,7 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
       send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
                         "Failed to remove push subscriptions");
     else
-      sendrawto_one(sptr, ":%s WEBPUSH UNREGISTER *", cli_name(&me));
+      sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER *", cli_name(&me));
     return 0;
   }
 
@@ -452,9 +456,9 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
   if (!wf.endpoint[0]) {
-    sendrawto_one(sptr, ":%s FAIL WEBPUSH INVALID_PARAMS UNREGISTER %s "
-                  ":No push subscription with that id (see WEBPUSH LIST)",
-                  cli_name(&me), arg);
+    send_fail_ctx(sptr, "WEBPUSH", "INVALID_PARAMS",
+                  "No push subscription with that id (see WEBPUSH LIST)",
+                  "UNREGISTER %s", arg);
     return 0;
   }
   webpush_unregister_one(sptr, wf.endpoint);
@@ -476,9 +480,9 @@ static int wp_list_cb(const char *stored, void *data)
 
   /* An endpoint the line cannot hold whole is not shown cut, as if it
    * were all of it: "*" stands for it, and the id still names it. */
-  sendrawto_one((struct Client *)data, ":%s WEBPUSH LIST %s %lld %s",
-                cli_name(&me), id, armed,
-                strlen(endpoint) <= room ? endpoint : "*");
+  sendrawto_one_answer((struct Client *)data, ":%s WEBPUSH LIST %s %lld %s",
+                       cli_name(&me), id, armed,
+                       strlen(endpoint) <= room ? endpoint : "*");
   return 0;
 }
 
@@ -517,7 +521,7 @@ static int webpush_cmd_list(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  sendrawto_one(sptr, ":%s WEBPUSH LIST *", cli_name(&me));
+  sendrawto_one_answer(sptr, ":%s WEBPUSH LIST *", cli_name(&me));
   return 0;
 }
 
@@ -546,6 +550,14 @@ int m_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   subcmd = parv[1];
+
+  /* labeled-response: one labelled answer, whatever the subcommand sends
+   * (LIST answers with a line per subscription and an end line; the
+   * others with one line): one line carries the label, several are one
+   * labelled batch -- counted as they go out (labeled_batch_defer()).
+   * Sent bare, the lines went out untagged and the parser's ACK followed
+   * them: to a client that pairs answers with labels, an empty answer. */
+  labeled_batch_defer(sptr);
 
   if (!ircd_strcmp(subcmd, "REGISTER"))
     return webpush_cmd_register(sptr, parc, parv);
