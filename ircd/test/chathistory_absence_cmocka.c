@@ -64,6 +64,8 @@ uint64_t hlc_max_forward_ms(void) { return forward_ms; }
 static struct {
   char name[HOSTLEN + 1];
   int present, n;
+  int undecoded;                  /**< not a row this build decodes: a put
+                                   * writes over it, and clears this */
   time_t linked;
   int64_t iv[3 * HISTORY_ABSENCES_MAX];
 } rows[ROWS];
@@ -82,6 +84,7 @@ int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv
   assert_true(i < ROWS);
   snprintf(rows[i].name, sizeof rows[i].name, "%s", name);
   rows[i].present = linked || n;
+  rows[i].undecoded = 0;
   rows[i].linked = linked;
   rows[i].n = n;
   memcpy(rows[i].iv, iv, sizeof(int64_t) * 3 * (size_t)n);
@@ -100,7 +103,8 @@ int history_recv_absences_each(void (*cb)(const char *, time_t, const int64_t *,
     return -1;
   for (i = 0; i < ROWS; i++)
     if (rows[i].present)
-      cb(rows[i].name, rows[i].linked, rows[i].iv, rows[i].n, each_alive);
+      cb(rows[i].name, rows[i].undecoded ? 1 : rows[i].linked, rows[i].iv,
+         rows[i].undecoded ? -1 : rows[i].n, each_alive);
   return 0;
 }
 
@@ -166,8 +170,10 @@ static void restart(time_t alive)
   free_absences();
   for (i = 0; i < ROWS; i++)
     if (rows[i].present)
-      chathistory_boot_absence(rows[i].name, rows[i].linked, rows[i].iv,
-                               rows[i].n, alive);
+      chathistory_boot_absence(rows[i].name,
+                               rows[i].undecoded ? 1 : rows[i].linked,
+                               rows[i].iv, rows[i].undecoded ? -1 : rows[i].n,
+                               alive);
 }
 
 /** The disk holds one row: store @a name, linked since @a linked, with no
@@ -178,6 +184,15 @@ static void linked_row(const char *name, time_t linked)
   snprintf(rows[0].name, sizeof rows[0].name, "%s", name);
   rows[0].present = 1;
   rows[0].linked = linked;
+}
+
+/** The disk holds one row: store @a name's, which this build cannot
+ * decode (a later build's format, or damaged). */
+static void undecoded_row(const char *name)
+{
+  memset(rows, 0, sizeof rows);
+  snprintf(rows[0].name, sizeof rows[0].name, "%s", name);
+  rows[0].present = rows[0].undecoded = 1;
 }
 
 static int row_of(const char *name)
@@ -932,6 +947,78 @@ static void a_same_start_pair_back_before_the_read_again_closes(void **state)
   assert_false(overlaps(T0 + 701, T0 + 750, &open_hit));
 }
 
+/** A row this build cannot decode is left as it is, whatever the store
+ * does while this build runs: the store is away from the last heartbeat
+ * until it is back, its absences are kept in memory, and nothing is
+ * written over the row or waits to be (the heartbeat is not held).  What a
+ * later build wrote there is still there after a step back to this one. */
+static void a_row_that_does_not_decode_is_left(void **state)
+{
+  int open_hit;
+
+  undecoded_row("c.test");
+  CurrentTime = T0 + 600;
+  restart(T0 + 300);
+  assert_true(store_away_now());                  /* from the heartbeat */
+  assert_false(overlaps(T0 + 100, T0 + 299, &open_hit));
+  assert_true(overlaps(T0 + 300, T0 + 310, &open_hit));
+  assert_true(open_hit);
+  assert_int_equal(put_count, 0);
+  CurrentTime = T0 + 700;
+  absence_close(&srv_c);                          /* back */
+  assert_false(store_away_now());
+  assert_true(overlaps(T0 + 300, T0 + 310, &open_hit));   /* kept, in memory */
+  assert_false(open_hit);
+  CurrentTime = T0 + 800;
+  absence_open(&srv_c);                           /* away again */
+  assert_true(store_away_now());
+  assert_int_equal(chathistory_absences_flush(), 0);   /* nothing waits */
+  CurrentTime = T0 + 800 + 15 * DAY;              /* and forgotten */
+  assert_false(store_away_now());
+  assert_int_equal(put_count, 0);
+  assert_true(rows[0].present);
+  assert_true(rows[0].undecoded);
+}
+
+/** Such a row of a store that is back U-lined: its record goes from
+ * memory, the row stays, and its next CH A S writes nothing either. */
+static void a_row_that_does_not_decode_outlives_a_uline(void **state)
+{
+  undecoded_row("services.test");
+  CurrentTime = T0 + 600;
+  restart(T0 + 300);
+  assert_true(store_away_now());
+  absence_close(&srv_u);
+  assert_false(store_away_now());
+  absence_close(&srv_u);
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_int_equal(put_count, 0);
+  assert_true(rows[0].present);
+  assert_true(rows[0].undecoded);
+}
+
+/** Such a row first read by the read again after a partial boot read: the
+ * flush that stores what that read brought leaves it too. */
+static void a_row_that_does_not_decode_is_left_by_the_read_again(void **state)
+{
+  undecoded_row("c.test");
+  CurrentTime = T0 + 600;
+  each_partial = 1;
+  each_alive = T0 + 300;
+  chathistory_boot_absences();
+  each_partial = 0;
+  CurrentTime = T0 + 660;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_true(store_away_now());
+  absences_unread_since = 0;
+  assert_true(store_away_now());                  /* its own absence, not the read's */
+  CurrentTime = T0 + 700;
+  absence_close(&srv_c);
+  assert_false(store_away_now());
+  assert_int_equal(put_count, 0);
+  assert_true(rows[0].undecoded);
+}
+
 /** A heartbeat later than the boot by more than the HLC may lead the wall
  * clock (the clock stepped back across the restart): a store linked then
  * is away from its link time, not from the boot, so the downtime is
@@ -1091,6 +1178,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_read_again_keeps_an_open_one_at_a_closed_start, setup, teardown),
     cmocka_unit_test_setup_teardown(the_read_again_meets_each_of_a_same_start_pair, setup, teardown),
     cmocka_unit_test_setup_teardown(a_same_start_pair_back_before_the_read_again_closes, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_is_left, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_outlives_a_uline, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_row_that_does_not_decode_is_left_by_the_read_again, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_past_the_boot_falls_back_to_the_link, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_just_past_the_boot_opens_near_the_boot, setup, teardown),
     cmocka_unit_test_setup_teardown(the_lead_is_bounded_by_the_forward_bound, setup, teardown),

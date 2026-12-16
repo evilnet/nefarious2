@@ -1551,6 +1551,11 @@ struct StoreAbsences {
   time_t linked;           /**< since when it is linked and caught up here
                             * (ad_store_back); 0: it is not */
   unsigned char dirty;     /**< not stored as it is (a write failed) */
+  unsigned char undecoded; /**< its row is one this build cannot decode (a
+                            * later build's format, or damaged): never
+                            * written over nor deleted (absences_save), so
+                            * what this entry holds lives in memory only,
+                            * and the entry stays for the whole run */
   time_t back_unread;      /**< when it first came back while the boot's
                             * read was incomplete (absences_unread): its row,
                             * read later, was away until then */
@@ -1582,7 +1587,8 @@ static struct StoreAbsences *absences_of(const char *name, int create)
 }
 
 /** Store @a sa as it is now (dirty until it is); an entry with nothing in
- * it -- no absence, not linked -- goes, from disk and from memory.
+ * it -- no absence, not linked -- goes, from disk and from memory.  One
+ * whose row this build cannot decode is not stored and does not go.
  * @return 1 when it is still dirty (then it is kept); @a sa may be freed
  * otherwise. */
 static int absences_save(struct StoreAbsences *sa)
@@ -1590,6 +1596,14 @@ static int absences_save(struct StoreAbsences *sa)
   int64_t iv[3 * HISTORY_ABSENCES_MAX];
   int i, n = 0;
 
+  /* Never over a row this build cannot decode: what a later build keeps
+   * there must still be there after a step back to this one.  Nothing
+   * waits to be stored for it (the heartbeat is not held), and the entry
+   * stays, empty or not: a new one for the same store would be written. */
+  if (sa->undecoded) {
+    sa->dirty = 0;
+    return 0;
+  }
   /* Not while the boot's read is incomplete: this store's row may be one
    * not read yet, and writing over it would lose what it holds.  Stored
    * once the read is whole (chathistory_absences_flush). */
@@ -1853,7 +1867,13 @@ static time_t absence_since(time_t linked, time_t alive, time_t boot)
  * known so since the boot; one back since the boot was away until it came
  * back.  A time past now (the clock went back) is taken as now for a
  * start, and kept for an end: an absence reaches back further and ends no
- * sooner, never less. */
+ * sooner, never less.  A row that does not decode (@a n below 0, @a linked
+ * 1: history_recv_absences_each) is left on the disk as it is, for as long
+ * as this server runs: the store is away from the heartbeat like any
+ * linked one, and what happens to it from here on is kept in memory only.
+ * With no heartbeat to go by, or one too far past the boot
+ * (absence_since), it is away from the beginning of time, so every page
+ * fans out to it, once it is back, until the floor passes its return. */
 static void absence_read(const char *name, time_t linked, const int64_t *iv,
                          int n, time_t alive, time_t booted)
 {
@@ -1864,6 +1884,8 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
   if (!name || !name[0])
     return;
   sa = absences_of(name, 1);
+  if (n < 0)
+    sa->undecoded = 1;   /* its row is not this build's to write over */
   for (i = 0; i < n && i < HISTORY_ABSENCES_MAX; i++) {
     time_t st = (time_t)iv[3 * i], en = (time_t)iv[3 * i + 1];
     time_t kn = (time_t)iv[3 * i + 2];
@@ -1970,7 +1992,9 @@ void chathistory_boot_absences(void)
 
 /** STATS A (chathistory_report_ads): each store the table holds, by name,
  * linked or not, and its intervals -- the one record that marks pages
- * partial for a store that is not linked. */
+ * partial for a store that is not linked -- and whether it is not on the
+ * disk as it is here: a write that failed, or a row this build cannot
+ * decode and leaves. */
 static void absences_report(struct Client *to)
 {
   const struct StoreAbsences *sa;
@@ -1982,6 +2006,7 @@ static void absences_report(struct Client *to)
                "store is taken as away", (unsigned long)absences_unread_since);
   for (sa = store_absences; sa; sa = sa->next) {
     char buf[HISTORY_ABSENCES_MAX * 48 + 1];
+    const char *note;
     size_t len = 0;
 
     buf[0] = '\0';
@@ -1998,16 +2023,17 @@ static void absences_report(struct Client *to)
       if (len >= sizeof(buf))
         break;
     }
+    note = sa->undecoded ? " (its row does not decode and is left: not stored)"
+           : sa->dirty ? " (not stored)" : "";
     if (sa->linked)
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
                  "A :  Absence %s: linked since %lu%s%s%s", sa->name,
                  (unsigned long)sa->linked, buf[0] ? ", absences" : "", buf,
-                 sa->dirty ? " (not stored)" : "");
+                 note);
     else
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
                  "A :  Absence %s: not linked%s%s%s", sa->name,
-                 buf[0] ? ", absences" : "", buf,
-                 sa->dirty ? " (not stored)" : "");
+                 buf[0] ? ", absences" : "", buf, note);
   }
 }
 

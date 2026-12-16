@@ -939,7 +939,8 @@ static void seen_store(const char *name, time_t linked, const int64_t *iv, int n
     ircd_strncpy(seen_name[seen_n], name, sizeof(seen_name[0]));
     seen_linked[seen_n] = linked;
     seen_ivn[seen_n] = n;
-    memcpy(seen_iv[seen_n], iv, sizeof(int64_t) * 3 * (size_t)n);
+    if (n > 0)
+      memcpy(seen_iv[seen_n], iv, sizeof(int64_t) * 3 * (size_t)n);
     seen_n++;
   }
   seen_alive = alive;
@@ -1011,8 +1012,9 @@ static void each_storage_peers_absences_outlive_a_restart(void **state)
   assert_int_equal(seen_linked[i], 1700008000);
 
   /* A row that does not decode -- a later build's format, a length no
-   * interval makes -- is handed over as linked, since when unknown, with
-   * no interval: away from the last heartbeat (review finding 3). */
+   * interval makes -- is handed over as one that does not (-1 intervals),
+   * linked, since when unknown: away from the last heartbeat (review
+   * finding 3), and not this build's to write over.  The read leaves it. */
   {
     static const char key_v[] = "\0recv_absence:later.net";
     static const char key_l[] = "\0recv_absence:short.net";
@@ -1022,6 +1024,7 @@ static void each_storage_peers_absences_outlive_a_restart(void **state)
     struct db_cf *cf = NULL;
     struct db_writebatch *wb;
     unsigned char v[1 + 24];
+    int pass;
 
     history_shutdown();
     memset(&eo, 0, sizeof eo);
@@ -1039,16 +1042,22 @@ static void each_storage_peers_absences_outlive_a_restart(void **state)
     db_writebatch_destroy(wb);
     db_env_close(env);
     assert_int_equal(history_init(store_dir), 0);
-    seen_n = 0;
-    assert_int_equal(history_recv_absences_each(seen_store), 5);
-    i = seen_of("later.net");
-    assert_true(i >= 0);
-    assert_int_equal(seen_linked[i], 1);
-    assert_int_equal(seen_ivn[i], 0);
-    i = seen_of("short.net");
-    assert_true(i >= 0);
-    assert_int_equal(seen_linked[i], 1);
-    assert_int_equal(seen_ivn[i], 0);
+    for (pass = 0; pass < 2; pass++) {
+      seen_n = 0;
+      assert_int_equal(history_recv_absences_each(seen_store), 5);
+      i = seen_of("later.net");
+      assert_true(i >= 0);
+      assert_int_equal(seen_linked[i], 1);
+      assert_int_equal(seen_ivn[i], -1);
+      i = seen_of("short.net");
+      assert_true(i >= 0);
+      assert_int_equal(seen_linked[i], 1);
+      assert_int_equal(seen_ivn[i], -1);
+      i = seen_of("b.net");                /* one that decodes, beside them */
+      assert_true(i >= 0);
+      assert_int_equal(seen_linked[i], 1700008000);
+      assert_int_equal(seen_ivn[i], 0);
+    }
   }
 }
 

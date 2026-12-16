@@ -3963,7 +3963,7 @@ static size_t recv_absence_key(char key[RECV_ABSENCE_KMAX], const char *name)
 
 /** The first byte of an absence row: its format.  A row of any other
  * format (a later build's) does not decode here (history_recv_absences_
- * each). */
+ * each), and is not written over (m_chathistory.c, absences_save). */
 #define RECV_ABSENCE_FORMAT 1
 
 /** A put failed and none has succeeded since: logged once per streak. */
@@ -4063,14 +4063,18 @@ int history_recv_absences_each(void (*cb)(const char *name, time_t linked,
     if (!v || vl < 1 || v[0] != RECV_ABSENCE_FORMAT || body % 24 != tail
         || (body - tail) / 24 > HISTORY_ABSENCES_MAX) {
       /* Not one this build wrote (a later build's format, or damaged):
-       * the store is taken as linked, since when unknown, so it is away
-       * from the last heartbeat -- as a read error, it claims less. */
+       * handed over as such (-1 intervals), so that it is left as it is --
+       * what a later build keeps there must still be there after a step
+       * back to this one -- and the store is taken as linked, since when
+       * unknown, so it is away from the last heartbeat: as a read error,
+       * it claims less. */
       log_write(LS_SYSTEM, L_WARNING, 0,
                 "history: storage peer %s's absence row does not decode "
-                "(format %d, %u bytes): taken as away from the last time "
-                "this server was up", name, v && vl >= 1 ? (int)v[0] : -1,
-                (unsigned)vl);
-      cb(name, (time_t)1, iv, 0, alive);
+                "(format %d, %u bytes): left as it is; the store is taken "
+                "as away from the last time this server was up, and its "
+                "absences are kept in memory only while the row is there",
+                name, v && vl >= 1 ? (int)v[0] : -1, (unsigned)vl);
+      cb(name, (time_t)1, iv, -1, alive);
       rows++;
       continue;
     }

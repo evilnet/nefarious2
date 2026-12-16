@@ -447,7 +447,9 @@ extern int history_recv_absences_put(const char *name, time_t linked,
  * when it was linked, 0: it was not), with the last time the last run was
  * up (@a alive, unix seconds; 0: unknown).  A row that does not decode (a
  * later build's format, or damaged) is logged and handed over as linked,
- * since when unknown (@a linked 1, no interval): away from @a alive.
+ * since when unknown, and as one that did not decode (@a linked 1, @a n
+ * -1): away from @a alive, and not to be written over -- the caller puts
+ * nothing for that store while the row is there.
  * @return The rows handed over, or -1 when not every row could be read
  * (logged once until a read is whole). */
 extern int history_recv_absences_each(void (*cb)(const char *name, time_t linked,
