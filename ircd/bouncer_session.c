@@ -9439,6 +9439,13 @@ static int bounce_hold_session(struct Client *cptr,
    * into a ghost with none (a slot wait's timer would), and a revive
    * starts its own. */
   replay_forget(cptr);
+  /* So does the connection's in-memory PM history
+   * (chathistory_ephemeral.h): the rows of the private messages a
+   * recipient's SILENCE kept from being delivered are shown to the
+   * connection that sent them and to nobody else, and a revive puts
+   * another device's socket on this Client.  Nothing of it is carried
+   * into the session, replayed to a device or sent to another server. */
+  chathistory_ephemeral_purge(cptr);
 
   /* Close the socket but keep the client structure alive.
    * Note: We do NOT call exit_client() here - that would destroy the client.
@@ -9735,6 +9742,10 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
    * dropped, a REDACT's label dropped (it still applies).  The revive's
    * own catch-up starts after this block. */
   chathistory_forget_client(ghost);
+  /* The old socket's in-memory PM history (the hold dropped the one of a
+   * socket of ours, bounce_hold_session(); this covers a ghost that did
+   * not go through it): the reviving connection reads none of it. */
+  chathistory_ephemeral_purge(ghost);
   fwd_label_cleanup(ghost);
   multiline_discard_batch(ghost);
   /* An open metadata batch likewise (the hold discarded the one of a

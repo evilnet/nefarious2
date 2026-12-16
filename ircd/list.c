@@ -27,6 +27,7 @@
 #include "handlers.h"
 #include "m_batch.h"
 #include "capab.h"
+#include "chathistory_ephemeral.h"
 #include "client.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
@@ -596,6 +597,12 @@ void free_client(struct Client* cptr)
 
   /* Free metadata and subscriptions for this client */
   metadata_free_client(cptr);
+  /* Its in-memory PM history, if an exit did not free it already
+   * (ephemeral_purge_session()): a device freed without exit_one_client
+   * (a BX X reap, a revive's temp client) would leak the ring, and
+   * alloc_client() memsets the pointer the next time this Client is
+   * handed out.  A no-op for a client that has none. */
+  chathistory_ephemeral_purge(cptr);
 
   dealloc_client(cptr); /* actually destroy the client */
 }
