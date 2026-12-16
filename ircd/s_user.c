@@ -4418,17 +4418,19 @@ int has_positive_silence(const struct Client *cptr)
   return 0;
 }
 
-/** Whether \a owner's SILENCE list refuses \a sptr.  When it does, \a sptr
- * is a remote user and \a tell is set, some server has an outdated
- * SILENCE list for \a owner: the missing mask(s) are sent back in the
- * direction of \a sptr, under \a owner.
+/** Whether \a owner's SILENCE list refuses \a sptr, matched as \a face.
+ * When it does, \a sptr is a remote user and \a tell is set, some server
+ * has an outdated SILENCE list for \a owner: the missing mask(s) are sent
+ * back in the direction of \a sptr, under \a owner, naming \a sptr.
  * @param[in] sptr Client trying to send a message.
+ * @param[in] face Client the masks are matched against: \a sptr, or its
+ *   session's primary when \a sptr is a bouncer device.
  * @param[in] owner Client whose SILENCE list is read.
  * @param[in] ischanmsg Non-zero for a channel message.
  * @param[in] tell Non-zero when the mask may be sent back under \a owner.
  * @return Non-zero if \a owner's list refuses \a sptr. */
-static int silenced_by(struct Client *sptr, struct Client *owner,
-                       int ischanmsg, int tell)
+static int silenced_by(struct Client *sptr, struct Client *face,
+                       struct Client *owner, int ischanmsg, int tell)
 {
   struct Ban *found;
   struct User *user;
@@ -4436,7 +4438,7 @@ static int silenced_by(struct Client *sptr, struct Client *owner,
   char buf[BUFSIZE];
 
   if (!(user = cli_user(owner))
-      || !(found = find_ban(sptr, user->silence, EBAN_NONE, 0)))
+      || !(found = find_ban(face, user->silence, EBAN_NONE, 0)))
     return 0;
   assert(!(found->flags & BAN_EXCEPTION));
 
@@ -4492,6 +4494,19 @@ static int silenced_by(struct Client *sptr, struct Client *owner,
  * primary's own server sends it back when its copy arrives.  A channel
  * message keeps the member's own list: what a server is routed for its
  * channels (channel_has_local_member()) reads that list.
+ *
+ * A bouncer device that sends is matched as its session's primary, on
+ * the device's server as on any other: it carries the primary's nick,
+ * user and shown host, but its own socket's IP and real host, which
+ * find_ban() matches too and which nobody else ever sees -- a mask on the
+ * primary's address silences the user on every device, and one on a
+ * device's own address silences nobody.  Only the match is the
+ * primary's: whether a mask is sent back, where to and whom it names
+ * are still \a sptr's, so nothing goes out for a device of ours (a line
+ * under \a acptr toward the primary's server would be for a client that
+ * sent nothing, and a fake direction there when \a acptr lies the same
+ * way), and another server's device is answered the way its line came.
+ * An orphan device (no primary) is matched as itself.
  * @param[in] sptr Client trying to send a message.
  * @param[in] acptr Destination of message.
  * @param[in] ischanmsg Non-zero for a channel message.
@@ -4499,7 +4514,7 @@ static int silenced_by(struct Client *sptr, struct Client *owner,
  */
 int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
 {
-  struct Client *primary;
+  struct Client *primary, *face = sptr;
 
   if (ischanmsg && !feature_bool(FEAT_SILENCE_CHANMSGS))
     return 0;
@@ -4507,16 +4522,20 @@ int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
   if (IsServer(sptr) || IsMe(sptr))
     return 0;
 
+  if (IsBouncerAlias(sptr) && (primary = cli_alias_primary(sptr)))
+    face = primary;
+
   /* The session's own traffic -- from its primary or another of its
    * devices -- is not judged by the primary's list: a broad mask there
    * (*!*@*, or the user's own host) never refused it on the device. */
   if (!ischanmsg && IsBouncerAlias(acptr)
       && (primary = cli_alias_primary(acptr)) && primary != acptr
       && sptr != primary && cli_alias_primary(sptr) != primary
-      && silenced_by(sptr, primary, 0, cli_from(primary) != cli_from(sptr)))
+      && silenced_by(sptr, face, primary, 0,
+                     cli_from(primary) != cli_from(sptr)))
     return 1;
 
-  return silenced_by(sptr, acptr, ischanmsg, 1);
+  return silenced_by(sptr, face, acptr, ischanmsg, 1);
 }
 
 /** Set a users cloaked host and IP

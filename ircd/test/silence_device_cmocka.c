@@ -11,10 +11,17 @@
  * the member's own list.  A mask learned this way is sent back toward
  * the sender under the primary, only where that is not a fake direction.
  *
+ * And the other way round: a device that SENDS is matched against a
+ * SILENCE list as its session's primary.  It carries the primary's nick,
+ * user and shown host but its own socket's IP and real host, which a
+ * mask can match and nobody else ever sees.
+ *
  * This drives the REAL is_silenced(): s_user.c is compiled with
  * -ffunction-sections and the program is linked with --gc-sections, so it
  * keeps is_silenced() and nothing else of s_user.c.  find_ban() is ours:
- * a positive mask matches a sender whose nick is the mask.
+ * a positive mask matches a sender whose nick is the mask, or, written
+ * "@host", one whose real host it names; it keeps which client it was
+ * asked about, and for which list.
  */
 #include "config.h"
 
@@ -51,29 +58,53 @@ int feature_bool(enum Feature feat)
   return 0;
 }
 
-/** A positive mask matches the sender whose nick it is. */
+/* Whom find_ban() was asked about, and for which list (an empty list is
+ * not kept: nothing is matched against it). */
+static struct Client *asked_about[8];
+static struct Ban *asked_list[8];
+static int nasked;
+
+/** A positive mask matches the sender whose nick it is, or, as "@host",
+ * the sender whose real host that is. */
 struct Ban *find_ban(struct Client *cptr, struct Ban *banlist,
                      int extbantype, int level)
 {
   struct Ban *b;
 
-  for (b = banlist; b; b = b->next)
-    if (!(b->flags & BAN_EXCEPTION) && !strcmp(b->banstr, cli_name(cptr)))
+  if (banlist && nasked < 8) {
+    asked_about[nasked] = cptr;
+    asked_list[nasked] = banlist;
+    nasked++;
+  }
+  for (b = banlist; b; b = b->next) {
+    if (b->flags & BAN_EXCEPTION)
+      continue;
+    if (b->banstr[0] == '@'
+        ? !strcmp(b->banstr + 1, cli_user(cptr)->realhost)
+        : !strcmp(b->banstr, cli_name(cptr)))
       return b;
+  }
   return NULL;
 }
 
-/* The SILENCE lines sent back: their source and the link. */
+/* The SILENCE lines sent back: their source, the link, and the client
+ * each names (the pattern's first argument, %C). */
 static struct Client *sent_from[4];
 static struct Client *sent_to[4];
+static struct Client *sent_naming[4];
 static int nsent;
 
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
                    struct Client *to, const char *pattern, ...)
 {
+  va_list ap;
+
   if (nsent < 4) {
     sent_from[nsent] = from;
     sent_to[nsent] = to;
+    va_start(ap, pattern);
+    sent_naming[nsent] = va_arg(ap, struct Client *);
+    va_end(ap);
   }
   nsent++;
 }
@@ -90,8 +121,8 @@ struct fake_client {
 
 /* We are B.  A and C are linked to us. */
 static struct fake_client me_b, link_a, link_c;
-static struct fake_client sender, primary, device, other;
-static struct Ban mask_sender, mask_other;
+static struct fake_client sender, primary, device, other, target;
+static struct Ban mask_sender, mask_other, mask_home, mask_phone;
 
 static void server_init(struct fake_client *f, const char *name)
 {
@@ -140,13 +171,33 @@ static int setup(void **state)
   strcpy(mask_sender.banstr, "spammer");
   memset(&mask_other, 0, sizeof(mask_other));
   strcpy(mask_other.banstr, "other");
+  memset(&mask_home, 0, sizeof(mask_home));
+  strcpy(mask_home.banstr, "@home.example");
+  memset(&mask_phone, 0, sizeof(mask_phone));
+  strcpy(mask_phone.banstr, "@phone.example");
   user_init(&sender, "spammer", &link_a);
   user_init(&other, "other", &link_a);
   silence_chanmsgs = 0;
-  nsent = 0;
+  nsent = nasked = 0;
   memset(sent_from, 0, sizeof(sent_from));
   memset(sent_to, 0, sizeof(sent_to));
+  memset(sent_naming, 0, sizeof(sent_naming));
+  memset(asked_about, 0, sizeof(asked_about));
+  memset(asked_list, 0, sizeof(asked_list));
   return 0;
+}
+
+/** A session that sends: its primary ("user", real host home.example)
+ * behind @a plink or ours, a device of it (real host phone.example)
+ * behind @a dlink or ours, and a user of ours ("target") to write to. */
+static void sending_session(struct fake_client *plink, struct fake_client *dlink)
+{
+  user_init(&primary, "user", plink);
+  strcpy(primary.user.realhost, "home.example");
+  user_init(&device, "user", dlink);
+  make_device(&device, &primary);
+  strcpy(device.user.realhost, "phone.example");
+  user_init(&target, "target", NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -245,6 +296,77 @@ static void plain_user_unchanged(void **state)
   assert_false(is_silenced(&other.cli, &primary.cli, 0));
 }
 
+/* A device of ours writes to a user who silences the address its
+ * primary connects from: the list is asked about the primary, so the
+ * device is silenced as the primary is.  Nothing is sent back -- the
+ * device is ours, and a line under the target toward the primary's
+ * server would be for a client that sent nothing. */
+static void device_sender_matched_as_its_primary(void **state)
+{
+  sending_session(&link_c, NULL);
+  target.user.silence = &mask_home;
+
+  assert_true(is_silenced(&device.cli, &target.cli, 0));
+  assert_int_equal(nasked, 1);
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  assert_int_equal(nsent, 0);
+  /* as the primary itself is, from where it is */
+  assert_true(is_silenced(&primary.cli, &target.cli, 0));
+}
+
+/* A mask on the device's own address silences nobody: no one but the
+ * server ever sees that address. */
+static void device_own_address_is_not_matched(void **state)
+{
+  sending_session(&link_c, NULL);
+  target.user.silence = &mask_phone;
+
+  assert_false(is_silenced(&device.cli, &target.cli, 0));
+  assert_int_equal(nasked, 1);
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  assert_int_equal(nsent, 0);
+}
+
+/* Another server's device, its line arriving under its own numeric: it
+ * is matched as its primary, and the mask goes back the way the line
+ * came, naming the line's source, as for any remote sender. */
+static void remote_device_sender_matched_as_its_primary(void **state)
+{
+  sending_session(&link_c, &link_a);
+  target.user.silence = &mask_home;
+
+  assert_true(is_silenced(&device.cli, &target.cli, 0));
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  assert_int_equal(nsent, 1);
+  assert_ptr_equal(sent_from[0], &target.cli);
+  assert_ptr_equal(sent_to[0], &link_a.cli);
+  assert_ptr_equal(sent_naming[0], &device.cli);
+}
+
+/* A channel message from a device is matched the same way. */
+static void device_sender_channel_message_matched_as_its_primary(void **state)
+{
+  silence_chanmsgs = 1;
+  sending_session(NULL, NULL);
+  target.user.silence = &mask_home;
+
+  assert_true(is_silenced(&device.cli, &target.cli, 1));
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  target.user.silence = &mask_phone;
+  assert_false(is_silenced(&device.cli, &target.cli, 1));
+}
+
+/* An orphan device (no primary) that sends is matched as itself. */
+static void orphan_device_sender_matched_as_itself(void **state)
+{
+  sending_session(&link_c, NULL);
+  device.user.alias_primary = NULL;
+  target.user.silence = &mask_phone;
+
+  assert_true(is_silenced(&device.cli, &target.cli, 0));
+  assert_ptr_equal(asked_about[0], &device.cli);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -255,6 +377,11 @@ int main(void)
     cmocka_unit_test_setup(orphan_device_own_list, setup),
     cmocka_unit_test_setup(channel_message_keeps_member_list, setup),
     cmocka_unit_test_setup(plain_user_unchanged, setup),
+    cmocka_unit_test_setup(device_sender_matched_as_its_primary, setup),
+    cmocka_unit_test_setup(device_own_address_is_not_matched, setup),
+    cmocka_unit_test_setup(remote_device_sender_matched_as_its_primary, setup),
+    cmocka_unit_test_setup(device_sender_channel_message_matched_as_its_primary, setup),
+    cmocka_unit_test_setup(orphan_device_sender_matched_as_itself, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

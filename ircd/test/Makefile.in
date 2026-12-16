@@ -913,7 +913,8 @@ channel_speak_cmocka: $(CHANNEL_SPEAK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHANNEL_SPEAK_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # silence_device tests - a private message for a bouncer device is judged
-# by its session primary's SILENCE list (and its own): the REAL
+# by its session primary's SILENCE list (and its own), and a device that
+# sends is matched against a list as its primary: the REAL
 # is_silenced().  s_user.c is compiled here with -ffunction-sections and
 # the program linked with --gc-sections, so only is_silenced() is kept;
 # find_ban() and the send are stubbed in the test.
