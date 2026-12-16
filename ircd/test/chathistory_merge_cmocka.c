@@ -363,6 +363,49 @@ static void test_merge_by_id_moves_heap_content(void **s)
   history_free_messages(b);
 }
 
+/* hm_peek_by_id: the page hm_merge_by_id would give, to look at: its
+ * copies carry no heap content and the lists keep theirs, so the same
+ * lists can still be merged for sending. */
+static void test_peek_by_id_leaves_heap_content(void **s)
+{
+  struct HistoryMessage *a = chain(2, row("AAAAAAAAAAAAA1", "1790000001.000", ""),
+                                      row("AAAAAAAAAAAAA3", "1790000003.000", ""));
+  struct HistoryMessage *b = row("AAAAAAAAAAAAA2", "1790000002.000", "");
+  char *dyn = (char *)MyMalloc(8);
+  unsigned char *raw = (unsigned char *)MyMalloc(8);
+  struct HistoryMessage *m;
+
+  (void)s;
+  strcpy(dyn, "multi");
+  a->dyn_content = dyn;
+  a->dyn_content_len = 5;
+  memcpy(raw, "zstd", 4);
+  a->next->raw_content = raw;
+  a->next->raw_content_len = 4;
+
+  m = hm_peek_by_id(a, b, 2, 0);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA2 AAAAAAAAAAAAA3");
+  assert_null(m->next->raw_content);
+  assert_int_equal(m->next->raw_content_len, 0);
+  history_free_messages(m);
+  m = hm_peek_by_id(a, b, 10, 0);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA1 AAAAAAAAAAAAA2 AAAAAAAAAAAAA3");
+  assert_null(m->dyn_content);
+  assert_int_equal(m->dyn_content_len, 0);
+  history_free_messages(m);
+  assert_ptr_equal(a->dyn_content, dyn);
+  assert_int_equal(a->dyn_content_len, 5);
+  assert_ptr_equal(a->next->raw_content, raw);
+
+  /* and the merge that is sent still gets it */
+  m = hm_merge_by_id(a, b, 10, 0);
+  assert_ptr_equal(m->dyn_content, dyn);
+  assert_ptr_equal(m->next->next->raw_content, raw);
+  history_free_messages(m);
+  history_free_messages(a);
+  history_free_messages(b);
+}
+
 /* Two TAGMSGs of one sender in one millisecond are a semantic match (their
  * content is empty) under two msgids, and may be two messages: the kept
  * one, which has tags of its own, takes no reply tag from the other.  A
@@ -642,6 +685,94 @@ static void test_trim_around_under_limit(void **s)
   assert_int_equal(count(m), 7);
   history_free_messages(m);
   assert_null(hm_trim_around(NULL, 4, 1790000004000ULL, "R"));
+}
+
+/* ---- hm_around_last: the last AROUND page, told from two lists' pages ---- */
+
+/** history_query_around's rule for the last page, on what one walk finds:
+ * @a b rows before the reference, @a a after it, @a c its own row. */
+static int one_walk_last(int b, int a, int c, int limit)
+{
+  int half = limit / 2, got_before = b < half ? b : half;
+  int after_limit = limit - got_before - c, before_done, after_done;
+
+  before_done = half > 0 ? got_before < half : b == 0;
+  if (after_limit > 0)
+    after_done = (a < after_limit ? a : after_limit) < after_limit;
+  else
+    after_done = before_done ? a == 0 : 0;
+  return before_done && after_done;
+}
+
+/** @a b rows before millisecond 1790000000500, the row "R" at it when
+ * @a c, and @a a rows after it (from the millisecond itself when the
+ * reference is a time); msgids start with @a tag. */
+static struct HistoryMessage *around_side(char tag, int b, int c, int a, int by_time)
+{
+  struct HistoryMessage *head = NULL, **tail = &head;
+  char id[16], ts[24];
+  int i;
+
+  for (i = 0; i < b; i++) {
+    snprintf(id, sizeof(id), "%cb%d", tag, i);
+    snprintf(ts, sizeof(ts), "1790000000.%03d", 100 + 10 * i + (tag == 'S'));
+    *tail = row(id, ts, "");
+    tail = &(*tail)->next;
+  }
+  if (c) {
+    *tail = row("R", "1790000000.500", "");
+    tail = &(*tail)->next;
+  }
+  for (i = 0; i < a; i++) {
+    snprintf(id, sizeof(id), "%ca%d", tag, i);
+    snprintf(ts, sizeof(ts), "1790000000.%03d",
+             (by_time ? 500 : 501) + 10 * i + (tag == 'S'));
+    *tail = row(id, ts, "");
+    tail = &(*tail)->next;
+  }
+  return head;
+}
+
+/* Every split of a small conversation between two lists, every limit: the
+ * two lists' own AROUND pages, merged, say "last" exactly when one walk
+ * over all the rows would -- with each list's own walk asked too, which a
+ * page of one row needs. */
+static void test_around_last_is_the_rule_of_one_walk(void **s)
+{
+  struct hm_pos p;
+  int limit, bs, as, bo, ao, c, by_time, checked = 0;
+
+  (void)s;
+  p.ms = 1790000000500ULL;
+  for (limit = 1; limit <= 7; limit++)
+    for (bs = 0; bs <= 4; bs++)
+      for (as = 0; as <= 4; as++)
+        for (bo = 0; bo <= 4; bo++)
+          for (ao = 0; ao <= 4; ao++)
+            for (c = 0; c <= 2; c++)          /* none; the store's; the other's */
+              for (by_time = 0; by_time <= (c == 0); by_time++) {
+                struct HistoryMessage *ps, *po, *u;
+                int ns, no, done_o, exact, got;
+
+                p.msgid = by_time ? NULL : "R";
+                ps = hm_page_select(around_side('S', bs, c == 1, as, by_time),
+                                    HM_PAGE_AROUND, &p, NULL, limit, &ns, &exact);
+                po = hm_page_select(around_side('O', bo, c == 2, ao, by_time),
+                                    HM_PAGE_AROUND, &p, NULL, limit, &no, &done_o);
+                u = hm_merge_by_id(ps, po, INT_MAX, 0);
+                got = one_walk_last(bs, as, c == 1, limit) && done_o
+                      && hm_around_last(u, limit, p.ms, p.msgid);
+                if (got != one_walk_last(bs + bo, as + ao, c != 0, limit))
+                  fail_msg("limit %d: store %d before, %d after; other %d before, "
+                           "%d after; centre %d; by time %d: said %d",
+                           limit, bs, as, bo, ao, c, by_time, got);
+                history_free_messages(u);
+                history_free_messages(ps);
+                history_free_messages(po);
+                checked++;
+              }
+  assert_true(checked > 10000);
+  assert_int_equal(hm_around_last(NULL, 4, p.ms, "R"), 1);
 }
 
 /* The row a reaction or REDACT hangs on, by the reply index's own rule
@@ -2867,6 +2998,8 @@ int main(void)
     cmocka_unit_test(test_merge_semantic_dup),
     cmocka_unit_test(test_merge_by_id_keeps_same_ms_twins),
     cmocka_unit_test(test_merge_by_id_moves_heap_content),
+    cmocka_unit_test(test_peek_by_id_leaves_heap_content),
+    cmocka_unit_test(test_around_last_is_the_rule_of_one_walk),
     cmocka_unit_test(test_merge_semantic_match_lends_no_reply),
     cmocka_unit_test(test_merge_two_responders_runs),
     cmocka_unit_test(test_merge_trim_direction),

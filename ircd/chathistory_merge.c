@@ -237,12 +237,13 @@ static void hm_limit_range(int n, int limit, int keep_oldest, int *lo, int *hi)
   }
 }
 
-/** hm_merge and hm_merge_by_id: one merge, told which rows are one
- * message (@a by_id: only those under one msgid). */
+/** hm_merge, hm_merge_by_id and hm_peek_by_id: one merge, told which rows
+ * are one message (@a by_id: only those under one msgid) and whether its
+ * copies take their sources' heap content (not with @a bare). */
 static struct HistoryMessage *hm_merge_rule(struct HistoryMessage *list1,
                                             struct HistoryMessage *list2,
                                             int limit, int keep_oldest,
-                                            int by_id)
+                                            int by_id, int bare)
 {
   struct HistoryMessage *result = NULL, **tail = &result, **va, **vb, **out;
   int na, nb, n, lo, hi, i;
@@ -281,11 +282,18 @@ static struct HistoryMessage *hm_merge_rule(struct HistoryMessage *list1,
      * raw_content/dyn_content was a double free on every federated page
      * with a compressed (>256 B) or multiline local row (2026-09-06).
      * A dropped duplicate or a row cut keeps its own: its source frees
-     * it. */
-    pick->raw_content = NULL;
-    pick->raw_content_len = 0;
-    pick->dyn_content = NULL;
-    pick->dyn_content_len = 0;
+     * it.  A bare copy takes none and its source keeps it all. */
+    if (bare) {
+      copy->raw_content = NULL;
+      copy->raw_content_len = 0;
+      copy->dyn_content = NULL;
+      copy->dyn_content_len = 0;
+    } else {
+      pick->raw_content = NULL;
+      pick->raw_content_len = 0;
+      pick->dyn_content = NULL;
+      pick->dyn_content_len = 0;
+    }
     *tail = copy;
     tail = &copy->next;
   }
@@ -301,14 +309,21 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
                                 struct HistoryMessage *list2,
                                 int limit, int keep_oldest)
 {
-  return hm_merge_rule(list1, list2, limit, keep_oldest, 0);
+  return hm_merge_rule(list1, list2, limit, keep_oldest, 0, 0);
 }
 
 struct HistoryMessage *hm_merge_by_id(struct HistoryMessage *list1,
                                       struct HistoryMessage *list2,
                                       int limit, int keep_oldest)
 {
-  return hm_merge_rule(list1, list2, limit, keep_oldest, 1);
+  return hm_merge_rule(list1, list2, limit, keep_oldest, 1, 0);
+}
+
+struct HistoryMessage *hm_peek_by_id(struct HistoryMessage *list1,
+                                     struct HistoryMessage *list2,
+                                     int limit, int keep_oldest)
+{
+  return hm_merge_rule(list1, list2, limit, keep_oldest, 1, 1);
 }
 
 /** Epoch ms of a row's "sec.mmm" timestamp (a shorter fraction is scaled:
@@ -520,6 +535,30 @@ static void hm_around_keep(int before, int after, int limit,
     limit = 0;
   *keep_before = before < limit / 2 ? before : limit / 2;
   *keep_after = after < limit - *keep_before ? after : limit - *keep_before;
+}
+
+int hm_around_last(const struct HistoryMessage *list, int limit,
+                   uint64_t ref_ms, const char *ref_msgid)
+{
+  const struct HistoryMessage *m;
+  int before = 0, after = 0, centre = 0, half;
+
+  if (limit < 0)
+    limit = 0;
+  half = limit / 2;
+  for (m = list; m; m = m->next) {
+    if (hm_before_ref(m, ref_ms, ref_msgid))
+      before++;
+    else if (ref_msgid && ref_msgid[0] && hm_ts_ms(m->timestamp) == ref_ms
+             && strcmp(m->msgid, ref_msgid) == 0)
+      centre = 1;
+    else
+      after++;
+  }
+  /* A page of one row looks at neither side. */
+  if (half == 0)
+    return before + after == 0;
+  return before < half && after < limit - before - centre;
 }
 
 struct HistoryMessage *hm_trim_around(struct HistoryMessage *list, int limit,

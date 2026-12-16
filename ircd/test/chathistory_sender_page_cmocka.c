@@ -72,7 +72,7 @@ static int online[NCLIENTS];      /**< found by nick (ann2 never is: a device) *
 
 /** What the clients and the store were sent, in order. */
 #define MAX_SENT 256
-static struct { struct Client *to; char text[700]; } sent[MAX_SENT];
+static struct { struct Client *to; char text[1400]; } sent[MAX_SENT];
 static int nsent;
 
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
@@ -296,10 +296,15 @@ int history_unix_to_iso(const char *unix_ts, char *iso, size_t n)
 }
 int history_iso_to_unix(const char *iso, char *unix_buf, size_t n)
 {
-  /* TARGETS reads its bounds itself (hm_targets_ref_ms, the real one), so
-   * those are typed in the spec's form and only checked for shape here. */
+  /* A selector typed in the spec's form is read as the page code reads it
+   * (hm_targets_ref_ms, the real one), so the store and the page place it
+   * alike. */
   if (strlen(iso) >= 19 && iso[10] == 'T') {
-    snprintf(unix_buf, n, "0");
+    uint64_t ms;
+
+    if (hm_targets_ref_ms(iso, &ms) != 0)
+      return -1;
+    history_format_ms(unix_buf, n, ms);
     return 0;
   }
   if (iso[0] != 'Y')
@@ -309,7 +314,7 @@ int history_iso_to_unix(const char *iso, char *unix_buf, size_t n)
 }
 int history_ref_to_unix(const char *ref, char *out, size_t n)
 {
-  if (ref[0] == 'Y')
+  if (ref[0] == 'Y' || (strlen(ref) >= 19 && ref[10] == 'T'))
     return history_iso_to_unix(ref, out, n);
   snprintf(out, n, "%s", ref);
   return 0;
@@ -325,7 +330,6 @@ int history_recv_absences_put(const char *name, time_t linked, const int64_t *iv
 uint64_t history_trimmed_floor_ms(void) { return 0; }
 time_t stale_limit(void) { return 0; }
 time_t history_live_incarnation(const char *target) { return 0; }
-int history_attach_context(const char *target, struct HistoryMessage *rows) { return 0; }
 int presence_filter_messages(struct Client *sptr, const char *target,
                              struct HistoryMessage **head, int count, int ovr)
 {
@@ -374,6 +378,31 @@ static void store_row(const char *pair, const char *msgid, int from,
   m->type = type;
   snprintf(m->content, sizeof(m->content), "%s", text);
   snprintf(m->client_tags, sizeof(m->client_tags), "%s", tags ? tags : "");
+  /* A multiline batch's lines are kept beside the row, as the store keeps
+   * them (static: the table is the suite's, a row's copies own theirs). */
+  if (type == HISTORY_MULTILINE) {
+    static char bodies[MAX_STORED][256];
+
+    snprintf(bodies[nstored - 1], sizeof(bodies[0]), "%s", text);
+    m->dyn_content = bodies[nstored - 1];
+    m->dyn_content_len = strlen(text);
+    m->content[0] = '\0';
+  }
+}
+
+/** A copy of stored row @a i as a walk hands it out: a body kept beside
+ * the row (a multiline batch's lines) is the copy's own to free. */
+static struct HistoryMessage *stored_copy(int i)
+{
+  struct HistoryMessage *m = (struct HistoryMessage *)MyCalloc(1, sizeof(*m));
+
+  memcpy(m, &stored[i], sizeof(*m));
+  m->next = NULL;
+  if (stored[i].dyn_content) {
+    m->dyn_content = (char *)MyMalloc(stored[i].dyn_content_len + 1);
+    memcpy(m->dyn_content, stored[i].dyn_content, stored[i].dyn_content_len + 1);
+  }
+  return m;
 }
 
 /** Copies of the store's rows of @a target the type mask lets through. */
@@ -389,13 +418,59 @@ static struct HistoryMessage *store_rows_of(const char *target,
     if (ircd_strcmp(stored[i].target, target)
         || (filter && !history_type_wanted(filter->type_mask, stored[i].type)))
       continue;
-    m = (struct HistoryMessage *)MyCalloc(1, sizeof(*m));
-    memcpy(m, &stored[i], sizeof(*m));
-    m->next = NULL;
+    m = stored_copy(i);
     *tail = m;
     tail = &m->next;
   }
   return head;
+}
+
+/* The store's reactions to the rows of a page, hung on them as the real
+ * history_attach_context hangs them: each row's children that are not on
+ * the page already, after the row, in key order (time, then msgid). */
+int history_attach_context(const char *target, struct HistoryMessage *rows)
+{
+  struct HistoryMessage *row, *m, *at, *copy;
+  int added = 0, i;
+
+  for (row = rows; row; row = row->next) {
+    if (row->is_context)
+      continue;
+    for (;;) {
+      const struct HistoryMessage *next = NULL;
+      int next_i = -1;
+
+      for (i = 0; i < nstored; i++) {
+        const struct HistoryMessage *c = &stored[i];
+        char parent[HISTORY_MSGID_LEN];
+
+        if (ircd_strcmp(c->target, target) || c->type != HISTORY_TAGMSG
+            || !hm_context_parent(c, parent, sizeof(parent))
+            || strcmp(parent, row->msgid))
+          continue;
+        for (m = rows; m && strcmp(m->msgid, c->msgid); m = m->next)
+          ;
+        if (m)
+          continue;
+        if (!next || history_parse_ms(c->timestamp) < history_parse_ms(next->timestamp)
+            || (history_parse_ms(c->timestamp) == history_parse_ms(next->timestamp)
+                && strcmp(c->msgid, next->msgid) < 0)) {
+          next = c;
+          next_i = i;
+        }
+      }
+      if (!next)
+        break;
+      copy = stored_copy(next_i);
+      copy->is_context = 1;
+      for (at = row; at->next && at->next->is_context; at = at->next)
+        ;
+      copy->next = at->next;
+      at->next = copy;
+      added++;
+    }
+  }
+  return added;
 }
 
 /* A msgid selector: the row's own stamp when @a target holds it, else the
@@ -486,12 +561,71 @@ int history_query_after(const char *target, enum HistoryRefType t, const char *v
   return store_page(target, HM_PAGE_AFTER, t, v, HISTORY_REF_NONE, NULL, limit,
                     result, filter, NULL);
 }
+/* history.c's history_query_around, walk for walk: the back half, the
+ * reference's own row, then what the two left of the limit; and its rule
+ * for the last page -- each side ran short of its own part, a side that
+ * was given no part probed with a one-row walk. */
 int history_query_around(const char *target, enum HistoryRefType t, const char *v,
                          int limit, struct HistoryMessage **result,
                          struct HistoryRowFilter *filter, int *exhausted)
 {
-  return store_page(target, HM_PAGE_AROUND, t, v, HISTORY_REF_NONE, NULL, limit,
-                    result, filter, exhausted);
+  struct HistoryMessage *before = NULL, *after = NULL, *ref_msg = NULL, *probe = NULL;
+  struct HistoryMessage **tail;
+  enum HistoryRefType after_t = t;
+  const char *after_v = v;
+  char unix_ts[HISTORY_TIMESTAMP_LEN], prev_ts[HISTORY_TIMESTAMP_LEN];
+  int half = limit / 2, count_before, count_after, count_ref = 0, after_limit, i;
+
+  *result = NULL;
+  if (exhausted)
+    *exhausted = 0;
+  if (t == HISTORY_REF_MSGID)
+    for (i = 0; i < nstored; i++)
+      if (!ircd_strcmp(stored[i].target, target) && !strcmp(stored[i].msgid, v)
+          && (!filter || history_type_wanted(filter->type_mask, stored[i].type))) {
+        ref_msg = stored_copy(i);
+        count_ref = 1;
+        break;
+      }
+  count_before = history_query_before(target, t, v, half, &before, filter);
+  after_limit = limit - count_before - count_ref;
+  if (t == HISTORY_REF_TIMESTAMP) {
+    uint64_t ms;
+
+    history_ref_to_unix(v, unix_ts, sizeof(unix_ts));
+    ms = history_parse_ms(unix_ts);
+    history_format_ms(prev_ts, sizeof(prev_ts), ms > 0 ? ms - 1 : 0);
+    after_v = prev_ts;
+  }
+  count_after = history_query_after(target, after_t, after_v, after_limit, &after,
+                                    filter);
+  if (exhausted) {
+    int before_done, after_done;
+
+    if (half > 0)
+      before_done = count_before < half;
+    else {
+      before_done = history_query_before(target, t, v, 1, &probe, filter) == 0;
+      history_free_messages(probe);
+      probe = NULL;
+    }
+    if (after_limit > 0)
+      after_done = count_after < after_limit;
+    else if (before_done) {
+      after_done = history_query_after(target, after_t, after_v, 1, &probe, filter) == 0;
+      history_free_messages(probe);
+    } else
+      after_done = 0;
+    *exhausted = before_done && after_done;
+  }
+  for (tail = &before; *tail; tail = &(*tail)->next)
+    ;
+  *tail = ref_msg;
+  if (ref_msg)
+    tail = &ref_msg->next;
+  *tail = after;
+  *result = before;
+  return count_before + count_ref + count_after;
 }
 int history_query_between(const char *target, enum HistoryRefType t1, const char *v1,
                           enum HistoryRefType t2, const char *v2, int limit,
@@ -861,9 +995,11 @@ static void the_limit_cuts_the_joined_page(void **state)
   assert_string_equal(rows_sent(ANN), "m3 m4 m5");
   assert_false(page_ended(ANN));
 
+  /* exactly as many as the conversation holds: a full page, which does
+   * not say it is the last (five stored rows would not either) */
   chathistory(ANN, "LATEST bob * 5");
   assert_string_equal(rows_sent(ANN), "m1 m2 m3 m4 m5");
-  assert_true(page_ended(ANN));
+  assert_false(page_ended(ANN));
 
   /* a selector: the rows after it */
   chathistory(ANN, "LATEST bob msgid=m3 10");
@@ -1202,6 +1338,7 @@ static void a_sender_without_an_account_is_admitted_by_its_own_rows(void **state
 static void a_federated_page_is_merged_with_the_senders_own_rows(void **state)
 {
   struct FedRequest *req;
+  struct HistoryMessage *m;
 
   ann_and_bob_have_talked();
   a_store_is_linked();
@@ -1215,6 +1352,11 @@ static void a_federated_page_is_merged_with_the_senders_own_rows(void **state)
   assert_false(was_sent(&store, "m3"));
   assert_false(was_sent(&store, "m5"));
   assert_false(was_sent(&store, "three"));
+  /* the request holds the store's rows alone while it waits: hers are
+   * read again when it is answered */
+  assert_int_equal(req->local_count, 3);
+  for (m = req->local_msgs; m; m = m->next)
+    assert_true(strcmp(m->msgid, "m3") && strcmp(m->msgid, "m5"));
   nsent = 0;
 
   /* the store holds a row this server lacks, and one it has */
@@ -1236,20 +1378,36 @@ static void a_federated_page_is_cut_as_one_list(void **state)
   ann_and_bob_have_talked();
   a_store_is_linked();
 
-  chathistory(ANN, "AROUND bob msgid=m3 3");
+  /* five rows here, six asked for: short, so the store is asked; with
+   * its two the list is over the limit and is centred on the reference */
+  chathistory(ANN, "AROUND bob msgid=m3 6");
   req = request_of(ANN);
   assert_non_null(req);
   nsent = 0;
   store_sends(req, "m0", BOB, "zero");
+  store_sends(req, "m6", BOB, "six");
   store_is_done(req);
-  assert_string_equal(rows_sent(ANN), "m2 m3 m4");
+  assert_string_equal(rows_sent(ANN), "m0 m1 m2 m3 m4 m5");
+  assert_false(page_ended(ANN));
 
-  chathistory(ANN, "AFTER bob msgid=m0 4");
+  chathistory(ANN, "AFTER bob msgid=m0 6");
   req = request_of(ANN);
   assert_non_null(req);
   nsent = 0;
+  store_sends(req, "m6", BOB, "six");
+  store_sends(req, "m7", BOB, "seven");
   store_is_done(req);
-  assert_string_equal(rows_sent(ANN), "m1 m2 m3 m4");
+  assert_string_equal(rows_sent(ANN), "m1 m2 m3 m4 m5 m6");
+  assert_false(page_ended(ANN));
+
+  /* a page the rows here fill is not asked of the store at all: five
+   * stored rows would not be either */
+  chathistory(ANN, "AROUND bob msgid=m3 3");
+  assert_null(request_of(ANN));
+  assert_string_equal(rows_sent(ANN), "m2 m3 m4");
+  chathistory(ANN, "AFTER bob msgid=m0 5");
+  assert_null(request_of(ANN));
+  assert_string_equal(rows_sent(ANN), "m1 m2 m3 m4 m5");
   assert_false(page_ended(ANN));
 }
 
@@ -1429,6 +1587,307 @@ static void a_ring_sized_to_nothing_leaves_the_stores_page(void **state)
   assert_string_equal(rows_sent(ANN), "m4");
 }
 
+/* ------------------------------------------------------------------ */
+/* The same conversation, delivered and silenced                       */
+/* ------------------------------------------------------------------ */
+
+/** One message of ann's and bob's conversation.  Where bob never silenced
+ * her every message is a stored row; where he did, the ones marked
+ * @a silenced are rows only ann's connection holds.  The two worlds hold
+ * the same rows, field for field. */
+struct said {
+  const char *msgid;
+  int from;
+  int type;
+  const char *text;
+  const char *tags;
+  int silenced;
+};
+
+static void they_said(const struct said *v, int n, int bob_silences)
+{
+  int i;
+
+  for (i = 0; i < n; i++) {
+    const char *to = v[i].from == ANN ? "bob" : "ann";
+
+    if (bob_silences && v[i].silenced)
+      ann_was_silenced("ann:bob", v[i].msgid, to, v[i].type, v[i].text, v[i].tags);
+    else
+      store_row("ann:bob", v[i].msgid, v[i].from, to, v[i].type, v[i].text, v[i].tags);
+  }
+}
+
+/** Every line @a to was sent since a client last typed, in order, a line
+ * each.  A batch's reference comes from a counter that never starts over:
+ * it is written as its distance from the first one here. */
+static void lines_sent(struct Client *to, char *out, size_t size)
+{
+  unsigned long first = 0;
+  size_t off = 0;
+  int j;
+
+  for (j = 0; j < nsent; j++) {
+    const char *p = sent[j].text;
+
+    if (sent[j].to != to)
+      continue;
+    while (*p && off + 32 < size) {
+      if (!strncmp(p, "hist", 4) && p[4] >= '0' && p[4] <= '9') {
+        char *end;
+        unsigned long id = strtoul(p + 4, &end, 10);
+
+        if (!first)
+          first = id;
+        off += (size_t)snprintf(out + off, size - off, "hist+%lu", id - first);
+        p = end;
+      } else
+        out[off++] = *p++;
+    }
+    assert_true(off + 32 < size);
+    out[off++] = '\n';
+  }
+  out[off] = '\0';
+}
+
+/** What a storage server linked for ann_reads_the_same() does. */
+enum { NO_PEER, PEER_HOLDS_NOTHING, PEER_HOLDS_M0 };
+
+/** ann types "CHATHISTORY @a line" where every message of @a v was
+ * delivered and stored, and where bob silenced her: she is sent the same,
+ * byte for byte -- the rows, their order, the end tag, the batch -- the
+ * storage server is asked or not asked alike, and for the same. */
+static void ann_reads_the_same(const struct said *v, int n, const char *line,
+                               int peer)
+{
+  static char page[2][32768], asked[2][2048];
+  int started[2], w;
+
+  for (w = 0; w < 2; w++) {
+    struct FedRequest *req;
+
+    teardown(NULL);
+    setup(NULL);
+    fed_reqid_counter = 0;
+    they_said(v, n, w);
+    if (peer != NO_PEER)
+      a_store_is_linked();
+    chathistory(ANN, line);
+    lines_sent(&store, asked[w], sizeof(asked[w]));
+    req = request_of(ANN);
+    started[w] = req != NULL;
+    if (req) {
+      if (peer == PEER_HOLDS_M0)
+        store_sends(req, "m0", BOB, "zero");
+      store_is_done(req);
+    }
+    lines_sent(&cl[ANN], page[w], sizeof(page[w]));
+  }
+  if (strcmp(page[0], page[1]) || started[0] != started[1]
+      || strcmp(asked[0], asked[1]))
+    fail_msg("CHATHISTORY %s (peer %d)\n"
+             "--- every message delivered (asked the store: %d)\n%s%s"
+             "--- some silenced (asked the store: %d)\n%s%s",
+             line, peer, started[0], asked[0], page[0], started[1], asked[1],
+             page[1]);
+  assert_true(page[1][0] != '\0');
+}
+
+/** ann_reads_the_same() for every subcommand over the conversation @a v:
+ * each limit from one row to more than it holds, each selector from before
+ * its first message to after its last, by msgid and by time. */
+static void ann_reads_every_page_the_same(const struct said *v, int n, int peer)
+{
+  char line[160];
+  int limit, k, j;
+
+  for (limit = 1; limit <= n + 2; limit++) {
+    snprintf(line, sizeof(line), "LATEST bob * %d", limit);
+    ann_reads_the_same(v, n, line, peer);
+    for (k = 0; k <= 9; k++) {
+      static const char *const by_ref[] = { "LATEST", "BEFORE", "AFTER", "AROUND" };
+      size_t c;
+
+      for (c = 0; c < sizeof(by_ref) / sizeof(by_ref[0]); c++) {
+        snprintf(line, sizeof(line), "%s bob msgid=m%d %d", by_ref[c], k, limit);
+        ann_reads_the_same(v, n, line, peer);
+        snprintf(line, sizeof(line), "%s bob timestamp=2023-11-14T22:13:2%d.000Z %d",
+                 by_ref[c], k, limit);
+        ann_reads_the_same(v, n, line, peer);
+      }
+      snprintf(line, sizeof(line), "AROUND bob timestamp=2023-11-14T22:13:2%d.500Z %d",
+               k, limit);
+      ann_reads_the_same(v, n, line, peer);
+      for (j = 0; j <= 9; j += 3) {
+        if (j == k)
+          continue;
+        snprintf(line, sizeof(line), "BETWEEN bob msgid=m%d msgid=m%d %d", k, j, limit);
+        ann_reads_the_same(v, n, line, peer);
+      }
+      snprintf(line, sizeof(line), "BETWEEN bob timestamp=2023-11-14T22:13:2%d.000Z "
+               "timestamp=2023-11-14T22:13:29.500Z %d", k, limit);
+      ann_reads_the_same(v, n, line, peer);
+    }
+  }
+}
+
+/** The conversation: three of ann's seven messages never reached bob. */
+static const struct said talk[] = {
+  { "m1", ANN, HISTORY_PRIVMSG, "one", NULL, 0 },
+  { "m2", BOB, HISTORY_PRIVMSG, "two", NULL, 0 },
+  { "m3", ANN, HISTORY_PRIVMSG, "three", NULL, 1 },
+  { "m4", ANN, HISTORY_NOTICE, "four", "+example/tag=x", 0 },
+  { "m5", ANN, HISTORY_PRIVMSG, "five", "+example/tag=y", 1 },
+  { "m6", BOB, HISTORY_PRIVMSG, "six", NULL, 0 },
+  { "m7", ANN, HISTORY_NOTICE, "seven", NULL, 1 },
+};
+#define TALK (int)(sizeof(talk) / sizeof(talk[0]))
+
+/* Every page of the conversation, on every subcommand, is the page the
+ * same conversation gives when nothing was silenced. */
+static void every_page_is_the_page_of_the_delivered_conversation(void **state)
+{
+  ann_reads_every_page_the_same(talk, TALK, NO_PEER);
+}
+
+/* The same with a storage server linked: a page is asked of it, or not,
+ * as the delivered conversation's is, and what it answers is merged the
+ * same. */
+static void every_federated_page_is_the_page_of_the_delivered_conversation(void **state)
+{
+  ann_reads_every_page_the_same(talk, TALK, PEER_HOLDS_NOTHING);
+  ann_reads_every_page_the_same(talk, TALK, PEER_HOLDS_M0);
+}
+
+/* The first message to somebody, then a page of exactly one row: no end
+ * tag, and no storage server asked -- as when it was delivered. */
+static void a_page_the_silenced_rows_fill_exactly_is_a_full_page(void **state)
+{
+  static const struct said first[] = {
+    { "m3", ANN, HISTORY_PRIVMSG, "hello", NULL, 1 },
+  };
+
+  ann_reads_the_same(first, 1, "LATEST bob * 1", NO_PEER);
+  ann_reads_the_same(first, 1, "LATEST bob * 1", PEER_HOLDS_NOTHING);
+  ann_reads_the_same(first, 1, "AFTER bob msgid=m2 1", PEER_HOLDS_NOTHING);
+  ann_reads_the_same(first, 1, "AROUND bob msgid=m3 1", PEER_HOLDS_NOTHING);
+  ann_reads_every_page_the_same(first, 1, NO_PEER);
+  ann_reads_every_page_the_same(first, 1, PEER_HOLDS_M0);
+
+  /* and said plainly, for the page of the review */
+  teardown(NULL);
+  setup(NULL);
+  they_said(first, 1, 1);
+  a_store_is_linked();
+  chathistory(ANN, "LATEST bob * 1");
+  assert_null(request_of(ANN));
+  assert_string_equal(rows_sent(ANN), "m3");
+  assert_false(page_ended(ANN));
+  chathistory(ANN, "LATEST bob * 2");
+  assert_non_null(request_of(ANN));   /* a short page is asked of the store */
+}
+
+/* Messages written in one segment share a millisecond and may say the
+ * same, and two reactions sent together have no text at all: pairs of
+ * stored rows, of silenced ones, and one of each.  Every page shows what
+ * the delivered conversation's does, a federated one too (where the merge
+ * with the peers' rows takes each pair for one message, in both). */
+static void messages_of_one_millisecond_read_the_same(void **state)
+{
+  static const struct said twins[] = {
+    { "m1", BOB, HISTORY_PRIVMSG, "one", NULL, 0 },
+    { "m2", BOB, HISTORY_PRIVMSG, "same", NULL, 0 },
+    { "m2b", BOB, HISTORY_PRIVMSG, "same", NULL, 0 },
+    { "m3", ANN, HISTORY_PRIVMSG, "same", NULL, 1 },
+    { "m3b", ANN, HISTORY_PRIVMSG, "same", NULL, 1 },
+    { "m4", ANN, HISTORY_PRIVMSG, "same", NULL, 0 },
+    { "m4b", ANN, HISTORY_PRIVMSG, "same", NULL, 1 },
+    { "r6", ANN, HISTORY_TAGMSG, "", "+draft/react=a;+reply=m1", 1 },
+    { "r6b", ANN, HISTORY_TAGMSG, "", "+draft/react=b;+reply=m1", 1 },
+  };
+  static const char *const by_twin[] = {
+    "AFTER bob msgid=m3 2", "AFTER bob msgid=m3 1", "BEFORE bob msgid=m3b 2",
+    "AROUND bob msgid=m3b 3", "AROUND bob msgid=m4b 1", "AROUND bob msgid=m4 2",
+    "BETWEEN bob msgid=m2b msgid=m4b 9", "BETWEEN bob msgid=m4b msgid=m2 2",
+    "BEFORE bob msgid=r6 3", "AROUND bob msgid=r6b 3", "LATEST bob msgid=m4b 9",
+  };
+  int n = (int)(sizeof(twins) / sizeof(twins[0]));
+  size_t i;
+
+  ann_reads_every_page_the_same(twins, n, NO_PEER);
+  ann_reads_every_page_the_same(twins, n, PEER_HOLDS_M0);
+  for (i = 0; i < sizeof(by_twin) / sizeof(by_twin[0]); i++) {
+    ann_reads_the_same(twins, n, by_twin[i], NO_PEER);
+    ann_reads_the_same(twins, n, by_twin[i], PEER_HOLDS_NOTHING);
+  }
+}
+
+/* A message with as many client-only tags as a row holds reads back with
+ * every byte of them. */
+static void a_message_with_full_tags_reads_the_same(void **state)
+{
+  static char tags[sizeof(((struct HistoryMessage *)0)->client_tags)];
+  struct said full[] = {
+    { "m1", BOB, HISTORY_PRIVMSG, "one", NULL, 0 },
+    { "m2", ANN, HISTORY_PRIVMSG, "two", tags, 1 },
+    { "m3", ANN, HISTORY_PRIVMSG, "three", tags, 0 },
+  };
+
+  memset(tags, 'x', sizeof(tags) - 1);
+  memcpy(tags, "+example/long=", 14);
+
+  ann_reads_the_same(full, 3, "LATEST bob * 10", NO_PEER);
+  ann_reads_the_same(full, 3, "AROUND bob msgid=m2 1", NO_PEER);
+  ann_reads_the_same(full, 3, "LATEST bob * 10", PEER_HOLDS_NOTHING);
+  /* the whole tag list was sent */
+  assert_true(was_sent(&cl[ANN], "xxx :ann!user@host.test PRIVMSG bob :two"));
+}
+
+/* A multiline batch's lines are kept beside its stored row.  A page that
+ * holds such a row and a silenced message shows every line, answered here
+ * or with a storage server asked (which is handed the stored row whole);
+ * and a silenced batch that fits a row shows its lines as a stored one. */
+static void a_multiline_row_reads_the_same(void **state)
+{
+  static const struct said lines[] = {
+    { "m1", BOB, HISTORY_MULTILINE, "bob line one\x1F" "bob line two", NULL, 0 },
+    { "m2", ANN, HISTORY_PRIVMSG, "two", NULL, 1 },
+    { "m3", ANN, HISTORY_MULTILINE, "ann line one\x1F" "ann line two", NULL, 1 },
+    { "m4", ANN, HISTORY_MULTILINE, "ann line three\x1F" "ann line four", NULL, 0 },
+  };
+
+  ann_reads_every_page_the_same(lines, 4, NO_PEER);
+  ann_reads_every_page_the_same(lines, 4, PEER_HOLDS_M0);
+  ann_reads_the_same(lines, 4, "LATEST bob * 10", PEER_HOLDS_NOTHING);
+  assert_true(was_sent(&cl[ANN], "PRIVMSG ann :bob line two"));
+  assert_true(was_sent(&cl[ANN], "PRIVMSG bob :ann line two"));
+  assert_true(was_sent(&cl[ANN], "PRIVMSG bob :ann line four"));
+}
+
+/* A conversation nothing of which was delivered, and one whose silenced
+ * messages are its oldest and its newest. */
+static void conversations_silenced_at_their_ends_read_the_same(void **state)
+{
+  static const struct said none[] = {
+    { "m2", ANN, HISTORY_PRIVMSG, "two", NULL, 1 },
+    { "m4", ANN, HISTORY_NOTICE, "four", NULL, 1 },
+    { "m5", ANN, HISTORY_PRIVMSG, "five", NULL, 1 },
+  };
+  static const struct said ends[] = {
+    { "m1", ANN, HISTORY_PRIVMSG, "one", NULL, 1 },
+    { "m2", ANN, HISTORY_PRIVMSG, "two", NULL, 1 },
+    { "m4", BOB, HISTORY_PRIVMSG, "four", NULL, 0 },
+    { "m5", ANN, HISTORY_PRIVMSG, "five", NULL, 0 },
+    { "m7", ANN, HISTORY_PRIVMSG, "seven", NULL, 1 },
+    { "m8", ANN, HISTORY_PRIVMSG, "eight", NULL, 1 },
+  };
+
+  ann_reads_every_page_the_same(none, 3, NO_PEER);
+  ann_reads_every_page_the_same(none, 3, PEER_HOLDS_M0);
+  ann_reads_every_page_the_same(ends, 6, NO_PEER);
+  ann_reads_every_page_the_same(ends, 6, PEER_HOLDS_NOTHING);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1456,6 +1915,13 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_page_answered_to_another_server_never_carries_it, setup, teardown),
     cmocka_unit_test_setup_teardown(targets_answered_to_another_server_never_lists_it, setup, teardown),
     cmocka_unit_test_setup_teardown(a_ring_sized_to_nothing_leaves_the_stores_page, setup, teardown),
+    cmocka_unit_test_setup_teardown(every_page_is_the_page_of_the_delivered_conversation, setup, teardown),
+    cmocka_unit_test_setup_teardown(every_federated_page_is_the_page_of_the_delivered_conversation, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_page_the_silenced_rows_fill_exactly_is_a_full_page, setup, teardown),
+    cmocka_unit_test_setup_teardown(messages_of_one_millisecond_read_the_same, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_message_with_full_tags_reads_the_same, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_multiline_row_reads_the_same, setup, teardown),
+    cmocka_unit_test_setup_teardown(conversations_silenced_at_their_ends_read_the_same, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -67,6 +67,14 @@ extern struct HistoryMessage *hm_merge_by_id(struct HistoryMessage *a,
                                              struct HistoryMessage *b,
                                              int limit, int keep_oldest);
 
+/** hm_merge_by_id() for a page to judge by, not to send: what the merge
+ * would give -- the same rows, order and cut -- as copies that carry no
+ * heap content (dyn_content, raw_content NULL), while @a a and @a b keep
+ * theirs and stay whole for a merge that is sent. */
+extern struct HistoryMessage *hm_peek_by_id(struct HistoryMessage *a,
+                                            struct HistoryMessage *b,
+                                            int limit, int keep_oldest);
+
 /** Cut a time-ordered row list to @a limit rows centred on an AROUND
  * page's reference, as a local AROUND page is cut (history_query_around):
  * the newest limit/2 rows before the reference, then the reference row and
@@ -120,6 +128,24 @@ extern struct HistoryMessage *hm_page_select(struct HistoryMessage *rows,
 extern struct HistoryMessage *hm_trim_around(struct HistoryMessage *list,
                                              int limit, uint64_t ref_ms,
                                              const char *ref_msgid);
+
+/** Is an AROUND page the last one -- nothing beyond it on either side --
+ * told from @a list: the pages several lists gave for one reference (@a
+ * ref_ms, @a ref_msgid as for hm_trim_around), each cut with @a limit by
+ * the AROUND rule (history_query_around, hm_page_select), merged uncut?
+ * The rule is the store's for one walk (history_query_around): the back
+ * half came short of limit/2 rows, and the rows after the reference came
+ * short of what the back half and the reference's own row left of the
+ * limit.  It holds for the merged pages because a side that is short in
+ * all of them together was short in each, so each list gave every row it
+ * has there: the counts are the ones a single walk over all the rows
+ * would have made.  With a limit of 1 a page looks at neither side (the
+ * store probes both with walks of their own): the answer is then only
+ * that @a list holds nothing but the reference's row, and the caller must
+ * also know each list's own walk found nothing beyond.
+ * @return 1 for the last page. */
+extern int hm_around_last(const struct HistoryMessage *list, int limit,
+                          uint64_t ref_ms, const char *ref_msgid);
 
 /** The msgid of the row @a m hangs on as context, by the reply index's own
  * rule (history.c's store path): a TAGMSG's +reply tag (else its legacy

@@ -2705,7 +2705,7 @@ static int query_page_complete(struct HistoryRowFilter *hook, int count,
  * stored pair ever is?  check_history_access admitted the requester by
  * its ring.  Not the ring's other kind of row: a sender-only row belongs
  * to a stored pair's conversation and joins the store's page
- * (page_join_sender_rows). */
+ * (page_join). */
 static int ring_only_pair(struct Client *sptr, const char *lookup_target)
 {
   return !IsChannelName(lookup_target) && !IsAccount(sptr)
@@ -2914,47 +2914,131 @@ static int sender_rows_held(struct Client *sptr, const char *pair)
   return n > 0;
 }
 
-/** Join a page the store alone answered (@a *rows, @a *count of them,
- * @a *complete its walk's exhaustion) with the requester's own
- * sender-only rows for the same page: one list in store-key order,
- * joined by msgid (hm_merge_by_id) and cut to @a limit
- * in the page's direction -- the oldest when @a keep_oldest, else the
- * newest; an AROUND page centred on its reference (hm_trim_around).
- * Complete only when the store's walk and the sender-only rows are both
- * exhausted and the cut dropped nothing.  Nothing changes when the
- * requester holds no such row. */
-static void page_join_sender_rows(struct Client *sptr, const char *pair,
-                                  const struct PageAsk *a, int limit,
-                                  int keep_oldest, struct HistoryMessage **rows,
-                                  int *count, int *complete)
+/** Which end of a page's rows its limit keeps: the oldest for AFTER and an
+ * ascending BETWEEN, else the newest (the walks' directions; an AROUND
+ * page is centred instead). */
+static int page_ask_keep_oldest(const struct PageAsk *a)
 {
-  struct HistoryMessage *own, *joined, *m;
-  int own_complete, uncut = *count, n = 0;
+  return a->op == HM_PAGE_AFTER
+      || (a->op == HM_PAGE_BETWEEN && !page_ask_descending(a));
+}
 
-  own = page_sender_rows(sptr, pair, requester_type_mask(sptr), a, limit,
-                         &own_complete);
-  if (!own)
-    return;
-  for (m = own; m; m = m->next)
-    uncut++;
+/** The store's rows of a page (@a rows) and the requester's own for the
+ * same page (@a own) as the one page the requester is shown: in store-key
+ * order, joined by msgid (hm_merge_by_id), cut to @a limit in the page's
+ * direction (page_ask_keep_oldest); an AROUND page centred on its
+ * reference (hm_trim_around).  This is the page the store would have
+ * answered had the requester's rows been stored.  Neither list is
+ * consumed.  With @a peek the page is one to judge by, not to send: its
+ * rows carry no heap content and the lists keep theirs (hm_peek_by_id).
+ * @param[out] n The rows of the page.
+ * @param[out] last What the page's own shape says of being the last one:
+ *   it came short of the limit (the rule of every walk but AROUND's,
+ *   query_page_complete), or, for AROUND, both its sides did
+ *   (hm_around_last).  The caller adds what each list's walk found. */
+static struct HistoryMessage *page_joined(struct HistoryMessage *rows,
+                                          struct HistoryMessage *own,
+                                          const struct PageAsk *a, int limit,
+                                          int peek, int *n, int *last)
+{
+  struct HistoryMessage *joined, *m;
+  int keep_oldest = page_ask_keep_oldest(a);
+
+  *n = 0;
   if (a->op == HM_PAGE_AROUND) {
-    joined = hm_merge_by_id(*rows, own, INT_MAX, 0);
-    uncut = 0;
-    for (m = joined; m; m = m->next)
-      uncut++;
+    joined = peek ? hm_peek_by_id(rows, own, INT_MAX, 0)
+                  : hm_merge_by_id(rows, own, INT_MAX, 0);
+    *last = hm_around_last(joined, limit, a->ms[0], a->id[0]);
     joined = hm_trim_around(joined, limit, a->ms[0], a->id[0]);
   } else
-    joined = hm_merge_by_id(*rows, own, limit, keep_oldest);
+    joined = peek ? hm_peek_by_id(rows, own, limit, keep_oldest)
+                  : hm_merge_by_id(rows, own, limit, keep_oldest);
   for (m = joined; m; m = m->next)
-    n++;
-  /* A row the cut dropped lies beyond the page; so does whatever either
-   * source still held past its own page. */
-  if (!own_complete || n < uncut)
+    (*n)++;
+  if (a->op != HM_PAGE_AROUND)
+    *last = *n < limit;
+  return joined;
+}
+
+/** A page's join with the requester's own sender-only rows: looked at
+ * first (page_look), because what the requester is shown decides the end
+ * tag and whether the page is asked of other stores, and made only when
+ * the page is answered here (page_join) -- a page asked of other stores
+ * goes to its request as the store's rows alone, so that no peer is ever
+ * handed or told of a row of the requester's own. */
+struct PageJoin {
+  struct HistoryMessage *own;     /**< The requester's own rows of the page; NULL: none */
+  struct HistoryMessage *shown;   /**< The page it is shown, to judge by; NULL: the store's */
+  int shown_n;                    /**< How many rows that page has */
+};
+
+/** Work out the page @a sptr is shown where the store answered @a rows
+ * (@a count of them; *@a complete its walk's exhaustion), before anything
+ * is decided on it.  A delivered message is a stored row, and a page of
+ * stored rows gets its end tag and its federation from its own count; a
+ * page that holds rows only the requester's connection has must get both
+ * from the same count, or the two tell a silenced message from a delivered
+ * one: a page those rows fill exactly to its limit said it was the last
+ * and was asked of every storage peer, where the same page of delivered
+ * rows did neither.  So @a pj gets the joined page to judge by
+ * (page_look_rows, shown_n) and *@a complete becomes the joined page's:
+ * the store's walk and the requester's rows both exhausted, and the page
+ * short of its limit (an AROUND page: on both sides).  @a rows is not
+ * touched.  Nothing changes when the requester holds no row of the page.
+ * Every look ends in page_join() or page_look_done(). */
+static void page_look(struct PageJoin *pj, struct Client *sptr, const char *pair,
+                      const struct PageAsk *a, int limit,
+                      struct HistoryMessage *rows, int count, int *complete)
+{
+  int own_complete, last;
+
+  pj->shown = NULL;
+  pj->shown_n = count;
+  pj->own = page_sender_rows(sptr, pair, requester_type_mask(sptr), a, limit,
+                             &own_complete);
+  /* Also when none of its rows is on the page: an AROUND page of one row
+   * takes nothing from before its reference, and rows of the requester's
+   * own there are rows beyond the page all the same. */
+  if (!own_complete)
     *complete = 0;
-  history_free_messages(*rows);
-  history_free_messages(own);
-  *rows = joined;
-  *count = n;
+  if (!pj->own)
+    return;
+  pj->shown = page_joined(rows, pj->own, a, limit, 1, &pj->shown_n, &last);
+  if (!last)
+    *complete = 0;
+}
+
+/** The rows of the page the requester is shown (page_look), for
+ * federation_wanted(): the joined page, or the store's own @a rows. */
+static struct HistoryMessage *page_look_rows(const struct PageJoin *pj,
+                                             struct HistoryMessage *rows)
+{
+  return pj->shown ? pj->shown : rows;
+}
+
+/** End a look whose page is not answered here. */
+static void page_look_done(struct PageJoin *pj)
+{
+  history_free_messages(pj->shown);
+  history_free_messages(pj->own);
+  pj->shown = pj->own = NULL;
+}
+
+/** The page is answered here: join the requester's own rows (page_look
+ * read them) into the store's page @a *rows, which becomes the page
+ * page_look judged, now with its rows' heap content.  Ends the look. */
+static void page_join(struct PageJoin *pj, const struct PageAsk *a, int limit,
+                      struct HistoryMessage **rows, int *count)
+{
+  if (pj->own) {
+    struct HistoryMessage *joined;
+    int last;
+
+    joined = page_joined(*rows, pj->own, a, limit, 0, count, &last);
+    history_free_messages(*rows);
+    *rows = joined;
+  }
+  page_look_done(pj);
 }
 
 /** The most sender-only rows looked at for the reactions of one page. */
@@ -3028,6 +3112,7 @@ static int chathistory_latest(struct Client *sptr, const char *target,
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   struct PageAsk ask;
+  struct PageJoin pj;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3083,7 +3168,11 @@ static int chathistory_latest(struct Client *sptr, const char *target,
    * either when the span overlaps a known store's absence, and then it is
    * partial while that store is still away (chathistory-partial,
    * 2026-09-08). */
-  fed_why = federation_wanted(lookup_target, FP_LATEST, count, limit, messages,
+  /* Judged on the page the requester is shown -- the store's rows and its
+   * own sender-only rows as one (page_look) -- and so is the end tag. */
+  page_look(&pj, sptr, lookup_target, &ask, limit, messages, count, &complete);
+  fed_why = federation_wanted(lookup_target, FP_LATEST, pj.shown_n, limit,
+                              page_look_rows(&pj, messages),
                               ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
   if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "LATEST",
@@ -3099,8 +3188,12 @@ static int chathistory_latest(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
-    if (req)
+    if (req) {
+      /* The request holds the store's rows alone and what the page asked
+       * for: the requester's own rows are read again when it is answered. */
       fed_request_set_ask(req, &ask);
+      page_look_done(&pj);
+    }
     if (req) {
       /* Federation started - response will be sent when complete */
       /* Note: messages ownership transferred to req */
@@ -3110,10 +3203,9 @@ static int chathistory_latest(struct Client *sptr, const char *target,
   }
 
   /* The requester's own sender-only rows of the conversation join the
-   * store's page (page_join_sender_rows), and its own reactions the rows
-   * they react to. */
-  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
-                        &count, &complete);
+   * store's page (page_join: the page page_look judged), and its own
+   * reactions the rows they react to. */
+  page_join(&pj, &ask, limit, &messages, &count);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
@@ -3153,6 +3245,7 @@ static int chathistory_before(struct Client *sptr, const char *target,
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   struct PageAsk ask;
+  struct PageJoin pj;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3204,7 +3297,11 @@ static int chathistory_before(struct Client *sptr, const char *target,
    * either when the span overlaps a known store's absence, and then it is
    * partial while that store is still away (chathistory-partial,
    * 2026-09-08). */
-  fed_why = federation_wanted(lookup_target, FP_BEFORE, count, limit, messages,
+  /* Judged on the page the requester is shown -- the store's rows and its
+   * own sender-only rows as one (page_look) -- and so is the end tag. */
+  page_look(&pj, sptr, lookup_target, &ask, limit, messages, count, &complete);
+  fed_why = federation_wanted(lookup_target, FP_BEFORE, pj.shown_n, limit,
+                              page_look_rows(&pj, messages),
                               ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
   if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "BEFORE",
@@ -3220,17 +3317,20 @@ static int chathistory_before(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
-    if (req)
+    if (req) {
+      /* The request holds the store's rows alone and what the page asked
+       * for: the requester's own rows are read again when it is answered. */
       fed_request_set_ask(req, &ask);
+      page_look_done(&pj);
+    }
     if (req)
       return 0;
   }
 
   /* The requester's own sender-only rows of the conversation join the
-   * store's page (page_join_sender_rows), and its own reactions the rows
-   * they react to. */
-  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
-                        &count, &complete);
+   * store's page (page_join: the page page_look judged), and its own
+   * reactions the rows they react to. */
+  page_join(&pj, &ask, limit, &messages, &count);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
@@ -3270,6 +3370,7 @@ static int chathistory_after(struct Client *sptr, const char *target,
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   struct PageAsk ask;
+  struct PageJoin pj;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3321,7 +3422,11 @@ static int chathistory_after(struct Client *sptr, const char *target,
    * either when the span overlaps a known store's absence, and then it is
    * partial while that store is still away (chathistory-partial,
    * 2026-09-08). */
-  fed_why = federation_wanted(lookup_target, FP_AFTER, count, limit, messages,
+  /* Judged on the page the requester is shown -- the store's rows and its
+   * own sender-only rows as one (page_look) -- and so is the end tag. */
+  page_look(&pj, sptr, lookup_target, &ask, limit, messages, count, &complete);
+  fed_why = federation_wanted(lookup_target, FP_AFTER, pj.shown_n, limit,
+                              page_look_rows(&pj, messages),
                               ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
   if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "AFTER",
@@ -3337,17 +3442,20 @@ static int chathistory_after(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
-    if (req)
+    if (req) {
+      /* The request holds the store's rows alone and what the page asked
+       * for: the requester's own rows are read again when it is answered. */
       fed_request_set_ask(req, &ask);
+      page_look_done(&pj);
+    }
     if (req)
       return 0;
   }
 
   /* The requester's own sender-only rows of the conversation join the
-   * store's page (page_join_sender_rows), and its own reactions the rows
-   * they react to. */
-  page_join_sender_rows(sptr, lookup_target, &ask, limit, 1, &messages,
-                        &count, &complete);
+   * store's page (page_join: the page page_look judged), and its own
+   * reactions the rows they react to. */
+  page_join(&pj, &ask, limit, &messages, &count);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
@@ -3388,6 +3496,7 @@ static int chathistory_around(struct Client *sptr, const char *target,
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   struct PageAsk ask;
+  struct PageJoin pj;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3442,7 +3551,11 @@ static int chathistory_around(struct Client *sptr, const char *target,
    * either when the span overlaps a known store's absence, and then it is
    * partial while that store is still away (chathistory-partial,
    * 2026-09-08). */
-  fed_why = federation_wanted(lookup_target, FP_AROUND, count, limit, messages,
+  /* Judged on the page the requester is shown -- the store's rows and its
+   * own sender-only rows as one (page_look) -- and so is the end tag. */
+  page_look(&pj, sptr, lookup_target, &ask, limit, messages, count, &complete);
+  fed_why = federation_wanted(lookup_target, FP_AROUND, pj.shown_n, limit,
+                              page_look_rows(&pj, messages),
                               ref_type, ref_value, HISTORY_REF_NONE, NULL, &partial);
   if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "AROUND",
@@ -3458,17 +3571,20 @@ static int chathistory_around(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
-    if (req)
+    if (req) {
+      /* The request holds the store's rows alone and what the page asked
+       * for: the requester's own rows are read again when it is answered. */
       fed_request_set_ask(req, &ask);
+      page_look_done(&pj);
+    }
     if (req)
       return 0;
   }
 
   /* The requester's own sender-only rows of the conversation join the
-   * store's page (page_join_sender_rows), and its own reactions the rows
-   * they react to. */
-  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
-                        &count, &complete);
+   * store's page (page_join: the page page_look judged), and its own
+   * reactions the rows they react to. */
+  page_join(&pj, &ask, limit, &messages, &count);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
@@ -3509,6 +3625,7 @@ static int chathistory_between(struct Client *sptr, const char *target,
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
   struct PageAsk ask;
+  struct PageJoin pj;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3572,7 +3689,11 @@ static int chathistory_between(struct Client *sptr, const char *target,
    * either when the span overlaps a known store's absence, and then it is
    * partial while that store is still away (chathistory-partial,
    * 2026-09-08). */
-  fed_why = federation_wanted(lookup_target, FP_BETWEEN, count, limit, messages,
+  /* Judged on the page the requester is shown -- the store's rows and its
+   * own sender-only rows as one (page_look) -- and so is the end tag. */
+  page_look(&pj, sptr, lookup_target, &ask, limit, messages, count, &complete);
+  fed_why = federation_wanted(lookup_target, FP_BETWEEN, pj.shown_n, limit,
+                              page_look_rows(&pj, messages),
                               ref_type1, ref_value1, ref_type2, ref_value2, &partial);
   if (fed_why) {
     struct FedRequest *req = start_fed_query(sptr, lookup_target, target, "BETWEEN",
@@ -3588,17 +3709,20 @@ static int chathistory_between(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
-    if (req)
+    if (req) {
+      /* The request holds the store's rows alone and what the page asked
+       * for: the requester's own rows are read again when it is answered. */
       fed_request_set_ask(req, &ask);
+      page_look_done(&pj);
+    }
     if (req)
       return 0;  /* messages ownership transferred to req */
   }
 
   /* The requester's own sender-only rows of the conversation join the
-   * store's page (page_join_sender_rows), and its own reactions the rows
-   * they react to. */
-  page_join_sender_rows(sptr, lookup_target, &ask, limit, !page_ask_descending(&ask), &messages,
-                        &count, &complete);
+   * store's page (page_join: the page page_look judged), and its own
+   * reactions the rows they react to. */
+  page_join(&pj, &ask, limit, &messages, &count);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
   page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
@@ -7329,22 +7453,25 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
      * rest).  A child whose parent the merge drops is freed by the
      * splice. */
     struct HistoryMessage *own, *with_own = NULL, *local = req->local_msgs;
-    int own_complete;
+    int own_complete, own_n, own_last;
 
     hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
-    /* The requester's own sender-only rows for this page, read now: one
-     * more list beside the local rows.  Joined here, after everything
-     * that reads the local rows as "what this store holds" (the children
-     * asks, the lost-row settlements), so no id of theirs is ever named
-     * to a peer.  A page they fill to its limit is not complete
-     * (send_fed_response's rule: fewer rows than the limit).  They join
-     * the local rows by msgid (hm_merge_by_id: one server's rows); the
-     * merge with the peers' rows below then treats them as it treats the
-     * local rows of a page nobody was silenced on. */
+    /* The requester's own sender-only rows for this page, read now.
+     * Joined here, after everything that reads the local rows as "what
+     * this store holds" (the children asks, the lost-row settlements), so
+     * no id of theirs is ever named to a peer.  They are joined into the
+     * local rows as a page answered here joins them (page_joined: by
+     * msgid, cut to the limit): the local list is then the page this
+     * store would have handed the request had those rows been stored, and
+     * the merge with the peers' rows below treats it as it treats the
+     * local rows of a page nobody was silenced on -- its duplicate rule
+     * and its cut included.  A page they fill to its limit is not complete
+     * (send_fed_response's rule: fewer rows than the limit). */
     own = page_sender_rows(client, req->target, req->type_mask, &req->ask,
                            req->limit, &own_complete);
     if (own)
-      local = with_own = hm_merge_by_id(req->local_msgs, own, INT_MAX, 0);
+      local = with_own = page_joined(req->local_msgs, own, &req->ask, req->limit,
+                                     0, &own_n, &own_last);
     if (req->around) {
       /* Merged uncut, then centred on the reference (hm_trim_around frees
        * the rows it cuts, which are the merge's own copies). */
