@@ -204,6 +204,14 @@ int exit_client(struct Client *cptr, struct Client *victim,
   return 0;
 }
 
+/** A device of a primary of ours takes the session's notice mask (the
+ * alias attach); the mask itself is no case's subject here. */
+void set_snomask(struct Client *cptr, unsigned int newmask, int what)
+{
+  if (cli_connect(cptr))
+    con_snomask(cli_connect(cptr)) = newmask;
+}
+
 int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
                   char *parv[], int allow_modes)
 {
@@ -235,6 +243,10 @@ void sendto_opmask_butone(struct Client *one, unsigned int mask,
 
 /* --- features: the bouncer on, persistence on --- */
 
+/** BOUNCER_MAX_HOLD: the base, so every hold is the base, unless a case
+ * about the earned hold raises it. */
+static int max_hold;
+
 int feature_bool(enum Feature feat)
 {
   return feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_PERSIST
@@ -249,8 +261,9 @@ int feature_int(enum Feature feat)
   case FEAT_BOUNCER_MAX_ALIASES:
     return 8;
   case FEAT_BOUNCER_SESSION_HOLD:
-  case FEAT_BOUNCER_MAX_HOLD:
     return 3600;
+  case FEAT_BOUNCER_MAX_HOLD:
+    return max_hold;
   default:
     return 0;
   }
@@ -467,6 +480,24 @@ static struct Client *local_user(const char *nick, int fd, const char *account)
   return c;
 }
 
+/** A user of ours on @a fd that is still registering: logged in to
+ * @a account, no numeric yet (register_user() gives it one with its N). */
+static struct Client *unnumbered_user(const char *nick, int fd,
+                                      const char *account)
+{
+  struct Client *c = fake_client(nick, STAT_USER, NULL);
+
+  cli_user(c) = calloc(1, sizeof(struct User));
+  assert_non_null(cli_user(c));
+  cli_user(c)->server = &me;
+  cli_fd(c) = fd;
+  LocalClientArray[fd] = c;
+  if (fd > HighestFd)
+    HighestFd = fd;
+  log_in(c, account);
+  return c;
+}
+
 /** A user on @a server, numeric @a yxx, logged in to @a account. */
 static struct Client *remote_user(const char *nick, struct Client *server,
                                   const char *yxx, const char *account)
@@ -637,6 +668,7 @@ static int world_setup(void **state)
   SetServerYXX(&me, &me, "AB]]]");
   his = me;
   CurrentTime = 1794500000;
+  max_hold = 3600;
 
   far = server_link("leaf.test", "AC]]]");
 
@@ -1732,6 +1764,274 @@ static void a_dropped_grant_dated_after_the_taking_stays_dropped(void **state)
   assert_true(was_logged("not recorded"));
 }
 
+/* ------------------------------------------------------------------ */
+/* The earned hold: what counts, and what is shown                     */
+/* ------------------------------------------------------------------ */
+
+/** A login that joins its account's session as a device is a connection
+ * of that session, as a resume from a hold is: it adds its quarter of the
+ * base to the earned hold, and the other servers are told the count. */
+static void a_device_attach_counts_toward_the_hold(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("phone", 5, "xavier");
+  time_t before;
+  char line[64];
+
+  max_hold = 14 * 86400;
+  assert_int_equal(s->hs_connect_count, 1);
+  before = bounce_compute_hold_time_ext(s);
+  nlines = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_true(IsBouncerAlias(phone));
+  assert_int_equal(s->hs_connect_count, 2);
+  assert_int_equal(bounce_compute_hold_time_ext(s) - before, 3600 / 4);
+  ircd_snprintf(0, line, sizeof(line), "v3 BX U %s :cc=2", numeric_of(dave));
+  assert_int_equal(line_count(line), 1);
+  assert_int_equal(s->hs_dirty, 1);             /* the record follows */
+}
+
+/** The same where the session's primary is another server's user: the
+ * device's own server counts the connection on its copy and says so, and
+ * it says so before the BX C -- the primary's server may hand the device
+ * the session inside that line, and the count names the primary of
+ * before. */
+static void a_device_attach_elsewhere_counts_and_tells_the_holder(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  int i, cc = -1, bxc = -1;
+
+  s->hs_connect_count = 3;                      /* as the holder's cc= left it */
+  nlines = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_int_equal(s->hs_connect_count, 4);
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=4"), 1);
+  for (i = 0; i < nlines; i++) {
+    if (0 == strcmp(lines[i], "v3 BX U ACAAB :cc=4"))
+      cc = i;
+    else if (0 == strncmp(lines[i], "v3 BX C ", 8))
+      bxc = i;
+  }
+  assert_true(cc >= 0);
+  assert_true(bxc > cc);
+}
+
+/** The count is told by every server a connection lands on, so it only
+ * grows: a lower figure (a copy that missed a connection) changes
+ * nothing, a higher one is taken and kept in the record. */
+static void the_connection_count_only_grows(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+
+  s->hs_connect_count = 5;
+  s->hs_dirty = 0;
+  deliver_bx(far, "U ACAAB :cc=3");
+  assert_int_equal(s->hs_connect_count, 5);
+  assert_int_equal(s->hs_dirty, 0);
+  deliver_bx(far, "U ACAAB :cc=5");
+  assert_int_equal(s->hs_dirty, 0);
+  deliver_bx(far, "U ACAAB :cc=7");
+  assert_int_equal(s->hs_connect_count, 7);
+  assert_int_equal(s->hs_dirty, 1);
+}
+
+/** A copy made from another server's BS C starts with the connection
+ * that made the session, as the session itself does (bounce_create()):
+ * the count is not on that line, and a copy at 0 would tell the holder
+ * "1" for the first device that attaches here -- no more than the holder
+ * has, so that device would never count. */
+static void a_fresh_copy_counts_the_connection_that_made_the_session(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  deliver_bs(far, "C xavier " SID " AC%062d active %lu 0 0 :", 0,
+             (unsigned long)CurrentTime);
+  as = bounce_find_by_account("xavier");
+  assert_non_null(as);
+  s = as->as_sessions;
+  assert_non_null(s);
+  assert_string_equal(s->hs_sessid, SID);
+  assert_int_equal(s->hs_connect_count, 1);
+
+  /* The primary's BS A, then a device of ours: two connections. */
+  deliver_bs(far, "A xavier " SID " AAB %lu 0", (unsigned long)CurrentTime);
+  assert_ptr_equal(s->hs_client, dave);
+  nlines = 0;
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+  assert_int_equal(s->hs_connect_count, 2);
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=2"), 1);
+}
+
+/** Where the first line that starts with @a start is in what was sent,
+ * -1 if there is none. */
+static int line_at(const char *start)
+{
+  int i;
+
+  for (i = 0; i < nlines; i++)
+    if (0 == strncmp(lines[i], start, strlen(start)))
+      return i;
+  return -1;
+}
+
+/** A link's burst says the count of each session it announces.  The line
+ * names the session's primary, and a copy made by that very burst does
+ * not know its primary yet when an older build's line arrives (BS C, the
+ * count, then BS A).  The count is then filed by the session id the
+ * primary carries (its N's): a copy must not start again at 1 after every
+ * relink -- a device that attaches here would say "2" to a holder that
+ * has 12, and never count. */
+static void a_bursts_count_reaches_a_copy_made_by_that_burst(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  client_set_session_id(dave, SID);             /* as its N said */
+  deliver_bs(far, "C xavier " SID " AC%062d active %lu 0 0 :", 0,
+             (unsigned long)CurrentTime);
+  as = bounce_find_by_account("xavier");
+  assert_non_null(as);
+  s = as->as_sessions;
+  assert_non_null(s);
+  assert_null(s->hs_client);
+
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 12);
+
+  deliver_bs(far, "A xavier " SID " AAB %lu 0", (unsigned long)CurrentTime);
+  assert_ptr_equal(s->hs_client, dave);
+  nlines = 0;
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+  assert_int_equal(s->hs_connect_count, 13);
+  assert_int_equal(line_count("v3 BX U ACAAB :cc=13"), 1);
+}
+
+/** Only the copy the named user's own session id points at, and only
+ * while that copy names no primary: a user of another session, a user
+ * with no session id, a copy bound to another Keycloak user and a copy
+ * whose primary is somebody else are all left alone. */
+static void a_count_for_an_unknown_primary_goes_by_its_session_id_alone(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *erin = remote_user("erin", far, "ACAAC", "xavier");
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  deliver_bs(far, "C xavier " SID " AC%062d active %lu 0 0 :", 0,
+             (unsigned long)CurrentTime);
+  as = bounce_find_by_account("xavier");
+  assert_non_null(as);
+  s = as->as_sessions;
+  assert_non_null(s);
+
+  client_set_session_id(dave, "");              /* in no session */
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 1);
+
+  client_set_session_id(dave, "0193a5b7c2d17e4f8a6b3d");   /* another one */
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 1);
+
+  /* The same id under another Keycloak user: a session kept apart. */
+  client_set_session_id(dave, SID);
+  ircd_strncpy(s->hs_kc_id, KC_X, sizeof(s->hs_kc_id));
+  ircd_strncpy(cli_user(dave)->kc_id, KC_Y, sizeof(cli_user(dave)->kc_id));
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 1);
+
+  /* The copy has a primary, and it is not the user the line names. */
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  s->hs_client = erin;
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 1);
+  deliver_bx(far, "U ACAAC :cc=5");             /* through its primary: taken */
+  assert_int_equal(s->hs_connect_count, 5);
+
+  /* The primary unknown again, the user its session's: taken. */
+  s->hs_client = NULL;
+  deliver_bx(far, "U ACAAB :cc=12");
+  assert_int_equal(s->hs_connect_count, 12);
+}
+
+/** Our own announcement of a session says the count and the active time
+ * after the BS A that names its primary, as it says the Keycloak id: the
+ * receiver's copy has just learned its primary from that line. */
+static void an_announcement_says_the_count_after_the_primary(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char cc[64], ta[64];
+
+  s->hs_connect_count = 7;
+  s->hs_total_active = 86400;
+  nlines = 0;
+
+  bounce_announce_session_to(s, far, 1);
+
+  ircd_snprintf(0, cc, sizeof(cc), "one:leaf.test BX U %s :cc=7", numeric_of(dave));
+  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400", numeric_of(dave));
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  assert_true(line_at("one:leaf.test BS A xavier ") >= 0);
+  assert_true(line_at(cc) > line_at("one:leaf.test BS A xavier "));
+  assert_true(line_at(ta) > line_at("one:leaf.test BS A xavier "));
+}
+
+/** A login that takes over a session of its account while it registers
+ * (bounce_attach() from registration) has no numeric yet: nothing can be
+ * said about it then.  Its count goes out with the BS A registration
+ * sends once the user is introduced -- as every BS A of a primary of ours
+ * is followed by the session's count -- and exactly once. */
+static void a_registering_attach_says_the_count_with_its_bs_a(void **state)
+{
+  struct BouncerSession *s = unnamed_record();
+  struct Client *dave = unnumbered_user("dave", 4, "xavier");
+  char cc[64];
+
+  s->hs_connect_count = 1;                      /* the one that made it */
+  nlines = 0;
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_int_equal(s->hs_connect_count, 2);
+  assert_int_equal(lines_with(":cc="), 0);      /* no numeric to name */
+
+  assert_true(SetLocalNumNick(dave));           /* register_user(): the N */
+  nlines = 0;
+  bounce_broadcast(s, 'A', cli_yxx(dave));
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=2", numeric_of(dave));
+  assert_int_equal(line_count(cc), 1);
+  assert_true(line_at(cc) > line_at("v3 BS A xavier "));
+}
+
+/** A resume by a client that is on the network already says the count
+ * once, behind its BS A. */
+static void a_resume_says_the_count_once(void **state)
+{
+  struct BouncerSession *s = unnamed_record();
+  struct Client *dave = local_user("dave", 4, "xavier");
+  char cc[64];
+
+  s->hs_connect_count = 1;                      /* the one that made it */
+  nlines = 0;
+  assert_int_equal(bounce_attach(s, dave, 1), 0);
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=2", numeric_of(dave));
+  assert_int_equal(lines_with(":cc="), 1);
+  assert_int_equal(line_count(cc), 1);
+  assert_true(line_at(cc) > line_at("v3 BS A xavier "));
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -1771,6 +2071,15 @@ int main(void)
     T(a_grant_that_names_nobody_is_not_labelled_by_a_members_id),
     T(a_grant_left_out_of_the_row_is_said_once),
     T(a_dropped_grant_dated_after_the_taking_stays_dropped),
+    T(a_device_attach_counts_toward_the_hold),
+    T(a_device_attach_elsewhere_counts_and_tells_the_holder),
+    T(the_connection_count_only_grows),
+    T(a_fresh_copy_counts_the_connection_that_made_the_session),
+    T(a_bursts_count_reaches_a_copy_made_by_that_burst),
+    T(a_count_for_an_unknown_primary_goes_by_its_session_id_alone),
+    T(an_announcement_says_the_count_after_the_primary),
+    T(a_registering_attach_says_the_count_with_its_bs_a),
+    T(a_resume_says_the_count_once),
   };
 #undef T
 

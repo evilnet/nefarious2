@@ -771,6 +771,7 @@ static struct BouncerSession *bounce_find_by_token_sessid(const char *account,
 /** Timer callback: session hold has expired. */
 static void bounce_arm_hold_timer(struct BouncerSession *session, time_t min_delay);
 static void bounce_emit_connect_count(struct BouncerSession *session);
+static void bounce_count_device_connect(struct BouncerSession *session);
 static void bounce_emit_total_active(struct BouncerSession *session);
 static void bounce_emit_last_active(const char *full_numeric, time_t la);
 static void bounce_repair_realname(struct Client *ghost, const char *realname);
@@ -3655,7 +3656,9 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
     bounce_broadcast(session, 'A', cli_yxx(cptr));
     bounce_recompute_session_away(session);
   }
-  bounce_emit_connect_count(session);
+  /* The connection counted above is said with the BS A
+   * (bounce_broadcast()): here for a client on the network, after its N
+   * for a registering one. */
 
   /* The ghost leaves.  The record names the client, so its exit ends
    * nothing.  Let QUIT propagate to remote servers: a registering client
@@ -7029,19 +7032,6 @@ static void bounce_announce_session_to(struct BouncerSession *s,
                                        struct Client *link, int burst)
 {
   bounce_send_bsc(s, link);
-  /* The connection count is not on the BS C line (positional, kept
-   * as is for older peers); it rides on BX U like la= and aw=. */
-  if (s->hs_client && cli_user(s->hs_client) && cli_user(s->hs_client)->server)
-  {
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :cc=%u",
-                  cli_yxx(cli_user(s->hs_client)->server),
-                  cli_yxx(s->hs_client), s->hs_connect_count);
-    /* BS C does not update a replica that already exists: ta= does,
-     * by the larger figure. */
-    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :ta=%Tu",
-                  cli_yxx(cli_user(s->hs_client)->server),
-                  cli_yxx(s->hs_client), s->hs_total_active);
-  }
   /* Follow with BS O if this session carries an oper grant, so
    * the newly-linked peer records it on its session.  Without
    * the burst replay, a grant set before the link existed would
@@ -7100,6 +7090,24 @@ static void bounce_announce_session_to(struct BouncerSession *s,
    * come to be one of its own while ours stays a member. */
   if (s->hs_client && MyConnect(s->hs_client))
     own_away_send(s->hs_client, link);
+
+  /* The connection count is not on the BS C line (positional, kept as is
+   * for older peers); it rides on BX U like la= and aw=.  After the BS A:
+   * both lines name the session by its primary, which a copy this very
+   * announcement made learns from the BS A (sent before it, the count
+   * found no copy and was dropped: every relink started the copy's count
+   * again). */
+  if (s->hs_client && cli_user(s->hs_client) && cli_user(s->hs_client)->server)
+  {
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :cc=%u",
+                  cli_yxx(cli_user(s->hs_client)->server),
+                  cli_yxx(s->hs_client), s->hs_connect_count);
+    /* BS C does not update a replica that already exists: ta= does,
+     * by the larger figure. */
+    sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "U %s%s :ta=%Tu",
+                  cli_yxx(cli_user(s->hs_client)->server),
+                  cli_yxx(s->hs_client), s->hs_total_active);
+  }
 
   /* The Keycloak user the session belongs to (a new peer's attach
    * gate and merges read it).  After BS A: the receiver files it under
@@ -7213,6 +7221,14 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
                           extra ? extra : "",
                           (unsigned long)la, caps);
     bounce_emit_session_kc_id(session);
+    /* The session's connection count, behind every BS A of a primary of
+     * ours: a copy that learned its primary from that line files the
+     * count under it, and a login that took the session over while it
+     * registered (bounce_attach() from registration) has had no numeric
+     * to be named by until its N, which this BS A follows. */
+    if (extra && extra[0] && session->hs_client && MyConnect(session->hs_client)
+        && 0 == strcmp(cli_yxx(session->hs_client), extra))
+      bounce_emit_connect_count(session);
     /* The primary's own away state and text (W3 Task 16), after the BS A
      * that names it: a state set before the session existed was never
      * reported (bounce_note_away_state() skips an account with no
@@ -8294,6 +8310,14 @@ int bounce_handle_bs(struct Client *cptr, struct Client *sptr,
     session->hs_created = created;
     session->hs_last_active = created;
     session->hs_attach_count = attach_count;
+    /* The connection that made the session (bounce_create() counts it
+     * too).  The count is not on this line: an announcement's cc= comes
+     * behind its BS A (before it from an older build; the cc= receiver
+     * files that one by the session id), and the larger figure wins.  A
+     * copy left at 0 would say "1" for the first device that attaches
+     * here, which the holder already has: that device would never
+     * count. */
+    session->hs_connect_count = 1;
     session->hs_total_active = total_active;
 
     /* A fresh session a peer made just now, outside a burst: its primary's
@@ -9789,10 +9813,47 @@ static void bounce_emit_connect_count(struct BouncerSession *session)
 
   if (!primary || !cli_user(primary) || !cli_user(primary)->server)
     return;
+  /* A client that is still registering has no numeric: the line would
+   * name nobody, and every receiver would drop it. */
+  if (!cli_yxx(primary)[0])
+    return;
   ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
                         "U %s :cc=%u", full_numeric, session->hs_connect_count);
+}
+
+/** Another server states @a sess's connection count (BX U cc=).  Every
+ * server a connection lands on counts it on its own copy and says so (a
+ * resume on the holder, a device anywhere), so, like ta=, the count only
+ * grows and the larger figure wins whatever the order: a copy that missed
+ * a connection never takes one back from the others.  A figure taken goes
+ * into the record at the next persist tick (a holder's only). */
+static void bounce_count_heard(struct BouncerSession *sess, unsigned int cc)
+{
+  if (cc <= sess->hs_connect_count)
+    return;
+  sess->hs_connect_count = cc;
+  bounce_session_mark_dirty(sess);
+}
+
+/** A connection of ours joins @a session as a device: a login's alias
+ * attach (bounce_setup_local_alias()) or a registered client's hold-on
+ * join (bounce_live_join()).  It is a connection of the session as a
+ * resume from a hold is (bounce_attach(), bounce_revive()), so it earns
+ * the same quarter of the base hold (bounce_hold_length()).  Counted on
+ * the server it lands on, the holder or not; the other servers hear the
+ * figure and keep the larger one (BX U cc=), and the record follows at
+ * the next persist tick.  Called before the device's BX C: the count
+ * names the primary of before, and the primary's server may hand the
+ * device the session inside that BX C.  Not for a device that is only
+ * filed again (a re-point, an orphan's follow, a demoted face): that is
+ * no new connection. */
+static void bounce_count_device_connect(struct BouncerSession *session)
+{
+  session->hs_connect_count++;
+  bounce_emit_connect_count(session);
+  bounce_session_mark_dirty(session);
 }
 
 /** Transition a client to bouncer HOLDING state (ghost mode).
@@ -10750,7 +10811,7 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
     session->hs_last_active = CurrentTime;
   session->hs_attach_time = CurrentTime;
   session->hs_disconnect_time = 0;
-  bounce_emit_connect_count(session);
+  /* (The count is said with the BS A below, bounce_broadcast().) */
 
   /* The held socket's server notice mask went with it (close_connection
    * zeroes it; bounce_hold_client kept it, BX K may have changed it since):
@@ -12357,7 +12418,9 @@ static void bounce_live_join(struct BouncerSession *s, struct Client *j,
   bounce_count_converted(j, &was, &me, "join");
   hRemClient(j);
 
-  /* 4. Into the record. */
+  /* 4. Into the record: one more connection of the session (the earned
+   * hold), said before its BX C. */
+  bounce_count_device_connect(s);
   bounce_alias_enter_record(s, j, p, 1);
   bounce_recompute_session_away(s);
   {
@@ -15052,6 +15115,9 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
      * The emission is sourced from &me — the server itself, not the
      * alias — so the alias→primary egress rewrite (invariant #10) does
      * not apply here. */
+    /* This device is one more connection of the session (the earned
+     * hold); said first, see bounce_count_device_connect(). */
+    bounce_count_device_connect(session);
     {
       char *alias_modes = umode_str(sptr);
       const char *alias_profile = cli_active_profile(sptr)[0]
@@ -16875,14 +16941,33 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
     goto forward;
   }
   if (0 == strncmp(field_value, "cc=", 3)) {
+    /* A session's connection count (bounce_emit_connect_count,
+     * bounce_count_heard()), named by the session's primary. */
     struct Client *who = bx_find_user_strict(alias_numeric);
     unsigned int cc = (unsigned int)strtoul(field_value + 3, NULL, 10);
     if (who && IsUser(who) && IsAccount(who) && !IsBouncerAlias(who) && cc > 0) {
       struct AccountSessions *as = bounce_find_by_account(cli_user(who)->account);
       struct BouncerSession *sess;
+      int named = 0;
       for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext)
-        if (sess->hs_client == who)
-          sess->hs_connect_count = cc;
+        if (sess->hs_client == who) {
+          bounce_count_heard(sess, cc);
+          named = 1;
+        }
+      /* No copy names this user as its primary.  A build from before the
+       * count was sent after the BS A sends it between a burst's BS C and
+       * BS A, while the copy that BS C made has no primary yet: the count
+       * is then for the copy without a primary that carries the user's
+       * own session id (its N's), unless that copy is another Keycloak
+       * user's (two sessions kept apart under one id).  A copy whose
+       * primary is somebody else is never counted through this user. */
+      if (!named && cli_session_id(who)[0])
+        for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext)
+          if (!sess->hs_client
+              && 0 == strcmp(sess->hs_sessid, cli_session_id(who))
+              && !bounce_rebind_kc_conflict(sess->hs_kc_id,
+                                            cli_user(who)->kc_id))
+            bounce_count_heard(sess, cc);
     }
     goto forward;
   }
