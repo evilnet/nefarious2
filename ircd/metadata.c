@@ -922,7 +922,9 @@ int metadata_account_stamp_past(const char *account, const char *key,
 /** Read one account-metadata row's current version: the clock row,
  * plus (for a live row) the decoded value.  A live row with no clock
  * entry (written before this feature existed) reads with stamp 0.0.0.
- * @return 0 (found — live row or tombstone), 1 (absent), -1 (error).
+ * @return 0 (found — live row or tombstone), 1 (absent), -1 (error), -2
+ * (its clock row does not decode: an error like -1 to every caller but
+ * metadata_channel_get_version(), which reads it as no clock).
  */
 int metadata_account_get_version(const char *account, const char *key,
                                  struct md_version *out,
@@ -939,7 +941,7 @@ int metadata_account_get_version(const char *account, const char *key,
 
   clock_rc = metadata_clock_get(account, key, &st, &tombstone);
   if (clock_rc < 0)
-    return -1;
+    return clock_rc;   /* -1 the read failed, -2 it does not decode */
 
   if (clock_rc == 0 && tombstone) {
     out->st = st;
@@ -4045,8 +4047,21 @@ int metadata_channel_get_version(struct Channel *chptr, const char *key,
     out->tombstone = 1;
     return 0;
   }
-  if (chan_stored(chptr))
-    return metadata_account_get_version(chptr->chname, key, out, valbuf, vlen);
+  if (chan_stored(chptr)) {
+    int rc = metadata_account_get_version(chptr->chname, key, out, valbuf, vlen);
+
+    if (rc != -2)
+      return rc;
+    /* The store's clock for the key does not decode (a tombstone's: a
+     * live row would have been in memory).  It says nothing to beat or to
+     * keep, and refusing would leave the key unwritable for good: read as
+     * no clock, so a write here or a peer's row replaces it, as a channel
+     * no longer registered and an account read one
+     * (metadata_account_stamp_past()). */
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "metadata: the clock of %s/%s does not decode; a write "
+              "replaces it", chptr->chname, key);
+  }
   return 1;
 }
 

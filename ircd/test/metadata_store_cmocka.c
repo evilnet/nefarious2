@@ -1378,6 +1378,38 @@ static void a_write_over_an_undecodable_clock_goes_ahead(void **state)
   drop_chan(c);
 }
 
+/* A +R channel's key whose store clock does not decode (a tombstone's:
+ * with no value row nothing of it is in memory, so the store is asked):
+ * it says nothing to beat and is read as no clock, as a channel no longer
+ * registered and an account read it.  A write here and a peer's row both
+ * replace it; each used to be refused for good. */
+static void a_registered_channels_undecodable_clock_does_not_pin_the_key(void **state)
+{
+  struct Channel *c = new_chan("#rb", 1);
+  struct md_version v, out;
+  char buf[METADATA_VALUE_LEN];
+  int ov;
+
+  (void)state;
+  hlc_init(5);
+  put_raw("metadata_clock", "#rb", "k", "Dx.y.z", 6);
+  assert_int_equal(metadata_channel_write(c, "k", "new", 0, &out), 1);
+  assert_string_equal(chan_value(c, "k"), "new");
+  assert_int_equal(out.st.node, 5);
+  assert_int_equal(metadata_account_get_version("#rb", "k", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_string_equal(buf, "new");            /* the store's clock is good again */
+
+  put_raw("metadata_clock", "#rb", "j", "garbage", 7);
+  v = live_at(ago(10), "peer");
+  assert_int_equal(metadata_channel_merge(c, "j", &v, &ov), 1);
+  assert_string_equal(chan_value(c, "j"), "peer");
+  assert_int_equal(metadata_account_get_version("#rb", "j", &out, buf,
+                                                sizeof(buf)), 0);
+  assert_int_equal(md_stamp_cmp(&out.st, &v.st), 0);
+  drop_chan(c);
+}
+
 /* M5 fix round 2: with the forward bound 0 a row at the edge is taken,
  * but the clock stops short of it, so the next stamp made here is still
  * one every peer takes; a write to that row is stamped past it. */
@@ -2733,6 +2765,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_row_written_before_the_wipe_loses_at_the_next_registration, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_with_no_clock_is_wiped_with_a_tombstone, setup, teardown),
     cmocka_unit_test_setup_teardown(a_write_over_an_undecodable_clock_goes_ahead, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_registered_channels_undecodable_clock_does_not_pin_the_key, setup, teardown),
     cmocka_unit_test_setup_teardown(a_write_after_a_wipe_survives_the_next_registration, setup, teardown),
     cmocka_unit_test_setup_teardown(a_wipe_leaves_a_key_it_cannot_beat, setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_client_write_is_not_applied, setup, teardown),

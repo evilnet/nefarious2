@@ -555,7 +555,9 @@ extern int metadata_account_forget(const char *name);
  * under each row's own stamp.  A tombstone lives tombstone_lifetime(),
  * as an account's does. */
 
-/** @a key's version on @a chptr: memory, else (+R) the store.
+/** @a key's version on @a chptr: memory, else (+R) the store.  A store
+ * clock that does not decode is read as no clock (none), with a log
+ * line: a write or a peer's row replaces it.
  * @return 0 (a live row or a tombstone in @a out), 1 (none), -1 (error). */
 extern int metadata_channel_get_version(struct Channel *chptr, const char *key,
                                         struct md_version *out, char *valbuf,
@@ -1016,7 +1018,9 @@ extern int metadata_account_put_versioned(const char *account, const char *key,
  *             live row, @a out->value points into @a valbuf.
  * @param[out] valbuf Buffer the live value is decoded into.
  * @param[in] vlen Size of @a valbuf.
- * @return 0 (found — live row or tombstone), 1 (absent), -1 (error).
+ * @return 0 (found — live row or tombstone), 1 (absent), -1 (error), -2
+ * (its clock row does not decode; an error to every caller but
+ * metadata_channel_get_version()).
  */
 extern int metadata_account_get_version(const char *account, const char *key,
                                         struct md_version *out,
