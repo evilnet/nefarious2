@@ -197,7 +197,8 @@ extern int rcv_pm_leg_may_federate(int fed_legs, int max, int timed_out);
 /** What a bouncer catch-up leg that wants the other stores does about a
  * request slot.  It leaves the reserve free for on-demand pages, as
  * SEARCH's parts and REDACT lookups do: @a held says the request was kept
- * out of the reserve (0: not tried yet, or it got a slot).  @a deadline is
+ * out, by the reserve or by the legs that wait ahead of it (0: not tried
+ * yet, or it got a slot).  @a deadline is
  * the leg's absolute end of waiting (unix seconds; 0: it has not waited;
  * < 0: it may not wait at all), @a now the time.  A leg not held asks,
  * whatever its deadline: at or past it the leg is tried once more, and a

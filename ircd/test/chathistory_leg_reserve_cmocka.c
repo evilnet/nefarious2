@@ -9,10 +9,12 @@
  * on-demand page (start_fed_query) still gets one of the 16; a leg that
  * only wants its rows' children asked is never held; and a leg at or past
  * its wait's deadline is tried once more -- asked when a slot past the
- * reserve is open, its local rows, partial, when it is still held.  The
- * STATS counters of legs that waited and of legs that went unasked for
- * want of a slot are checked on the way.  replay.c's queue and its timer
- * are replay_slot_cmocka's, and the two together catchup_slots_cmocka's.
+ * reserve is open, its local rows, partial, when it is still held.  A
+ * leg told that another waits ahead of it takes no slot at all, however
+ * many are free.  The STATS counters of legs that waited and of legs that
+ * went unasked for want of a slot are checked on the way.  replay.c's
+ * queue and its timer are replay_slot_cmocka's, and the two together
+ * catchup_slots_cmocka's.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
@@ -217,14 +219,22 @@ static void free_slots(int n)
 }
 
 /** The leg of a catch-up of @a sptr for #a, rows since a day and a
- * minute ago, waiting until @a deadline (0: it has not waited). */
-static int leg(time_t deadline, struct HistoryMessage **out, int *flags)
+ * minute ago, waiting until @a deadline (0: it has not waited), with
+ * another leg waiting ahead of it or not (@a queued). */
+static int leg_behind(int queued, time_t deadline, struct HistoryMessage **out,
+                      int *flags)
 {
   char since[32];
 
   snprintf(since, sizeof(since), "%lu.000", (unsigned long)(T0 - 86400 - 60));
   return chathistory_replay_leg(&requester, "#a", 50, since, NULL, 1, 1,
-                                deadline, out, flags);
+                                deadline, queued, out, flags);
+}
+
+/** The same with nobody waiting ahead. */
+static int leg(time_t deadline, struct HistoryMessage **out, int *flags)
+{
+  return leg_behind(0, deadline, out, flags);
 }
 
 static int setup(void **state)
@@ -330,6 +340,50 @@ static void a_leg_within_its_wait_is_asked(void **state)
   assert_int_equal(lines_sent, 1);
 }
 
+/** First come, first served: a leg told that another waits ahead of it
+ * waits too, with every slot free, and takes none; the page that comes
+ * next is not held by that. */
+static void behind_the_queue_a_leg_waits(void **state)
+{
+  struct HistoryMessage *out;
+  int flags;
+
+  free_slots(MAX_FED_REQUESTS);
+  assert_int_equal(leg_behind(1, 0, &out, &flags), REPLAY_LEG_DEFERRED);
+  assert_null(out);
+  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
+  assert_int_equal(lines_sent, 0);
+  assert_int_equal(fed_legs_deferred, 1);
+  assert_int_equal(fed_legs_unasked, 0);
+
+  assert_non_null(start_fed_query(&requester, "#a", "#a", "LATEST", "*", 50,
+                                  NULL, 0, 0, NULL, 1));
+  assert_int_equal(lines_sent, 1);
+}
+
+/** Behind the queue at its deadline, or when it may not wait: its local
+ * rows, partial, unasked -- the open slots are the queue's. */
+static void behind_the_queue_past_its_wait_a_leg_goes_local(void **state)
+{
+  struct HistoryMessage *out;
+  int flags, n;
+
+  free_slots(MAX_FED_REQUESTS);
+  CurrentTime = T0 + 5;
+  n = leg_behind(1, T0 + 5, &out, &flags);
+  assert_int_equal(n, 3);
+  assert_true(flags & REPLAY_PARTIAL);
+  assert_true(flags & REPLAY_UNASKED);
+  history_free_messages(out);
+  n = leg_behind(1, -1, &out, &flags);
+  assert_int_equal(n, 3);
+  assert_true(flags & REPLAY_UNASKED);
+  history_free_messages(out);
+  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
+  assert_int_equal(lines_sent, 0);
+  assert_int_equal(fed_legs_unasked, 2);
+}
+
 /** An on-demand page still gets one of the 16. */
 static void a_page_takes_a_reserve_slot(void **state)
 {
@@ -363,6 +417,16 @@ static void a_children_only_leg_is_not_held(void **state)
   assert_int_equal(lines_sent, 0);
   assert_int_equal(fed_legs_deferred, 0);
   assert_int_equal(fed_legs_unasked, 0);
+  history_free_messages(out);
+
+  /* Behind the queue it takes no slot either, and does not wait. */
+  free_slots(MAX_FED_REQUESTS);
+  n = leg_behind(1, 0, &out, &flags);
+  assert_int_equal(n, 3);
+  assert_false(flags & REPLAY_PARTIAL);
+  assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
+  assert_int_equal(lines_sent, 0);
+  assert_int_equal(fed_legs_deferred, 0);
   history_free_messages(out);
 
   /* The same leg with a slot past the reserve: its children are asked. */
@@ -446,6 +510,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_leg_that_waits_again_is_counted_once, setup, teardown),
     cmocka_unit_test_setup_teardown(with_one_past_the_reserve_a_leg_is_asked, setup, teardown),
     cmocka_unit_test_setup_teardown(a_leg_within_its_wait_is_asked, setup, teardown),
+    cmocka_unit_test_setup_teardown(behind_the_queue_a_leg_waits, setup, teardown),
+    cmocka_unit_test_setup_teardown(behind_the_queue_past_its_wait_a_leg_goes_local, setup, teardown),
     cmocka_unit_test_setup_teardown(a_page_takes_a_reserve_slot, setup, teardown),
     cmocka_unit_test_setup_teardown(a_children_only_leg_is_not_held, setup, teardown),
     cmocka_unit_test_setup_teardown(at_the_deadline_a_leg_asks_once, setup, teardown),

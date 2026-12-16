@@ -1425,6 +1425,9 @@ static int fed_start_unasked = 0;
 /** Set by a bouncer catch-up leg around its start_fed_query_ex: the request
  * may not take one of the FED_SLOTS_RESERVE slots on-demand pages keep. */
 static int fed_start_keep_reserve = 0;
+/** Set with it when another leg waits for a slot ahead of this one: the
+ * request may take no slot at all (first come, first served). */
+static int fed_start_behind_queue = 0;
 /** Set by start_fed_query_ex when fed_start_keep_reserve kept out a request
  * that had a store covering the page to ask: the leg waits for a slot. */
 static int fed_start_held = 0;
@@ -7560,9 +7563,11 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
     return NULL;  /* No storage servers to query */
   }
 
-  /* A catch-up leg leaves the reserve to on-demand pages.  Held only when a
-   * store covers the page: children alone are not worth a wait. */
-  if (fed_start_keep_reserve && !chathistory_catchup_slot_open()) {
+  /* A catch-up leg leaves the reserve to on-demand pages, and every slot
+   * to the legs waiting ahead of it.  Held only when a store covers the
+   * page: children alone are not worth a wait. */
+  if (fed_start_keep_reserve
+      && (fed_start_behind_queue || !chathistory_catchup_slot_open())) {
     fed_start_held = server_count > 0;
     if (kids)
       MyFree(kids);
@@ -8472,6 +8477,7 @@ int chathistory_catchup_slot_open(void)
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
                            const char *since_timestamp, const char *since_msgid,
                            unsigned long seq, int may_federate, time_t slot_deadline,
+                           int slot_queued,
                            struct HistoryMessage **out, int *flags)
 {
   struct HistoryMessage *messages = NULL;
@@ -8511,7 +8517,8 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
     struct FedRequest *req = NULL;
     int missed = 1;
 
-    /* A catch-up leg leaves the reserve to on-demand pages: held out of it
+    /* A catch-up leg leaves the reserve to on-demand pages, and the slots
+     * past it to the legs that wait ahead of it (slot_queued): held out
      * (fed_start_held), it waits for a slot -- the caller asks again when
      * one frees or its deadline comes.  It is tried whatever its deadline,
      * so a slot open at or past the deadline is still taken; one still held
@@ -8520,9 +8527,10 @@ int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
     if (history_unix_to_iso(since_timestamp, iso, sizeof(iso)) == 0) {
       ircd_snprintf(0, ref, sizeof(ref), "timestamp=%s", iso);
       fed_start_keep_reserve = 1;
+      fed_start_behind_queue = slot_queued;
       req = start_fed_query_ex(sptr, target, target, "LATEST", ref, limit,
                                messages, count, 0, NULL, complete, /*own_label=*/0);
-      fed_start_keep_reserve = 0;
+      fed_start_keep_reserve = fed_start_behind_queue = 0;
       if (!req && fed_start_held) {
         if (rcv_catchup_leg_slot(1, slot_deadline, CurrentTime) == RCV_LEG_WAIT) {
           if (!slot_deadline)

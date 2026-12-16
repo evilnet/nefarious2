@@ -1099,13 +1099,14 @@ extern void history_report_store_info(struct Client *to);
  * is 0) and arrives later through replay_leg_done(@a sptr, @a seq, ...);
  * one that wants them and cannot ask is the local rows, REPLAY_PARTIAL
  * while a storage peer that may hold the rest is linked or away.  One that
- * would take a request slot from the reserve waits for a slot
- * (REPLAY_LEG_DEFERRED, nothing kept): the caller asks again when one
- * frees (replay_fed_slot_freed) or at @a slot_deadline, the leg's one
- * absolute end of waiting (0: it has not waited yet; < 0: it may not
- * wait).  At or past it the leg is tried once more: asked when a slot
- * past the reserve is open, else its local rows, partial, unasked
- * (rcv_catchup_leg_slot).
+ * would take a request slot from the reserve, or any slot while another
+ * leg waits for one ahead of it (@a slot_queued: first come, first
+ * served), waits for a slot (REPLAY_LEG_DEFERRED, nothing kept): the
+ * caller asks again when one frees (replay_fed_slot_freed) or at
+ * @a slot_deadline, the leg's one absolute end of waiting (0: it has not
+ * waited yet; < 0: it may not wait).  At or past it the leg is tried once
+ * more: asked when a slot is open for it, else its local rows, partial,
+ * unasked (rcv_catchup_leg_slot).
  * @param[out] out Page rows (oldest first), NULL when empty; caller owns.
  * @param[out] flags REPLAY_COMPLETE / REPLAY_PARTIAL for the batch opener;
  *   REPLAY_UNASKED (with REPLAY_PARTIAL) when the leg went unasked for
@@ -1116,6 +1117,7 @@ extern int chathistory_replay_leg(struct Client *sptr, const char *target,
                                   int limit, const char *since_timestamp,
                                   const char *since_msgid, unsigned long seq,
                                   int may_federate, time_t slot_deadline,
+                                  int slot_queued,
                                   struct HistoryMessage **out, int *flags);
 
 /** A request slot past the reserve on-demand pages keep is free: a

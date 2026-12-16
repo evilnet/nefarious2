@@ -72,8 +72,9 @@ enum ReplayPhase {
  * through replay_leg_done (W5 Push F, I-2). */
 #define REPLAY_LEG_PENDING (-2)
 /** chathistory_replay_leg: the leg would have taken a request slot from
- * the reserve; it waits for one (ReplayState.slot_deadline) and is asked
- * again when one frees (replay_fed_slot_freed). */
+ * the reserve, or one ahead of a leg that waits already; it waits for one
+ * (ReplayState.slot_deadline) and is asked again when one frees
+ * (replay_fed_slot_freed) and its turn has come. */
 #define REPLAY_LEG_DEFERRED (-3)
 
 struct ReplayState {
@@ -247,8 +248,9 @@ extern void replay_leg_done(struct Client *sptr, unsigned long seq, const char *
 
 /** A federation request slot was freed (free_fed_request): the catch-up
  * legs waiting for one are looked at on the next timer pass, not inside
- * the caller, which may be walking the request table.  Each goes on when a
- * slot past the reserve is free (chathistory_catchup_slot_open) or its wait is over;
+ * the caller, which may be walking the request table.  They go on in the
+ * order they came, the head of the queue when a slot past the reserve is
+ * free (chathistory_catchup_slot_open), any of them when its wait is over;
  * the others keep waiting, and a wait that runs out with no slot freed is
  * looked at when it does -- its leg is tried once more then, and takes a
  * slot that a request timing out in that same second gave back. */

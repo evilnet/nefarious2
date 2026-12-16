@@ -15,7 +15,10 @@
  * waiters and one slot go in the order they came, one that waits again
  * behind the one still waiting; a catch-up suspended behind an on-demand
  * page goes on when the page is done; a PM leg waits for its own pair; a
- * wait that got its slot ends, and the next has its own deadline.
+ * wait that got its slot ends, and the next has its own deadline.  First
+ * come, first served: a leg is told when another waits ahead of it -- a
+ * first try behind every live waiter, the one the pass serves behind
+ * none -- and an entry whose client or catch-up is gone is nobody.
  *
  * This includes the real ircd_events.c (the timer queue) and replay.c,
  * compiled with -ffunction-sections and linked with --gc-sections.
@@ -56,9 +59,11 @@ static int legs;                 /**< chathistory_replay_leg calls */
 static char leg_target[MAX_LEGS][32];
 static struct Client *leg_client[MAX_LEGS];
 static time_t leg_deadline[MAX_LEGS];
+static int leg_queued[MAX_LEGS];  /**< it was told a leg waits ahead of it */
 static int answer[MAX_LEGS];     /**< what call n answers (0: nothing to replay) */
 static int answer_flags[MAX_LEGS];   /**< and the flags it gives */
 static const char *gone;         /**< a channel that is no longer there */
+static struct Client *left;      /**< a client that is no longer there */
 
 static void never(const char *what)
 {
@@ -98,9 +103,10 @@ static struct Membership memb;
 
 struct Client *findNUser(const char *yxx)
 {
-  if (!strcmp(yxx, "ABAAA"))
-    return &cl;
-  return !strcmp(yxx, "ABAAB") ? &cl2 : NULL;
+  struct Client *c = !strcmp(yxx, "ABAAA") ? &cl
+                    : !strcmp(yxx, "ABAAB") ? &cl2 : NULL;
+
+  return c == left ? NULL : c;
 }
 struct Channel *hSeekChannel(const char *name)
 { return gone && !strcmp(name, gone) ? NULL : &chan; }
@@ -112,19 +118,21 @@ unsigned int get_sendq(struct Client *c) { (void)c; return 0; }
 int chathistory_replay_leg(struct Client *sptr, const char *target, int limit,
                            const char *since_timestamp, const char *since_msgid,
                            unsigned long seq, int may_federate, time_t slot_deadline,
-                           struct HistoryMessage **out, int *flags)
+                           int slot_queued, struct HistoryMessage **out, int *flags)
 {
   (void)sptr; (void)limit; (void)since_timestamp; (void)since_msgid; (void)seq;
   (void)may_federate;
   assert_true(legs < MAX_LEGS);   /* a spin would run past this */
   snprintf(leg_target[legs], sizeof leg_target[0], "%s", target);
   leg_deadline[legs] = slot_deadline;
+  leg_queued[legs] = slot_queued;
   leg_client[legs] = sptr;
   *out = NULL;
   *flags = answer_flags[legs];
+  /* One deferred behind the queue says nothing of the slots. */
   if (answer[legs] == REPLAY_LEG_PENDING && slot_open > 0)
     slot_open--;
-  else if (answer[legs] == REPLAY_LEG_DEFERRED)
+  else if (answer[legs] == REPLAY_LEG_DEFERRED && !slot_queued)
     slot_open = 0;
   return answer[legs++];
 }
@@ -209,7 +217,9 @@ static int setup(void **state)
   legs = 0;
   memset(answer, 0, sizeof answer);
   memset(answer_flags, 0, sizeof answer_flags);
+  memset(leg_queued, 0, sizeof leg_queued);
   gone = NULL;
+  left = NULL;
   return 0;
 }
 
@@ -493,6 +503,7 @@ static void two_waiters_one_slot_go_in_order(void **state)
   timer_run();
   assert_int_equal(legs, 3);
   assert_ptr_equal(leg_client[2], &cl);  /* first come */
+  assert_int_equal(leg_queued[2], 0);    /* the head: nobody ahead */
   assert_int_equal(leg_deadline[2], T0 + 5);
   assert_true(rs1->leg_pending);         /* waits again */
   assert_true(rs2->leg_pending);         /* still waiting */
@@ -509,7 +520,140 @@ static void two_waiters_one_slot_go_in_order(void **state)
   timer_run();
   assert_int_equal(legs, 4);
   assert_ptr_equal(leg_client[3], &cl2);
+  assert_int_equal(leg_queued[3], 0);    /* the head now, cl behind it */
   assert_int_equal(slot_open, 0);        /* it took the slot */
+  assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);
+  assert_null(slot_waiters->next);
+}
+
+/** First come, first served: a first-try leg is told that another leg
+ * waits ahead of it, whatever slots are open; with nobody waiting it is
+ * told so too. */
+static void a_first_try_is_told_of_the_queue(void **state)
+{
+  static const char *const a[] = { "#a", NULL };
+  static const char *const b[] = { "#b", NULL };
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a */
+  answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #b: behind cl */
+  catchup_of(&cl, a);
+  replay_continue(&cl);
+  assert_int_equal(leg_queued[0], 0);    /* nobody waits yet */
+  slot_open = 1;                         /* a slot frees, the pass not run yet */
+  catchup_of(&cl2, b);
+  replay_continue(&cl2);
+  assert_int_equal(legs, 2);
+  assert_int_equal(leg_queued[1], 1);    /* cl waits ahead */
+  assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);
+  assert_ptr_equal(findNUser(slot_waiters->next->yxx), &cl2);
+}
+
+/** An entry in the queue is nobody once its catch-up is gone, its client
+ * is gone, or its catch-up goes on under another number: a first-try leg
+ * is not told to wait behind it.  The pass drops such entries when it
+ * reaches them, and keeps the queue's end right. */
+static void a_stale_entry_is_nobody_ahead(void **state)
+{
+  static const char *const a[] = { "#a", NULL };
+  static const char *const b[] = { "#b", NULL };
+  struct ReplayState *rs2;
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a */
+  answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #b: no slot */
+  answer[2] = REPLAY_LEG_PENDING;      /* cl, a new catch-up: asked */
+  catchup_of(&cl, a);
+  replay_continue(&cl);
+  replay_forget(&cl);                    /* the catch-up is gone */
+  rs2 = catchup_of(&cl2, b);
+  replay_continue(&cl2);
+  assert_int_equal(leg_queued[1], 0);    /* cl's entry is nobody */
+  assert_true(rs2->leg_pending);         /* queue: cl (stale), cl2 */
+
+  slot_open = 1;
+  catchup_of(&cl, a);                    /* a new one, same client */
+  left = &cl2;                           /* cl2's client is gone */
+  replay_continue(&cl);
+  assert_int_equal(legs, 3);
+  assert_int_equal(leg_queued[2], 0);    /* neither entry is anybody */
+  left = NULL;
+
+  /* cl's catch-up goes on under its request's number, so its old entry
+   * matches nothing; cl2's catch-up goes too. */
+  assert_true(cli_replay(&cl)->leg_pending);
+  replay_forget(&cl2);
+  CurrentTime = T0 + 1;
+  replay_fed_slot_freed();
+  timer_run();                           /* both entries dropped */
+  assert_int_equal(legs, 3);
+  assert_null(slot_waiters);
+  assert_ptr_equal(slot_waiters_tail, &slot_waiters);
+}
+
+/** A leg that the pass lets go at the head of the queue finds nothing to
+ * ask after all, and its catch-up's next leg is a first try inside the
+ * pass: it waits behind the legs the pass has not reached yet, which are
+ * then served in their turn. */
+static void a_next_leg_in_the_pass_waits_behind_the_rest(void **state)
+{
+  static const char *const a[] = { "#a", "#b", NULL };
+  static const char *const c[] = { "#c", NULL };
+
+  (void)state;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a */
+  answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #c */
+  answer[2] = 0;                       /* cl, #a at its turn: nothing to ask */
+  answer[3] = REPLAY_LEG_DEFERRED;     /* cl, #b: behind cl2 */
+  answer[4] = REPLAY_LEG_PENDING;      /* cl2, #c */
+  catchup_of(&cl, a);
+  replay_continue(&cl);
+  catchup_of(&cl2, c);
+  replay_continue(&cl2);
+  assert_int_equal(leg_queued[1], 1);
+
+  CurrentTime = T0 + 1;
+  slot_open = 1;
+  replay_fed_slot_freed();
+  timer_run();
+  assert_int_equal(legs, 5);
+  assert_string_equal(leg_target[2], "#a");
+  assert_int_equal(leg_queued[2], 0);    /* the head */
+  assert_string_equal(leg_target[3], "#b");
+  assert_int_equal(leg_queued[3], 1);    /* cl2 still waits ahead */
+  assert_ptr_equal(leg_client[4], &cl2);
+  assert_int_equal(leg_queued[4], 0);    /* the head now */
+  assert_int_equal(slot_open, 0);        /* cl2 took the slot */
+  assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);
+  assert_null(slot_waiters->next);
+  assert_ptr_equal(slot_waiters_tail, &slot_waiters->next);
+}
+
+/** A leg let go at its deadline while a leg ahead of it still waits (a
+ * longer wait, no slot) is not the head: it is told so, and so takes no
+ * slot ahead of that one. */
+static void at_its_deadline_behind_a_waiter_a_leg_is_told_so(void **state)
+{
+  static const char *const a[] = { "#a", NULL };
+  static const char *const b[] = { "#b", NULL };
+
+  (void)state;
+  timeout = 60;
+  answer[0] = REPLAY_LEG_DEFERRED;     /* cl, #a: waits to T0+60 */
+  answer[1] = REPLAY_LEG_DEFERRED;     /* cl2, #b: waits to T0+5 */
+  answer_flags[2] = REPLAY_PARTIAL | REPLAY_UNASKED;
+  catchup_of(&cl, a);
+  replay_continue(&cl);
+  timeout = 5;
+  catchup_of(&cl2, b);
+  replay_continue(&cl2);
+
+  CurrentTime = T0 + 5;
+  timer_run();
+  assert_int_equal(legs, 3);
+  assert_ptr_equal(leg_client[2], &cl2);
+  assert_int_equal(leg_deadline[2], T0 + 5);
+  assert_int_equal(leg_queued[2], 1);    /* cl waits ahead */
   assert_ptr_equal(findNUser(slot_waiters->yxx), &cl);
   assert_null(slot_waiters->next);
 }
@@ -673,6 +817,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_target_skipped_past_its_wait_still_ran_out, setup, teardown),
     cmocka_unit_test_setup_teardown(a_target_skipped_at_its_deadline_with_a_slot_open, setup, teardown),
     cmocka_unit_test_setup_teardown(two_waiters_one_slot_go_in_order, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_first_try_is_told_of_the_queue, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stale_entry_is_nobody_ahead, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_next_leg_in_the_pass_waits_behind_the_rest, setup, teardown),
+    cmocka_unit_test_setup_teardown(at_its_deadline_behind_a_waiter_a_leg_is_told_so, setup, teardown),
     cmocka_unit_test_setup_teardown(a_suspended_catchup_goes_on_after_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(a_suspended_catchup_past_its_deadline_asks_once, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pm_leg_waits_for_its_own_pair, setup, teardown),

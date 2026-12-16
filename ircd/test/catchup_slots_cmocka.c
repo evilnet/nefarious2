@@ -7,7 +7,10 @@
  * (replay.c) and the timer queue (ircd_events.c) are all the real ones
  * here, so a case can follow a slot from the request that holds it to the
  * leg that waits for it: a wait whose deadline is the very second the
- * requests ahead of it time out is met by the slots they free.
+ * requests ahead of it time out is met by the slots they free; and the
+ * slots go to the legs in the order they came -- a catch-up's next leg, or
+ * a new catch-up's first, takes none while another waits, and an entry
+ * left by a catch-up that is gone holds nobody back.
  *
  * The three files are included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_leg_reserve_cmocka and
@@ -290,6 +293,32 @@ static struct FedRequest *request_of(int i)
   return NULL;
 }
 
+/** The store answers client @a i's request, with nothing: the request
+ * completes as on its last reply -- the completion first, then the slot
+ * is given back. */
+static void store_answers(int i)
+{
+  struct FedRequest *req = request_of(i);
+
+  assert_non_null(req);
+  req->servers_pending = 0;
+  complete_fed_request(req);
+}
+
+/** Take (@a take) or give back the first free or busy slot, as a page of
+ * somebody else would. */
+static void page_slot(int take)
+{
+  int j;
+
+  for (j = 0; j < MAX_FED_REQUESTS; j++)
+    if (take ? !fed_requests[j] : fed_requests[j] == &busy) {
+      fed_requests[j] = take ? &busy : NULL;
+      return;
+    }
+  fail_msg("no slot to %s", take ? "take" : "give back");
+}
+
 /** Was client @a i sent a line holding @a text since the case began? */
 static int was_sent(int i, const char *text)
 {
@@ -422,10 +451,125 @@ static void a_timeout_at_the_deadline_serves_the_waiter(void **state)
   assert_int_equal(fed_free_slots(), MAX_FED_REQUESTS);
 }
 
+/** First come, first served.  48 catch-ups of two channels hold the 48
+ * slots past the reserve.  Holder 0's store answers: its next leg finds
+ * only the reserve free (its own slot is given back after the completion)
+ * and queues.  Holder 1's answer comes in the same read: its next leg
+ * finds the slot holder 0 gave back and must not take it ahead of the
+ * queue -- it used to, and so did every holder after it, channel after
+ * channel, while the queue ran out its wait.  The timer pass then serves
+ * the head. */
+static void a_next_leg_takes_no_slot_ahead_of_the_queue(void **state)
+{
+  static const char *const names[] = { "#a", "#b", NULL };
+  struct ReplayState *rs0, *rs1;
+  int i;
+
+  for (i = 0; i < 48; i++)
+    assert_non_null(request_of((catchup(i, names), i)));
+  rs0 = cli_replay(&cl[0]);
+  rs1 = cli_replay(&cl[1]);
+
+  store_answers(0);
+  assert_null(request_of(0));
+  assert_true(rs0->leg_pending);           /* #b waits */
+  assert_int_equal(rs0->slot_deadline, T0 + 5);
+  assert_int_equal(fed_legs_deferred, 1);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE + 1);
+
+  store_answers(1);
+  assert_null(request_of(1));              /* not ahead of holder 0 */
+  assert_true(rs1->leg_pending);
+  assert_int_equal(fed_legs_deferred, 2);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE + 2);
+  assert_int_equal(lines_sent, 48);
+
+  page_slot(1);                            /* a page takes one of the two */
+  timer_run();                             /* the same second */
+  assert_non_null(request_of(0));          /* the head is served */
+  assert_null(request_of(1));              /* the next still waits */
+  assert_true(rs1->leg_pending);
+  assert_int_equal(lines_sent, 49);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+
+  page_slot(0);                            /* the page is done */
+  replay_fed_slot_freed();
+  timer_run();
+  assert_non_null(request_of(1));
+  assert_int_equal(lines_sent, 50);
+  assert_int_equal(fed_legs_unasked, 0);
+}
+
+/** A whole storm in order.  48 catch-ups of two channels take the 48
+ * slots at second 1000 and a 49th waits; the store is silent.  At 1005
+ * the 48 time out: each holder's next leg queues behind the 49th, and the
+ * pass serves the 49th, then the holders in the order they queued, until
+ * the slots past the reserve are gone -- the last to queue is the one
+ * left waiting, and at its own deadline (1010) it is served by the slots
+ * the second round's timeouts free. */
+static void a_storm_is_served_in_the_order_it_queued(void **state)
+{
+  static const char *const two[] = { "#a", "#b", NULL };
+  static const char *const one[] = { "#a", NULL };
+  int i;
+
+  for (i = 0; i < 48; i++)
+    catchup(i, two);
+  catchup(48, one);
+  assert_int_equal(lines_sent, 48);
+  assert_int_equal(fed_legs_deferred, 1);
+
+  CurrentTime = T0 + 5;
+  timer_run();
+  assert_non_null(request_of(48));         /* the first to wait */
+  for (i = 0; i < 47; i++)
+    assert_non_null(request_of(i));        /* then as they queued */
+  assert_null(request_of(47));             /* the last: no slot left */
+  assert_true(cli_replay(&cl[47])->leg_pending);
+  assert_int_equal(cli_replay(&cl[47])->slot_deadline, T0 + 10);
+  assert_int_equal(fed_free_slots(), FED_SLOTS_RESERVE);
+  assert_int_equal(lines_sent, 96);
+  assert_int_equal(fed_legs_deferred, 49);
+  assert_int_equal(fed_legs_unasked, 0);
+
+  CurrentTime = T0 + 10;
+  timer_run();
+  assert_non_null(request_of(47));         /* asked at its deadline */
+  assert_int_equal(lines_sent, 97);
+  assert_int_equal(fed_legs_unasked, 0);
+  for (i = 0; i < 47; i++)
+    assert_null(cli_replay(&cl[i]));       /* both channels done */
+  assert_null(cli_replay(&cl[48]));
+}
+
+/** An entry left in the queue by a catch-up that is gone (its device was
+ * held, or left) is nobody: a first-try leg that finds a slot open takes
+ * it at once, and does not wait behind the entry for a pass to drop it. */
+static void a_gone_catchups_entry_holds_nobody_back(void **state)
+{
+  static const char *const names[] = { "#a", NULL };
+  int i;
+
+  for (i = 0; i < 48; i++)
+    page_slot(1);
+  assert_true(catchup(0, names)->leg_pending);   /* waits */
+  assert_non_null(slot_waiters);
+  replay_forget(&cl[0]);                         /* gone; its entry stays */
+  assert_non_null(slot_waiters);
+
+  page_slot(0);                                  /* a slot opens */
+  assert_true(catchup(1, names)->leg_pending);
+  assert_non_null(request_of(1));                /* asked at once */
+  assert_int_equal(fed_legs_deferred, 1);        /* only the first waited */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(a_timeout_at_the_deadline_serves_the_waiter, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_next_leg_takes_no_slot_ahead_of_the_queue, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_storm_is_served_in_the_order_it_queued, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_gone_catchups_entry_holds_nobody_back, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
