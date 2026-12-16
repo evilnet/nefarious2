@@ -51,12 +51,42 @@
 struct Client me, his;
 int log_inassert;
 
-static int msgid_off, require_tls;
+static int msgid_off, require_tls, bouncer_on, max_aliases;
 int feature_bool(enum Feature feat)
 {
   if (feat == FEAT_BOUNCER_REQUIRE_TLS)
     return require_tls;
+  if (feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_AUTO_RESUME)
+    return bouncer_on;
   return feat == FEAT_MSGID && !msgid_off;
+}
+int feature_int(enum Feature feat)
+{
+  if (feat != FEAT_BOUNCER_MAX_ALIASES)
+    fail_msg("feature_int(%d) is not answered here", (int)feat);
+  return max_aliases;
+}
+
+/* What a registration's session decision reads besides the sessions: the
+ * clock, the links (none has unread bytes: there is none), the class (no
+ * bouncer class) and the account's stored hold preference. */
+time_t CurrentTime;
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+struct ConnectionClass *get_client_class_conf(struct Client *acptr)
+{
+  return NULL;
+}
+static char hold_pref;   /* '1', '0', or 0 for none stored */
+int metadata_account_get(const char *account, const char *key, char *value)
+{
+  if (strcmp(key, "draft/persistence/hold"))
+    fail_msg("metadata_account_get(%s) is not answered here", key);
+  if (!hold_pref)
+    return -1;
+  value[0] = hold_pref;
+  value[1] = '\0';
+  return 0;
 }
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...) {}
@@ -352,7 +382,10 @@ static void world(unsigned int face_status)
   echo_time_sets = 0;
   last_reply = 0;
   last_reply_to = NULL;
-  require_tls = 0;
+  require_tls = bouncer_on = 0;
+  max_aliases = 4;
+  hold_pref = 0;
+  CurrentTime = 1700000000;
   notes = 0;
   note_to = NULL;
   note_code[0] = note_text[0] = '\0';
@@ -601,6 +634,134 @@ static void a_later_login_is_told_nothing_where_the_rule_does_not_apply(void **s
   assert_int_equal(notes, 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* A registration's session: the real bounce_auto_resume()             */
+/* ------------------------------------------------------------------ */
+
+/** The bouncer on; "dave" has one live session whose primary is the
+ * face, a client of ours, logged in to it. */
+static void a_live_session_of_dave(void)
+{
+  world(0);
+  bouncer_on = 1;
+  a_session_of_dave();
+  dave_session.hs_state = BOUNCE_ACTIVE;
+  strcpy(dave_session.hs_sessid, "sess1");
+  SetAccount(&face.cli);
+  strcpy(face.user.account, "dave");
+}
+
+/** @a f registers logged in to "dave": bounce_auto_resume()'s answer and
+ * the session it names (the call must set it: it starts as rubbish). */
+static int registers(struct fake_client *f, struct BouncerSession **out)
+{
+  time_t since = 0;
+
+  SetAccount(&f->cli);
+  strcpy(f->user.account, "dave");
+  *out = (struct BouncerSession *)f;
+  return bounce_auto_resume(&f->cli, out, &since);
+}
+
+/** BOUNCER_REQUIRE_TLS, a plaintext login at registration to an account
+ * whose session is live here: beside it -- BOUNCE_RESUME_PLAINTEXT, with
+ * the session it is beside -- never a device of it and never refused.
+ * The same when the session has no room for another device, where the
+ * answer used to be the duplicate's refusal.  The decision itself tells
+ * nobody and changes nothing (register_user() sends the NOTE). */
+static void a_plaintext_registration_is_beside_its_accounts_session(void **state)
+{
+  struct BouncerSession *out;
+
+  a_live_session_of_dave();
+  require_tls = 1;
+
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_ptr_equal(out, &dave_session);
+
+  dave_session.hs_alias_count = max_aliases;      /* no room */
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_ptr_equal(out, &dave_session);
+
+  assert_int_equal(notes, 0);
+  assert_ptr_equal(dave_session.hs_client, &face.cli);
+  assert_int_equal(dave_session.hs_state, BOUNCE_ACTIVE);
+  assert_false(IsBouncerAlias(&erin.cli));
+}
+
+/** The controls: a TLS login under the setting, and a plaintext one with
+ * the setting off, become a device of the session; with no room both
+ * are the duplicate that is refused.  Only the plaintext login the
+ * setting keeps out is beside. */
+static void a_login_the_setting_lets_in_is_a_device_or_a_duplicate(void **state)
+{
+  struct BouncerSession *out;
+
+  a_live_session_of_dave();
+  require_tls = 1;
+  SetSSL(&erin.cli);
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_ALIAS_LOCAL);
+  assert_ptr_equal(out, &dave_session);
+  dave_session.hs_alias_count = max_aliases;
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_REJECT_DUPLICATE);
+  assert_ptr_equal(out, &dave_session);
+
+  a_live_session_of_dave();
+  require_tls = 0;
+  assert_false(IsSSL(&erin.cli));
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_ALIAS_LOCAL);
+  assert_ptr_equal(out, &dave_session);
+  dave_session.hs_alias_count = max_aliases;
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_REJECT_DUPLICATE);
+}
+
+/** A session no login can go into -- its primary is logged in to another
+ * account now (a services rename under it) -- is passed over.  A TLS
+ * login registers alone, with no word.  A plaintext one under the setting
+ * is beside it all the same, and is told so: BOUNCE_RESUME_PLAINTEXT with
+ * the account's session. */
+static void a_plaintext_registration_is_beside_a_session_passed_over(void **state)
+{
+  struct BouncerSession *out;
+
+  a_live_session_of_dave();
+  strcpy(face.user.account, "renamed");
+  require_tls = 1;
+
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_ptr_equal(out, &dave_session);
+
+  SetSSL(&erin.cli);
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_NONE);
+  assert_null(out);
+}
+
+/** A plaintext login under the setting to an account with no session.
+ * With hold on for the account it would have made one: it makes none and
+ * is told why (BOUNCE_RESUME_PLAINTEXT, no session to name).  With no
+ * hold stored (and none by default) no login would have made one, so
+ * there is nothing to tell: BOUNCE_RESUME_NONE. */
+static void a_plaintext_registration_without_a_session_makes_none(void **state)
+{
+  struct BouncerSession *out;
+
+  world(0);
+  bouncer_on = 1;
+  require_tls = 1;
+
+  hold_pref = '1';
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_null(out);
+
+  hold_pref = 0;
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_NONE);
+  assert_null(out);
+
+  hold_pref = '0';                                /* opted out */
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_NONE);
+  assert_null(out);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -614,6 +775,10 @@ int main(void)
     cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
     cmocka_unit_test(a_later_plaintext_login_is_told_it_is_beside_once),
     cmocka_unit_test(a_later_login_is_told_nothing_where_the_rule_does_not_apply),
+    cmocka_unit_test(a_plaintext_registration_is_beside_its_accounts_session),
+    cmocka_unit_test(a_login_the_setting_lets_in_is_a_device_or_a_duplicate),
+    cmocka_unit_test(a_plaintext_registration_is_beside_a_session_passed_over),
+    cmocka_unit_test(a_plaintext_registration_without_a_session_makes_none),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

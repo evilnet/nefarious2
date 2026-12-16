@@ -9,6 +9,10 @@
  * a departure makes only for a user with an account or a session id (the
  * suite's users have neither), and the channel hash's add (no case
  * creates a channel by name).
+ * One case does call register_user(), for a login the bouncer puts
+ * beside its account's session, up to the 433 that answers the session's
+ * nick: the seven lookups on that way are the test's own (they fail any
+ * other case); everything past the nick check is still here.
  */
 #include <stdarg.h>
 #include <stddef.h>
@@ -29,14 +33,10 @@ NEVER(authtoken_send_servicelist)
 NEVER(auth_set_nick)
 NEVER(away_apply)
 NEVER(away_notify_channel)
-NEVER(bounce_auto_resume)
 NEVER(bounce_broadcast)
 NEVER(bounce_defer_registration)
 NEVER(bounce_emit_alias_update)
-NEVER(bounce_enabled_for)
 NEVER(bounce_end_asker_applies)
-NEVER(bounce_find_any_session)
-NEVER(bounce_find_best_held)
 NEVER(bounce_find_by_account)
 NEVER(bounce_free_temp_client)
 NEVER(bounce_get_session)
@@ -68,7 +68,6 @@ NEVER(bounce_tls_login_note)
 NEVER(bounce_tls_refused)
 NEVER(cap_sasl_registered)
 NEVER(clear_privs)
-NEVER(client_get_default_umode)
 NEVER(client_get_hidehostcomponents)
 NEVER(client_set_privs)
 NEVER(count_unknowns_underflow)
@@ -77,7 +76,6 @@ NEVER(fakelag_grant)
 NEVER(find_except_conf)
 NEVER(find_shost_conf)
 NEVER(get_client_class)
-NEVER(get_client_class_conf)
 NEVER(get_client_conf)
 NEVER(hAddChannel)
 NEVER(hidehost_ipv4)
@@ -92,7 +90,6 @@ NEVER(metadata_announce_registered)
 NEVER(metadata_burst_self_to_client)
 NEVER(metadata_client_memory_set)
 NEVER(metadata_load_account)
-NEVER(metadata_load_account_ex)
 NEVER(metadata_mode_sync_restore)
 NEVER(metadata_prereg_move)
 NEVER(motd_signon)

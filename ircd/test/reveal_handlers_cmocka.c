@@ -91,6 +91,8 @@
 #include "metadata_sync.h"
 #include "struct.h"
 #include "querycmds.h"
+#include "bouncer_session.h"
+#include "hash.h"
 
 /* ------------------------------------------------------------------ */
 /* The lines                                                           */
@@ -2677,6 +2679,93 @@ static void clearmode_of_other_modes_returns_nobody(void **state)
   assert_null(find_member_link(z, &dev.cli));
 }
 
+/* ------------------------------------------------------------------ */
+/* A registration beside a session (BOUNCER_REQUIRE_TLS)               */
+/* ------------------------------------------------------------------ */
+
+/* What register_user() asks on its way to a registration's session, for
+ * the one case that registers a connection (registering): no class, no
+ * default modes, the bouncer on, nothing to revive, and
+ * bounce_auto_resume()'s answer as the case set it.  Any other case that
+ * reaches one of these fails. */
+static int registering, resume_answer, resume_calls;
+static struct BouncerSession *resume_session;
+#define ONLY_REGISTERING() \
+  do { if (!registering) fail_msg("%s called", __func__); } while (0)
+void metadata_load_account_ex(struct Client *cptr, const char *account,
+                              int scrub)
+{ ONLY_REGISTERING(); }
+struct ConnectionClass *get_client_class_conf(struct Client *acptr)
+{ ONLY_REGISTERING(); return NULL; }
+const char *client_get_default_umode(const struct Client *sptr)
+{ ONLY_REGISTERING(); return NULL; }
+int bounce_enabled_for(struct Client *cptr)
+{ ONLY_REGISTERING(); return 1; }
+struct BouncerSession *bounce_find_best_held(const char *account)
+{ ONLY_REGISTERING(); return NULL; }
+struct BouncerSession *bounce_find_any_session(const char *account)
+{ ONLY_REGISTERING(); return NULL; }
+int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
+                       time_t *out_since_time)
+{
+  ONLY_REGISTERING();
+  resume_calls++;
+  *out_session = resume_session;
+  return resume_answer;
+}
+
+/** BOUNCER_REQUIRE_TLS: a plaintext login that bounce_auto_resume() puts
+ * beside its account's session (BOUNCE_RESUME_PLAINTEXT, with that
+ * session), asking for the session's own nick, which the primary holds.
+ * It is not refused for being plaintext -- no exit (exit_client() fails
+ * this suite) -- and it does not register as a second "dave": 433, its
+ * nick cleared, the connection back to the unregistered one it was, to
+ * wait for another NICK.  No NOTE on this run (bounce_tls_login_note()
+ * fails the case): it is told on the run that registers it.  Nothing of
+ * the session is touched or kept (the pointer is never read). */
+static void a_login_beside_a_session_asking_for_its_nick_gets_433(void **state)
+{
+  static struct fake_client login;
+  int i, rc;
+
+  user_init(&prim, &me, "dave", "AAB");      /* the session's primary */
+  user_init(&login, &me, "dave", "AAC");
+  for (i = 0; i < 8; i++)                    /* its nick is held unhashed */
+    if (users[i] == &login.cli)
+      users[i] = NULL;
+  cli_status(&login.cli) = STAT_UNKNOWN;
+  SetAccount(&login.cli);
+  strcpy(login.user.account, "dave");
+  assert_false(IsSSL(&login.cli));
+  assert_ptr_equal(FindClient("dave"), &prim.cli);
+  memset(&UserStats, 0, sizeof(UserStats));
+  UserStats.unknowns = 1;                    /* the connection itself */
+  UserStats.local_clients_max = UserStats.clients_max = 100;   /* no record */
+  UserStats.local_announced_clients_max = 100;
+  UserStats.announced_clients_max = 100;
+
+  registering = 1;
+  resume_calls = 0;
+  resume_answer = BOUNCE_RESUME_PLAINTEXT;
+  /* never read by this route: a pointer nothing may follow */
+  resume_session = (struct BouncerSession *)&resume_calls;
+  rc = register_user(&login.cli, &login.cli);
+  registering = 0;
+
+  assert_int_equal(rc, 0);
+  assert_int_equal(resume_calls, 1);
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_NICKNAMEINUSE);
+  assert_string_equal(cli_name(&login.cli), "");
+  assert_int_equal(cli_status(&login.cli), STAT_UNKNOWN);
+  assert_int_equal(UserStats.unknowns, 1);   /* the counts it took, given back */
+  assert_int_equal(UserStats.local_clients, 0);
+  assert_int_equal(UserStats.clients, 0);
+  assert_false(IsBouncerAlias(&login.cli));
+  assert_ptr_equal(FindClient("dave"), &prim.cli);
+  assert_int_equal(nlines, 0);               /* nobody else heard a thing */
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2742,6 +2831,7 @@ int main(void)
     cmocka_unit_test_setup(clearmode_z_returns_the_devices, setup),
     cmocka_unit_test_setup(clearmode_z_tagged_names_the_join_after_its_line, setup),
     cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
+    cmocka_unit_test_setup(a_login_beside_a_session_asking_for_its_nick_gets_433, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

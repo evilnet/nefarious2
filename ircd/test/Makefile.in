@@ -1057,10 +1057,16 @@ reveal_handlers_cmocka: $(REVEAL_HANDLERS_CMOCKA_OBJS)
 # sent when it is filed into a channel (the ircd's printf formats its
 # time), and bounce_visibility_membership(), a BX V: a plaintext device
 # is not filed into a +Z channel.
+# And bounce_auto_resume(), the session a registration goes into, up to
+# its answer: the chooser and the route are the real ones
+# (bouncer_wire.o); what the answer would go on to do (make, attach,
+# revive, end or store a session) is in swap_kick_stubs.o, out of reach
+# of the headers, each failing the case if called.
 # -Wno-unused: bouncer_session.c has locals only -Wall names, which the
 # ircd's own build does not pass.
-SWAP_KICK_CMOCKA_OBJS = swap_kick_cmocka.o rv_m_burst.o ../ircd_string.o \
-	../ircd_snprintf.o
+SWAP_KICK_CMOCKA_OBJS = swap_kick_cmocka.o swap_kick_stubs.o rv_m_burst.o \
+	../bouncer_wire.o ../bouncer_rebind_auth.o ../account_id.o \
+	../ircd_string.o ../ircd_snprintf.o
 swap_kick_cmocka.o: ${srcdir}/swap_kick_cmocka.c ../bouncer_session.c
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/swap_kick_cmocka.c
 
