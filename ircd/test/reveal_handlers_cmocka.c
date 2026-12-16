@@ -42,6 +42,11 @@
  * status, not by its own alias membership's (which may be stale), for
  * TOPIC under +t, KICK and MODE; an orphan device, or one whose primary
  * is not in the channel, has none.
+ *
+ * And +Z with a session's plaintext devices in the channel (#165): a
+ * MODE +Z takes each plaintext device's alias membership out, on its own
+ * server with a PART and a NOTICE, and leaves the primary, its TLS
+ * devices and everybody else in.
  */
 #include "config.h"
 
@@ -183,11 +188,14 @@ int log_inassert;
 
 static int join_on_removedelay;
 static int msgid_off;
+static int chmode_z;      /* FEAT_CHMODE_Z: a TLS user may set +Z */
 int feature_bool(enum Feature feat)
 {
   switch (feat) {
   case FEAT_MSGID:
     return !msgid_off;
+  case FEAT_CHMODE_Z:
+    return chmode_z;
   case FEAT_CHATHISTORY_STORE:
   case FEAT_P10_MESSAGE_TAGS:
   case FEAT_CAP_server_time:
@@ -531,6 +539,7 @@ static int setup(void **state)
   hlc_init(1);
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
+  chmode_z = 0;
   msgid_off = store_on = nrows = 0;
   memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
@@ -2128,6 +2137,134 @@ static void ops_line_reaches_a_device_by_its_primarys_op(void **state)
   assert_false(channel_member_skipped(&watcher.cli, dm, SKIP_NONVOICES));
 }
 
+/* ------------------------------------------------------------------ */
+/* +Z and a session's plaintext devices (#165)                          */
+/* ------------------------------------------------------------------ */
+
+static struct fake_client tdev, rdev;
+
+/** A member through the real add_user_to_channel(): the lists are linked
+ * both ways and the channel's counts move, as a removal needs. */
+static struct Membership *really_join(struct Channel *ch,
+                                      struct fake_client *f,
+                                      unsigned int status)
+{
+  add_user_to_channel(ch, &f->cli, status, 0);
+  return find_member_link(ch, &f->cli);
+}
+
+/** @a f, a device of the session whose primary is prim, on @a server,
+ * on TLS or not. */
+static void session_device(struct fake_client *f, struct Client *server,
+                           const char *yxx, int tls)
+{
+  user_init(f, server, "user", yxx);
+  SetFlag(&f->cli, FLAG_BOUNCER_ALIAS);
+  f->user.alias_primary = &prim.cli;
+  if (tls)
+    SetFlag(&f->cli, FLAG_SSL);
+}
+
+/** A session of ours: its primary prim (TLS), a plaintext device dev and
+ * a TLS device tdev here, and another server's plaintext device rdev.
+ * The watcher is on TLS too. */
+static void session_world(void)
+{
+  SetFlag(&watcher.cli, FLAG_SSL);
+  user_init(&prim, &me, "user", "AAP");
+  SetFlag(&prim.cli, FLAG_SSL);
+  session_device(&dev, &me, "AAD", 0);
+  session_device(&tdev, &me, "AAT", 1);
+  session_device(&rdev, &peer, "AAR", 0);
+}
+
+/** How many lines were made for @a to alone with @a needle in them. */
+static int lines_for(struct fake_client *to, const char *needle)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (line_to[i] == &to->cli && strstr(lines[i], needle))
+      n++;
+  return n;
+}
+
+/** MODE #z +Z by the session's primary, an op on TLS, with all of its
+ * devices in the channel: the two plaintext devices leave it -- ours is
+ * told by a PART under its own face and a NOTICE, the other server's is
+ * told nothing here -- and the primary, its TLS device and the watcher
+ * stay.  The device that left is not sent the MODE. */
+static void plus_z_drops_a_plaintext_device_alone(void **state)
+{
+  struct Channel *z = chan_new("#z", 0, 0);
+  char chname[] = "#z", modes[] = "+Z";
+  char *parv[] = { "", chname, modes, NULL };
+
+  session_world();
+  really_join(z, &watcher, 0);
+  really_join(z, &prim, CHFL_CHANOP);
+  really_join(z, &dev, CHFL_ALIAS | CHFL_CHANOP);
+  really_join(z, &tdev, CHFL_ALIAS | CHFL_CHANOP);
+  really_join(z, &rdev, CHFL_ALIAS | CHFL_CHANOP);
+  chmode_z = 1;
+
+  m_mode(&prim.cli, &prim.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_true(z->mode.exmode & EXMODE_SSLONLY);
+  assert_null(find_member_link(z, &dev.cli));
+  assert_null(find_member_link(z, &rdev.cli));
+  assert_non_null(find_member_link(z, &prim.cli));
+  assert_non_null(find_member_link(z, &tdev.cli));
+  assert_non_null(find_member_link(z, &watcher.cli));
+  assert_int_equal(z->users, 2);
+  assert_int_equal(z->aliases, 1);
+
+  assert_int_equal(lines_for(&dev, "user!user@host.test PART #z :"), 1);
+  assert_int_equal(lines_for(&dev, " NOTICE user :Left #z "), 1);
+  assert_int_equal(lines_for(&dev, " MODE #z "), 0);
+  /* nothing for the other server's device, and nothing on the wire but
+   * the MODE itself */
+  assert_int_equal(lines_having(" PART #z"), 1);
+  assert_int_equal(lines_having(" P #z"), 0);
+  assert_int_equal(lines_having(" L #z"), 0);
+  assert_non_null(any_line("ABAAP M #z +Z"));
+  /* the channel is told the MODE */
+  assert_non_null(any_line("user!user@host.test MODE #z +Z"));
+}
+
+/** A device that has just become one (a demoted face, another server's
+ * client a BX C made a device) leaves each +Z channel it may not be in
+ * as a plaintext device, and no other. */
+static void new_plaintext_device_leaves_its_plus_z_channels_only(void **state)
+{
+  struct Channel *z = chan_new("#z", 0, EXMODE_SSLONLY);
+  struct Channel *p = chan_new("#p", 0, 0);
+  struct Channel *o = chan_new("#o", 0, EXMODE_SSLONLY);
+
+  session_world();
+  really_join(z, &prim, 0);
+  really_join(p, &prim, 0);
+  really_join(z, &dev, CHFL_ALIAS);
+  really_join(p, &dev, CHFL_ALIAS);
+  /* +Z, and its primary not in it: not this rule's to remove */
+  really_join(o, &watcher, 0);
+  really_join(o, &dev, CHFL_ALIAS);
+  really_join(z, &tdev, CHFL_ALIAS);
+
+  sslonly_drop_device_memberships(&dev.cli);
+  sslonly_drop_device_memberships(&tdev.cli);
+
+  assert_null(find_member_link(z, &dev.cli));
+  assert_non_null(find_member_link(p, &dev.cli));
+  assert_non_null(find_member_link(o, &dev.cli));
+  assert_non_null(find_member_link(z, &tdev.cli));
+  assert_non_null(find_member_link(z, &prim.cli));
+  assert_int_equal(lines_for(&dev, " PART #z :"), 1);
+  assert_int_equal(lines_having(" PART #"), 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2181,6 +2318,8 @@ int main(void)
     cmocka_unit_test_setup(cprivmsg_refused_before_silence, setup),
     cmocka_unit_test_setup(ops_line_skips_a_device_with_a_stale_op, setup),
     cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
+    cmocka_unit_test_setup(plus_z_drops_a_plaintext_device_alone, setup),
+    cmocka_unit_test_setup(new_plaintext_device_leaves_its_plus_z_channels_only, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
