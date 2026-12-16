@@ -1,0 +1,836 @@
+/*
+ * webpush_handlers_cmocka.c - the WEBPUSH command, the WP server token
+ * and the hourly maintenance pass, against a fake network.
+ *
+ * This includes the REAL m_webpush.c (so its static parts -- the receive
+ * side, the maintenance pass, the key ring -- can be driven directly),
+ * compiled with -ffunction-sections and linked with --gc-sections, over
+ * the REAL ../webpush_store.o on the in-memory storage fake (fake_db.o;
+ * db_env_open is wrapped to hand out a fake env), with the real record,
+ * expiry, key ring and endpoint helpers and the ircd's own printf.  The
+ * send layer records instead of sending; the features, the clock and the
+ * crypto table are the test's.
+ *
+ * The fake network: this server "irc.test", two fork servers linked to it
+ * (peer1, peer2: IRCv3-aware) and one that is not (legacy), and local
+ * users made per test.
+ *
+ *  - WEBPUSH REGISTER / UNREGISTER / LIST: who may call, what is stored,
+ *    what the client and the peers are told, the FAIL codes;
+ *  - WP R / WP B / WP U from a peer: what is stored, dropped and relayed;
+ *  - the maintenance pass: which records it removes;
+ *  - webpush_forget_account().
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "db_cursor.h"
+#include "db_env.h"
+#include "db_txn.h"
+#include "db_types.h"
+#include "fake_db.h"
+
+#include "../m_webpush.c"
+
+#include "list.h"
+#include "struct.h"
+
+/* ====================================================================
+ * Globals the code under test expects
+ * ==================================================================== */
+
+struct Client me;
+time_t CurrentTime;
+int kc_transport_ready = 1;
+int log_inassert;
+
+#define NOW 1800000000LL
+#define DAY 86400LL
+
+/* ====================================================================
+ * The settings
+ * ==================================================================== */
+
+static int feat_expire;             /**< WEBPUSH_EXPIRE */
+static int feat_max_registrations;  /**< WEBPUSH_MAX_REGISTRATIONS */
+
+int feature_int(enum Feature feat)
+{
+  switch (feat) {
+  case FEAT_WEBPUSH_EXPIRE:            return feat_expire;
+  case FEAT_WEBPUSH_MAX_REGISTRATIONS: return feat_max_registrations;
+  default:                             return 0;
+  }
+}
+
+int feature_bool(enum Feature feat) { (void)feat; return 1; }
+const char *feature_str(enum Feature feat) { (void)feat; return ""; }
+
+/* ====================================================================
+ * What the code under test did
+ * ==================================================================== */
+
+#define LINE 1200
+#define MAXREC 96
+
+struct Sent {
+  struct Client *to;            /* the local connection the line went to */
+  char text[LINE];
+};
+
+static struct Sent sent[MAXREC];
+static int nsent;
+static int nwarnings;           /* log lines at L_WARNING or worse */
+
+static void record_sent(struct Client *to, const char *text)
+{
+  assert_true(nsent < MAXREC);
+  sent[nsent].to = to;
+  snprintf(sent[nsent].text, LINE, "%s", text);
+  nsent++;
+}
+
+/** How many lines went to @a to. */
+static int sent_count_to(struct Client *to)
+{
+  int i, count = 0;
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to)
+      count++;
+  return count;
+}
+
+/** The @a nth (from 0) line that went to @a to, or "" when there are
+ * fewer. */
+static const char *sent_to(struct Client *to, int nth)
+{
+  int i;
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to && nth-- == 0)
+      return sent[i].text;
+  return "";
+}
+
+static void forget(void)
+{
+  nsent = 0;
+  nwarnings = 0;
+}
+
+/* ====================================================================
+ * The send layer and the rest of the ircd m_webpush.c reaches
+ * ==================================================================== */
+
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...)
+{
+  (void)subsys; (void)flags; (void)fmt;
+  if (severity <= L_WARNING)
+    nwarnings++;
+}
+
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{
+  char buf[LINE];
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(NULL, buf, sizeof(buf), pattern, vl);
+  va_end(vl);
+  record_sent(to, buf);
+}
+
+/* As the real one: every IRCv3-aware link except the one @a one is
+ * reached through, and none that is still burst-gated.  The line is
+ * recorded from its token on ("WP R ..."). */
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  struct DLink *lp;
+  (void)from; (void)cmd;
+
+  for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+    struct VarData vd;
+    char buf[LINE];
+
+    if (one && lp->value.cptr == cli_from(one))
+      continue;
+    if (!IsIRCv3Aware(lp->value.cptr) || IsBurstGated(lp->value.cptr))
+      continue;
+    vd.vd_format = pattern;
+    va_start(vd.vd_args, pattern);
+    ircd_snprintf(NULL, buf, sizeof(buf), "%s %v", tok, &vd);
+    va_end(vd.vd_args);
+    record_sent(lp->value.cptr, buf);
+  }
+}
+
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  struct VarData vd;
+  char buf[LINE];
+  (void)from; (void)cmd;
+
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  ircd_snprintf(NULL, buf, sizeof(buf), "%s %v", tok, &vd);
+  va_end(vd.vd_args);
+  record_sent(cli_from(to), buf);
+}
+
+int send_reply(struct Client *to, int reply, ...)
+{
+  (void)to; (void)reply;
+  return 0;
+}
+
+void sendto_opmask_butone(struct Client *one, unsigned int mask,
+                          const char *pattern, ...)
+{
+  (void)one; (void)mask; (void)pattern;
+}
+
+struct Client *hSeekClient(const char *name, int TMask)
+{
+  (void)name; (void)TMask;
+  return NULL;
+}
+
+struct Timer *timer_init(struct Timer *timer) { return timer; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value)
+{
+  (void)timer; (void)call; (void)data; (void)type; (void)value;
+}
+
+void add_isupport_s(const char *name, const char *value) { (void)name; (void)value; }
+void del_isupport(const char *name) { (void)name; }
+void send_isupport_update(void) {}
+void set_vapid_pubkey(const char *key) { (void)key; }
+
+/* The crypto table (webpush.c): one key, always loaded. */
+#define KEYID "BTestKeyId"
+const char *webpush_get_vapid_pubkey(void) { return KEYID; }
+int webpush_set_current_key(const char *id) { (void)id; return 0; }
+int webpush_key_load(const unsigned char *privkey, size_t privkey_len,
+                     const char *expect_id, char *id_out, size_t id_size)
+{
+  (void)privkey; (void)privkey_len; (void)expect_id; (void)id_out; (void)id_size;
+  return 0;
+}
+void webpush_key_unload(const char *id) { (void)id; }
+int webpush_key_loaded(const char *id) { (void)id; return 1; }
+int webpush_key_generate(unsigned char *priv_out, size_t *priv_len,
+                         char *id_out, size_t id_size)
+{
+  (void)priv_out; (void)priv_len; (void)id_out; (void)id_size;
+  return -1;
+}
+
+/* ====================================================================
+ * The store
+ * ==================================================================== */
+
+static struct db_env *env;
+
+int __wrap_db_env_open(const char *path, const struct db_env_opts *opts,
+                       unsigned int max_cfs, struct db_env **out)
+{
+  (void)path; (void)opts; (void)max_cfs;
+  env = fake_db_new();
+  *out = env;
+  return env ? DB_OK : DB_ERR_OTHER;
+}
+
+void db_cf_close(struct db_env *e, struct db_cf *cf) { (void)e; (void)cf; }
+const char *db_strerror(int rc) { (void)rc; return "fake"; }
+
+/** Put a record straight into the store. */
+static void have(const char *account, const char *endpoint, long long armed)
+{
+  char stored[1024];
+
+  if (armed > 0)
+    snprintf(stored, sizeof(stored), "%s|P256|AUTH|%lld|" KEYID, endpoint, armed);
+  else
+    snprintf(stored, sizeof(stored), "%s|P256|AUTH", endpoint);
+  assert_int_equal(webpush_store_add(account, stored), 0);
+}
+
+/** The stored record of @a account's @a endpoint, or "" when it has none. */
+static const char *record_of(const char *account, const char *endpoint)
+{
+  static char out[1024];
+
+  if (webpush_store_get(account, endpoint, out, sizeof(out)) != 0)
+    out[0] = '\0';
+  return out;
+}
+
+static int holds(const char *account, const char *endpoint)
+{
+  return record_of(account, endpoint)[0] != '\0';
+}
+
+/** The id WEBPUSH LIST shows for @a endpoint. */
+static const char *id_of(const char *endpoint)
+{
+  static char id[WEBPUSH_SUB_ID_LEN + 1];
+
+  assert_int_equal(webpush_sub_id(endpoint, id), 0);
+  return id;
+}
+
+/* ====================================================================
+ * The fake network
+ * ==================================================================== */
+
+#define MAXOBJ 16
+static struct Client *made[MAXOBJ];
+static int nmade;
+static struct Connection me_con;
+static struct Server me_serv;
+static struct Client *peer1, *peer2, *legacy;
+
+static struct Client *fake_client(const char *name, int status)
+{
+  struct Client *c = calloc(1, sizeof(*c));
+
+  assert_non_null(c);
+  assert_true(nmade < MAXOBJ);
+  made[nmade++] = c;
+  cli_connect(c) = calloc(1, sizeof(struct Connection));
+  assert_non_null(cli_connect(c));
+  con_client(cli_connect(c)) = c;
+  ircd_strncpy(cli_name(c), name, sizeof(c->cli_name));
+  cli_status(c) = status;
+  return c;
+}
+
+/** A server linked directly to this one; @a v3 for a fork server. */
+static struct Client *linked(const char *name, int v3)
+{
+  struct Client *c = fake_client(name, STAT_SERVER);
+  struct DLink *dl = calloc(1, sizeof(*dl));
+
+  assert_non_null(dl);
+  cli_serv(c) = calloc(1, sizeof(struct Server));
+  assert_non_null(cli_serv(c));
+  cli_serv(c)->up = &me;
+  if (v3)
+    SetIRCv3Aware(c);
+  dl->value.cptr = c;
+  dl->next = cli_serv(&me)->down;
+  cli_serv(&me)->down = dl;
+  return c;
+}
+
+/** A local user holding draft/webpush, logged in to @a account (NULL:
+ * not logged in). */
+static struct Client *user(const char *nick, const char *account)
+{
+  struct Client *c = fake_client(nick, STAT_USER);
+
+  cli_user(c) = calloc(1, sizeof(struct User));
+  assert_non_null(cli_user(c));
+  cli_user(c)->server = &me;
+  ircd_strncpy(cli_user(c)->username, "user", sizeof(cli_user(c)->username));
+  ircd_strncpy(cli_user(c)->host, "host.example", sizeof(cli_user(c)->host));
+  if (account) {
+    ircd_strncpy(cli_user(c)->account, account, sizeof(cli_user(c)->account));
+    SetAccount(c);
+  }
+  CapSet(cli_active(c), CAP_DRAFT_WEBPUSH);
+  CapSet(cli_active_own(c), CAP_DRAFT_WEBPUSH);
+  return c;
+}
+
+/** WEBPUSH <sub> [a [b]] from local client @a c. */
+static void webpush(struct Client *c, const char *sub, const char *a,
+                    const char *b)
+{
+  char p0[8] = "WEBPUSH", p1[32], p2[LINE], p3[LINE];
+  char *parv[5] = { p0, p1, p2, p3, NULL };
+  int parc = 1;
+
+  if (sub) { snprintf(p1, sizeof(p1), "%s", sub); parc = 2; }
+  if (a)   { snprintf(p2, sizeof(p2), "%s", a);   parc = 3; }
+  if (b)   { snprintf(p3, sizeof(p3), "%s", b);   parc = 4; }
+  forget();
+  m_webpush(c, c, parc, parv);
+}
+
+/** A WP line from fork server @a from: @a line is its parameters, split
+ * at spaces ("R alice https://e P A 123 KEY"). */
+static void wp(struct Client *from, const char *line)
+{
+  char buf[LINE], name[8] = "AB";
+  char *parv[16];
+  int parc = 1;
+  char *p;
+
+  snprintf(buf, sizeof(buf), "%s", line);
+  parv[0] = name;
+  for (p = strtok(buf, " "); p && parc < 15; p = strtok(NULL, " "))
+    parv[parc++] = p;
+  parv[parc] = NULL;
+  forget();
+  ms_webpush(from, from, parc, parv);
+}
+
+/** The hourly maintenance pass. */
+static void maintenance(void)
+{
+  forget();
+  webpush_maintenance(NULL);
+}
+
+static int setup(void **state)
+{
+  struct webpush_key key;
+  (void)state;
+
+  memset(&me, 0, sizeof(me));
+  memset(&me_con, 0, sizeof(me_con));
+  memset(&me_serv, 0, sizeof(me_serv));
+  cli_connect(&me) = &me_con;
+  con_client(&me_con) = &me;
+  cli_serv(&me) = &me_serv;
+  cli_status(&me) = STAT_ME;
+  ircd_strncpy(cli_name(&me), "irc.test", sizeof(me.cli_name));
+  CurrentTime = NOW;
+  feat_expire = 0;
+  feat_max_registrations = 30;
+
+  legacy = linked("legacy.test", 0);
+  peer2 = linked("peer2.test", 1);
+  peer1 = linked("peer1.test", 1);
+
+  env = NULL;
+  assert_int_equal(webpush_store_init("webpush"), 0);
+  assert_non_null(env);
+
+  /* A loaded ring with one current key: the maintenance pass sweeps
+   * instead of setting up. */
+  memset(&key, 0, sizeof(key));
+  ircd_strncpy(key.id, KEYID, sizeof(key.id));
+  key.created = NOW - 1000;
+  ircd_strncpy(key.origin, "irc.test", sizeof(key.origin));
+  webpush_keyring_init(&wp_ring);
+  assert_int_equal(webpush_keyring_add(&wp_ring, &key), 1);
+  wp_ring_loaded = 1;
+
+  memset(wp_subs_cache, 0, sizeof(wp_subs_cache));
+  forget();
+  return 0;
+}
+
+static int teardown(void **state)
+{
+  struct DLink *lp, *next;
+  (void)state;
+
+  webpush_store_shutdown();
+  fake_db_free(env);
+  env = NULL;
+  for (lp = me_serv.down; lp; lp = next) {
+    next = lp->next;
+    free(lp);
+  }
+  while (nmade > 0) {
+    struct Client *c = made[--nmade];
+    free(cli_user(c));
+    free(cli_serv(c));
+    free(cli_connect(c));
+    free(c);
+  }
+  return 0;
+}
+
+#define EP1 "https://push.example/one"
+#define EP2 "https://push.example/two"
+#define KEYS "p256dh=PPPP;auth=AAAA"
+
+/* ====================================================================
+ * WEBPUSH from a client
+ * ==================================================================== */
+
+/** Without draft/webpush, without a subcommand, with one it does not
+ * know: one FAIL each, nothing stored, nothing to the peers. */
+static void needs_the_capability_and_a_subcommand(void **state)
+{
+  struct Client *a = user("a", "alice");
+  (void)state;
+
+  CapClr(cli_active(a), CAP_DRAFT_WEBPUSH);
+  webpush(a, "REGISTER", EP1, KEYS);
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test FAIL WEBPUSH INVALID_PARAMS * "
+                      ":You must enable the draft/webpush capability");
+  assert_false(holds("alice", EP1));
+
+  CapSet(cli_active(a), CAP_DRAFT_WEBPUSH);
+  webpush(a, NULL, NULL, NULL);
+  assert_int_equal(nsent, 1);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS * :Usage"));
+
+  webpush(a, "FROB", NULL, NULL);
+  assert_int_equal(nsent, 1);
+  assert_non_null(strstr(sent_to(a, 0),
+                         "FAIL WEBPUSH INVALID_PARAMS FROB :Unknown subcommand"));
+}
+
+/** REGISTER stores "endpoint|p256dh|auth|<now>|<key>", tells every fork
+ * link (and no other), and echoes the endpoint. */
+static void register_stores_tells_the_peers_and_echoes(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char want[LINE];
+  (void)state;
+
+  webpush(a, "REGISTER", EP1, KEYS);
+
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("alice", EP1), want);
+
+  snprintf(want, sizeof(want), "WP R alice " EP1 " PPPP AAAA %lld " KEYID, NOW);
+  assert_int_equal(sent_count_to(peer1), 1);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_string_equal(sent_to(peer2, 0), want);
+  assert_int_equal(sent_count_to(legacy), 0);
+
+  assert_int_equal(sent_count_to(a), 1);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH REGISTER " EP1);
+}
+
+/** What REGISTER refuses: no login, an endpoint that is not an HTTPS
+ * URL, keys it cannot read or that hold the record's separator, and a
+ * registration past the account's cap (never a held endpoint's). */
+static void register_refusals(void **state)
+{
+  struct Client *a = user("a", "alice"), *n = user("n", NULL);
+  (void)state;
+
+  webpush(n, "REGISTER", EP1, KEYS);
+  assert_non_null(strstr(sent_to(n, 0), "FAIL WEBPUSH ACCOUNT_REQUIRED REGISTER :"));
+
+  webpush(a, "REGISTER", "http://push.example/one", KEYS);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS REGISTER :"));
+
+  webpush(a, "REGISTER", EP1, "p256dh=PPPP");
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS REGISTER :"));
+
+  webpush(a, "REGISTER", EP1, "p256dh=PPPP;auth=AAAA|9999999999");
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS REGISTER :"));
+  assert_false(holds("alice", EP1));
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  feat_max_registrations = 1;
+  webpush(a, "REGISTER", EP1, KEYS);
+  assert_true(holds("alice", EP1));
+  webpush(a, "REGISTER", EP2, KEYS);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test FAIL WEBPUSH MAX_REGISTRATIONS REGISTER " EP2
+                      " :This account already has 1 push registrations");
+  assert_false(holds("alice", EP2));
+  webpush(a, "REGISTER", EP1, KEYS);              /* re-arming is not a new one */
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH REGISTER " EP1);
+}
+
+/** UNREGISTER <endpoint>: removed here, the peers told, the endpoint
+ * echoed -- also when it was not registered (draft/webpush). */
+static void unregister_by_endpoint(void **state)
+{
+  struct Client *a = user("a", "alice"), *n = user("n", NULL);
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_false(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_non_null(strstr(sent_to(peer1, 0), "WP U alice " EP1));
+  assert_int_equal(sent_count_to(legacy), 0);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER " EP1);
+
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER " EP1);
+
+  webpush(a, "UNREGISTER", NULL, NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INVALID_PARAMS UNREGISTER :"));
+
+  webpush(n, "UNREGISTER", EP2, NULL);
+  assert_non_null(strstr(sent_to(n, 0), "FAIL WEBPUSH ACCOUNT_REQUIRED UNREGISTER :"));
+  assert_true(holds("alice", EP2));
+}
+
+/** LIST: one line per subscription of the caller's account -- id, arming
+ * time, endpoint -- then the end line; nothing of another account's; an
+ * endpoint the line cannot hold whole is shown as "*". */
+static void list_shows_the_callers_subscriptions(void **state)
+{
+  struct Client *a = user("a", "alice"), *b = user("b", "bob"),
+                *n = user("n", NULL);
+  char want[LINE], longep[600];
+  int i, seen1 = 0, seen2 = 0;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, 0);            /* a record from before arming times */
+
+  webpush(a, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(a), 3);
+  for (i = 0; i < 2; i++) {
+    snprintf(want, sizeof(want), ":irc.test WEBPUSH LIST %s %lld " EP1,
+             id_of(EP1), NOW - 10);
+    if (0 == strcmp(sent_to(a, i), want))
+      seen1++;
+    snprintf(want, sizeof(want), ":irc.test WEBPUSH LIST %s 0 " EP2, id_of(EP2));
+    if (0 == strcmp(sent_to(a, i), want))
+      seen2++;
+  }
+  assert_int_equal(seen1, 1);
+  assert_int_equal(seen2, 1);
+  assert_string_equal(sent_to(a, 2), ":irc.test WEBPUSH LIST *");
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  webpush(b, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(b), 1);
+  assert_string_equal(sent_to(b, 0), ":irc.test WEBPUSH LIST *");
+
+  webpush(n, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(n), 1);
+  assert_non_null(strstr(sent_to(n, 0), "FAIL WEBPUSH ACCOUNT_REQUIRED LIST :"));
+
+  /* ":irc.test WEBPUSH LIST <id> <armed> " leaves 457 bytes of the line. */
+  memset(longep, 'x', sizeof(longep));
+  memcpy(longep, "https://push.example/", 21);
+  longep[458] = '\0';
+  have("bob", longep, NOW - 10);
+  webpush(b, "LIST", NULL, NULL);
+  snprintf(want, sizeof(want), ":irc.test WEBPUSH LIST %s %lld *", id_of(longep),
+           NOW - 10);
+  assert_string_equal(sent_to(b, 0), want);
+}
+
+/** UNREGISTER <id> (either case) drops the subscription LIST showed
+ * under it and echoes its endpoint; an id that names nothing is refused;
+ * UNREGISTER * drops every one and is echoed as such. */
+static void unregister_by_id_and_all(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char id[WEBPUSH_SUB_ID_LEN + 1], want[LINE];
+  int i;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+  have("bob", EP1, NOW - 10);
+
+  ircd_strncpy(id, id_of(EP1), sizeof(id));
+  for (i = 0; id[i]; i++)
+    if (id[i] >= 'a' && id[i] <= 'f')
+      id[i] = (char)(id[i] - 'a' + 'A');
+  webpush(a, "UNREGISTER", id, NULL);
+  assert_false(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_true(holds("bob", EP1));
+  assert_non_null(strstr(sent_to(peer1, 0), "WP U alice " EP1));
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER " EP1);
+
+  webpush(a, "UNREGISTER", id, NULL);
+  snprintf(want, sizeof(want),
+           ":irc.test FAIL WEBPUSH INVALID_PARAMS UNREGISTER %s "
+           ":No push subscription with that id (see WEBPUSH LIST)", id);
+  assert_string_equal(sent_to(a, 0), want);
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  have("alice", EP1, NOW - 10);
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_false(holds("alice", EP1));
+  assert_false(holds("alice", EP2));
+  assert_true(holds("bob", EP1));
+  assert_int_equal(sent_count_to(peer1), 2);
+  assert_int_equal(sent_count_to(peer2), 2);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
+}
+
+/* ====================================================================
+ * WP from a fork server
+ * ==================================================================== */
+
+/** A peer's registration (WP R) or burst row (WP B) is stored with its
+ * arming time and key, and relayed to every other fork link. */
+static void a_peers_registration_is_stored_and_relayed(void **state)
+{
+  (void)state;
+
+  wp(peer1, "R alice " EP1 " PPPP AAAA 1799999000 " KEYID);
+  assert_string_equal(record_of("alice", EP1),
+                      EP1 "|PPPP|AAAA|1799999000|" KEYID);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(sent_count_to(legacy), 0);
+  assert_string_equal(sent_to(peer2, 0),
+                      "WP R alice " EP1 " PPPP AAAA 1799999000 " KEYID);
+
+  wp(peer2, "B alice " EP2 " PPPP AAAA 1799999001 -");
+  assert_string_equal(record_of("alice", EP2), EP2 "|PPPP|AAAA|1799999001|");
+  assert_string_equal(sent_to(peer1, 0),
+                      "WP B alice " EP2 " PPPP AAAA 1799999001 -");
+}
+
+/** A peer's record with the separator in a field is not stored (it would
+ * shift the fields after it), is logged, and is still relayed. */
+static void a_peers_record_with_a_separator_is_dropped(void **state)
+{
+  (void)state;
+
+  wp(peer1, "R alice " EP1 " PPPP AAAA|9999999999 1799999000 " KEYID);
+  assert_false(holds("alice", EP1));
+  assert_int_equal(nwarnings, 1);
+  assert_int_equal(sent_count_to(peer2), 1);
+}
+
+/** A peer's arming time is taken as now when it sent none, and when it
+ * is more than a day ahead of this server's clock. */
+static void a_peers_arming_time_is_bounded(void **state)
+{
+  char want[LINE];
+  (void)state;
+
+  snprintf(want, sizeof(want), "R alice " EP1 " PPPP AAAA %lld " KEYID,
+           NOW + DAY + 1);
+  wp(peer1, want);
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("alice", EP1), want);
+
+  snprintf(want, sizeof(want), "R alice " EP2 " PPPP AAAA %lld " KEYID, NOW + DAY);
+  wp(peer1, want);
+  snprintf(want, sizeof(want), EP2 "|PPPP|AAAA|%lld|" KEYID, NOW + DAY);
+  assert_string_equal(record_of("alice", EP2), want);
+
+  wp(peer1, "B bob " EP1 " PPPP AAAA 0 " KEYID);
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("bob", EP1), want);
+}
+
+/** A peer's copy never replaces one armed at the same time or later. */
+static void a_peers_copy_never_re_arms_backwards(void **state)
+{
+  (void)state;
+
+  have("alice", EP1, 1799999500);
+  wp(peer1, "B alice " EP1 " OLDP OLDA 1799999400 " KEYID);
+  assert_string_equal(record_of("alice", EP1), EP1 "|P256|AUTH|1799999500|" KEYID);
+  wp(peer1, "B alice " EP1 " SAMEP SAMEA 1799999500 " KEYID);
+  assert_string_equal(record_of("alice", EP1), EP1 "|P256|AUTH|1799999500|" KEYID);
+  wp(peer1, "R alice " EP1 " NEWP NEWA 1799999600 " KEYID);
+  assert_string_equal(record_of("alice", EP1), EP1 "|NEWP|NEWA|1799999600|" KEYID);
+}
+
+/** A peer's removal (WP U) drops the record here and is relayed. */
+static void a_peers_removal_is_applied_and_relayed(void **state)
+{
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+  wp(peer1, "U alice " EP1);
+  assert_false(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_non_null(strstr(sent_to(peer2, 0), "WP U alice " EP1));
+}
+
+/* ====================================================================
+ * The maintenance pass
+ * ==================================================================== */
+
+/** With a lifetime set, the pass removes each record not re-armed within
+ * it; a younger one and one that carries no arming time stay. */
+static void the_sweep_removes_what_was_not_re_armed(void **state)
+{
+  (void)state;
+
+  feat_expire = 1000;
+  have("alice", EP1, NOW - 1000);
+  have("alice", EP2, NOW - 999);
+  have("bob", EP1, 0);
+
+  maintenance();
+  assert_false(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_true(holds("bob", EP1));
+}
+
+/** With no lifetime (0) the pass removes nothing, however old. */
+static void no_lifetime_no_sweep(void **state)
+{
+  (void)state;
+
+  feat_expire = 0;
+  have("alice", EP1, 1000);
+  maintenance();
+  assert_true(holds("alice", EP1));
+  assert_int_equal(nsent, 0);
+}
+
+/* ====================================================================
+ * webpush_forget_account()
+ * ==================================================================== */
+
+/** Every subscription of the account goes, here and (one WP U each) on
+ * the peers; another account's stay. */
+static void forgetting_an_account(void **state)
+{
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+  have("bob", EP1, NOW - 10);
+
+  forget();
+  assert_int_equal(webpush_forget_account("alice"), 0);
+  assert_false(holds("alice", EP1));
+  assert_false(holds("alice", EP2));
+  assert_true(holds("bob", EP1));
+  assert_int_equal(sent_count_to(peer1), 2);
+  assert_int_equal(sent_count_to(legacy), 0);
+
+  assert_int_equal(webpush_forget_account(""), -1);
+  assert_int_equal(webpush_forget_account(NULL), -1);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(needs_the_capability_and_a_subcommand, setup, teardown),
+    cmocka_unit_test_setup_teardown(register_stores_tells_the_peers_and_echoes, setup, teardown),
+    cmocka_unit_test_setup_teardown(register_refusals, setup, teardown),
+    cmocka_unit_test_setup_teardown(unregister_by_endpoint, setup, teardown),
+    cmocka_unit_test_setup_teardown(list_shows_the_callers_subscriptions, setup, teardown),
+    cmocka_unit_test_setup_teardown(unregister_by_id_and_all, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_registration_is_stored_and_relayed, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_record_with_a_separator_is_dropped, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_copy_never_re_arms_backwards, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_sweep_removes_what_was_not_re_armed, setup, teardown),
+    cmocka_unit_test_setup_teardown(no_lifetime_no_sweep, setup, teardown),
+    cmocka_unit_test_setup_teardown(forgetting_an_account, setup, teardown),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}

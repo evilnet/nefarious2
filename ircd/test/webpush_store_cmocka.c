@@ -1,0 +1,239 @@
+/*
+ * webpush_store_cmocka.c - the web push subscription store, on the REAL
+ * ../webpush_store.o over the in-memory storage fake (fake_db.o).
+ *
+ *  - a subscription is filed under its account and the id of its endpoint
+ *    (webpush_sub_id(): what WEBPUSH LIST shows), and found, counted,
+ *    walked, removed and cleared by them;
+ *  - the account is the name as it was given: another spelling of the
+ *    same account is another set of subscriptions (the limit WEBPUSH LIST
+ *    and UNREGISTER * inherit until these keys are folded);
+ *  - an endpoint of 512 bytes is refused, never cut.
+ *
+ * webpush_store_init() opens its environment with db_env_open(), which
+ * the fake refuses (it has no on-disk env): the link wraps it
+ * (-Wl,--wrap=db_env_open) to hand out a fake environment instead.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "db_cursor.h"
+#include "db_env.h"
+#include "db_txn.h"
+#include "db_types.h"
+#include "fake_db.h"
+#include "ircd_features.h"
+#include "webpush_list.h"
+#include "webpush_store.h"
+
+/* ------------------------------------------------------------------ */
+/* The store                                                           */
+/* ------------------------------------------------------------------ */
+
+static struct db_env *env;
+
+int __wrap_db_env_open(const char *path, const struct db_env_opts *opts,
+                       unsigned int max_cfs, struct db_env **out)
+{
+  (void)path; (void)opts; (void)max_cfs;
+  env = fake_db_new();
+  *out = env;
+  return env ? DB_OK : DB_ERR_OTHER;
+}
+
+void db_cf_close(struct db_env *e, struct db_cf *cf) { (void)e; (void)cf; }
+const char *db_strerror(int rc) { (void)rc; return "fake"; }
+int feature_bool(enum Feature feat) { (void)feat; return 1; }
+
+static struct db_cf *cf_named(const char *name)
+{
+  struct db_cf *cf = NULL;
+
+  assert_int_equal(db_cf_open(env, name, NULL, &cf), DB_OK);
+  return cf;
+}
+
+/** The @a nth (from 0) key of column family @a cfname, copied to @a out;
+ * returns its length, or -1 when there are fewer. */
+static int key_at(const char *cfname, int nth, char *out, size_t outsz)
+{
+  struct db_iter *it = db_iter_open(env, cf_named(cfname), NULL);
+  int rc, len = -1;
+
+  assert_non_null(it);
+  for (rc = db_iter_seek_first(it); rc == DB_OK && db_iter_valid(it);
+       rc = db_iter_next(it)) {
+    size_t klen;
+    const void *k = db_iter_key(it, &klen);
+
+    if (nth-- == 0) {
+      assert_true(klen <= outsz);
+      memcpy(out, k, klen);
+      len = (int)klen;
+      break;
+    }
+  }
+  db_iter_close(it);
+  return len;
+}
+
+static int setup(void **state)
+{
+  (void)state;
+  env = NULL;
+  assert_int_equal(webpush_store_init("webpush"), 0);
+  assert_non_null(env);
+  return 0;
+}
+
+static int teardown(void **state)
+{
+  (void)state;
+  fake_db_fail_step_at(0);
+  webpush_store_shutdown();
+  fake_db_free(env);
+  env = NULL;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+#define EP1 "https://push.example/one"
+#define EP2 "https://push.example/two"
+#define EP3 "https://push.example/three"
+
+static void add(const char *account, const char *endpoint, long long armed)
+{
+  char stored[1024];
+
+  snprintf(stored, sizeof(stored), "%s|p256|auth|%lld|keyid", endpoint, armed);
+  assert_int_equal(webpush_store_add(account, stored), 0);
+}
+
+struct seen {
+  int n;
+  char rows[8][1024];
+};
+
+static int seen_cb(const char *stored, void *data)
+{
+  struct seen *s = data;
+
+  assert_true(s->n < 8);
+  snprintf(s->rows[s->n++], sizeof(s->rows[0]), "%s", stored);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+/** A subscription is found by its account and endpoint, counted and
+ * walked; a second REGISTER of the endpoint replaces the record. */
+static void a_subscription_is_kept_and_found(void **state)
+{
+  char out[1024];
+  struct seen s = { 0 };
+  (void)state;
+
+  add("alice", EP1, 100);
+  add("alice", EP2, 200);
+  add("bob", EP1, 300);
+
+  assert_int_equal(webpush_store_get("alice", EP1, out, sizeof(out)), 0);
+  assert_string_equal(out, EP1 "|p256|auth|100|keyid");
+  assert_int_equal(webpush_store_get("alice", EP3, out, sizeof(out)), 1);
+  assert_int_equal(webpush_store_count("alice"), 2);
+  assert_int_equal(webpush_store_count("bob"), 1);
+  assert_int_equal(webpush_store_count("carol"), 0);
+
+  assert_int_equal(webpush_store_foreach("alice", seen_cb, &s), 2);
+  assert_int_equal(s.n, 2);
+
+  add("alice", EP1, 150);
+  assert_int_equal(webpush_store_count("alice"), 2);
+  assert_int_equal(webpush_store_get("alice", EP1, out, sizeof(out)), 0);
+  assert_string_equal(out, EP1 "|p256|auth|150|keyid");
+}
+
+/** The key is the account as given, a NUL, and the endpoint's id: the id
+ * WEBPUSH LIST shows.  Nothing folds the account, so another spelling of
+ * it is another set of subscriptions -- which is why a LIST or an
+ * UNREGISTER * made under one spelling says nothing of the other's. */
+static void the_key_is_the_account_as_given_and_the_id(void **state)
+{
+  char key[256], id[WEBPUSH_SUB_ID_LEN + 1], out[1024];
+  (void)state;
+
+  add("Rubin", EP1, 100);
+  assert_int_equal(webpush_sub_id(EP1, id), 0);
+  assert_int_equal(key_at("subscriptions", 0, key, sizeof(key)),
+                   5 + 1 + WEBPUSH_SUB_ID_LEN);
+  assert_memory_equal(key, "Rubin", 6);   /* with its NUL */
+  assert_memory_equal(key + 6, id, WEBPUSH_SUB_ID_LEN);
+
+  assert_int_equal(webpush_store_get("rubin", EP1, out, sizeof(out)), 1);
+  assert_int_equal(webpush_store_count("rubin"), 0);
+  assert_int_equal(webpush_store_clear("rubin"), 0);
+  assert_int_equal(webpush_store_count("Rubin"), 1);
+}
+
+/** A removal drops that endpoint only; a clear drops that account only,
+ * and an account whose name begins with the cleared one's keeps its own. */
+static void remove_and_clear_touch_only_their_own(void **state)
+{
+  (void)state;
+
+  add("al", EP1, 100);
+  add("al", EP2, 100);
+  add("alice", EP1, 100);
+
+  assert_int_equal(webpush_store_remove("al", EP1), 0);
+  assert_int_equal(webpush_store_count("al"), 1);
+  assert_int_equal(webpush_store_remove("al", EP3), 0);   /* not held: no error */
+  assert_int_equal(webpush_store_count("al"), 1);
+
+  assert_int_equal(webpush_store_clear("al"), 1);
+  assert_int_equal(webpush_store_count("al"), 0);
+  assert_int_equal(webpush_store_count("alice"), 1);
+}
+
+/** An endpoint of 511 bytes is stored; one of 512 is refused whole. */
+static void a_512_byte_endpoint_is_refused(void **state)
+{
+  char endpoint[513], stored[600];
+  (void)state;
+
+  memset(endpoint, 'a', sizeof(endpoint));
+  memcpy(endpoint, "https://", 8);
+  endpoint[511] = '\0';
+  snprintf(stored, sizeof(stored), "%s|p|a|1|k", endpoint);
+  assert_int_equal(webpush_store_add("alice", stored), 0);
+
+  endpoint[511] = 'a';
+  endpoint[512] = '\0';
+  snprintf(stored, sizeof(stored), "%s|p|a|1|k", endpoint);
+  assert_int_equal(webpush_store_add("alice", stored), -1);
+  assert_int_equal(webpush_store_count("alice"), 1);
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(a_subscription_is_kept_and_found, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_key_is_the_account_as_given_and_the_id, setup, teardown),
+    cmocka_unit_test_setup_teardown(remove_and_clear_touch_only_their_own, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_512_byte_endpoint_is_refused, setup, teardown),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
