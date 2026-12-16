@@ -254,6 +254,98 @@ static void test_relay_kind_round_trip(void **s)
   assert_int_equal(webhook_subject_kind_for_relay('Z'), WH_SUBJECT_NONE);
 }
 
+/* The name rule: one P10 token that can be one name of a relay's comma
+ * list.  Nothing else in the payload is trusted to be an account name. */
+static void test_username_rule(void **state)
+{
+  char at[33], over[34];
+  (void)state;
+  memset(at, 'a', 32);
+  at[32] = '\0';
+  memset(over, 'a', 33);
+  over[33] = '\0';
+  assert_true(webhook_username_usable("fine_name-1"));
+  assert_true(webhook_username_usable(at));
+  assert_false(webhook_username_usable(over));
+  assert_false(webhook_username_usable(NULL));
+  assert_false(webhook_username_usable(""));
+  assert_false(webhook_username_usable("has space"));
+  assert_false(webhook_username_usable("colon:inside"));
+  assert_false(webhook_username_usable("ctrl\x01" "char"));
+  assert_false(webhook_username_usable("del\x7f"));
+  /* Peers split the relay's name slot on commas: "a,b" would be read as
+   * the accounts a and b. */
+  assert_false(webhook_username_usable("a,b"));
+  assert_false(webhook_username_usable(","));
+}
+
+/* A credential event's subject: the id always, the name only when it can
+ * stand in a relay's name slot.  A refused name does not lose the event:
+ * it is applied and relayed by its id. */
+static void test_credential_subject(void **state)
+{
+  static const char uuid[] = "0b4a2f0e-1d4c-4c4a-9a1e-000000000002";
+  char at[ACCOUNTLEN + 1], over[ACCOUNTLEN + 2];
+  struct kc_webhook_event ev;
+  struct WebhookSubject s;
+  (void)state;
+
+  memset(at, 'a', ACCOUNTLEN);
+  at[ACCOUNTLEN] = '\0';
+  memset(over, 'a', ACCOUNTLEN + 1);
+  over[ACCOUNTLEN + 1] = '\0';
+  memset(&ev, 0, sizeof(ev));
+  ev.resource_type = KC_WH_RESOURCE_CREDENTIAL;
+  ev.operation_type = KC_WH_OP_UPDATE;
+
+  /* A changed credential: the SPI gives the id and the name. */
+  ev.user_id = uuid;
+  ev.username = "someone";
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_int_equal((int)strlen(s.kc_id), ACCOUNT_ID_LEN);
+  assert_string_equal(s.username, "someone");
+  ev.username = at;                                 /* as long as an account name gets */
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_string_equal(s.username, at);
+
+  /* A removed one: the id alone. */
+  ev.operation_type = KC_WH_OP_DELETE;
+  ev.username = NULL;
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_int_equal((int)strlen(s.kc_id), ACCOUNT_ID_LEN);
+  assert_null(s.username);
+
+  /* A name that cannot be one name of the relay's list is left out, and
+   * the id still carries the event. */
+  ev.username = "a,b";
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_int_equal((int)strlen(s.kc_id), ACCOUNT_ID_LEN);
+  assert_null(s.username);
+  ev.username = over;                               /* no account is this long */
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_int_equal((int)strlen(s.kc_id), ACCOUNT_ID_LEN);
+  assert_null(s.username);
+  ev.username = "has space";
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_null(s.username);
+
+  /* No id (an older SPI, a hand-made event): a good name carries it, a
+   * refused one leaves nobody to purge. */
+  ev.user_id = NULL;
+  ev.username = "someone";
+  assert_int_equal(webhook_credential_subject(&ev, &s), 1);
+  assert_string_equal(s.kc_id, "");
+  assert_string_equal(s.username, "someone");
+  ev.username = "a,b";
+  assert_int_equal(webhook_credential_subject(&ev, &s), 0);
+  ev.username = over;
+  assert_int_equal(webhook_credential_subject(&ev, &s), 0);
+  ev.user_id = "not-a-uuid";                        /* no id comes of it */
+  ev.username = NULL;
+  assert_int_equal(webhook_credential_subject(&ev, &s), 0);
+  assert_int_equal(webhook_credential_subject(NULL, &s), 0);
+}
+
 /* Which events the ircd does anything with: the listener keeps only their
  * ids against replay and hands only them to the handler.  What an SPI set
  * to send every event adds (logins, token refreshes, the other user and
@@ -356,6 +448,8 @@ int main(void)
     cmocka_unit_test(test_bad_username_is_dropped),
     cmocka_unit_test(test_relay_kind_round_trip),
     cmocka_unit_test(test_events_acted_on),
+    cmocka_unit_test(test_username_rule),
+    cmocka_unit_test(test_credential_subject),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

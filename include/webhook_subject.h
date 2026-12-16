@@ -41,10 +41,10 @@ struct WebhookSubject {
  * identity link, a consent, a group) is nothing to do, and a credential
  * removal is a cache purge.
  * @return 1 when out->kind != WH_SUBJECT_NONE. */
-/** Whether @a u can travel on the P10 wire as one token and match a
- * cache entry (no byte at or below space, no colon, no DEL, at most 32
- * bytes): anything else is not a name, and is neither relayed nor
- * matched. */
+/** Whether @a u can travel on the P10 wire as one token, be one name of
+ * a relay's comma list and match a cache entry (no byte at or below
+ * space, no colon, no comma, no DEL, at most 32 bytes): anything else is
+ * not a name, and is neither relayed nor matched. */
 extern int webhook_username_usable(const char *u);
 extern int webhook_subject_resolve(const struct kc_webhook_event *ev,
                                    struct WebhookSubject *out);
@@ -69,5 +69,19 @@ extern enum WebhookSubjectKind webhook_subject_kind_for_relay(char kind);
  * replay store and never reaches the handler, so the handler
  * (sasl_webhook.c) must act on nothing this is 0 for. */
 extern int webhook_event_acted_on(const struct kc_webhook_event *ev);
+
+/** The subject of a credential event (the SPI's user events for a changed
+ * or removed credential: a root userId, and a username on a change only):
+ * its user id in compact form, and its name when that can stand in the
+ * name slot of the CI relay.  That slot is a comma list of account names,
+ * so a name webhook_username_usable() refuses (a comma among them) or one
+ * longer than an account name can be (webhook_name_is_account()) is left
+ * out: out->username is NULL, and the event is applied and relayed by its
+ * id alone (CI * <id> <event> P), which every server purges by.  out->kind
+ * is not used.
+ * @return 1 when @a out names the user (an id, a name, or both), 0 when
+ * neither: then there is nobody to purge. */
+extern int webhook_credential_subject(const struct kc_webhook_event *ev,
+                                      struct WebhookSubject *out);
 
 #endif /* INCLUDED_webhook_subject_h */

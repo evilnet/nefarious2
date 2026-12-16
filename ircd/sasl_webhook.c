@@ -450,19 +450,28 @@ static void handle_sessions_for_account(const char *account, const char *reason,
 static void handle_credential_event(const struct kc_webhook_event *event)
 {
   /* The SPI names the user of a changed credential, but only gives the
-   * Keycloak id of a removed one: either reaches the cached answers. */
-  char kc_id[ACCOUNT_ID_LEN + 1] = "";
-  /* A name that could not be one (webhook_username_usable(), as the user
-   * events read it) is neither relayed to the peers nor matched. */
-  const char *username = webhook_username_usable(event->username)
-                         ? event->username : NULL;
+   * Keycloak id of a removed one: either reaches the cached answers.
+   *
+   * The name goes into the name slot of the CI relay, which is a comma
+   * list of account names.  One that cannot be a name of that list
+   * (webhook_credential_subject(): a comma, longer than an account name,
+   * a byte the wire cannot carry) is left out, here and on the relay; it
+   * does not lose the event.  With the user's id the event is applied by
+   * id alone and relayed as CI * <id> <event> P, and every server purges
+   * by that id; only with neither is there nobody to purge. */
+  struct WebhookSubject s;
+  int named = webhook_credential_subject(event, &s);
+  const char *kc_id = s.kc_id;          /* "" when the event gave none */
+  const char *username = s.username;
 
   wh_stats.credential_events++;
 
-  if (event->user_id)
-    (void)account_id_from_uuid(event->user_id, kc_id);
-  if (!username && !kc_id[0])
+  if (!named) {
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "WEBHOOK: credential event names nobody: no user id, and %s; nothing purged",
+              event->username ? "its name cannot be an account's" : "no name");
     return;
+  }
 
   /* Every server receives every event: one that arrived here already,
    * directly or through a peer's relay, is done. */
@@ -487,9 +496,11 @@ static void handle_credential_event(const struct kc_webhook_event *event)
       event->operation_type == KC_WH_OP_UPDATE ||
       event->operation_type == KC_WH_OP_DELETE) {
     log_write(LS_SYSTEM, L_INFO, 0,
-              "WEBHOOK: Credentials of %s (id %s) %s: invalidating auth caches",
+              "WEBHOOK: Credentials of %s (id %s) %s: invalidating auth caches%s",
               username ? username : "-", kc_id[0] ? kc_id : "-",
-              event->operation_type == KC_WH_OP_DELETE ? "removed" : "changed");
+              event->operation_type == KC_WH_OP_DELETE ? "removed" : "changed",
+              (event->username && !username)
+              ? " (by id alone: the event's name cannot be an account's)" : "");
     cache_invalidate_subject(username, kc_id[0] ? kc_id : NULL, event->id,
                              WH_RELAY_PURGE, NULL, 0);
   }

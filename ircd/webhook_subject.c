@@ -30,11 +30,12 @@ static const char *user_subpath(const struct kc_webhook_event *ev)
   return ev->resource_path + 6 + lu;
 }
 
-/* A name that can travel on the P10 wire as one token and match a cache
- * entry: no byte at or below space, no colon, no DEL, and at most
- * WH_USERNAME_MAX bytes (this module cannot include the ircd's ACCOUNTLEN;
- * 32 is above every account length the fork carries and below any token
- * limit).  Anything else is not a name. */
+/* A name that can travel on the P10 wire as one token, be one name of a
+ * relay's name slot and match a cache entry: no byte at or below space, no
+ * colon, no DEL, no comma (the slot is a comma list, which every receiver
+ * splits: "a,b" would be read as the accounts a and b), and at most
+ * WH_USERNAME_MAX bytes (32: above every account length the fork carries
+ * and below any token limit).  Anything else is not a name. */
 #define WH_USERNAME_MAX 32
 int webhook_username_usable(const char *u)
 {
@@ -43,7 +44,7 @@ int webhook_username_usable(const char *u)
     return 0;
   for (i = 0; u[i]; i++) {
     unsigned char c = (unsigned char)u[i];
-    if (i >= WH_USERNAME_MAX || c <= ' ' || c == ':' || c == 0x7f)
+    if (i >= WH_USERNAME_MAX || c <= ' ' || c == ':' || c == ',' || c == 0x7f)
       return 0;
   }
   return 1;
@@ -170,4 +171,19 @@ int webhook_event_acted_on(const struct kc_webhook_event *ev)
   default:
     return 0;
   }
+}
+
+int webhook_credential_subject(const struct kc_webhook_event *ev,
+                               struct WebhookSubject *out)
+{
+  if (!out)
+    return 0;
+  memset(out, 0, sizeof(*out));
+  if (!ev)
+    return 0;
+  if (ev->user_id)
+    (void)account_id_from_uuid(ev->user_id, out->kc_id);
+  if (webhook_username_usable(ev->username) && webhook_name_is_account(ev->username))
+    out->username = ev->username;
+  return out->kc_id[0] || out->username;
 }

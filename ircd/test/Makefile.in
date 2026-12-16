@@ -1107,7 +1107,7 @@ services_reply_cmocka: $(SERVICES_REPLY_CMOCKA_OBJS)
 
 # webhook_subject tests - the pure webhook subject decision over real
 # Keycloak admin-event shapes (fixtures/webhook); links no ircd objects
-WEBHOOK_SUBJECT_CMOCKA_OBJS = webhook_subject_cmocka.o ../webhook_subject.o ../account_id.o ../webpush_keyring.o
+WEBHOOK_SUBJECT_CMOCKA_OBJS = webhook_subject_cmocka.o ../webhook_subject.o ../webhook_eventlog.o ../account_id.o ../webpush_keyring.o
 webhook_subject_cmocka.o: ${srcdir}/webhook_subject_cmocka.c
 	${CC} ${CFLAGS} ${CPPFLAGS} -DWEBHOOK_FIXTURE_DIR='"${srcdir}/fixtures/webhook"' -c -o $@ ${srcdir}/webhook_subject_cmocka.c
 webhook_subject_cmocka: $(WEBHOOK_SUBJECT_CMOCKA_OBJS)
