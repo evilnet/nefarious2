@@ -1269,7 +1269,8 @@ int is_chan_op(struct Client *cptr, struct Channel *chptr)
  * the device's own -- another server's primary can never be a member
  * there, so a device left in one (its face swapped to another server's
  * client, or its primary parted) is judged as the member it is; else
- * NULL, no status (an orphan, or a primary not in a global channel).  A
+ * NULL, no status (an orphan, a primary not in a global channel, or a
+ * "primary" whose own membership is an alias one).  A
  * device's zombie membership is returned as is.  Anyone else: its own
  * membership (find_member_link()).  Another server's device is judged
  * the same way where its MODE or KICK arrives (ms_mode(), ms_kick()), so
@@ -1288,7 +1289,10 @@ struct Membership *find_acting_member(struct Channel *chptr,
     return own;
   if (!(primary = cli_alias_primary(cptr)))
     return NULL;
-  if ((pm = find_member_link(chptr, primary)) && !IsZombie(pm))
+  /* Never an alias membership (a "primary" that is itself a device,
+   * after a refused demote): its status is not kept current either. */
+  if ((pm = find_member_link(chptr, primary)) && !IsZombie(pm)
+      && !IsMemberAlias(pm))
     return pm;
   return IsLocalChannel(chptr->chname) && !pm ? own : NULL;
 }

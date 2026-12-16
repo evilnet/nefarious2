@@ -239,7 +239,10 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   /* Don't allow the channel service to be kicked */
   if (IsChannelService(who) && IsService(cli_user(who)->server))
     return send_reply(sptr, ERR_ISCHANSERVICE, cli_name(who), chptr->chname, "a network service");
-  if (IsChannelService(who) && !IsXtraOp(sptr) && (who!=sptr))
+  /* A device's own nick is its primary's: kicking it is the session
+   * kicking itself (#305), as mode_parse() takes a device's MODE on it. */
+  if (IsChannelService(who) && !IsXtraOp(sptr) && (who!=sptr)
+      && !(IsBouncerAlias(sptr) && cli_alias_primary(sptr) == who))
     return send_reply(sptr, ERR_ISCHANSERVICE, cli_name(who), chptr->chname, "a IRC operator");
 
   /* Prevent kicking opers from local channels -DM- */

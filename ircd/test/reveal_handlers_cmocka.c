@@ -263,12 +263,17 @@ struct Channel *hSeekChannel(const char *name)
       return channels[i];
   return NULL;
 }
+/* A session's nick is its primary's: a device is not in the nick hash,
+ * so one is found by name here only when nobody else has the name (an
+ * orphan a case builds). */
 struct Client *hSeekClient(const char *name, int TMask)
 {
-  int i;
-  for (i = 0; i < 8; i++)
-    if (users[i] && !ircd_strcmp(cli_name(users[i]), name))
-      return users[i];
+  int i, devices;
+  for (devices = 0; devices < 2; devices++)
+    for (i = 0; i < 8; i++)
+      if (users[i] && !IsBouncerAlias(users[i]) == !devices
+          && !ircd_strcmp(cli_name(users[i]), name))
+        return users[i];
   return NULL;
 }
 
@@ -1702,6 +1707,56 @@ static void device_deop_self_by_own_level(void **state)
   assert_false(IsChanOp(pm));
 }
 
+/** A device kicks its session's own nick, which is a channel service
+ * (+k): that is its primary kicking itself, not somebody kicking a
+ * service, so it is not refused as one. */
+static void device_kick_of_own_service_nick(void **state)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", nick[] = "user", reason[] = "bye";
+  char *parv[] = { "user", chname, nick, reason, NULL };
+  struct Membership *pm;
+
+  join(k, &watcher, 0);
+  device_in(k, CHFL_CHANOP, CHFL_CHANOP);
+  SetChannelService(&prim.cli);
+  pm = find_member_link(k, &prim.cli);
+  pm->oplevel = MAXOPLEVEL;
+
+  m_kick(&actor.cli, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_non_null(any_line(" KICK #k user :bye"));
+  assert_true(IsZombie(pm));
+}
+
+/** A device whose "primary" is itself a device (what a refused demote
+ * leaves behind): that one's membership is an alias membership with a
+ * status nothing keeps current, so it is no status to act by. */
+static void device_of_a_device_has_no_status(void **state)
+{
+  struct Channel *t = chan_new("#t", MODE_TOPICLIMIT, 0);
+  char chname[] = "#t", topic[] = "new topic";
+  char *parv[] = { "", chname, topic, NULL };
+
+  join(t, &watcher, 0);
+  user_init(&prim, &me, "user", "AAP");
+  SetFlag(&prim.cli, FLAG_BOUNCER_ALIAS);
+  user_init(&actor, &me, "user", "AAD");
+  SetFlag(&actor.cli, FLAG_BOUNCER_ALIAS);
+  actor.user.alias_primary = &prim.cli;
+  join(t, &prim, CHFL_ALIAS | CHFL_CHANOP);
+  join(t, &actor, CHFL_ALIAS | CHFL_CHANOP);
+
+  m_topic(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_CHANOPRIVSNEEDED);
+  assert_string_equal(t->topic, "");
+}
+
 /* ------------------------------------------------------------------ */
 /* A line for the channel's ops reaches a device by its primary's status */
 /* ------------------------------------------------------------------ */
@@ -1816,6 +1871,8 @@ int main(void)
     cmocka_unit_test_setup(bounced_deop_of_the_primary_is_applied_here, setup),
     cmocka_unit_test_setup(kick_orphan_device_target, setup),
     cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
+    cmocka_unit_test_setup(device_kick_of_own_service_nick, setup),
+    cmocka_unit_test_setup(device_of_a_device_has_no_status, setup),
     cmocka_unit_test_setup(ops_line_skips_a_device_with_a_stale_op, setup),
     cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
   };
