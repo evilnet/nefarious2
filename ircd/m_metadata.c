@@ -3193,6 +3193,27 @@ static int md_mem_tie_take(const struct md_mem_key *k,
   return c > 0;
 }
 
+/** @a a's count says it holds keys and its list holds none.  The list is
+ * what a row is judged by, so the count follows it: @a a holds no key,
+ * and the table that many fewer.  Nothing is known to bring this about;
+ * it is here so that a slip in the table's bookkeeping costs an account
+ * its notes and not the server its life (logged once). */
+static void md_mem_acct_emptied(struct md_mem_acct *a)
+{
+  static int told;
+
+  if (!told) {
+    told = 1;
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "metadata: no store, and the stamp table counted %u keys for "
+              "account %s where it lists none: the count is put right",
+              a->n, a->name);
+  }
+  md_mem_by_n_out(a);
+  md_mem_stamps_n -= a->n < md_mem_stamps_n ? a->n : md_mem_stamps_n;
+  a->n = 0;
+}
+
 /** The table is full: drop the oldest-stamped key of the account holding
  * the most (of several, the one holding that many longest), and that
  * account if it holds no more (not @a keep, the account about to take a
@@ -3217,16 +3238,19 @@ static void md_mem_evict(struct md_mem_acct *keep)
   for (oldp = kp = &v->keys; *kp; kp = &(*kp)->next)
     if (md_stamp_cmp(&(*kp)->st, &(*oldp)->st) < 0)
       oldp = kp;
-  {
+  if (*oldp) {
     struct md_mem_key *k = *oldp;
 
     *oldp = k->next;
     MyFree(k);
-  }
-  md_mem_by_n_out(v);
-  v->n--;
-  md_mem_stamps_n--;
-  md_mem_by_n_in(v);
+    md_mem_by_n_out(v);
+    v->n--;
+    md_mem_stamps_n--;
+    md_mem_by_n_in(v);
+  } else
+    /* No key to drop, whatever its count says: the count goes instead,
+     * which makes the room. */
+    md_mem_acct_emptied(v);
   if (!v->n && v != keep) {
     for (ap = &md_mem_stamps[md_mem_chain(v->name)]; *ap != v; ap = &(*ap)->next)
       ;
@@ -3275,9 +3299,14 @@ int metadata_memory_stamp_take(const char *account, const char *key,
     for (old = k = a->keys; k; k = k->next)
       if (md_stamp_cmp(&k->st, &old->st) < 0)
         old = k;
-    memcpy(old->key, fkey, kl + 1);
-    md_mem_key_note(old, v);
-    return 1;
+    if (old) {
+      memcpy(old->key, fkey, kl + 1);
+      md_mem_key_note(old, v);
+      return 1;
+    }
+    /* Full by its count, and no key in its list to give up: the count is
+     * put right, and the row is noted below as the account's first. */
+    md_mem_acct_emptied(a);
   }
   if (!a) {
     a = (struct md_mem_acct *)MyCalloc(1, sizeof(*a));

@@ -668,6 +668,91 @@ static void with_no_store_eviction_is_oldest_first(void **state)
   assert_int_equal(take("one0", "k", &before), 1);   /* gone: taken */
 }
 
+/** @a name's entry in the stamp table (the folded name), or NULL. */
+static struct md_mem_acct *acct_of(const char *name)
+{
+  struct md_mem_acct *a;
+
+  for (a = md_mem_stamps[md_mem_chain(name)]; a; a = a->next)
+    if (!strcmp(a->name, name))
+      return a;
+  return NULL;
+}
+
+/** Free @a a's keys and leave its count as it was: the count now says
+ * keys the list does not hold (no code path does this; a slip in the
+ * table's bookkeeping would). */
+static void lose_keys(struct md_mem_acct *a)
+{
+  while (a->keys) {
+    struct md_mem_key *k = a->keys;
+
+    a->keys = k->next;
+    MyFree(k);
+  }
+}
+
+/** No store: an account whose count says it is full and whose list holds
+ * no key does not crash the server.  The list is what a row is judged by,
+ * so the count follows it, and the row is noted as the account's first. */
+static void with_no_store_a_full_count_over_an_empty_list_is_put_right(void **state)
+{
+  struct md_stamp st = { 1700000000100ULL, 0, 1 };
+  struct md_stamp before = { 1700000000050ULL, 0, 1 };
+  struct md_mem_acct *a;
+  char key[32];
+  int i;
+
+  (void)state;
+  for (i = 0; i < MD_MEM_BY_N; i++) {
+    snprintf(key, sizeof(key), "k%d", i);
+    assert_int_equal(take("ann", key, &st), 1);
+  }
+  assert_int_equal(take("bob", "avatar", &st), 1);
+  a = acct_of("ann");
+  assert_non_null(a);
+  assert_int_equal(a->n, MD_MEM_BY_N);
+  lose_keys(a);
+
+  assert_int_equal(take("ann", "new", &st), 1);
+  assert_ptr_equal(acct_of("ann"), a);
+  assert_int_equal(a->n, 1);
+  assert_int_equal(md_mem_stamps_n, 2);            /* ann's one and bob's */
+  assert_int_equal(take("ann", "new", &before), 0);   /* noted, and judged */
+  assert_int_equal(take("bob", "avatar", &before), 0);
+}
+
+/** No store, the table full: the account that must lose a key, its list
+ * empty under a count that says otherwise, does not crash the server
+ * either.  Its count goes in place of a key, which makes the room, and
+ * no other account pays. */
+static void with_no_store_a_victim_with_an_empty_list_is_put_right(void **state)
+{
+  struct md_stamp st = { 1700000000100ULL, 0, 1 };
+  struct md_stamp before = { 1700000000050ULL, 0, 1 };
+  struct md_mem_acct *big;
+  char acct[32];
+  int i;
+
+  (void)state;
+  assert_int_equal(take("big", "k0", &st), 1);
+  assert_int_equal(take("big", "k1", &st), 1);
+  for (i = 0; md_mem_stamps_n < MD_MEM_STAMPS_MAX; i++) {
+    snprintf(acct, sizeof(acct), "one%d", i);
+    assert_int_equal(take(acct, "k", &st), 1);
+  }
+  big = acct_of("big");
+  assert_non_null(big);
+  assert_int_equal(big->n, 2);                     /* the most: the victim */
+  lose_keys(big);
+
+  assert_int_equal(take("new", "k", &st), 1);
+  assert_null(acct_of("big"));
+  assert_int_equal(md_mem_stamps_n, MD_MEM_STAMPS_MAX - 1);
+  assert_int_equal(take("new", "k", &before), 0);
+  assert_int_equal(take("one0", "k", &before), 0);    /* nobody else paid */
+}
+
 /** With a store the merge decides, as before. */
 static void with_a_store_the_merge_decides(void **state)
 {
@@ -710,6 +795,8 @@ int main(void)
     cmocka_unit_test_setup(with_no_store_an_unchanged_value_is_not_told_again, setup),
     cmocka_unit_test_setup(with_no_store_the_unstamped_form_is_noted, setup),
     cmocka_unit_test_setup(with_no_store_eviction_is_oldest_first, setup),
+    cmocka_unit_test_setup(with_no_store_a_full_count_over_an_empty_list_is_put_right, setup),
+    cmocka_unit_test_setup(with_no_store_a_victim_with_an_empty_list_is_put_right, setup),
     cmocka_unit_test_setup(with_a_store_the_merge_decides, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
