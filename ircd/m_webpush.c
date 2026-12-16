@@ -1669,8 +1669,8 @@ static long long webpush_removal_now(const char *account, const char *endpoint)
  * removal marker, and tell the peers: a removal this server decides (the
  * push service says the subscription is gone).  The peers are told
  * whether or not the write here succeeded, as before; a copy left here by
- * a failed write is refused by them at the next burst and removed by
- * their answer. */
+ * a failed write (the store logs it) is refused by them at the next
+ * burst and removed by their answer. */
 static void webpush_drop_and_tell(const char *account, const char *endpoint)
 {
   long long removed = webpush_removal_now(account, endpoint);
@@ -2877,7 +2877,10 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * is not timed against removals, so a marker timed by our clock
        * could refuse the registration that follows this removal. */
       webpush_subs_cache_invalidate(account);
-      webpush_store_remove(account, endpoint);
+      if (webpush_store_remove(account, endpoint) != 0)
+        log_write(LS_SYSTEM, L_ERROR, 0,
+                  "WEBPUSH: a peer's removal of a subscription of %s was not "
+                  "written (store error): this server's copy stays", account);
     } else {
       char existing[4096];
 

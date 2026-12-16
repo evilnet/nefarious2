@@ -111,7 +111,8 @@ int webpush_store_foreach(const char *account, webpush_store_iter_cb cb,
  * (max_markers > 0), the oldest one is dropped: an account's markers are
  * bounded as its subscriptions are.
  *
- * Returns 0 on success, -1 on error (nothing written).
+ * Returns 0 on success, -1 on error (nothing written; a write that
+ * failed is logged here, for the callers that have nobody to tell).
  */
 int webpush_store_unregister(const char *account, const char *endpoint,
                              long long removed_at, int max_markers);

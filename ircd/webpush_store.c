@@ -667,8 +667,15 @@ int webpush_store_unregister(const char *account, const char *endpoint,
   }
   rc = db_writebatch_commit(wb, /*sync_durably=*/0);
   db_writebatch_destroy(wb);
-  if (rc != DB_OK)
+  if (rc != DB_OK) {
+    /* Not every caller has somebody to tell (a peer's removal, the push
+     * service's "gone", an account's removal): the failure is said here. */
+    log_write(LS_SYSTEM, L_ERROR, 0,
+              "WebPush store: the removal of a subscription of %s was not "
+              "written; its record stays and no marker is left: %s",
+              account, db_strerror(rc));
     return -1;
+  }
 
   if (max_markers > 0)
     removed_trim(account, max_markers);

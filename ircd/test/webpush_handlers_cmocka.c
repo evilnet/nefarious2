@@ -99,6 +99,7 @@ struct Sent {
 static struct Sent sent[MAXREC];
 static int nsent;
 static int nwarnings;           /* log lines at L_WARNING or worse */
+static const char *last_warning = "";   /* the format of the last of them */
 static int ndefers;             /* labeled_batch_defer() calls */
 static int defer_at;            /* lines sent when the last one was made */
 
@@ -151,6 +152,7 @@ static void forget(void)
 {
   nsent = 0;
   nwarnings = 0;
+  last_warning = "";
   ndefers = 0;
   defer_at = -1;
 }
@@ -162,9 +164,11 @@ static void forget(void)
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  (void)subsys; (void)flags; (void)fmt;
-  if (severity <= L_WARNING)
+  (void)subsys; (void)flags;
+  if (severity <= L_WARNING) {
     nwarnings++;
+    last_warning = fmt;
+  }
 }
 
 void sendrawto_one(struct Client *to, const char *pattern, ...)
@@ -1635,6 +1639,53 @@ static void the_push_services_gone_is_a_removal_too(void **state)
   assert_string_equal(sent_to(peer1, 0), want);
 }
 
+/** A removal that could not be written leaves a log line on every path,
+ * also on those that have nobody to tell: a peer's WP U (with a time, and
+ * in the older form), the push service's "gone", and an account's
+ * removal (PERSISTENCE DETACH).  The record stays. */
+static void a_removal_that_is_not_written_is_logged(void **state)
+{
+  struct notify_ctx *ctx;
+  char line[LINE];
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+
+  snprintf(line, sizeof(line), "U alice " EP1 " %lld", NOW - 5);
+  fake_db_fail_next_commit(env);
+  wp(peer1, line);
+  assert_true(holds("alice", EP1));
+  assert_int_equal(removed_at("alice", EP1), 0);
+  assert_int_equal(nwarnings, 1);
+  assert_non_null(strstr(last_warning, "was not written"));
+
+  fake_db_fail_next_commit(env);
+  wp(peer1, "U alice " EP1);
+  assert_true(holds("alice", EP1));
+  assert_int_equal(nwarnings, 1);
+  assert_non_null(strstr(last_warning, "was not written"));
+
+  ctx = malloc(sizeof(*ctx));
+  assert_non_null(ctx);
+  snprintf(ctx->account, sizeof(ctx->account), "alice");
+  snprintf(ctx->endpoint, sizeof(ctx->endpoint), "%s", EP1);
+  forget();
+  fake_db_fail_next_commit(env);
+  notify_send_cb(WEBPUSH_ERR_EXPIRED, 410, ctx);
+  assert_true(holds("alice", EP1));
+  assert_int_equal(nwarnings, 1);
+  assert_non_null(strstr(last_warning, "was not written"));
+
+  forget();
+  fake_db_fail_next_commit(env);
+  assert_int_equal(webpush_forget_account("alice"), -1);
+  assert_true(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_int_equal(nwarnings, 1);
+  assert_non_null(strstr(last_warning, "was not written"));
+}
+
 /** An account holds as many removal markers as it may hold subscriptions
  * (64 when those are not capped), the oldest going first.  With a
  * lifetime set, the maintenance pass drops a marker once every record it
@@ -1815,6 +1866,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_older_servers_removal_and_registration, setup, teardown),
     cmocka_unit_test_setup_teardown(a_register_after_a_removal_is_newer_than_it, setup, teardown),
     cmocka_unit_test_setup_teardown(the_push_services_gone_is_a_removal_too, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_removal_that_is_not_written_is_logged, setup, teardown),
     cmocka_unit_test_setup_teardown(markers_are_bounded_and_age_out, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_removes_what_was_not_re_armed, setup, teardown),
     cmocka_unit_test_setup_teardown(an_expired_record_from_a_peer_is_not_taken, setup, teardown),
