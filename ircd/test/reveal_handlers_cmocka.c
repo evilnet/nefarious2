@@ -2680,6 +2680,58 @@ static void clearmode_z_says_the_letter_it_took(void **state)
   assert_null(any_line(" MODE #z -t"));
 }
 
+/** #q, +NQ, with the watcher in it, and an oper who may CLEARMODE. */
+static struct Channel *plus_nq_world(void)
+{
+  struct Channel *q = chan_new("#q", 0,
+                               EXMODE_NONOTICES | EXMODE_NOQUITPARTS);
+
+  join(q, &watcher, 0);
+  user_init(&actor, &me, "oper", "AAB");
+  SetFlag(&actor.cli, FLAG_OPER);
+  SetPriv(&actor.cli, PRIV_OPMODE);
+  return q;
+}
+
+/** CLEARMODE #q Q takes +Q and says so, to the channel and to the other
+ * servers.  Its row in the table carried +N's flag: it took +N, said -N,
+ * left +Q, which no CLEARMODE could take, and was sent on as "NQ" (the
+ * line names every row whose flag went, and two rows had that one). */
+static void clearmode_q_takes_q_and_leaves_n(void **state)
+{
+  struct Channel *q = plus_nq_world();
+  char chname[] = "#q", control[] = "Q";
+  char *parv[] = { "", chname, control, NULL };
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_false(q->mode.exmode & EXMODE_NOQUITPARTS);
+  assert_true(q->mode.exmode & EXMODE_NONOTICES);
+  assert_non_null(line_with(" MODE #q -Q", "", 0));
+  assert_null(any_line(" MODE #q -N"));
+  assert_non_null(any_line("ABAAB CM #q Q"));
+  assert_null(any_line(" CM #q N"));
+}
+
+/** ... and CLEARMODE #q N takes +N alone, and is sent on as "N". */
+static void clearmode_n_takes_n_and_leaves_q(void **state)
+{
+  struct Channel *q = plus_nq_world();
+  char chname[] = "#q", control[] = "N";
+  char *parv[] = { "", chname, control, NULL };
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_false(q->mode.exmode & EXMODE_NONOTICES);
+  assert_true(q->mode.exmode & EXMODE_NOQUITPARTS);
+  assert_non_null(line_with(" MODE #q -N", "", 0));
+  assert_null(any_line(" MODE #q -Q"));
+  assert_non_null(any_line("ABAAB CM #q N"));
+  assert_null(any_line(" CM #q NQ"));
+}
+
 /** A CLEARMODE that does not name Z, in a +Z channel: nobody returns. */
 static void clearmode_of_other_modes_returns_nobody(void **state)
 {
@@ -2853,6 +2905,8 @@ int main(void)
     cmocka_unit_test_setup(clearmode_z_returns_the_devices, setup),
     cmocka_unit_test_setup(clearmode_z_tagged_names_the_join_after_its_line, setup),
     cmocka_unit_test_setup(clearmode_z_says_the_letter_it_took, setup),
+    cmocka_unit_test_setup(clearmode_q_takes_q_and_leaves_n, setup),
+    cmocka_unit_test_setup(clearmode_n_takes_n_and_leaves_q, setup),
     cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
     cmocka_unit_test_setup(a_login_beside_a_session_asking_for_its_nick_gets_433, setup),
   };
