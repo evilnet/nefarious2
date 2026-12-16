@@ -3382,6 +3382,38 @@ int metadata_memory_stamp_take(const char *account, const char *key,
   return 1;
 }
 
+int metadata_memory_stamp_noted(const char *account, const char *key,
+                                struct md_stamp *st)
+{
+  const struct md_mem_acct *a;
+  const struct md_mem_key *k;
+  char name[ACCOUNTLEN + 1];
+  char fkey[METADATA_KEY_LEN];
+  size_t al, kl;
+
+  if (!account || !key || !st)
+    return 0;
+  al = strlen(account);
+  kl = strlen(key);
+  if (al > ACCOUNTLEN || kl >= METADATA_KEY_LEN)
+    return 0;   /* no such name is noted (metadata_memory_stamp_take) */
+  db_casefold_bytes(name, account, al);
+  name[al] = '\0';
+  db_casefold_bytes(fkey, key, kl);
+  fkey[kl] = '\0';
+  for (a = md_mem_stamps[md_mem_chain(name)]; a; a = a->next)
+    if (!strcmp(a->name, name))
+      break;
+  if (!a)
+    return 0;
+  for (k = a->keys; k; k = k->next)
+    if (!strcmp(k->key, fkey)) {
+      *st = k->st;
+      return 1;
+    }
+  return 0;
+}
+
 /** With no store, an unstamped write of @a account's @a key (NULL @a value:
  * a delete) taken here is noted under a stamp of now, as a store stamps
  * it at receipt (metadata_account_put_versioned, metadata_set_client): an

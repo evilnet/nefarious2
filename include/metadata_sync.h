@@ -238,6 +238,15 @@ extern int metadata_account_memory_keys(const char *account, const char *key,
 extern int metadata_memory_stamp_take(const char *account, const char *key,
                                       const struct md_version *v);
 
+/** No store: the stamp the table notes for @a account's @a key
+ * (metadata_memory_stamp_take), the account and the key folded as there.
+ * A local write of the key is stamped past it (metadata_account_write),
+ * as a store's row is: a row taken from a peer whose clock runs ahead of
+ * ours is noted ahead of our clock.
+ * @return 1 with @a *st set; 0 when nothing is noted for the key. */
+extern int metadata_memory_stamp_noted(const char *account, const char *key,
+                                       struct md_stamp *st);
+
 /** The entry of @a key that a delete for @a account would remove: the
  * stored row when there is a store, else the memory of a client of the
  * account here.  A delete line carries no visibility of its own: it is

@@ -295,6 +295,40 @@ static int take(const char *account, const char *key, const struct md_stamp *st)
   return metadata_memory_stamp_take(account, key, &v);
 }
 
+/** The table says what it notes (metadata_memory_stamp_noted()): the
+ * stamp of the last row taken of the key, whatever the spelling of the
+ * account or the key; nothing for a key or an account it holds no note
+ * of, or a name too long to be one. */
+static void the_table_says_what_it_notes(void **state)
+{
+  struct md_stamp st, later, out;
+  char longkey[METADATA_KEY_LEN + 8];
+
+  (void)state;
+  memset(&st, 0, sizeof(st));
+  st.ms = 1700000001000ULL;
+  st.logical = 3;
+  st.node = 5;
+  assert_int_equal(metadata_memory_stamp_noted("ann", "avatar", &out), 0);
+  assert_int_equal(take("ann", "Avatar", &st), 1);
+  memset(&out, 0, sizeof(out));
+  assert_int_equal(metadata_memory_stamp_noted("ANN", "avatar", &out), 1);
+  assert_int_equal(md_stamp_cmp(&out, &st), 0);
+
+  later = st;
+  later.ms += 65000;                            /* a later row is the note */
+  assert_int_equal(take("ann", "avatar", &later), 1);
+  assert_int_equal(metadata_memory_stamp_noted("ann", "AVATAR", &out), 1);
+  assert_int_equal(md_stamp_cmp(&out, &later), 0);
+
+  assert_int_equal(metadata_memory_stamp_noted("ann", "other", &out), 0);
+  assert_int_equal(metadata_memory_stamp_noted("bob", "avatar", &out), 0);
+  memset(longkey, 'k', sizeof(longkey) - 1);
+  longkey[sizeof(longkey) - 1] = '\0';
+  assert_int_equal(metadata_memory_stamp_noted("ann", longkey, &out), 0);
+  assert_int_equal(metadata_memory_stamp_noted(NULL, "avatar", &out), 0);
+}
+
 static int setup(void **state)
 {
   int b;
@@ -892,6 +926,7 @@ int main(void)
     cmocka_unit_test_setup(with_no_store_eviction_is_oldest_first, setup),
     cmocka_unit_test_setup(with_no_store_a_full_count_over_an_empty_list_is_put_right, setup),
     cmocka_unit_test_setup(with_no_store_a_victim_with_an_empty_list_is_put_right, setup),
+    cmocka_unit_test_setup(the_table_says_what_it_notes, setup),
     cmocka_unit_test_setup(with_a_store_the_merge_decides, setup),
     cmocka_unit_test_setup(with_a_store_a_floor_delete_survives_a_store_error, setup),
   };

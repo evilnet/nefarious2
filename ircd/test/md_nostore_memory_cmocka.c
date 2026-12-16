@@ -112,6 +112,19 @@ int metadata_memory_stamp_take(const char *account, const char *key,
   return 1;
 }
 
+/** What the stamp table notes for the key (metadata_memory_stamp_noted()). */
+static int have_noted;
+static struct md_stamp held_stamp;
+int metadata_memory_stamp_noted(const char *account, const char *key,
+                                struct md_stamp *st)
+{
+  (void)account; (void)key;
+  if (!have_noted)
+    return 0;
+  *st = held_stamp;
+  return 1;
+}
+
 static int applied, applied_tell, applied_vis, applied_null;
 void metadata_account_apply_memory_ex(const char *account, const char *key,
                                       const char *value, int vis,
@@ -233,6 +246,7 @@ static int setup(void **state)
   GlobalClientList = NULL;
   memset(&far_link, 0, sizeof(far_link));
   noted = applied = sent = 0;
+  have_noted = 0;
   applied_tell = applied_vis = applied_null = -1;
   memset(&now_stamp, 0, sizeof(now_stamp));
   now_stamp.ms = 1700000005000ULL;
@@ -433,6 +447,45 @@ static void our_mode_key_write_is_told(void **state)
   assert_int_equal(applied_tell, 1);
 }
 
+/** With no store the stamp table stands for the stored row's stamp too: a
+ * row taken from a peer whose clock runs ahead is noted ahead of this
+ * server's clock, and our write of the key is stamped past it, as a
+ * store's row is beaten -- stamped below it, the write would be applied
+ * here and dropped by every peer that holds the row.  A row noted behind
+ * the clock leaves the write its own stamp.  Nothing sorts after the last
+ * stamp a peer takes: then there is no write. */
+static void our_write_is_stamped_past_a_row_noted_ahead(void **state)
+{
+  (void)state;
+  user(&a1, "ann", 1);
+
+  have_noted = 1;
+  held_stamp = now_stamp;                       /* 65 s ahead, a peer's */
+  held_stamp.ms += 65000;
+  held_stamp.logical = 7;
+  held_stamp.node = 99;
+  write_here("ann", "avatar", "new.png", PUB);
+  assert_true(md_stamp_cmp(&noted_stamp, &held_stamp) > 0);
+  assert_int_equal(noted_stamp.ms, held_stamp.ms);
+  assert_int_equal(noted_stamp.logical, 8);
+  assert_int_equal(noted_stamp.node, now_stamp.node);
+
+  held_stamp = now_stamp;                       /* behind our clock */
+  held_stamp.ms -= 1000;
+  write_here("ann", "avatar", "newer.png", PUB);
+  assert_int_equal(noted_stamp.ms, now_stamp.ms);
+  assert_int_equal(noted_stamp.logical, now_stamp.logical);
+  assert_int_equal(noted_stamp.node, now_stamp.node);
+
+  held_stamp.ms = MD_STAMP_MS_MAX;              /* the last stamp there is */
+  held_stamp.logical = 65535;
+  noted = applied = sent = 0;
+  assert_int_equal(metadata_account_write(&me, "ann", "avatar", "x", PUB), -1);
+  assert_int_equal(noted, 0);
+  assert_int_equal(applied, 0);
+  assert_int_equal(sent, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -445,6 +498,7 @@ int main(void)
     cmocka_unit_test_setup(our_set_a_client_lacks_is_told, setup),
     cmocka_unit_test_setup(our_unset_of_a_key_nobody_holds_is_told_to_nobody, setup),
     cmocka_unit_test_setup(our_mode_key_write_is_told, setup),
+    cmocka_unit_test_setup(our_write_is_stamped_past_a_row_noted_ahead, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

@@ -399,8 +399,24 @@ int metadata_account_write(struct Client *src, const char *account,
       return -1;
     }
   } else {
-    /* No store: the write's stamp is noted, so a peer's older row of the
-     * key that arrives later is dropped (metadata_memory_stamp_take). */
+    struct md_stamp held;
+
+    /* No store: the stamp table stands for the stored row's stamp.
+     * Stamped past the row it notes for the key (M5), as a store's row
+     * is beaten above: a row taken from a peer whose clock runs ahead of
+     * ours is noted ahead of our HLC, and a write stamped below it would
+     * be applied here and dropped by every peer that holds the row.  No
+     * stamp past it, no write. */
+    if (metadata_memory_stamp_noted(account, key, &held)
+        && md_stamp_beat(&st, &held) < 0) {
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "metadata_account_write: no stamp past the noted %s/%s - "
+                "not applied, not sent", account, key);
+      return -1;
+    }
+    v.st = st;
+    /* The write's stamp is noted in its turn, so a peer's older row of
+     * the key that arrives later is dropped (metadata_memory_stamp_take). */
     (void)metadata_memory_stamp_take(account, key, &v);
     /* What the account's clients hold stands for the stored row: a write
      * that changes no client's entry is silent here too, noted and sent
