@@ -1529,6 +1529,12 @@ int sslonly_drops_member(struct Channel *chptr, const struct Membership *m)
 static void sslonly_drop_device(struct Channel *chptr, struct Client *device)
 {
   if (MyConnect(device)) {
+    /* Said in the log, once for each connection of ours: nobody else
+     * sees a device leave, so "my phone left #c" has no other answer. */
+    log_write(LS_USER, L_INFO, 0,
+              "Bouncer: plaintext device %s%s of %s (%s) leaves %s: the "
+              "channel is +Z", NumNick(device), cli_name(device),
+              IsAccount(device) ? cli_account(device) : "*", chptr->chname);
     sendcmdto_one(device, CMD_PART, device, "%H :Channel requires TLS (+Z)",
                   chptr);
     sendcmdto_one(&me, CMD_NOTICE, device,
@@ -1590,6 +1596,11 @@ static void sslonly_return_device(struct Channel *chptr, struct Client *device,
   if (feature_bool(FEAT_MSGID))
     reveal_msgid_for(device, chptr, event_msgid, event_msgid ? event_ms : 0,
                      msgid, sizeof(msgid), &ms);
+  /* In the log, as its leaving was (sslonly_drop_device()). */
+  log_write(LS_USER, L_INFO, 0,
+            "Bouncer: device %s%s of %s (%s) returns to %s: the channel is "
+            "no longer +Z", NumNick(device), cli_name(device),
+            IsAccount(device) ? cli_account(device) : "*", chptr->chname);
   bounce_alias_join_echo(device, chptr, msgid[0] ? msgid : NULL, ms);
 }
 

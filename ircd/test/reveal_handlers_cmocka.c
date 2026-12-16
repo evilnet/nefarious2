@@ -226,8 +226,21 @@ int feature_int(enum Feature feat)
 }
 const char *feature_str(enum Feature feat) { return ""; }
 
+/* The user log's INFO lines: counted, the last one kept. */
+static int user_logs;
+static char user_log[256];
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
-               const char *fmt, ...) {}
+               const char *fmt, ...)
+{
+  va_list ap;
+
+  if (subsys != LS_USER || severity != L_INFO)
+    return;
+  va_start(ap, fmt);
+  ircd_vsnprintf(NULL, user_log, sizeof(user_log), fmt, ap);
+  va_end(ap);
+  user_logs++;
+}
 void debug(int level, const char *form, ...) {}
 
 #define MAXREPLIES 8
@@ -599,6 +612,8 @@ static int setup(void **state)
   join_on_removedelay = 0;
   chmode_z = z_strict = 0;
   echo_quiet = mirror_calls = mirror_quiet_calls = nechoes = 0;
+  user_logs = 0;
+  user_log[0] = '\0';
   mirror_primary = NULL;
   memset(mirror_devs, 0, sizeof(mirror_devs));
   memset(echoes, 0, sizeof(echoes));
@@ -2294,6 +2309,12 @@ static void plus_z_drops_a_plaintext_device_alone(void **state)
   assert_non_null(any_line("ABAAP M #z +Z"));
   /* the channel is told the MODE */
   assert_non_null(any_line("user!user@host.test MODE #z +Z"));
+  /* and the log says which connection left which channel, and why: one
+   * line, for our device */
+  assert_int_equal(user_logs, 1);
+  assert_non_null(strstr(user_log, "ABAAD"));
+  assert_non_null(strstr(user_log, "#z"));
+  assert_non_null(strstr(user_log, "+Z"));
 }
 
 /** A device that has just become one (a demoted face, another server's
@@ -2440,6 +2461,10 @@ static void minus_z_returns_a_device_under_a_join_of_its_own(void **state)
   assert_string_not_equal(echoes[0].msgid, pm->join_msgid);
   assert_true(echoes[0].ms + 1 == ms_of(mode_line));
   assert_string_equal(dm->join_msgid, pm->join_msgid);
+  /* one log line, for our device's return */
+  assert_int_equal(user_logs, 1);
+  assert_non_null(strstr(user_log, "ABAAD"));
+  assert_non_null(strstr(user_log, "#z"));
 }
 
 /** With FEAT_MSGID off the JOIN has no id and the clock's time. */
