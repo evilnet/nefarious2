@@ -1879,11 +1879,15 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
     /* At boot the table is empty before the row, so every interval goes
      * in: a closed and an open one may share a start (a split, a return
      * and a split again within one second).  On a read again, one with
-     * the start of one held is that one. */
+     * the start of one held is that one -- but one still open only an
+     * open one held: nothing but a return closes an interval, and a
+     * return since the boot has ended this one just above, so a closed
+     * one held at its start is the other of such a pair, and this one
+     * goes in beside it. */
     j = HISTORY_ABSENCES_MAX;
     if (booted)
       for (j = 0; j < HISTORY_ABSENCES_MAX; j++)
-        if (sa->a[j].start == st)
+        if (sa->a[j].start == st && (en || !sa->a[j].end))
           break;
     if (j < HISTORY_ABSENCES_MAX) {
       /* Read already, and maybe closed since: as it is, but no shorter. */

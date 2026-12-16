@@ -850,6 +850,88 @@ static void the_boot_keeps_an_open_one_at_a_closed_start(void **state)
   assert_int_equal(rows[row_of("c.test")].n, 2);
 }
 
+/** The disk holds one row: store @a name, not linked, away [T0, T0] and
+ * again from T0, still (a split, a return and a split within one second). */
+static void same_start_row(const char *name)
+{
+  memset(rows, 0, sizeof rows);
+  snprintf(rows[0].name, sizeof rows[0].name, "%s", name);
+  rows[0].present = 1;
+  rows[0].n = 2;
+  rows[0].iv[0] = T0; rows[0].iv[1] = T0; rows[0].iv[2] = T0;
+  rows[0].iv[3] = T0; rows[0].iv[4] = 0;  rows[0].iv[5] = T0;
+}
+
+/** The same row, not reached by the boot's read and read whole a minute
+ * later, the store still away: the read again keeps both too.  Nothing
+ * but a return closes an interval, so the open one is not the closed one
+ * just read. */
+static void the_read_again_keeps_an_open_one_at_a_closed_start(void **state)
+{
+  int open_hit, r;
+
+  same_start_row("c.test");
+  CurrentTime = T0 + 600;
+  each_partial = 1;
+  each_alive = T0 + 590;
+  chathistory_boot_absences();                    /* in part: this row not read */
+  each_partial = 0;
+  CurrentTime = T0 + 660;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_true(store_away_now());
+  assert_true(overlaps(T0 + 100, T0 + 200, &open_hit));
+  assert_true(open_hit);
+  r = row_of("c.test");
+  assert_int_equal(rows[r].n, 2);                 /* and on the disk */
+  assert_true(rows[r].iv[1] == 0 || rows[r].iv[4] == 0);
+}
+
+/** That row read at the boot, before the read failed: the read again
+ * meets both intervals held, each its own, and adds none. */
+static void the_read_again_meets_each_of_a_same_start_pair(void **state)
+{
+  struct StoreAbsences *sa;
+  int i, held = 0;
+
+  same_start_row("c.test");
+  CurrentTime = T0 + 600;
+  restart(T0 + 590);                              /* the boot read this row */
+  absences_unread = 1;                            /* and failed after it */
+  absences_unread_since = CurrentTime;
+  CurrentTime = T0 + 660;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_true(store_away_now());
+  sa = absences_of("c.test", 0);
+  assert_non_null(sa);
+  for (i = 0; i < HISTORY_ABSENCES_MAX; i++)
+    if (sa->a[i].start)
+      held++;
+  assert_int_equal(held, 2);
+}
+
+/** That row not reached by the boot's read, and the store back before the
+ * read again: its open interval ended at the return, the store is not
+ * away, and the time it was gone is still covered. */
+static void a_same_start_pair_back_before_the_read_again_closes(void **state)
+{
+  int open_hit;
+
+  same_start_row("c.test");
+  CurrentTime = T0 + 600;
+  each_partial = 1;
+  each_alive = T0 + 590;
+  chathistory_boot_absences();
+  CurrentTime = T0 + 700;
+  absence_close(&srv_c);                          /* back */
+  each_partial = 0;
+  CurrentTime = T0 + 760;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_false(store_away_now());
+  assert_true(overlaps(T0 + 300, T0 + 400, &open_hit));
+  assert_false(open_hit);
+  assert_false(overlaps(T0 + 701, T0 + 750, &open_hit));
+}
+
 /** A heartbeat later than the boot by more than the HLC may lead the wall
  * clock (the clock stepped back across the restart): a store linked then
  * is away from its link time, not from the boot, so the downtime is
@@ -1006,6 +1088,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_close_before_the_open_ends_at_the_open, setup, teardown),
     cmocka_unit_test_setup_teardown(a_split_back_before_the_read_again_closes, setup, teardown),
     cmocka_unit_test_setup_teardown(the_boot_keeps_an_open_one_at_a_closed_start, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_read_again_keeps_an_open_one_at_a_closed_start, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_read_again_meets_each_of_a_same_start_pair, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_same_start_pair_back_before_the_read_again_closes, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_past_the_boot_falls_back_to_the_link, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_just_past_the_boot_opens_near_the_boot, setup, teardown),
     cmocka_unit_test_setup_teardown(the_lead_is_bounded_by_the_forward_bound, setup, teardown),
