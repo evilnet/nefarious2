@@ -1149,6 +1149,94 @@ static void a_forgotten_absence_read_again_is_not_logged_again(void **state)
   assert_int_equal(logged("is forgotten"), 1);
 }
 
+/** A store split away before the restart and back past the stale-data
+ * limit while the boot's read was still in part: the read again forgets
+ * the open interval its row held, as its return forgets it after a whole
+ * read (a_store_back_past_the_limit_has_no_absence), and says so. */
+static void a_return_past_the_limit_before_the_read_again_is_forgotten(void **state)
+{
+  int open_hit, r;
+
+  absence_open(&srv_c);                           /* c leaves at T0 */
+  CurrentTime = T0 + 15 * DAY;
+  each_partial = 1;
+  each_alive = CurrentTime - 10;
+  free_absences();
+  chathistory_boot_absences();                    /* in part: its row not read */
+  CurrentTime += 30;
+  absence_close(&srv_c);                          /* back, past the limit */
+  each_partial = 0;
+  CurrentTime += 30;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_false(store_away_now());
+  assert_false(overlaps(T0, CurrentTime, &open_hit));
+  r = row_of("c.test");
+  assert_true(rows[r].linked);
+  assert_int_equal(rows[r].n, 0);
+  assert_int_equal(logged("storage peer c.test, away since 1700000000, is forgotten"), 1);
+}
+
+/** The same with its row read at the boot, before the read failed: its
+ * return dropped the interval, and the read again does not bring it
+ * back. */
+static void a_forgotten_return_is_not_read_back(void **state)
+{
+  int open_hit, r;
+
+  absence_open(&srv_c);                           /* c leaves at T0 */
+  CurrentTime = T0 + 15 * DAY;
+  each_partial = 2;                               /* every row, then an error */
+  each_alive = CurrentTime - 10;
+  free_absences();
+  chathistory_boot_absences();
+  CurrentTime += 30;
+  absence_close(&srv_c);                          /* back: forgotten */
+  each_partial = 0;
+  CurrentTime += 30;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_false(store_away_now());
+  assert_false(overlaps(T0, CurrentTime, &open_hit));
+  r = row_of("c.test");
+  assert_true(rows[r].linked);
+  assert_int_equal(rows[r].n, 0);
+  assert_int_equal(logged("is forgotten"), 1);
+}
+
+/** A store linked when the last run went down, back only after this run
+ * had known it away for longer than the limit, the boot's read still in
+ * part: the read again gives it no interval, as its return leaves none of
+ * the one a whole boot read opens. */
+static void a_linked_store_back_past_the_limit_before_the_read_again(void **state)
+{
+  int open_hit, r;
+
+  absence_close(&srv_c);                          /* c linked at T0 */
+  CurrentTime = T0 + 1000;
+  each_partial = 1;
+  each_alive = T0 + 900;
+  free_absences();
+  chathistory_boot_absences();
+  CurrentTime = T0 + 1000 + 15 * DAY;
+  absence_close(&srv_c);                          /* back */
+  each_partial = 0;
+  CurrentTime += 60;
+  assert_int_equal(chathistory_absences_flush(), 0);
+  assert_false(overlaps(T0 + 900, T0 + 2000, &open_hit));
+  r = row_of("c.test");
+  assert_true(rows[r].linked);
+  assert_int_equal(rows[r].n, 0);
+  assert_int_equal(logged("is forgotten"), 1);
+
+  /* The whole read it agrees with. */
+  CurrentTime = T0 + 1000;
+  linked_row("c.test", T0);
+  restart(T0 + 900);
+  CurrentTime = T0 + 1000 + 15 * DAY;
+  absence_close(&srv_c);
+  assert_false(overlaps(T0 + 900, T0 + 2000, &open_hit));
+  assert_int_equal(rows[row_of("c.test")].n, 0);
+}
+
 /** A heartbeat later than the boot by more than the HLC may lead the wall
  * clock (the clock stepped back across the restart): a store linked then
  * is away from its link time, not from the boot, so the downtime is
@@ -1316,6 +1404,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_split_after_a_forgotten_one_is_logged, setup, teardown),
     cmocka_unit_test_setup_teardown(the_boot_counts_only_stores_still_away, setup, teardown),
     cmocka_unit_test_setup_teardown(a_forgotten_absence_read_again_is_not_logged_again, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_return_past_the_limit_before_the_read_again_is_forgotten, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_forgotten_return_is_not_read_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_linked_store_back_past_the_limit_before_the_read_again, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_past_the_boot_falls_back_to_the_link, setup, teardown),
     cmocka_unit_test_setup_teardown(a_heartbeat_just_past_the_boot_opens_near_the_boot, setup, teardown),
     cmocka_unit_test_setup_teardown(the_lead_is_bounded_by_the_forward_bound, setup, teardown),

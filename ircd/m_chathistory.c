@@ -1890,20 +1890,23 @@ static time_t absence_since(time_t linked, time_t alive, time_t boot)
  * store linked then is away from the later of @a alive and @a linked, or
  * from near the boot when @a alive is a little past it (absence_since),
  * known so since the boot; one back since the boot was away until it came
- * back.  A time past now (the clock went back) is taken as now for a
- * start, and kept for an end: an absence reaches back further and ends no
- * sooner, never less.  A row that does not decode (@a n below 0, @a linked
- * 1: history_recv_absences_each) is left on the disk as it is, for as long
- * as this server runs: the store is away from the heartbeat like any
- * linked one, and what happens to it from here on is kept in memory only.
- * With no heartbeat to go by, or one too far past the boot
- * (absence_since), it is away from the beginning of time, so every page
- * fans out to it, once it is back, until the floor passes its return. */
+ * back, unless it came back after the stale-data limit (then it has no
+ * interval, as after a whole read).  A time past now (the clock went
+ * back) is taken as now for a start, and kept for an end: an absence
+ * reaches back further and ends no sooner, never less.  A row that does
+ * not decode (@a n below 0, @a linked 1: history_recv_absences_each) is
+ * left on the disk as it is, for as long as this server runs: the store
+ * is away from the heartbeat like any linked one, and what happens to it
+ * from here on is kept in memory only.  With no heartbeat to go by, or
+ * one too far past the boot (absence_since), it is away from the
+ * beginning of time, so every page fans out to it, once it is back, until
+ * the floor passes its return. */
 static void absence_read(const char *name, time_t linked, const int64_t *iv,
                          int n, time_t alive, time_t booted)
 {
   struct StoreAbsences *sa;
   time_t boot = booted ? booted : CurrentTime;
+  time_t limit = stale_limit();
   int i, j;
 
   if (!name || !name[0])
@@ -1919,10 +1922,19 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
       continue;
     if (st > CurrentTime)
       st = CurrentTime;
+    kn = kn > st ? (kn < CurrentTime ? kn : CurrentTime) : st;
     /* Back since the boot: an interval its row held open ended then (no
-     * sooner than it started), as absence_close would have ended it. */
-    if (booted && sa->back_unread && en == 0)
+     * sooner than it started), as absence_close would have ended it -- or,
+     * known for longer than the stale-data limit by then, is forgotten, as
+     * absence_close would have forgotten it: a store back after the limit
+     * has no interval whichever read brought its row. */
+    if (booted && sa->back_unread && en == 0) {
+      if (stale_absence_forgotten(kn, 0, sa->back_unread, limit)) {
+        absence_forgotten_log(sa, st, limit);
+        continue;
+      }
       en = sa->back_unread > st ? sa->back_unread : st;
+    }
     /* At boot the table is empty before the row, so every interval goes
      * in: a closed and an open one may share a start (a split, a return
      * and a split again within one second).  On a read again, one with
@@ -1941,7 +1953,7 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
       if (sa->a[j].end && en > sa->a[j].end)
         sa->a[j].end = en;
     } else
-      (void)absence_add(sa->a, st, en, kn > st ? (kn < CurrentTime ? kn : CurrentTime) : st);
+      (void)absence_add(sa->a, st, en, kn);
   }
   if (linked) {
     time_t since = absence_since(linked, alive, boot);
@@ -1949,13 +1961,20 @@ static void absence_read(const char *name, time_t linked, const int64_t *iv,
     if (booted && sa->back_unread) {
       time_t back = sa->back_unread > since ? sa->back_unread : since;
 
-      for (j = 0; j < HISTORY_ABSENCES_MAX; j++)
-        if (sa->a[j].start == since)
-          break;
-      if (j == HISTORY_ABSENCES_MAX)   /* back since the boot, maybe away again */
-        (void)absence_add(sa->a, since, back, boot);
-      else if (sa->a[j].end && sa->a[j].end < back)
-        sa->a[j].end = back;   /* one closed at the same start: no shorter */
+      /* Known away since the boot: back after the stale-data limit from
+       * there, the absence a whole boot read would have opened is one
+       * absence_close would have forgotten. */
+      if (stale_absence_forgotten(boot, 0, sa->back_unread, limit))
+        absence_forgotten_log(sa, since, limit);
+      else {
+        for (j = 0; j < HISTORY_ABSENCES_MAX; j++)
+          if (sa->a[j].start == since)
+            break;
+        if (j == HISTORY_ABSENCES_MAX)   /* back since the boot, maybe away again */
+          (void)absence_add(sa->a, since, back, boot);
+        else if (sa->a[j].end && sa->a[j].end < back)
+          sa->a[j].end = back;   /* one closed at the same start: no shorter */
+      }
     } else
       (void)absence_open_at(sa, since, boot);
   }
