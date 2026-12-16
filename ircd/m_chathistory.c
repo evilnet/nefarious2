@@ -6613,32 +6613,26 @@ static int fed_k_listed(const struct FedRequest *req, const char *msgid)
                  fed_k_id_cmp) != NULL;
 }
 
-/** Is @a m a copy of child @a c: the same msgid, time and type, under the
- * same parent? */
-static int fed_child_copy(const struct HistoryMessage *m, const struct HistoryMessage *c,
-                          const char *parent)
+/** The child @a req holds already that @a c (is_context and ctx_parent
+ * set) is a copy of, or NULL: on its children leg (req->k_msgs), or on its
+ * page leg (the children a responder attached to the row it returned).
+ * Another store's copy (H5), and with the second children request (H2)
+ * the same store's too: one that returned a row answers for its children
+ * again, and every store that holds them answers.  A copy as the page leg
+ * judges one (hm_same_copy): the same msgid, time and type under the same
+ * parent, and for a REDACT the same target. */
+static struct HistoryMessage *fed_child_held(struct FedRequest *req,
+                                             const struct HistoryMessage *c)
 {
-  return m->is_context && m->type == c->type && !strcmp(m->msgid, c->msgid)
-         && !strcmp(m->timestamp, c->timestamp) && !strcmp(m->ctx_parent, parent);
-}
-
-/** Does @a req hold a copy of child @a c of @a parent already
- * (fed_child_copy): on its children leg (req->k_msgs), or on its page leg
- * (the children a responder attached to the row it returned)?  With the
- * second children request (H2) a store that returned a row answers for
- * its children again, and every store that holds them answers. */
-static int fed_child_held(const struct FedRequest *req, const struct HistoryMessage *c,
-                          const char *parent)
-{
-  const struct HistoryMessage *m;
+  struct HistoryMessage *m;
 
   for (m = req->k_msgs; m; m = m->next)
-    if (fed_child_copy(m, c, parent))
-      return 1;
+    if (hm_same_copy(m, c))
+      return m;
   for (m = req->leg.msgs; m; m = m->next)
-    if (fed_child_copy(m, c, parent))
-      return 1;
-  return 0;
+    if (hm_same_copy(m, c))
+      return m;
+  return NULL;
 }
 
 /** Add a row of the children leg (CH Q K, W5 Task 14), sent by responder
@@ -6649,12 +6643,11 @@ static int fed_child_held(const struct FedRequest *req, const struct HistoryMess
  * row brought none.  Dropped (and counted) unless it is a TAGMSG or a
  * REDACT, with no parent, with a parent the request did not ask about
  * (fed_k_listed; a REDACT's target kept in req->leg.side), or after the
- * answer went out.  Another store's copy of
- * a child held (hm_same_copy) is dropped uncounted, the held one taking
- * its tags.  So is a copy of a child the request holds under the same
- * parent already (fed_child_held), on the children leg or as the page
- * leg's context: it takes none of the FED_CHILDREN_MAX budget, so the
- * copies two stores send cannot crowd out a third store's only child
+ * answer went out.  A copy of a child the request holds already
+ * (fed_child_held), on the children leg or as the page leg's context, is
+ * dropped uncounted, the held one taking its tags and a REDACT's target
+ * kept in req->leg.side: it takes none of the FED_CHILDREN_MAX budget, so
+ * the copies two stores send cannot crowd out a third store's only child
  * (H2).  Past FED_CHILDREN_MAX children it is dropped and counted, a
  * REDACT's target kept in req->leg.side all the same.  Never touches the
  * page leg's rows, fed_truncated or cut: a child lost costs a page
@@ -6664,7 +6657,7 @@ static void add_fed_child(struct FedRequest *req, struct Client *from, const cha
                           const char *sender, const char *account,
                           const char *content, const char *client_tags)
 {
-  struct HistoryMessage *msg, **tp;
+  struct HistoryMessage *msg, *held, **tp;
   char parent[HISTORY_MSGID_LEN] = "";
   char dtags[sizeof(req->k_decl[0].tags)] = "";
 
@@ -6699,18 +6692,13 @@ static void add_fed_child(struct FedRequest *req, struct Client *from, const cha
   }
   msg->is_context = 1;
   ircd_strncpy(msg->ctx_parent, parent, sizeof(msg->ctx_parent));
-  for (tp = &req->k_msgs; *tp; tp = &(*tp)->next)
-    if (hm_same_copy(*tp, msg)) {
-      /* Another store's copy (H5): not counted, so copies never fill
-       * FED_CHILDREN_MAX; the held one takes its tags. */
-      hm_lend_tags(*tp, msg->client_tags);
-      history_free_messages(msg);
-      return;
-    }
-  /* A copy of a child held: one is all the page shows (hm_splice_context).
-   * #339's copy check (hm_same_copy) is to replace this test where the
-   * two meet. */
-  if (fed_child_held(req, msg, parent)) {
+  if ((held = fed_child_held(req, msg))) {
+    /* A copy of a child held (H5, H2): one is all the page shows
+     * (hm_splice_context).  Not counted, so copies never fill
+     * FED_CHILDREN_MAX; the held one takes its tags, and a REDACT still
+     * hides its target whatever becomes of the held one. */
+    hm_lend_tags(held, msg->client_tags);
+    hm_idset_note_redact(&req->leg.side, type, msg->content);
     history_free_messages(msg);
     return;
   }
@@ -6721,6 +6709,8 @@ static void add_fed_child(struct FedRequest *req, struct Client *from, const cha
     fed_children_dropped++;
     return;
   }
+  for (tp = &req->k_msgs; *tp; tp = &(*tp)->next)
+    ;
   *tp = msg;
   req->k_count++;
   fed_children_rows++;

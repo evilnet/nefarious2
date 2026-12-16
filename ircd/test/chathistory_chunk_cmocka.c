@@ -1501,6 +1501,84 @@ static void children_the_page_leg_brought_are_not_counted_again(void **state)
   sends_expected = 3;
 }
 
+/** A child the page leg brought with no client-only tags (its store sent
+ * none), then another store's copy of it on the children leg with them:
+ * the copy is dropped uncounted, and the held child takes its tags, as one
+ * held on the children leg does. */
+static void a_copy_of_a_page_leg_child_lends_it_its_tags(void **state)
+{
+  struct HistoryMessage *held;
+
+  z_answers_children();
+  a_page_with_a_peer_only_row();
+  reaction(&store_y, REQID, "P", "C1");
+  e_line(&hub, &store_x, REQID, NULL);
+  e_line(&hub, &store_x, REQID "K", NULL);
+  e_line(&hub, &store_y, REQID, NULL);
+  assert_int_equal(nsends, 3);
+  strcpy(cli_s2s_client_tags(&hub), "+draft/react=y");
+  reaction(&store_z, REQID "K", "P", "C1");
+  cli_s2s_client_tags(&hub)[0] = '\0';
+  assert_int_equal(req->k_count, 0);
+  for (held = req->leg.msgs; held && strcmp(held->msgid, "C1"); held = held->next)
+    ;
+  assert_non_null(held);
+  assert_string_equal(held->client_tags, "+draft/react=y");
+  sends_expected = 3;
+}
+
+/** A REDACT @a msgid from @a store under @a reqid, declared (CH C) as a
+ * child of @a parent, its row reading @a content ("<target>[ :reason]"). */
+static void redact_child(struct Client *store, const char *reqid, const char *parent,
+                         const char *msgid, const char *content)
+{
+  char wid[48];
+  char *cparv[] = { cli_name(store), "C", wid, (char *)parent, (char *)msgid, NULL };
+  char *rparv[] = { cli_name(store), "R", wid, (char *)msgid, "1700000001.700", "11",
+                    "ann!a@h", "ann", (char *)content, NULL };
+
+  (void)wire_id(wid, sizeof(wid), store, reqid);
+  ms_chathistory(&hub, store, 5, cparv);
+  ms_chathistory(&hub, store, 9, rparv);
+}
+
+/** Is @a id among the targets the request's side set keeps? */
+static int side_has(const char *id)
+{
+  int i;
+
+  for (i = 0; i < req->leg.side.n; i++)
+    if (!strcmp(req->leg.side.ids[i], id))
+      return 1;
+  return 0;
+}
+
+/** A REDACT on the children leg is a copy of one held only when it names
+ * the same target.  A true copy is dropped uncounted, its target kept all
+ * the same.  One that names a target where the held one names none (a
+ * store whose row lost it) is not a copy: it is kept, and the row it names
+ * is hidden -- dropped as a copy, it would hide nothing. */
+static void a_redact_child_is_a_copy_only_with_its_target(void **state)
+{
+  a_page_with_a_peer_only_row();
+  round_one_ends_with_a_second_ask();
+
+  redact_child(&store_x, REQID "K", "P", "D1", "P :spam");
+  assert_int_equal(req->k_count, 1);
+  redact_child(&store_y, REQID "K", "P", "D1", "P :spam");
+  assert_int_equal(req->k_count, 1);
+  assert_int_equal(k_children("D1", "P"), 1);
+  assert_true(side_has("P"));                    /* at the drop */
+
+  redact_child(&store_x, REQID "K", "L", "D2", "");
+  redact_child(&store_y, REQID "K", "L", "D2", "L");
+  assert_int_equal(k_children("D2", "L"), 2);
+  assert_int_equal(req->k_count, 3);
+  fed_seed_side(req, NULL);
+  assert_true(side_has("L"));
+  sends_expected = 2;
+}
+
 /** The deadline comes while the second ask is out, Y having answered it
  * and X not: the page completes with what came, not cut and not timed
  * out (a context gap is never partial), X counted unanswered, and the
@@ -1706,6 +1784,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_departure_that_ends_round_one_still_asks_for_children, setup, teardown),
     cmocka_unit_test_setup_teardown(copies_of_children_leave_room_for_a_third_store_s, setup, teardown),
     cmocka_unit_test_setup_teardown(children_the_page_leg_brought_are_not_counted_again, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_copy_of_a_page_leg_child_lends_it_its_tags, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_redact_child_is_a_copy_only_with_its_target, setup, teardown),
     cmocka_unit_test_setup_teardown(the_deadline_during_the_second_ask_completes_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(the_last_store_owed_the_second_ask_leaving_completes_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(a_child_on_the_second_ask_is_shown_after_its_row, setup, teardown),
