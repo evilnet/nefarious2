@@ -391,7 +391,21 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
  */
 static void webpush_unregister_one(struct Client *sptr, const char *endpoint)
 {
-  long long removed = webpush_removal_now(cli_user(sptr)->account, endpoint);
+  long long removed;
+
+  /* What REGISTER could not have stored (webpush_record_field_ok(): a
+   * space, a control character, a '|' or a leading ':' in it) names no
+   * subscription on any server.  There is nothing to remove and no marker
+   * to leave, and it is not sent on: it would shift the parameters of the
+   * peers' WP U, where a number after a space would be read as the
+   * removal's time.  Echoed all the same -- the draft's UNREGISTER
+   * succeeds for an endpoint that is not registered. */
+  if (!webpush_record_field_ok(endpoint)) {
+    sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
+    return;
+  }
+
+  removed = webpush_removal_now(cli_user(sptr)->account, endpoint);
 
   /* Remove locally, with the removal's marker; a write that fails is
    * reported, and not sent on. */

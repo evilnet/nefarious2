@@ -1150,6 +1150,50 @@ static void an_unregister_leaves_a_marker_and_sends_its_time(void **state)
   assert_non_null(strstr(sent_to(peer1, 1), want));
 }
 
+/** An UNREGISTER of what REGISTER could not have stored -- a space, a
+ * control character, a '|' or a leading ':' in it -- names no
+ * subscription on any server.  It is echoed, as the draft's UNREGISTER of
+ * an endpoint that is not registered is, and nothing else happens: no
+ * marker, and no WP U, whose parameters it would shift (a space and a
+ * number after the endpoint would be read by the peers as the removal's
+ * time). */
+static void an_unregister_of_what_cannot_be_stored_is_not_sent(void **state)
+{
+  static const char *const bad[] = {
+    ":" EP1, "https://push.example/a|b", "https://push.example/a\tb",
+  };
+  struct Client *a = user("a", "alice");
+  int i;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+
+  webpush(a, "UNREGISTER", EP1 " 1999999999", NULL);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(sent_count_to(peer2), 0);
+  assert_true(holds("alice", EP1));
+  assert_int_equal(webpush_store_removed_count("alice"), 0);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test WEBPUSH UNREGISTER " EP1 " 1999999999");
+
+  for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
+    webpush(a, "UNREGISTER", bad[i], NULL);
+    assert_int_equal(sent_count_to(peer1), 0);
+    assert_int_equal(sent_count_to(a), 1);
+    assert_int_equal(webpush_store_removed_count("alice"), 0);
+    assert_true(holds("alice", EP1));
+  }
+
+  /* The same without the extensions' capability, where every parameter
+   * is an endpoint. */
+  without_manage(a);
+  webpush(a, "UNREGISTER", "* 1999999999", NULL);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(webpush_store_removed_count("alice"), 0);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER * 1999999999");
+}
+
 /** A removed subscription does not come back: a peer's record no newer
  * than the removal -- a burst row of a server that was split, down or
  * behind a burst gate when the removal was sent, or a registration that
@@ -1540,6 +1584,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_peers_copy_never_re_arms_backwards, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unregister_leaves_a_marker_and_sends_its_time, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unregister_of_what_cannot_be_stored_is_not_sent, setup, teardown),
     cmocka_unit_test_setup_teardown(a_removed_subscription_does_not_come_back, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_carries_its_time, setup, teardown),
     cmocka_unit_test_setup_teardown(an_older_servers_removal_and_registration, setup, teardown),
