@@ -934,7 +934,9 @@ nor goes into one.  It is never refused the login for that:
    connections only and that it should reconnect with TLS to use it.
    Asking for the session's own nick is answered 433 (nickname in use),
    as for anyone else.  It is outside the session's channels and gets no
-   replay; other users see it as a second user of the account.
+   replay; other users see it as a second user of the account.  This
+   holds for a session that has no room for another device as well: the
+   plaintext login takes none of its places.
  - A login made after registration (AuthServ AUTH, SASL on a registered
    connection) leaves a plaintext connection where it is, beside the
    session, the same way.  No server can refuse a login services made,

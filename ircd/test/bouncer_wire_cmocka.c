@@ -2565,12 +2565,30 @@ static void choose_require_tls_refuses_every_attach(void **s)
   assert_int_equal(c.kind, BOUNCE_CHOOSE_NONE);
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_CREATE);
 
-  /* What is not an attach keeps its answer: a full session, another
-   * identity's primary, a primary on its way. */
+  /* A session with no room for another device is no exception: the
+   * plaintext login takes no slot, so it is beside that one as beside
+   * any other, where a TLS login is refused for want of room -- its
+   * primary on another server or on this one. */
   r[0] = live_remote();
   r[0].full = r[0].devices = 1;
   bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
+  bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
+  r[0] = live_ours();
+  r[0].full = r[0].devices = 1;
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  assert_int_equal(c.index, 0);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
+  bounce_choose(r, 1, 0, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
+
+  /* What is not an attach keeps its answer: another identity's primary,
+   * a primary on its way. */
   r[0] = held_remote(3);
   r[0].primary_other = 1;
   bounce_choose(r, 1, 1, &c);
@@ -2666,14 +2684,18 @@ static void choose_live_sessions(void **s)
   r[0].full = 1;
   bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
-  /* Full wins over TLS, as the registration checked them. */
+  /* The TLS rule is read before the room: a plaintext login takes no
+   * device slot, so a full session keeps it out for TLS, not for room. */
   bounce_choose(r, 1, 1, &c);
-  assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
-  /* A remote primary with no room is no remote attach: full. */
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
+  /* A remote primary with no room is no remote attach: full -- for a
+   * TLS login; a plaintext one is kept out for TLS there too. */
   r[0] = live_remote();
   r[0].full = 1;
   bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_FULL);
+  bounce_choose(r, 1, 1, &c);
+  assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   /* No primary found at all. */
   r[0] = live_remote();
   r[0].primary = r[0].primary_server = 0;
@@ -3304,11 +3326,14 @@ static void a_plaintext_login_is_beside_never_refused_for_tls(void **s)
   /* BOUNCER_REQUIRE_TLS, every pair of sessions from the grid: where a
    * TLS login would go into a session (a revive, an attach, a reclaim),
    * the plaintext login registers beside that same session; where a TLS
-   * login would make a session, it registers in none; and everywhere
+   * login would make a session, it registers in none; where a TLS login
+   * is refused because the session has no room for another device, it
+   * registers beside that session too (it takes no slot); and everywhere
    * else it gets exactly what the TLS login gets (another Keycloak
-   * user's session, a full one, a primary on its way, nothing to reach).
-   * So it is never attached, never makes a session, and is refused only
-   * where a TLS login is refused too: never for being plaintext. */
+   * user's session, a primary on its way, nothing to reach).  So it is
+   * never attached, never makes a session, never refused for room, and
+   * refused only for another Keycloak user's session, as a TLS login
+   * is. */
   unsigned int a, b;
   unsigned int grid = 3 * 2048;
   (void)s;
@@ -3326,7 +3351,9 @@ static void a_plaintext_login_is_beside_never_refused_for_tls(void **s)
       plain_route = bounce_resume_route(&plain);
       assert_false(route_attaches(plain_route));
       assert_int_not_equal(plain_route, BOUNCE_ROUTE_CREATE);
-      if (route_attaches(tls_route)) {
+      assert_int_not_equal(plain_route, BOUNCE_ROUTE_REJECT_DUPLICATE);
+      if (route_attaches(tls_route)
+          || tls_route == BOUNCE_ROUTE_REJECT_DUPLICATE) {
         assert_int_equal(plain_route, BOUNCE_ROUTE_BESIDE);
         assert_int_equal(plain.index, tls.index);
       } else if (tls_route == BOUNCE_ROUTE_CREATE)

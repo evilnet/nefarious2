@@ -686,8 +686,11 @@ static void choose_live(const struct bounce_choose_row *rows, int n,
      * nobody holds (W3 final fix wave, M-2): wait, as for an announced
      * record; the holder's BX P or BS X, or the backstop, ends the wait. */
     *kind = BOUNCE_CHOOSE_WAIT;
-  else if (!r->primary_ours && r->primary_server && r->primary && !r->full)
-    /* BOUNCER_REQUIRE_TLS holds wherever the primary is (#308). */
+  else if (!r->primary_ours && r->primary_server && r->primary
+           && (tls_refused || !r->full))
+    /* BOUNCER_REQUIRE_TLS holds wherever the primary is (#308), and
+     * whether or not the session has room: a plaintext login takes no
+     * device slot, so "full" is no answer to it. */
     *kind = tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_ACTIVE_REMOTE;
   else if (!r->primary)
     /* A record a peer has just announced has no primary only until that
@@ -697,10 +700,15 @@ static void choose_live(const struct bounce_choose_row *rows, int n,
      * primary (#308). */
     *kind = r->announced ? BOUNCE_CHOOSE_WAIT
             : tls_refused ? BOUNCE_CHOOSE_TLS : BOUNCE_CHOOSE_ORPHAN;
+  else if (tls_refused)
+    /* Before the room is counted: kept out of the session, this login
+     * registers beside it whether or not another device would fit.
+     * Refusing it for room ("Account already has an active session")
+     * closed a plaintext login for a limit it does not count toward,
+     * where one device fewer let the same login register. */
+    *kind = BOUNCE_CHOOSE_TLS;
   else if (r->full)
     *kind = BOUNCE_CHOOSE_FULL;
-  else if (tls_refused)
-    *kind = BOUNCE_CHOOSE_TLS;
   else
     *kind = BOUNCE_CHOOSE_ACTIVE_ALIAS;
 }

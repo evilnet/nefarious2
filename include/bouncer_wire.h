@@ -1441,15 +1441,21 @@ enum bounce_choose_kind {
   BOUNCE_CHOOSE_ORPHAN,        /**< a live session with no primary to be
                                 *   found (index) */
   BOUNCE_CHOOSE_FULL,          /**< a live session with a primary and no
-                                *   room (index) */
+                                *   room (index).  Never the answer for a
+                                *   plaintext login under
+                                *   BOUNCER_REQUIRE_TLS: TLS is read
+                                *   first */
   BOUNCE_CHOOSE_TLS,           /**< a session the login would go into --
                                 *   held here or elsewhere, live with its
-                                *   primary here or elsewhere, or live with
+                                *   primary here or elsewhere, with room
+                                *   for a device or without, or live with
                                 *   no primary to reclaim -- for a
                                 *   plaintext login while
                                 *   BOUNCER_REQUIRE_TLS is set (index,
                                 *   #308): it goes into none, and
-                                *   registers beside this one */
+                                *   registers beside this one.  It takes
+                                *   no device slot, so a full session is
+                                *   no refusal for it */
   BOUNCE_CHOOSE_UNREACHABLE,   /**< sessions are left, none can be joined
                                 *   by these rules */
   BOUNCE_CHOOSE_FOREIGN,       /**< the session it would go into has a

@@ -1977,10 +1977,11 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
 
     case BOUNCE_ROUTE_REJECT_DUPLICATE:
       /* ACTIVE session with live primary but no alias slot available
-       * (max reached).  Letting this connection proceed to
-       * register_user's NICK N broadcast would collide with the primary
-       * (same user@host) on any upstream hub that already has the
-       * primary.  Reject instead. */
+       * (max reached).  Never a plaintext login under BOUNCER_REQUIRE_TLS:
+       * that one is BESIDE above, room or no room.  Letting this
+       * connection proceed to register_user's NICK N broadcast would
+       * collide with the primary (same user@host) on any upstream hub
+       * that already has the primary.  Reject instead. */
       log_write(LS_USER, L_INFO, 0,
                 "Bouncer: REJECT_DUPLICATE for %s session %s "
                 "(alias_count=%u)",
