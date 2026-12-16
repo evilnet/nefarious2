@@ -1,6 +1,6 @@
 /*
  * md_clear_cmocka.c - METADATA CLEAR on the server that runs it: the
- * stamps of its floor and of its deletes.
+ * stamps of its floor and of its deletes, and what it sends of the floor.
  *
  *  - The floor is raised from this server's wall clock
  *    (metadata_floor_now()), read once per CLEAR, not from its HLC: the
@@ -11,6 +11,11 @@
  *  - The deletes are not judged by the floor and stay on the HLC: each is
  *    a tombstone stamped now, moved past the row it deletes, so it beats
  *    a row that was itself stamped from an HLC ahead of the wall clock.
+ *  - The floor goes to the other servers after the deletes (a peer's
+ *    sweep then finds only what the deletes did not reach), whether this
+ *    server kept it or not: with no store, and when the store refused
+ *    it, a stamp is still all a floor is.  A CLEAR that raised nothing
+ *    (a floor as high is already in force) sends none.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections (as md_receive_cmocka does), with the
@@ -75,7 +80,7 @@ struct md_stamp metadata_floor_now(void)
 }
 
 /* What the CLEAR did, in order. */
-enum what { W_FLOOR = 1, W_DELETE };
+enum what { W_FLOOR = 1, W_DELETE, W_SEND };
 struct event {
   enum what what;
   char key[METADATA_KEY_LEN];
@@ -110,11 +115,14 @@ static const struct event *event_of(enum what what, const char *key)
 static int have_store = 1;
 int metadata_lmdb_is_available(void) { return have_store; }
 
+/** What the store answers a raise: 1 raised, 0 one as high is there, -1
+ * refused. */
+static int raise_rc = 1;
 int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
 {
   (void)account;
   note(W_FLOOR, NULL, tc);
-  return 1;
+  return raise_rc;
 }
 
 int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
@@ -127,7 +135,11 @@ int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *s
 void mdsync_floor_send(struct Client *one, char sigil, const char *target,
                        const struct md_stamp *st)
 {
-  (void)one; (void)sigil; (void)target; (void)st;
+  char to[METADATA_KEY_LEN];
+
+  assert_null(one);                       /* to every link */
+  snprintf(to, sizeof(to), "%c%s", sigil, target);
+  note(W_SEND, to, st);
 }
 
 int metadata_account_stamp_past(const char *account, const char *key,
@@ -146,17 +158,21 @@ int metadata_client_write(struct Client *src, struct Client *target,
   return 0;
 }
 
+/* The store's rows no client here holds in memory: one, "stored". */
 void metadata_account_clear_keys(const char *account,
                                  void (*each)(void *arg, const char *key, int vis),
                                  void *arg)
 {
-  (void)account; (void)each; (void)arg;   /* no row beyond memory's */
+  (void)account;
+  each(arg, "stored", METADATA_VIS_PUBLIC);
 }
 
 int metadata_account_write(struct Client *src, const char *account,
                            const char *key, const char *value, int vis)
 {
-  (void)src; (void)account; (void)key; (void)value; (void)vis;
+  (void)src; (void)account; (void)vis;
+  assert_null(value);
+  note(W_DELETE, key, NULL);
   return 0;
 }
 
@@ -298,6 +314,7 @@ static int setup(void **state)
   hlc_minted = 0;
   floors_read = 0;
   have_store = 1;
+  raise_rc = 1;
   memset(&user, 0, sizeof(user));
   memset(&user_con, 0, sizeof(user_con));
   memset(&user_user, 0, sizeof(user_user));
@@ -384,6 +401,68 @@ static void a_channel_clear_keeps_its_deletes_on_the_hlc(void **state)
   assert_int_equal(far->st.node, NODE);
   /* one HLC stamp for the whole CLEAR */
   assert_int_equal(hlc_minted, 1);
+  /* What goes to the peers is the floor, not a delete's stamp, and after
+   * the deletes. */
+  assert_int_equal(events[nevents - 1].what, W_SEND);
+  assert_string_equal(events[nevents - 1].key, "%#chan");
+  assert_int_equal(md_stamp_cmp(&events[nevents - 1].st, &floor->st), 0);
+}
+
+/* An account's CLEAR: the floor is stamped (and raised here) before the
+ * deletes and sent after them, the delete of a row only the store holds
+ * included. */
+static void an_account_floor_is_sent_after_the_deletes(void **state)
+{
+  (void)state;
+  cli_metadata(&user) = row(NULL, "bio", wall_ms - 1000, 0);
+  clear("*");
+  assert_int_equal(nevents, 4);
+  assert_int_equal(events[0].what, W_FLOOR);
+  assert_int_equal(events[1].what, W_DELETE);
+  assert_string_equal(events[1].key, "bio");
+  assert_int_equal(events[2].what, W_DELETE);
+  assert_string_equal(events[2].key, "stored");
+  assert_int_equal(events[3].what, W_SEND);
+  assert_string_equal(events[3].key, "=ann");
+  assert_int_equal(md_stamp_cmp(&events[3].st, &events[0].st), 0);
+  assert_true(events[3].st.ms == wall_ms);
+}
+
+/* A server with no store keeps no floor, but its CLEAR still sends one:
+ * the wall clock's stamp, after the deletes. */
+static void a_clear_with_no_store_still_sends_its_floor(void **state)
+{
+  (void)state;
+  have_store = 0;
+  cli_metadata(&user) = row(NULL, "bio", wall_ms - 1000, 0);
+  clear("*");
+  assert_null(event_of(W_FLOOR, NULL));          /* nothing raised here */
+  assert_int_equal(nevents, 2);
+  assert_int_equal(events[0].what, W_DELETE);
+  assert_int_equal(events[1].what, W_SEND);
+  assert_string_equal(events[1].key, "=ann");
+  assert_true(events[1].st.ms == wall_ms);
+  assert_int_equal(events[1].st.node, NODE);
+}
+
+/* A CLEAR whose floor the store refuses sends it all the same, as a
+ * server with no store does; one that raised nothing, a floor as high
+ * being in force already (taken from the wire, and relayed then), sends
+ * none. */
+static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state)
+{
+  (void)state;
+  raise_rc = -1;
+  clear("*");
+  assert_non_null(event_of(W_FLOOR, NULL));
+  assert_non_null(event_of(W_SEND, "=ann"));
+  assert_int_equal(events[nevents - 1].what, W_SEND);
+
+  nevents = 0;
+  raise_rc = 0;
+  clear("*");
+  assert_non_null(event_of(W_FLOOR, NULL));
+  assert_null(event_of(W_SEND, NULL));
 }
 
 int main(void)
@@ -392,6 +471,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_account_floor_is_raised_from_the_wall_clock,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_clear_keeps_its_deletes_on_the_hlc,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(an_account_floor_is_sent_after_the_deletes,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_refused_floor_is_still_sent_and_one_not_raised_is_not,
                                     setup, teardown),
   };
 

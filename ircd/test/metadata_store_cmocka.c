@@ -100,6 +100,20 @@ int feature_bool(enum Feature feat) { return 0; }
 /* ircd_features.c's accessor: the setting, clamped as it is there. */
 time_t stale_limit(void) { return stale_limit_clamp(stale_after); }
 
+/* A CLEAR's floor handed to the wire (metadata_sync.c's): counted, and
+ * the last one kept. */
+static int floor_sends;
+static struct md_stamp floor_sent;
+static char floor_sent_to[64];
+void mdsync_floor_send(struct Client *one, char sigil, const char *target,
+                       const struct md_stamp *st)
+{
+  (void)one;
+  floor_sends++;
+  floor_sent = *st;
+  snprintf(floor_sent_to, sizeof(floor_sent_to), "%c%s", sigil, target);
+}
+
 /* ------------------------------------------------------------------ */
 /* The store                                                           */
 /* ------------------------------------------------------------------ */
@@ -218,6 +232,7 @@ static int setup(void **state)
   max_keys = 20;
   max_keys_unauth = -1;
   max_keys_channel = -1;
+  floor_sends = 0;
   env = NULL;
   assert_int_equal(metadata_lmdb_init("unused"), 0);
   assert_non_null(env);
@@ -1998,8 +2013,45 @@ static void a_clear_before_registration_raises_its_floor_from_the_wall_clock(voi
   assert_int_equal(metadata_account_floor_get("cy", &f), 1);
   assert_true(f.ms >= wall && f.ms <= hlc_wall_clock_ms());
   assert_true(f.ms < st.ms);
+  /* ... and that floor is what goes to the peers (M4). */
+  assert_int_equal(floor_sends, 1);
+  assert_string_equal(floor_sent_to, "=cy");
+  assert_int_equal(md_stamp_cmp(&floor_sent, &f), 0);
   cli_user(c) = NULL;
   drop_registering(c);
+}
+
+/* The same CLEAR on a server with no store: no floor is kept, and the
+ * note's floor is still sent (M4). */
+static void a_clear_before_registration_with_no_store_sends_its_floor(void **state)
+{
+  struct Client *c = new_registering();
+  struct User user;
+  uint64_t wall = hlc_wall_clock_ms();
+  struct md_stamp st;
+
+  (void)state;
+  hlc_init(5);
+  memset(&user, 0, sizeof(user));
+  cli_user(c) = &user;
+  cli_from(c) = c;
+  st = metadata_stamp_now();
+  assert_int_equal(metadata_prereg_record_clear(c, &st), 0);
+  ircd_strncpy(user.account, "di", sizeof(user.account));
+  SetAccount(c);
+  CapSet(cli_active(c), CAP_DRAFT_METADATA2);
+  CapSet(cli_active(c), CAP_BATCH);
+
+  metadata_lmdb_shutdown();
+  assert_int_equal(metadata_registration_check(c, MD_REG_FRESH), 1);
+  assert_int_equal(floor_sends, 1);
+  assert_string_equal(floor_sent_to, "=di");
+  assert_true(floor_sent.ms >= wall && floor_sent.ms <= hlc_wall_clock_ms());
+  assert_int_equal(floor_sent.logical, 0);
+  assert_int_equal(floor_sent.node, 5);
+  cli_user(c) = NULL;
+  drop_registering(c);
+  assert_int_equal(metadata_lmdb_init("unused"), 0);   /* teardown's */
 }
 
 /* A channel's tombstones are bounded (review, 2026-11-24): past the key
@@ -2899,6 +2951,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_set_after_a_clear_on_a_slower_server_survives, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_does_not_lower_the_floor_in_force, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_before_registration_raises_its_floor_from_the_wall_clock, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clear_before_registration_with_no_store_sends_its_floor, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channels_tombstones_are_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(fingerprint_same_rows_any_write_order, setup, teardown),
@@ -2949,7 +3002,6 @@ const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibil
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }
 int metadata_memory_stamp_take(const char *account, const char *key, const struct md_version *v) { never("metadata_memory_stamp_take"); }
 void metadata_emit_versioned(struct Client *src, struct Client *one, struct Client *butone, const char *account, const char *key, const struct md_version *v) { never("metadata_emit_versioned"); }
-void mdsync_floor_send(struct Client *one, char sigil, const char *target, const struct md_stamp *st) { (void)one; (void)sigil; (void)target; (void)st; }
 void metadata_notify_subscribers_butone(const char *target, const char *key, const char *value, int visibility, struct Client *butone) { never("metadata_notify_subscribers_butone"); }
 void metadata_notify_subscribers_change(const char *target, const char *key, const char *value, int visibility, int old_visibility, struct Client *butone) { never("metadata_notify_subscribers_change"); }
 void send_batch_end(struct Client *to) { never("send_batch_end"); }

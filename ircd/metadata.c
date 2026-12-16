@@ -3472,8 +3472,9 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
    * and the peers raise theirs (M4), sent after the deletes, so a peer's
    * sweep finds only what they did not reach.  The floor the note kept,
    * from the wall clock when the CLEAR was accepted; @a st, the HLC's, is
-   * for the deletes. */
-  int floor_up = metadata_account_floor_raise(c->account, &c->clear_floor) == 1;
+   * for the deletes.  Sent when the store refused it too (a stamp is all
+   * a floor is), not when a floor as high was already in force. */
+  int floor_up = metadata_account_floor_raise(c->account, &c->clear_floor) != 0;
 
   (void)st;
   metadata_account_clear_keys(c->account, each, each_arg);

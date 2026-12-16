@@ -1493,13 +1493,15 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
    * From the wall clock, not the HLC (metadata_floor_now()), and never
    * below the floor already in force (the raise only goes up).
    * Sent after them (M4): a peer's sweep then finds only what the deletes
-   * did not reach.  A server with no store keeps no floor, but its CLEAR
-   * still has one to send: a stamp is all a floor is. */
+   * did not reach.  A server with no store keeps no floor, and one whose
+   * store refuses the raise keeps none either, but its CLEAR still has
+   * one to send: a stamp is all a floor is.  Only a CLEAR that raised
+   * nothing sends none: a floor as high is in force already. */
   if (cli_user(target_client)->account[0]) {
     tc = metadata_floor_now();
     floor_up = !metadata_lmdb_is_available()
                || metadata_account_floor_raise(cli_user(target_client)->account,
-                                               &tc) == 1;
+                                               &tc) != 0;
   }
 
   for (k = keys; k; k = k->next)
