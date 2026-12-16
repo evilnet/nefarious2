@@ -2494,6 +2494,89 @@ static void minus_z_from_a_server_names_the_join_after_its_line(void **state)
   assert_true(echoes[0].ms == now - 1);
 }
 
+/** CLEARMODE #z Z does not go through mode_parse(): the devices return
+ * all the same, each JOIN named after the CLEARMODE's event -- here an
+ * oper's, whose event id is minted for this server's lines -- and 1 ms
+ * before it. */
+static void clearmode_z_returns_the_devices(void **state)
+{
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", control[] = "Z";
+  char *parv[] = { "", chname, control, NULL };
+  char event[16];
+
+  user_init(&actor, &me, "oper", "AAB");
+  SetFlag(&actor.cli, FLAG_OPER);
+  SetPriv(&actor.cli, PRIV_OPMODE);
+  ircd_strncpy(event, generate_msgid_ahead(), sizeof(event));
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  assert_non_null(find_member_link(z, &dev.cli));
+  assert_non_null(find_member_link(z, &rdev.cli));
+  assert_int_equal(mirror_calls, 2);
+  assert_int_equal(mirror_quiet_calls, 2);
+  assert_int_equal(nechoes, 1);
+  assert_ptr_equal(echoes[0].to, &dev.cli);
+  assert_string_equal(echoes[0].msgid, derived(event, "#z", &dev));
+  assert_true(echoes[0].ms + 1 == msgid_decode_time_ms(event));
+  /* the CLEARMODE's own line follows, 1 ms later */
+  assert_true(echoes[0].ms + 1 == ms_of(line_with(" MODE #z ", "", 0)));
+}
+
+/** A tagged CLEARMODE from another server: the JOIN is named after the
+ * line's id and comes 1 ms before the line's time. */
+static void clearmode_z_tagged_names_the_join_after_its_line(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", control[] = "Z";
+  char *parv[] = { "", chname, control, NULL };
+  char event[16], t7[8];
+
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  strcpy(cli_s2s_msgid(&peer), event);
+  cli_s2s_time_ms(&peer) = now;
+  sendcmdto_set_inbound_link(&peer);
+  ms_clearmode(&peer, &peer, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+  sendcmdto_set_inbound_link(NULL);
+  cli_s2s_msgid(&peer)[0] = '\0';
+  cli_s2s_time_ms(&peer) = 0;
+
+  assert_false(z->mode.exmode & EXMODE_SSLONLY);
+  assert_int_equal(nechoes, 1);
+  assert_string_equal(echoes[0].msgid, derived(event, "#z", &dev));
+  assert_true(echoes[0].ms == now - 1);
+}
+
+/** A CLEARMODE that does not name Z, in a +Z channel: nobody returns. */
+static void clearmode_of_other_modes_returns_nobody(void **state)
+{
+  struct Membership *pm;
+  struct Channel *z = minus_z_world(&pm);
+  char chname[] = "#z", control[] = "ntC";
+  char *parv[] = { "", chname, control, NULL };
+
+  user_init(&actor, &me, "oper", "AAB");
+  SetFlag(&actor.cli, FLAG_OPER);
+  SetPriv(&actor.cli, PRIV_OPMODE);
+
+  mo_clearmode(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_true(z->mode.exmode & EXMODE_SSLONLY);
+  assert_int_equal(mirror_calls, 0);
+  assert_int_equal(nechoes, 0);
+  assert_null(find_member_link(z, &dev.cli));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2554,6 +2637,9 @@ int main(void)
     cmocka_unit_test_setup(minus_z_returns_a_device_under_a_join_of_its_own, setup),
     cmocka_unit_test_setup(minus_z_msgid_off_returns_a_device_unnamed, setup),
     cmocka_unit_test_setup(minus_z_from_a_server_names_the_join_after_its_line, setup),
+    cmocka_unit_test_setup(clearmode_z_returns_the_devices, setup),
+    cmocka_unit_test_setup(clearmode_z_tagged_names_the_join_after_its_line, setup),
+    cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

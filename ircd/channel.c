@@ -1521,16 +1521,6 @@ int sslonly_drops_member(struct Channel *chptr, const struct Membership *m)
   return pm && !IsZombie(pm) && !IsMemberAlias(pm);
 }
 
-/** +Z went on in @a chptr, or a BURST that wins is bringing it: every
- * plaintext device's alias membership here leaves the channel
- * (sslonly_drops_member()).  Each server does this for the memberships it
- * holds, when it applies the +Z, so nothing goes on the wire: a device's
- * own server tells its socket, by a PART under its face and a NOTICE that
- * says why; another server's device is removed here silently, as its own
- * server tells it.  The primary and its other devices stay.  The removal
- * is the ordinary one (remove_user_from_channel()): counts, the presence
- * interval and the device's ban cache go as for any part.
- * @param[in] chptr The channel. */
 /** One plaintext device's membership of a +Z channel goes, as
  * sslonly_drop_plaintext_devices() takes it out: its own server tells its
  * socket, another server's device is removed silently.
@@ -1551,6 +1541,16 @@ static void sslonly_drop_device(struct Channel *chptr, struct Client *device)
   remove_user_from_channel(device, chptr);
 }
 
+/** +Z went on in @a chptr, or a BURST that wins is bringing it: every
+ * plaintext device's alias membership here leaves the channel
+ * (sslonly_drops_member()).  Each server does this for the memberships it
+ * holds, when it applies the +Z, so nothing goes on the wire: a device's
+ * own server tells its socket, by a PART under its face and a NOTICE that
+ * says why; another server's device is removed here silently, as its own
+ * server tells it.  The primary and its other devices stay.  The removal
+ * is the ordinary one (remove_user_from_channel()): counts, the presence
+ * interval and the device's ban cache go as for any part.
+ * @param[in] chptr The channel. */
 void sslonly_drop_plaintext_devices(struct Channel *chptr)
 {
   struct Membership *m, *next;
@@ -1605,8 +1605,9 @@ static void sslonly_return_device(struct Channel *chptr, struct Client *device,
  * @param[in] event_msgid The msgid of the event that took +Z off, when
  *            the caller has it (see sslonly_return_device()).
  * @param[in] event_ms That event's time. */
-void sslonly_restore_devices(struct Channel *chptr, const char *event_msgid,
-                             uint64_t event_ms)
+static void sslonly_restore_devices(struct Channel *chptr,
+                                    const char *event_msgid,
+                                    uint64_t event_ms)
 {
   struct Membership *m, *next, *head, *filed;
 
@@ -1626,6 +1627,33 @@ void sslonly_restore_devices(struct Channel *chptr, const char *event_msgid,
       if (MyConnect(filed->user))
         sslonly_return_device(chptr, filed->user, event_msgid, event_ms);
   }
+}
+
+/** @a chptr's extended modes changed from @a old_exmode, by whatever
+ * way: mode_parse() (a MODE, an OPMODE, a BURST's mode string),
+ * CLEARMODE, or the wipe-out of a channel that lost on its timestamp (a
+ * BURST, a server's JOIN).  The one place that keeps a session's
+ * plaintext devices in step with +Z: gone on, each one's alias membership
+ * leaves (sslonly_drop_plaintext_devices()); gone off, the devices it
+ * kept out come back (sslonly_restore_devices()).  Every site that
+ * writes the channel's extended modes calls it, with the modes it found,
+ * once the channel holds the modes it is left with and before its
+ * members are told: a returning device is sent its JOIN, then the MODE.
+ * @param[in] chptr The channel, its modes as they are now.
+ * @param[in] old_exmode Its extended modes before the change.
+ * @param[in] event_msgid The msgid of the event that changed them, when
+ *            the caller has it (a CLEARMODE's); NULL for the line's own,
+ *            or the one its MODE is about to mint.
+ * @param[in] event_ms That event's time. */
+void sslonly_mode_changed(struct Channel *chptr, unsigned int old_exmode,
+                          const char *event_msgid, uint64_t event_ms)
+{
+  if (!((old_exmode ^ chptr->mode.exmode) & EXMODE_SSLONLY))
+    return;
+  if (chptr->mode.exmode & EXMODE_SSLONLY)
+    sslonly_drop_plaintext_devices(chptr);
+  else
+    sslonly_restore_devices(chptr, event_msgid, event_ms);
 }
 
 /** @a device has just become a device (a demoted face, or another
@@ -5795,13 +5823,13 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
   char *modestr;
   struct ParseState state;
   int redated = 0;  /* a server MODE's timestamp re-dated the channel */
-  int sslonly_on = 0;  /* +Z went on (#165) */
-  int sslonly_off = 0; /* +Z went off: its dropped devices return */
+  unsigned int exmode_was;  /* the extended modes this call found (#165) */
 
   assert(0 != cptr);
   assert(0 != sptr);
   assert(0 != chptr);
   assert(0 != parc);
+  exmode_was = chptr->mode.exmode;
   assert(0 != parv);
 
   state.mbuf = mbuf;
@@ -6155,10 +6183,6 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
     {
       unsigned int old_exmode = state.chptr->mode.exmode;
       state.chptr->mode.exmode = t_exmode;
-      sslonly_on = !(old_exmode & EXMODE_SSLONLY)
-                   && (t_exmode & EXMODE_SSLONLY);
-      sslonly_off = (old_exmode & EXMODE_SSLONLY)
-                    && !(t_exmode & EXMODE_SSLONLY);
       /* ±H / ±P (MODE, OPMODE, a burst, a TS loss) re-decide the
        * receive window (R43). */
       channel_store_modes_changed(state.chptr, old_exmode);
@@ -6226,17 +6250,15 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
     mode_process_clients(&state);
 
   /* +Z went on: a plaintext device's alias membership leaves (#165).
-   * Last, so no client change above holds a membership it removes. */
-  if (sslonly_on)
-    sslonly_drop_plaintext_devices(state.chptr);
-  else if (sslonly_off)
-    /* ... and went off: they come back, each JOIN named after this
-     * MODE's event -- the one the modebuf carries, else the line's, else
-     * the one the MODE is about to mint. */
-    sslonly_restore_devices(state.chptr,
-                            (state.mbuf && state.mbuf->mb_event_msgid[0])
-                              ? state.mbuf->mb_event_msgid : NULL,
-                            state.mbuf ? state.mbuf->mb_event_ms : 0);
+   * Last, so no client change above holds a membership it removes.  Or
+   * it went off: they come back, each JOIN named after this MODE's event
+   * -- the one the modebuf carries, else the line's, else the one the
+   * MODE is about to mint.  The same call as every other way the modes
+   * change (sslonly_mode_changed()); nothing when this call set none. */
+  sslonly_mode_changed(state.chptr, exmode_was,
+                       (state.mbuf && state.mbuf->mb_event_msgid[0])
+                         ? state.mbuf->mb_event_msgid : NULL,
+                       state.mbuf ? state.mbuf->mb_event_ms : 0);
 
   return state.args_used; /* tell our parent how many args we gobbled */
 }

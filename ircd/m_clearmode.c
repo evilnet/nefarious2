@@ -155,6 +155,7 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
   uint64_t event_ms = 0;
   /* The line came from a server with an event's id and time in its tag */
   int tagged = IsServer(cptr) && cli_s2s_msgid(cptr)[0];
+  unsigned int exmode_was = chptr->mode.exmode;   /* before the clear */
 
   /* Ok, so what are we supposed to get rid of? */
   for (; *control; control++) {
@@ -324,6 +325,13 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
     for (member = chptr->members; member; member = member->next_member)
       if (!IsMemberAlias(member) && IsAccount(member->user))
         bounce_sync_alias_chanmodes(chptr, member->user);
+
+  /* A +Z this took off returns the session devices it kept out, and
+   * tells each of ours by a JOIN named after this event (#165): the
+   * clear above does not go through mode_parse().  Here, with every
+   * status settled, and before the MODE is shown. */
+  sslonly_mode_changed(chptr, exmode_was, event_msgid[0] ? event_msgid : NULL,
+                       event_ms);
 
   /* And flush the modes to the channel */
   modebuf_flush(&mbuf);

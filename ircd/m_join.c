@@ -643,6 +643,7 @@ int ms_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         struct Membership *member;
         struct ModeBuf mbuf;
         time_t old_ts = chptr->creationtime;
+        unsigned int exmode_was = chptr->mode.exmode;   /* before the wipe */
 
         /* The channel is wiped below for another timestamp: a relocation
          * tombstone held for it is over -- its record, its +z and the
@@ -713,6 +714,10 @@ int ms_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
             member->status &= ~CHFL_VOICE;
           }
         }
+        /* A +Z the wipe took returns the session devices it kept out
+         * (#165): nothing here goes through mode_parse().  With every
+         * status settled, before the members are told. */
+        sslonly_mode_changed(chptr, exmode_was, NULL, 0);
         modebuf_flush(&mbuf);
       }
     }

@@ -1218,6 +1218,14 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
   }
 
+  /* A +Z the TS loss took, which the winner's modes, applied by now, did
+   * not bring back, returns the session devices it kept out (#165):
+   * mode_parse() saw only what the BURST set.  With every status settled,
+   * before the members are told.  (A +Z the winner brings is
+   * mode_parse()'s, and the Net Rider pass's above.) */
+  if (wiped_exmode & EXMODE_SSLONLY)
+    sslonly_mode_changed(chptr, wiped_exmode, NULL, 0);
+
   {
     int ret = mbuf ? modebuf_flush(mbuf) : 0;
 

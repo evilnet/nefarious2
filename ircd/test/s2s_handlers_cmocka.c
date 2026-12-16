@@ -337,6 +337,12 @@ static int nflushes;
 static int nstore_changed;
 static unsigned int store_changed_old, store_changed_new;
 
+/* sslonly_mode_changed() calls: what the real one would have done -- a
+ * drop when +Z had gone on, a return of the devices when it had gone
+ * off -- and how many modebufs had been flushed when it was called. */
+static int nsslonly_changed, sslonly_drops, sslonly_returns;
+static int sslonly_changed_after_flushes;
+
 /* schedule_destruct_event_1m() calls. */
 static int destructs_scheduled;
 
@@ -425,6 +431,8 @@ static int world_setup(void **state)
   nflushes = 0;
   nstore_changed = 0;
   store_changed_old = store_changed_new = 0;
+  nsslonly_changed = sslonly_drops = sslonly_returns = 0;
+  sslonly_changed_after_flushes = 0;
   njoined = 0;
   destructs_scheduled = 0;
 
@@ -834,6 +842,18 @@ void metadata_burst_mark(struct Client *link, struct Channel *chptr, int lost)
 void sslonly_drop_plaintext_devices(struct Channel *chptr)
 {
   (void)chptr;
+}
+
+void sslonly_mode_changed(struct Channel *chptr, unsigned int old_exmode,
+                          const char *event_msgid, uint64_t event_ms)
+{
+  (void)event_msgid; (void)event_ms;
+  nsslonly_changed++;
+  sslonly_changed_after_flushes = nflushes;
+  if (!(old_exmode & EXMODE_SSLONLY) && (chptr->mode.exmode & EXMODE_SSLONLY))
+    sslonly_drops++;
+  if ((old_exmode & EXMODE_SSLONLY) && !(chptr->mode.exmode & EXMODE_SSLONLY))
+    sslonly_returns++;
 }
 
 struct Channel *hSeekChannel(const char *name)
@@ -2192,6 +2212,106 @@ static void test_join_same_ts_keeps_exmodes(void **state)
   assert_int_equal(nflushes, 0);
 }
 
+/* +Z taken off by a lost timestamp returns the devices it kept out
+ * (#165): the wipe-out does not go through mode_parse(), so each handler
+ * says the modes changed itself (sslonly_mode_changed()), once the
+ * winner's modes are in and before the local members are told. */
+static void test_burst_ts_loss_of_sslonly_returns_the_devices(void **state)
+{
+  struct Channel *ch;
+  (void)state;
+
+  ch = exmode_world(2000000, EXMODE_SSLONLY | EXMODE_NOCTCPS, 1);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntC ACAAA:o");
+
+  assert_int_equal(ch->mode.exmode, EXMODE_NOCTCPS);
+  assert_int_equal(sslonly_returns, 1);
+  assert_int_equal(sslonly_drops, 0);
+  assert_int_equal(sslonly_changed_after_flushes, 0);
+  assert_int_equal(nflushes, 1);
+}
+
+/* The winner is +Z too: the wipe-out took ours and its BURST set it
+ * again, so nobody returns. */
+static void test_burst_ts_loss_keeping_sslonly_returns_nobody(void **state)
+{
+  struct Channel *ch;
+  (void)state;
+
+  ch = exmode_world(2000000, EXMODE_SSLONLY, 1);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntZ ACAAA:o");
+
+  assert_int_equal(ch->mode.exmode, EXMODE_SSLONLY);
+  assert_int_equal(sslonly_returns, 0);
+}
+
+/* A BURST that brings no mode string at all still returns them. */
+static void test_burst_ts_loss_without_modes_returns_the_devices(void **state)
+{
+  struct Channel *ch;
+  (void)state;
+
+  ch = exmode_world(2000000, EXMODE_SSLONLY, 1);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 ACAAA:o");
+
+  assert_int_equal(ch->mode.exmode, 0);
+  assert_int_equal(sslonly_returns, 1);
+}
+
+/* Our channel won: nothing of ours is wiped, and nobody returns. */
+static void test_burst_ts_win_returns_nobody(void **state)
+{
+  struct Channel *ch;
+  (void)state;
+
+  ch = exmode_world(999000, EXMODE_SSLONLY, 1);
+  add_member(ch, remote_user(xa_ad, "bob", "ADAAA"), 0, 0);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 2000000 +nt ACAAA:o");
+
+  assert_int_equal(ch->mode.exmode, EXMODE_SSLONLY);
+  assert_int_equal(sslonly_returns, 0);
+}
+
+/* A server's JOIN with an older timestamp wipes +Z too. */
+static void test_join_older_ts_of_sslonly_returns_the_devices(void **state)
+{
+  struct Channel *ch;
+  struct Client *alice;
+  (void)state;
+
+  ch = exmode_world(2000000, EXMODE_SSLONLY | EXMODE_PERSIST, 0);
+  alice = hSeekClient("alice", STAT_USER);
+
+  deliver(ms_join, xa_ac, alice, "#x 999000");
+
+  assert_int_equal(ch->mode.exmode, EXMODE_PERSIST);
+  assert_int_equal(sslonly_returns, 1);
+  assert_int_equal(sslonly_drops, 0);
+  assert_int_equal(sslonly_changed_after_flushes, 0);
+  assert_int_equal(nflushes, 1);
+}
+
+/* ... and one that wipes nothing returns nobody. */
+static void test_join_same_ts_returns_nobody(void **state)
+{
+  struct Channel *ch;
+  struct Client *alice;
+  (void)state;
+
+  ch = exmode_world(999000, EXMODE_SSLONLY, 0);
+  add_member(ch, remote_user(xa_ad, "bob", "ADAAA"), 0, 0);
+  alice = hSeekClient("alice", STAT_USER);
+
+  deliver(ms_join, xa_ac, alice, "#x 999000");
+
+  assert_int_equal(ch->mode.exmode, EXMODE_SSLONLY);
+  assert_int_equal(sslonly_returns, 0);
+}
+
 /* ====================================================================
  * SVSNICK
  * ==================================================================== */
@@ -2675,6 +2795,12 @@ int main(void)
     T(test_join_older_ts_wipes_exmodes),
     T(test_join_older_ts_leaves_persist),
     T(test_join_same_ts_keeps_exmodes),
+    T(test_burst_ts_loss_of_sslonly_returns_the_devices),
+    T(test_burst_ts_loss_keeping_sslonly_returns_nobody),
+    T(test_burst_ts_loss_without_modes_returns_the_devices),
+    T(test_burst_ts_win_returns_nobody),
+    T(test_join_older_ts_of_sslonly_returns_the_devices),
+    T(test_join_same_ts_returns_nobody),
     T(test_svsnick_from_services),
     T(test_svsnick_mints_one_event),
     T(test_svsnick_adopts_the_lines_event),
