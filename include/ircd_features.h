@@ -399,6 +399,7 @@ enum Feature {
   FEAT_CAP_evilnet_channel_relocate, /* obsolete: nothing reads it */
   FEAT_CAP_draft_metadata_2,
   FEAT_CAP_draft_webpush,
+  FEAT_CAP_evilnet_webpush_manage,
   FEAT_CAP_draft_authtoken,
   FEAT_AUTHTOKEN_EXPIRE,
   FEAT_AUTHTOKEN_MAX,

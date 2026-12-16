@@ -26,12 +26,22 @@
  *   UNREGISTER <endpoint>
  *
  * Extensions (not in the draft), so a user can see and prune the
- * subscriptions held for their account from any client:
+ * subscriptions held for their account from any client.  They are this
+ * server's own, under their own capability,
+ * evilnet.github.io/webpush-manage (switch CAP_evilnet_webpush_manage,
+ * offered only beside draft/webpush); a client that does not hold it
+ * gets what the draft says -- LIST is an unknown subcommand and
+ * UNREGISTER's parameter is an endpoint:
  *   LIST                  - one `WEBPUSH LIST <id> <armed> <endpoint>`
  *                           per subscription, then `WEBPUSH LIST *`
  *   UNREGISTER <id>       - drop the subscription LIST showed as <id>
- *   UNREGISTER *          - drop every subscription of the account
+ *   UNREGISTER *          - drop every subscription LIST would show
  * A LIST line shows "*" for an endpoint too long to fit on it.
+ * What they see is what the store files under the account name as this
+ * connection carries it: the store's keys are not case-folded, so
+ * subscriptions registered through a connection that carried the name in
+ * another spelling are neither listed nor removed here (doc/readme.features,
+ * CAP_evilnet_webpush_manage).
  *
  * This implementation handles webpush subscriptions locally using LMDB for
  * persistent storage and the webpush crypto library for VAPID key management
@@ -109,6 +119,17 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 
 /** Maximum auth secret length (base64) */
 #define WEBPUSH_MAX_AUTH 32
+
+/** Whether @a sptr may use the subcommands draft/webpush does not define
+ * (LIST, UNREGISTER <id>, UNREGISTER *): this connection holds
+ * evilnet.github.io/webpush-manage and the capability's switch is on.
+ * The switch is asked too, so that switching it off also stops a client
+ * that kept the capability (one without cap-notify is sent no CAP DEL). */
+static int webpush_manage_ok(struct Client *sptr)
+{
+  return feature_bool(FEAT_CAP_evilnet_webpush_manage)
+         && CapOwnHas(sptr, CAP_EVILNET_WEBPUSH_MANAGE);
+}
 
 /** Send a FAIL response using standard-replies format, as part of the
  * answer to the WEBPUSH line being handled (send_fail(): under its label
@@ -392,12 +413,16 @@ static int wp_find_cb(const char *stored, void *data)
  *   UNREGISTER <endpoint>  - draft/webpush: drop that subscription
  *   UNREGISTER <id>        - drop the subscription WEBPUSH LIST showed
  *                            under that id (extension)
- *   UNREGISTER *           - drop every subscription of the account,
- *                            echoed as `UNREGISTER *` (extension)
+ *   UNREGISTER *           - drop every subscription WEBPUSH LIST would
+ *                            show, echoed as `UNREGISTER *` (extension)
  *
  * Removes the subscription(s) from the store and broadcasts to linked
  * servers.  An id or `*` lets a user remove a device's subscription from
  * any other client, without the endpoint URL only that device knows.
+ * The two extensions are for a client that holds
+ * evilnet.github.io/webpush-manage (webpush_manage_ok()); for any other
+ * the parameter is an endpoint whatever it looks like, as the draft has
+ * it.
  * @param[in] sptr Source client.
  * @param[in] parc Parameter count.
  * @param[in] parv Parameters.
@@ -407,11 +432,13 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
 {
   const char *arg;
   struct wp_find wf;
+  int manage = webpush_manage_ok(sptr);
 
   /* WEBPUSH UNREGISTER <endpoint|id|*> */
   if (parc < 3 || EmptyString(parv[2])) {
     send_webpush_fail(sptr, "INVALID_PARAMS", "UNREGISTER",
-                      "Usage: WEBPUSH UNREGISTER <endpoint|id|*>");
+                      manage ? "Usage: WEBPUSH UNREGISTER <endpoint|id|*>"
+                             : "Usage: WEBPUSH UNREGISTER <endpoint>");
     return 0;
   }
 
@@ -421,6 +448,12 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
   if (!IsAccount(sptr)) {
     send_webpush_fail(sptr, "ACCOUNT_REQUIRED", "UNREGISTER",
                       "You must be logged in to unregister push notifications");
+    return 0;
+  }
+
+  /* Without the extensions' capability: the draft's form, an endpoint. */
+  if (!manage) {
+    webpush_unregister_one(sptr, arg);
     return 0;
   }
 
@@ -486,13 +519,18 @@ static int wp_list_cb(const char *stored, void *data)
   return 0;
 }
 
-/** Handle WEBPUSH LIST subcommand (extension; draft/webpush has none).
+/** Handle WEBPUSH LIST subcommand (extension; draft/webpush has none:
+ * m_webpush() calls this only for a client that holds
+ * evilnet.github.io/webpush-manage).
  *
  * One `WEBPUSH LIST <id> <armed> <endpoint>` line per subscription held
  * for the account -- <armed> is the unix second of its last REGISTER (0
  * for a record from before timestamps), <id> what UNREGISTER takes --
  * then `WEBPUSH LIST *`.  Subscriptions belong to the account, not the
- * connection: every device that registered under it is listed.
+ * connection: the devices that registered under the account name as this
+ * connection carries it are listed, whichever connection asks.  The end
+ * line ends this walk; it does not say no subscription is filed under
+ * another spelling of the name (the store's keys are not folded).
  * @param[in] sptr Source client.
  * @param[in] parc Parameter count.
  * @param[in] parv Parameters.
@@ -545,7 +583,9 @@ int m_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   if (parc < 2) {
     send_webpush_fail(sptr, "INVALID_PARAMS", "*",
-                      "Usage: WEBPUSH <REGISTER|UNREGISTER|LIST> ...");
+                      webpush_manage_ok(sptr)
+                      ? "Usage: WEBPUSH <REGISTER|UNREGISTER|LIST> ..."
+                      : "Usage: WEBPUSH <REGISTER|UNREGISTER> ...");
     return 0;
   }
 
@@ -563,11 +603,15 @@ int m_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return webpush_cmd_register(sptr, parc, parv);
   else if (!ircd_strcmp(subcmd, "UNREGISTER"))
     return webpush_cmd_unregister(sptr, parc, parv);
-  else if (!ircd_strcmp(subcmd, "LIST"))
+  else if (!ircd_strcmp(subcmd, "LIST") && webpush_manage_ok(sptr))
     return webpush_cmd_list(sptr, parc, parv);
   else {
+    /* LIST from a client without evilnet.github.io/webpush-manage is as
+     * unknown as any other word: draft/webpush has no such subcommand. */
     send_webpush_fail(sptr, "INVALID_PARAMS", subcmd,
-                      "Unknown subcommand (expected REGISTER, UNREGISTER or LIST)");
+                      webpush_manage_ok(sptr)
+                      ? "Unknown subcommand (expected REGISTER, UNREGISTER or LIST)"
+                      : "Unknown subcommand (expected REGISTER or UNREGISTER)");
     return 0;
   }
 }

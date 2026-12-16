@@ -70,7 +70,14 @@ int feature_int(enum Feature feat)
   }
 }
 
-int feature_bool(enum Feature feat) { (void)feat; return 1; }
+static int feat_manage;             /**< CAP_evilnet_webpush_manage */
+
+int feature_bool(enum Feature feat)
+{
+  if (feat == FEAT_CAP_evilnet_webpush_manage)
+    return feat_manage;
+  return 1;
+}
 const char *feature_str(enum Feature feat) { (void)feat; return ""; }
 
 /* ====================================================================
@@ -404,8 +411,8 @@ static struct Client *linked(const char *name, int v3)
   return c;
 }
 
-/** A local user holding draft/webpush, logged in to @a account (NULL:
- * not logged in). */
+/** A local user holding draft/webpush and evilnet.github.io/webpush-manage,
+ * logged in to @a account (NULL: not logged in). */
 static struct Client *user(const char *nick, const char *account)
 {
   struct Client *c = fake_client(nick, STAT_USER);
@@ -421,7 +428,17 @@ static struct Client *user(const char *nick, const char *account)
   }
   CapSet(cli_active(c), CAP_DRAFT_WEBPUSH);
   CapSet(cli_active_own(c), CAP_DRAFT_WEBPUSH);
+  CapSet(cli_active(c), CAP_EVILNET_WEBPUSH_MANAGE);
+  CapSet(cli_active_own(c), CAP_EVILNET_WEBPUSH_MANAGE);
   return c;
+}
+
+/** Take evilnet.github.io/webpush-manage from @a c: a client that asked
+ * for draft/webpush alone. */
+static void without_manage(struct Client *c)
+{
+  CapClr(cli_active(c), CAP_EVILNET_WEBPUSH_MANAGE);
+  CapClr(cli_active_own(c), CAP_EVILNET_WEBPUSH_MANAGE);
 }
 
 /** WEBPUSH <sub> [a [b]] from local client @a c. */
@@ -489,6 +506,7 @@ static int setup(void **state)
   CurrentTime = NOW;
   feat_expire = 0;
   feat_max_registrations = 30;
+  feat_manage = 1;
 
   legacy = linked("legacy.test", 0);
   peer2 = linked("peer2.test", 1);
@@ -775,6 +793,73 @@ static void unregister_by_id_and_all(void **state)
   assert_int_equal(sent_count_to(peer2), 2);
   assert_int_equal(sent_count_to(a), 1);
   assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
+}
+
+/** LIST, UNREGISTER <id> and UNREGISTER * are not draft/webpush's: they
+ * are this server's own, for a client that holds
+ * evilnet.github.io/webpush-manage while CAP_evilnet_webpush_manage is
+ * on.  Any other client gets what draft/webpush says: LIST is an unknown
+ * subcommand, and UNREGISTER's parameter is an endpoint whatever it looks
+ * like -- echoed, as the draft has it for an endpoint that is not
+ * registered, and nothing is removed. */
+static void the_extensions_need_their_capability(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char want[LINE];
+  int pass;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+
+  for (pass = 0; pass < 2; pass++) {
+    if (pass == 0)
+      without_manage(a);              /* the client did not ask for it */
+    else {
+      CapSet(cli_active(a), CAP_EVILNET_WEBPUSH_MANAGE);
+      CapSet(cli_active_own(a), CAP_EVILNET_WEBPUSH_MANAGE);
+      feat_manage = 0;                /* or the server switched it off */
+    }
+
+    webpush(a, "LIST", NULL, NULL);
+    assert_int_equal(sent_count_to(a), 1);
+    assert_string_equal(sent_to(a, 0),
+                        ":irc.test FAIL WEBPUSH INVALID_PARAMS LIST "
+                        ":Unknown subcommand (expected REGISTER or UNREGISTER)");
+
+    webpush(a, "UNREGISTER", "*", NULL);
+    assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
+    assert_true(holds("alice", EP1));
+    assert_true(holds("alice", EP2));
+
+    snprintf(want, sizeof(want), ":irc.test WEBPUSH UNREGISTER %s", id_of(EP1));
+    webpush(a, "UNREGISTER", id_of(EP1), NULL);
+    assert_string_equal(sent_to(a, 0), want);
+    assert_true(holds("alice", EP1));
+
+    webpush(a, "FROB", NULL, NULL);
+    assert_non_null(strstr(sent_to(a, 0), "(expected REGISTER or UNREGISTER)"));
+    webpush(a, NULL, NULL, NULL);
+    assert_non_null(strstr(sent_to(a, 0), "<REGISTER|UNREGISTER> ..."));
+    webpush(a, "UNREGISTER", NULL, NULL);
+    assert_non_null(strstr(sent_to(a, 0), "UNREGISTER <endpoint>"));
+    assert_null(strstr(sent_to(a, 0), "id"));
+
+    /* The draft's own commands are untouched. */
+    webpush(a, "UNREGISTER", EP2, NULL);
+    assert_false(holds("alice", EP2));
+    have("alice", EP2, NOW - 10);
+  }
+
+  /* With both, they answer. */
+  feat_manage = 1;
+  webpush(a, "LIST", NULL, NULL);
+  assert_int_equal(sent_count_to(a), 3);
+  webpush(a, "FROB", NULL, NULL);
+  assert_non_null(strstr(sent_to(a, 0), "(expected REGISTER, UNREGISTER or LIST)"));
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_false(holds("alice", EP1));
+  assert_false(holds("alice", EP2));
 }
 
 /** A store error while the account's subscriptions are read is told as
@@ -1068,6 +1153,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(unregister_by_endpoint, setup, teardown),
     cmocka_unit_test_setup_teardown(list_shows_the_callers_subscriptions, setup, teardown),
     cmocka_unit_test_setup_teardown(unregister_by_id_and_all, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_extensions_need_their_capability, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_error_is_not_a_short_list, setup, teardown),
     cmocka_unit_test_setup_teardown(unregister_all_sends_only_what_it_removed, setup, teardown),
     cmocka_unit_test_setup_teardown(every_line_is_part_of_the_answer, setup, teardown),

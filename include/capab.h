@@ -105,6 +105,7 @@ enum Capab {
   _CAP(DRAFT_METADATA2, 0, "draft/metadata-2", 0),
   _CAP(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", 0),
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", 0),
+  _CAP(EVILNET_WEBPUSH_MANAGE, 0, "evilnet.github.io/webpush-manage", 0),
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", 0),
   _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", 0),
   _CAP(DRAFT_PERSISTENCE, 0, "draft/persistence", 0),

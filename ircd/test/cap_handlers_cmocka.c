@@ -85,6 +85,16 @@ static const char *sent_to(struct Client *to, int nth)
   return "";
 }
 
+/** Whether any line sent to @a to holds @a text. */
+static int sent_holds(struct Client *to, const char *text)
+{
+  int i;
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to && strstr(sent[i].text, text))
+      return 1;
+  return 0;
+}
+
 /* ====================================================================
  * Stubs
  * ==================================================================== */
@@ -429,6 +439,61 @@ static void new_webpush_carries_vapid(void **state)
   assert_string_equal(sent_to(a, 0), ":irc.test CAP a NEW :draft/webpush");
 }
 
+/** evilnet.github.io/webpush-manage (WEBPUSH LIST, UNREGISTER by id and
+ * UNREGISTER *) is this server's own capability, offered beside
+ * draft/webpush and only while draft/webpush is: with its own switch
+ * off, with CAP_draft_webpush off, or without the transport draft/webpush
+ * needs, a REQ of it is NAKed; and a CAP DEL takes it from a client that
+ * holds it. */
+static void webpush_manage_is_offered_with_webpush(void **state)
+{
+  static const char ack[] = ":irc.test CAP a ACK :evilnet.github.io/webpush-manage";
+  static const char nak[] = ":irc.test CAP a NAK :evilnet.github.io/webpush-manage";
+  struct Client *a = user("a");
+  (void)state;
+
+  kc_transport_ready = 1;
+  cap(a, "LS", "302");
+  assert_true(sent_holds(a, " evilnet.github.io/webpush-manage"));
+  nsent = 0;
+  cap(a, "REQ", "evilnet.github.io/webpush-manage");
+  assert_string_equal(sent_to(a, 0), ack);
+  assert_true(CapHas(cli_active_own(a), CAP_EVILNET_WEBPUSH_MANAGE));
+  cap(a, "REQ", "-evilnet.github.io/webpush-manage");
+
+  feat_off[FEAT_CAP_evilnet_webpush_manage] = 1;
+  nsent = 0;
+  cap(a, "REQ", "evilnet.github.io/webpush-manage");
+  assert_string_equal(sent_to(a, 0), nak);
+  feat_off[FEAT_CAP_evilnet_webpush_manage] = 0;
+
+  feat_off[FEAT_CAP_draft_webpush] = 1;
+  nsent = 0;
+  cap(a, "REQ", "evilnet.github.io/webpush-manage");
+  assert_string_equal(sent_to(a, 0), nak);
+  nsent = 0;
+  cap(a, "LS", "302");
+  assert_true(sent_holds(a, " multi-prefix"));
+  assert_false(sent_holds(a, "webpush"));
+  feat_off[FEAT_CAP_draft_webpush] = 0;
+
+  kc_transport_ready = 0;
+  nsent = 0;
+  cap(a, "REQ", "evilnet.github.io/webpush-manage");
+  assert_string_equal(sent_to(a, 0), nak);
+  kc_transport_ready = 1;
+
+  nsent = 0;
+  cap(a, "REQ", "evilnet.github.io/webpush-manage");
+  assert_string_equal(sent_to(a, 0), ack);
+  feat_off[FEAT_CAP_draft_webpush] = 1;
+  nsent = 0;
+  send_cap_notify("evilnet.github.io/webpush-manage", 0, NULL);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test CAP a DEL :evilnet.github.io/webpush-manage");
+  assert_false(CapHas(cli_active_own(a), CAP_EVILNET_WEBPUSH_MANAGE));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -440,6 +505,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_long_del_goes_out_in_whole_lines, setup, teardown),
     cmocka_unit_test_setup_teardown(new_sasl_carries_mechanisms, setup, teardown),
     cmocka_unit_test_setup_teardown(new_webpush_carries_vapid, setup, teardown),
+    cmocka_unit_test_setup_teardown(webpush_manage_is_offered_with_webpush, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

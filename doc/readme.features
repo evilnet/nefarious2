@@ -2994,6 +2994,62 @@ The account metadata keys keep their names (draft/persistence/hold,
 draft/persistence/auto-replay, draft/persistence/profile/*): renaming them
 would be a migration of the stores and of the server-to-server wire.
 
+CAP_evilnet_webpush_manage
+ * Type: boolean
+ * Default: TRUE
+
+A sub-flag of CAP_draft_webpush: while CAP_draft_webpush is FALSE (its
+default), or the server has no push transport, it does nothing.  While
+draft/webpush is offered it offers the 'evilnet.github.io/webpush-manage'
+client capability and, to a connection that holds that capability,
+enables three WEBPUSH subcommands the draft/webpush specification does
+not define.  With them a user can see the push subscriptions held for
+the account and remove one from another device -- a lost phone's, whose
+endpoint only that phone knows:
+
+  WEBPUSH LIST
+    :<server> WEBPUSH LIST <id> <armed> <endpoint>   one per subscription
+    :<server> WEBPUSH LIST *                         the end of the list
+  WEBPUSH UNREGISTER <id>
+    removes the subscription LIST showed as <id>; echoed with its
+    endpoint, as the draft's UNREGISTER <endpoint> is
+  WEBPUSH UNREGISTER *
+    removes every subscription LIST would show; echoed as
+    ":<server> WEBPUSH UNREGISTER *"
+
+<id> is 16 hexadecimal digits, taken in either case and the same on
+every server; <armed> is the unix second of the subscription's last
+REGISTER, or 0 when its record carries none.  An endpoint too long for
+the line is shown as "*", and its id still names it.  The caller must be
+logged in (FAIL WEBPUSH ACCOUNT_REQUIRED).  An id that names nothing is
+answered FAIL WEBPUSH INVALID_PARAMS UNREGISTER <id>, and a store that
+cannot be read or written FAIL WEBPUSH INTERNAL_ERROR.  A labelled
+command is answered under its label, the lines of a LIST as one
+labeled-response batch.
+
+This one setting both offers the capability and enables the
+subcommands.  A connection that does not hold the capability, and every
+connection while this is FALSE, gets what draft/webpush defines: LIST is
+answered as any unknown subcommand (FAIL WEBPUSH INVALID_PARAMS LIST),
+and the parameter of UNREGISTER is an endpoint whatever it looks like.
+Switching this setting or CAP_draft_webpush sends clients with
+cap-notify CAP NEW or CAP DEL of the capability when that changes
+whether it is offered.
+
+What LIST and UNREGISTER * cover: subscriptions are stored under the
+account name as the connection that registered them carried it, and
+those keys are not case-folded.  Where two connections of one account
+carry its name in different case, each lists and removes only what was
+registered under its own spelling: "WEBPUSH LIST *" ends that spelling's
+list and "WEBPUSH UNREGISTER *" removes that spelling's subscriptions,
+and neither says that the other spelling has none.  An id taken from one
+is "no such id" under the other.
+
+This setting and the capability can go once the web push specification
+defines these operations (listing an account's subscriptions, and
+removing one without its endpoint): the subcommands then move under
+draft/webpush in the specification's form.
+
 CAP_draft_bouncer
  * Type: boolean
  * Default: FALSE

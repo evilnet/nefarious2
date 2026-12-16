@@ -658,7 +658,6 @@ static void feature_notify_cap_draft_authtoken(void)
 }
 
 DEFINE_CAP_NOTIFY("multi-prefix", multi_prefix)
-DEFINE_CAP_NOTIFY("draft/webpush", draft_webpush)
 DEFINE_CAP_NOTIFY("soju.im/search", soju_search)
 DEFINE_CAP_NOTIFY("userhost-in-names", userhost_in_names)
 DEFINE_CAP_NOTIFY("extended-join", extended_join)
@@ -703,6 +702,49 @@ static void feature_notify_relocate_cap(void)
             "evilnet.github.io/channel-relocate: capability %s, sent CAP %s "
             "to cap-notify clients", now ? "enabled" : "disabled",
             now ? "NEW" : "DEL");
+}
+
+/** evilnet.github.io/webpush-manage (WEBPUSH LIST, UNREGISTER by id and
+ * UNREGISTER *, which draft/webpush does not define) is offered while
+ * draft/webpush is and its own switch, CAP_evilnet_webpush_manage, is on
+ * (cap_offered_at(), m_cap.c); that switch is CAP_draft_webpush's
+ * sub-flag.  The hook of CAP_evilnet_webpush_manage, and of
+ * CAP_draft_webpush after its own NEW or DEL: clients are told only a
+ * change from what they were last told, as for
+ * evilnet.github.io/channel-relocate (feature_notify_relocate_cap()).
+ * CAP_draft_webpush is off by default, which leaves the capability
+ * withdrawn, hence the 0. */
+static void feature_notify_webpush_manage_cap(void)
+{
+  static int offered = 0;   /* what clients were last told */
+  int now = feature_bool(FEAT_CAP_draft_webpush)
+            && feature_bool(FEAT_CAP_evilnet_webpush_manage);
+
+  if (now == offered)
+    return;
+  offered = now;
+  send_cap_notify("evilnet.github.io/webpush-manage", now, NULL);
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "evilnet.github.io/webpush-manage: capability %s, sent CAP %s "
+            "to cap-notify clients", now ? "enabled" : "disabled",
+            now ? "NEW" : "DEL");
+}
+
+/** draft/webpush: CAP NEW or DEL as for a simple capability, and then
+ * evilnet.github.io/webpush-manage, which is offered only while
+ * draft/webpush is. */
+static void feature_notify_cap_draft_webpush(void)
+{
+  if (feature_bool(FEAT_CAP_draft_webpush)) {
+    send_cap_notify("draft/webpush", 1, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/webpush: capability enabled, sent CAP NEW to cap-notify clients");
+  } else {
+    send_cap_notify("draft/webpush", 0, NULL);
+    log_write(LS_SYSTEM, L_INFO, 0,
+              "draft/webpush: capability disabled, sent CAP DEL to cap-notify clients");
+  }
+  feature_notify_webpush_manage_cap();
 }
 
 /** RENAME: draft/channel-rename is offered while it is on, and only then
@@ -1579,6 +1621,7 @@ static struct FeatureDesc {
   F_B(CAP_evilnet_channel_relocate, 0, 0, 0),  /* obsolete: RENAME_CONSENT advertises the cap; nothing reads it */
   F_B(CAP_draft_metadata_2, 0, 0, feature_notify_cap_draft_metadata_2),
   F_B(CAP_draft_webpush, 0, 0, feature_notify_cap_draft_webpush),  /* NEW also follows the VAPID key */
+  F_B(CAP_evilnet_webpush_manage, 0, 1, feature_notify_webpush_manage_cap),  /* evilnet.github.io/webpush-manage: a sub-flag of CAP_draft_webpush */
   /* draft/authtoken: advertised only while an Authtoken{} service exists */
   F_B(CAP_draft_authtoken, 0, 1, feature_notify_cap_draft_authtoken),
   F_I(AUTHTOKEN_EXPIRE, 0, 600, 0),   /* seconds a generated token stays valid */

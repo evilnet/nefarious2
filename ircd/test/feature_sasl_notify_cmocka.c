@@ -14,6 +14,13 @@
  * ircd_features.c is included, so the test reads its table; the
  * notifiers of every other feature (and what feature_set() reports to an
  * oper) are stubbed below, never called here.
+ *
+ * The same table, read for web push:
+ *  - evilnet.github.io/webpush-manage is offered while CAP_draft_webpush
+ *    and its own switch CAP_evilnet_webpush_manage are both on: switching
+ *    either sends cap-notify clients one CAP NEW or DEL of it when that
+ *    changes whether it is offered, after draft/webpush's own, and
+ *    nothing otherwise.  send_cap_notify() is recorded.
  */
 #include "config.h"
 
@@ -64,7 +71,15 @@ void bounce_restore_crash_window_changed(void) {}
 void cap_notify_begin_batch(void) {}
 void cap_notify_flush(void) {}
 void cap_set_value(enum Capab cap, const char *value) {}
-void send_cap_notify(const char *capname, int available, const char *value) {}
+/* CAP NEW (+) and DEL (-) as sent, in order: "+draft/webpush ...". */
+static char cap_notes[512];
+void send_cap_notify(const char *capname, int available, const char *value)
+{
+  size_t n = strlen(cap_notes);
+
+  snprintf(cap_notes + n, sizeof(cap_notes) - n, "%s%c%s", n ? " " : "",
+           available ? '+' : '-', capname);
+}
 void chathistory_coverage_changed(void) {}
 void chathistory_update_retention_isupport(int announce) {}
 void compress_set_level(int level) {}
@@ -184,12 +199,51 @@ static void other_setting_notifies_nothing(void **state)
   assert_int_equal(changed_calls, 0);
 }
 
+/** Set boolean @a name to @a value through feature_set(), and return the
+ * CAP NEW / DEL it sent. */
+static const char *set_bool(const char *name, int value)
+{
+  const char *fields[2];
+
+  fields[0] = name;
+  fields[1] = value ? "TRUE" : "FALSE";
+  cap_notes[0] = '\0';
+  feature_set(NULL, fields, 2);
+  return cap_notes;
+}
+
+/** evilnet.github.io/webpush-manage follows CAP_draft_webpush as well as
+ * its own switch: one NEW or DEL when whether it is offered changes,
+ * after draft/webpush's own, and nothing while it stays withdrawn. */
+static void webpush_manage_follows_both_switches(void **state)
+{
+  (void)state;
+
+  /* As a server starts: draft/webpush off, its sub-flag on. */
+  assert_int_equal(features[FEAT_CAP_draft_webpush].def_int, 0);
+  assert_int_equal(features[FEAT_CAP_evilnet_webpush_manage].def_int, 1);
+  features[FEAT_CAP_draft_webpush].v_int = 0;
+  features[FEAT_CAP_evilnet_webpush_manage].v_int = 1;
+
+  assert_string_equal(set_bool("CAP_draft_webpush", 1),
+                      "+draft/webpush +evilnet.github.io/webpush-manage");
+  assert_string_equal(set_bool("CAP_evilnet_webpush_manage", 0),
+                      "-evilnet.github.io/webpush-manage");
+  assert_string_equal(set_bool("CAP_draft_webpush", 0), "-draft/webpush");
+  assert_string_equal(set_bool("CAP_evilnet_webpush_manage", 1), "");
+  assert_string_equal(set_bool("CAP_draft_webpush", 1),
+                      "+draft/webpush +evilnet.github.io/webpush-manage");
+  assert_string_equal(set_bool("CAP_draft_webpush", 0),
+                      "-draft/webpush -evilnet.github.io/webpush-manage");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(each_sasl_setting_notifies),
     cmocka_unit_test(same_value_notifies_nothing),
     cmocka_unit_test(other_setting_notifies_nothing),
+    cmocka_unit_test(webpush_manage_follows_both_switches),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

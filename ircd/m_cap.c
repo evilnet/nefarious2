@@ -760,6 +760,7 @@ static struct capabilities capab_list[] = {
   _CAP_V(DRAFT_METADATA2, 0, "draft/metadata-2", FEAT_CAP_draft_metadata_2, "before-connect,max-subs=50,max-keys=34,max-value-bytes=300"),  /* the defaults; feature_notify_metadata_capvalue() replaces it from the settings at boot */
   _CAP_V(EVILNET_METADATA_BATCH, 0, "evilnet.github.io/metadata-batch", FEAT_CAP_evilnet_metadata_batch, "max-lines=100,max-bytes=32768,before-connect"),  /* the defaults; feature_notify_metadata_batch_capvalue() replaces it from the settings at boot */
   _CAP(DRAFT_WEBPUSH, 0, "draft/webpush", FEAT_CAP_draft_webpush),
+  _CAP(EVILNET_WEBPUSH_MANAGE, 0, "evilnet.github.io/webpush-manage", FEAT_CAP_evilnet_webpush_manage),  /* and draft/webpush (cap_offered_at()) */
   _CAP(DRAFT_AUTHTOKEN, 0, "draft/authtoken", FEAT_CAP_draft_authtoken),
   _CAP(EVILNET_PERSISTENCE, 0, "evilnet.github.io/persistence", FEAT_CAP_evilnet_persistence),
   _CAP(DRAFT_PERSISTENCE, 0, "draft/persistence", FEAT_CAP_draft_persistence),
@@ -985,6 +986,9 @@ static void cap_reply(struct Client *sptr, char lines[][BUFSIZE], int n)
  * - draft/webpush: libkc's HTTP transport, which delivers the pushes and
  *   is set up only at boot (switching the feature on later cannot
  *   start it);
+ * - evilnet.github.io/webpush-manage: draft/webpush offered as well as its
+ *   own switch, CAP_evilnet_webpush_manage, which is CAP_draft_webpush's
+ *   sub-flag (its subcommands are WEBPUSH's);
  * - sts: CAP 302, for its value to mean anything. */
 static int
 cap_offered_at(const struct capabilities *cap, unsigned short version)
@@ -1004,6 +1008,8 @@ cap_offered_at(const struct capabilities *cap, unsigned short version)
     available = authtoken_service_count() != 0;
   else if (cap->cap == CAP_DRAFT_WEBPUSH)
     available = kc_transport_ready;   /* no delivery without libkc */
+  else if (cap->cap == CAP_EVILNET_WEBPUSH_MANAGE)
+    available = feature_bool(FEAT_CAP_draft_webpush) && kc_transport_ready;   /* only beside draft/webpush */
   else if (cap->cap == CAP_EVILNET_METADATA_BATCH)
     available = MetadataBatchOffered(); /* 0 lines, or no metadata capability, withdraws it */
   else if (cap->cap == CAP_EVILNET_RELOCATE)
