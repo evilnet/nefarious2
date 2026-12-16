@@ -126,6 +126,7 @@ CMOCKA_TESTPROGS = \
 	channel_speak_cmocka \
 	silence_device_cmocka \
 	tagmsg_silence_cmocka \
+	relay_silenced_cmocka \
 	burst_modes_cmocka \
 	reveal_handlers_cmocka \
 	swap_kick_cmocka \
@@ -287,6 +288,7 @@ DEP_SRC = \
 	channel_speak_cmocka.c \
 	silence_device_cmocka.c \
 	tagmsg_silence_cmocka.c \
+	relay_silenced_cmocka.c \
 	burst_modes_cmocka.c \
 	reveal_handlers_cmocka.c \
 	swap_kick_cmocka.c \
@@ -941,6 +943,22 @@ TAGMSG_SILENCE_CMOCKA_OBJS = tagmsg_silence_cmocka.o tm_m_tagmsg.o \
 	../ircd_string.o ../ircd_snprintf.o
 tagmsg_silence_cmocka: $(TAGMSG_SILENCE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(TAGMSG_SILENCE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# relay_silenced tests - a PRIVMSG or NOTICE to a user who silences the
+# sender is answered as if delivered (#227): the REAL
+# relay_private_refused(), relay_private_message() and
+# relay_private_notice() (ircd_relay.c compiled here with
+# -ffunction-sections, the program linked with --gc-sections) and the
+# real text-budget helpers of ircd_string.o.  Whether the pair is silenced
+# is the test's answer; the replies, the lines and the side effects are
+# kept in the test.
+rs_ircd_relay.o: ../ircd_relay.c
+	${CC} ${CFLAGS} -Wno-unused-function -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../ircd_relay.c
+
+RELAY_SILENCED_CMOCKA_OBJS = relay_silenced_cmocka.o rs_ircd_relay.o \
+	../ircd_string.o ../ircd_snprintf.o
+relay_silenced_cmocka: $(RELAY_SILENCED_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(RELAY_SILENCED_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # burst_modes tests - the modes a relayed BURST carries: the REAL
 # modebuf_extract() and mode_parse().  The test includes channel.c,

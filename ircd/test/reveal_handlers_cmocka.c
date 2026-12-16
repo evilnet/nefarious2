@@ -62,6 +62,7 @@
 #include "ircd.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "ircd_relay.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
@@ -251,6 +252,11 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
 struct MetadataEntry *metadata_get_channel(struct Channel *chptr, const char *key) { return NULL; }
 int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
                               struct MetadataEntry *entry) { return 1; }
+/* ... and CPRIVMSG (whisper()): the text is short, nothing is cut. */
+const char *relay_cut_text(struct Client *sptr, const char *cmd,
+                           size_t target_len, size_t lead_len,
+                           const char *text, char *buf, size_t bufsize)
+{ return text; }
 
 /* What exists: looked up by name, as the hash would. */
 static struct Channel *channels[8];
@@ -1758,6 +1764,198 @@ static void device_of_a_device_has_no_status(void **state)
 }
 
 /* ------------------------------------------------------------------ */
+/* INVITE and CPRIVMSG to a user who silences the sender (#227)        */
+/* ------------------------------------------------------------------ */
+
+static char away_text[] = "gone fishing";
+
+/** @a owner silences @a mask: a real entry of its SILENCE list, matched
+ * by the real find_ban(). */
+static void silences(struct fake_client *owner, const char *mask)
+{
+  struct Ban *ban = make_ban(mask);
+
+  assert_non_null(ban);
+  ban->next = owner->user.silence;
+  owner->user.silence = ban;
+}
+
+/** How often the sender was answered @a numeric. */
+static int replied(int numeric)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nreplies; i++)
+    if (replies[i] == numeric)
+      n++;
+  return n;
+}
+
+/** #i (+i) with the watcher, an op of ours ("op") and, not in it, the
+ * user "victim", ours and away. */
+static struct Channel *invite_world(void)
+{
+  struct Channel *c = chan_new("#i", MODE_INVITEONLY, 0);
+
+  join(c, &watcher, 0);
+  user_init(&actor, &me, "op", "AAB");
+  join(c, &actor, CHFL_CHANOP);
+  user_init(&victim, &me, "victim", "AAV");
+  victim.user.away = away_text;
+  return c;
+}
+
+static void invite_victim(void)
+{
+  char nick[] = "victim", chname[] = "#i";
+  char *parv[] = { "", nick, chname, NULL };
+
+  m_invite(&actor.cli, &actor.cli, 3, parv);
+  sendcmdto_reset_s2s_overrides();
+}
+
+/* An INVITE that goes out: RPL_INVITING and RPL_AWAY, the invitee's
+ * line, and the invite on its list. */
+static void invite_delivered(void **state)
+{
+  invite_world();
+
+  invite_victim();
+
+  assert_int_equal(nreplies, 2);
+  assert_int_equal(replies[0], RPL_INVITING);
+  assert_int_equal(replies[1], RPL_AWAY);
+  assert_non_null(any_line(" INVITE victim #i"));
+  assert_non_null(victim.user.invited);
+}
+
+/* The same INVITE to a user who silences the inviter: answered the same
+ * way, and nothing reaches the invitee -- no line, no invite. */
+static void invite_silenced_is_answered_as_one_that_went_out(void **state)
+{
+  invite_world();
+  silences(&victim, "op!*@*");
+
+  invite_victim();
+
+  assert_int_equal(nreplies, 2);
+  assert_int_equal(replies[0], RPL_INVITING);
+  assert_int_equal(replies[1], RPL_AWAY);
+  assert_null(any_line(" INVITE victim"));
+  assert_null(victim.user.invited);
+}
+
+/* A refusal that does not depend on SILENCE comes first and alone: a
+ * silenced inviter that +D refuses is told +D, not answered as invited. */
+static void invite_refused_before_silence(void **state)
+{
+  invite_world();
+  silences(&victim, "op!*@*");
+  SetPrivDeaf(&victim.cli);
+
+  invite_victim();
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_PRIVDEAF);
+  assert_null(any_line(" INVITE victim"));
+}
+
+/** #i with a device of ours ("user", real host phone.example) whose
+ * primary, another server's (real host home.example), is op there; both
+ * show the same host.  The user "victim" is ours and not in it. */
+static void device_invite_world(void)
+{
+  struct Channel *c = chan_new("#i", MODE_INVITEONLY, 0);
+
+  join(c, &watcher, 0);
+  device_in(c, CHFL_CHANOP, 0);
+  strcpy(prim.user.realhost, "home.example");
+  strcpy(actor.user.realhost, "phone.example");
+  user_init(&victim, &me, "victim", "AAV");
+}
+
+/* A device's INVITE is matched against the invitee's SILENCE list as its
+ * primary, by the real find_ban(): a mask on the address the primary
+ * connects from silences the device too. */
+static void invite_from_a_device_is_matched_as_its_primary(void **state)
+{
+  device_invite_world();
+  silences(&victim, "*!*@home.example");
+
+  invite_victim();
+
+  assert_int_equal(replied(RPL_INVITING), 1);
+  assert_null(any_line(" INVITE victim"));
+  assert_null(victim.user.invited);
+}
+
+/* A mask on the device's own address, which nobody else ever sees,
+ * silences nobody: the INVITE goes out. */
+static void invite_from_a_device_is_not_matched_by_its_own_address(void **state)
+{
+  device_invite_world();
+  silences(&victim, "*!*@phone.example");
+
+  invite_victim();
+
+  assert_int_equal(replied(RPL_INVITING), 1);
+  assert_non_null(any_line(" INVITE victim #i"));
+  assert_non_null(victim.user.invited);
+}
+
+/** #c with a voiced user of ours ("op") and "victim", ours, away. */
+static void whisper_world(void)
+{
+  struct Channel *c = chan_new("#c", 0, 0);
+
+  user_init(&actor, &me, "op", "AAB");
+  join(c, &actor, CHFL_VOICE);
+  user_init(&victim, &me, "victim", "AAV");
+  join(c, &victim, 0);
+  victim.user.away = away_text;
+}
+
+/* A CPRIVMSG that is delivered: RPL_AWAY and the target's line.  One to
+ * a target who silences the sender: RPL_AWAY all the same, and no line.
+ * A CNOTICE has no RPL_AWAY either way. */
+static void cprivmsg_silenced_is_answered_as_delivered(void **state)
+{
+  whisper_world();
+
+  whisper(&actor.cli, "victim", "#c", "psst", 0);
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], RPL_AWAY);
+  assert_non_null(any_line(" :psst"));
+
+  nreplies = nlines = 0;
+  silences(&victim, "op!*@*");
+  whisper(&actor.cli, "victim", "#c", "psst", 0);
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], RPL_AWAY);
+  assert_null(any_line(" :psst"));
+
+  nreplies = nlines = 0;
+  whisper(&actor.cli, "victim", "#c", "psst", 1);
+  assert_int_equal(nreplies, 0);
+  assert_null(any_line(" :psst"));
+}
+
+/* +D refuses a CPRIVMSG before SILENCE is asked: the silenced sender
+ * is told +D, as an unsilenced one is. */
+static void cprivmsg_refused_before_silence(void **state)
+{
+  whisper_world();
+  silences(&victim, "op!*@*");
+  SetPrivDeaf(&victim.cli);
+
+  whisper(&actor.cli, "victim", "#c", "psst", 0);
+
+  assert_int_equal(nreplies, 1);
+  assert_int_equal(replies[0], ERR_PRIVDEAF);
+  assert_null(any_line(" :psst"));
+}
+
+/* ------------------------------------------------------------------ */
 /* A line for the channel's ops reaches a device by its primary's status */
 /* ------------------------------------------------------------------ */
 
@@ -1873,6 +2071,13 @@ int main(void)
     cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
     cmocka_unit_test_setup(device_kick_of_own_service_nick, setup),
     cmocka_unit_test_setup(device_of_a_device_has_no_status, setup),
+    cmocka_unit_test_setup(invite_delivered, setup),
+    cmocka_unit_test_setup(invite_silenced_is_answered_as_one_that_went_out, setup),
+    cmocka_unit_test_setup(invite_refused_before_silence, setup),
+    cmocka_unit_test_setup(invite_from_a_device_is_matched_as_its_primary, setup),
+    cmocka_unit_test_setup(invite_from_a_device_is_not_matched_by_its_own_address, setup),
+    cmocka_unit_test_setup(cprivmsg_silenced_is_answered_as_delivered, setup),
+    cmocka_unit_test_setup(cprivmsg_refused_before_silence, setup),
     cmocka_unit_test_setup(ops_line_skips_a_device_with_a_stale_op, setup),
     cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
   };
