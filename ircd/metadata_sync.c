@@ -388,6 +388,15 @@ int metadata_account_write(struct Client *src, const char *account,
     /* No store: the write's stamp is noted, so a peer's older row of the
      * key that arrives later is dropped (metadata_memory_stamp_take). */
     (void)metadata_memory_stamp_take(account, key, &v);
+    /* What the account's clients hold stands for the stored row: a write
+     * that changes no client's entry is silent here too, noted and sent
+     * all the same (metadata_account_memory_unchanged(), the rule a
+     * peer's row is judged by).  Not a mode-synced key: the MODE that
+     * writes it has changed its client's entry before this
+     * (umode_md_note()), so memory holds the new value already and cannot
+     * say what the row was.  It is told, as it always was. */
+    if (!metadata_key_mode_synced(key))
+      unchanged = metadata_account_memory_unchanged(account, key, &v);
     /* A delete is told as the memory entry it removes was visible, as the
      * stored row says it with a store (md_notify_vis()). */
     if (!value) {

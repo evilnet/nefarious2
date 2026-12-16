@@ -20,6 +20,11 @@
  *  - a mode-synced key is not judged by a remote copy's entry, which its
  *    server's M line wrote before the row arrived.
  *
+ * and this server's own writer (metadata_account_write()) to the same
+ * rule: a SET of the value every client holds already, or an unset of a
+ * key nobody holds, is noted and sent and told to nobody; a mode-synced
+ * key, whose entry the MODE wrote before the row, is told as ever.
+ *
  * metadata_sync.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as mdsync_pull_cmocka does), with the real
  * metadata_lww.o; the rest of the ircd these functions reach is the
@@ -65,6 +70,69 @@ struct MetadataEntry *metadata_get_client(struct Client *cptr, const char *key)
     if (ircd_strcmp(e->key, key) == 0)
       return e;
   return NULL;
+}
+
+/* What the writer reaches. */
+static void never(const char *what)
+{
+  fail_msg("not expected: %s", what);
+}
+
+static struct md_stamp now_stamp;     /**< metadata_stamp_now() */
+struct md_stamp metadata_stamp_now(void) { return now_stamp; }
+int metadata_account_get_version(const char *account, const char *key,
+                                 struct md_version *out, char *valbuf, size_t vlen)
+{
+  (void)account; (void)key; (void)out; (void)valbuf; (void)vlen;
+  never("metadata_account_get_version");
+  return -1;
+}
+int metadata_account_put_versioned(const char *a, const char *k, const char *v,
+                                   int vis, const struct md_stamp *st)
+{
+  (void)a; (void)k; (void)v; (void)vis; (void)st;
+  never("metadata_account_put_versioned");
+  return -1;
+}
+
+static int noted;                     /**< metadata_memory_stamp_take() calls */
+static struct md_stamp noted_stamp;
+int metadata_memory_stamp_take(const char *account, const char *key,
+                               const struct md_version *v)
+{
+  (void)account; (void)key;
+  noted++;
+  noted_stamp = v->st;
+  return 1;
+}
+
+static int applied, applied_tell, applied_vis, applied_null;
+void metadata_account_apply_memory_ex(const char *account, const char *key,
+                                      const char *value, int vis,
+                                      struct Client *quiet,
+                                      struct Client *butone, int tell)
+{
+  (void)account; (void)key; (void)quiet; (void)butone;
+  applied++;
+  applied_tell = tell;
+  applied_vis = vis;
+  applied_null = !value;
+}
+
+static int sent;                      /**< the row's lines, to every link */
+void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
+                              const char *tok, struct Client *one,
+                              const char *pattern, ...)
+{
+  (void)from; (void)cmd; (void)tok; (void)pattern;
+  assert_null(one);
+  sent++;
+}
+void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
+                   struct Client *to, const char *pattern, ...)
+{
+  (void)from; (void)cmd; (void)tok; (void)to; (void)pattern;
+  never("sendcmdto_one");
 }
 
 /** The one mode-synced key of these cases (the real table is
@@ -158,7 +226,26 @@ static int setup(void **state)
     }
   GlobalClientList = NULL;
   memset(&far_link, 0, sizeof(far_link));
+  noted = applied = sent = 0;
+  applied_tell = applied_vis = applied_null = -1;
+  memset(&now_stamp, 0, sizeof(now_stamp));
+  now_stamp.ms = 1700000005000ULL;
+  now_stamp.node = 1;
   return 0;
+}
+
+/** This server's own write of @a account's @a key (NULL @a value: an
+ * unset), as a client's METADATA SET makes it. */
+static void write_here(const char *account, const char *key,
+                       const char *value, int vis)
+{
+  noted = applied = sent = 0;
+  applied_tell = applied_vis = applied_null = -1;
+  assert_int_equal(metadata_account_write(&me, account, key, value, vis), 0);
+  /* Whatever is told, the write is noted, applied and sent. */
+  assert_int_equal(noted, 1);
+  assert_int_equal(applied, 1);
+  assert_int_equal(sent, 1);
 }
 
 #define PUB  METADATA_VIS_PUBLIC
@@ -267,6 +354,79 @@ static void a_mode_key_is_not_judged_by_a_remote_copy(void **state)
   assert_int_equal(metadata_account_memory_unchanged("ann", UMODE_KEY, row(NULL, PUB)), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Cases: this server's own writer                                     */
+/* ------------------------------------------------------------------ */
+
+/** A SET of the value and visibility every client of the account holds
+ * already is told to nobody, as a store's unchanged row is: it is still
+ * noted under its own stamp and sent.  A new value, or a new visibility,
+ * is told. */
+static void our_unchanged_set_is_told_to_nobody(void **state)
+{
+  (void)state;
+  user(&a1, "ann", 1);
+  user(&a2, "ann", 0);
+  hold(&a1, "avatar", "pic.png", PUB);
+  hold(&a2, "avatar", "pic.png", PUB);
+
+  write_here("ann", "avatar", "pic.png", PUB);
+  assert_int_equal(applied_tell, 0);
+  assert_int_equal(noted_stamp.ms, now_stamp.ms);  /* the write's own stamp */
+  assert_int_equal(noted_stamp.node, now_stamp.node);
+
+  write_here("ann", "avatar", "new.png", PUB);
+  assert_int_equal(applied_tell, 1);
+  write_here("ann", "avatar", "pic.png", PRIV);
+  assert_int_equal(applied_tell, 1);
+  assert_int_equal(applied_vis, PRIV);
+}
+
+/** The same SET while another client of the account holds nothing of the
+ * key changes that client's memory: told. */
+static void our_set_a_client_lacks_is_told(void **state)
+{
+  (void)state;
+  user(&a1, "ann", 1);
+  user(&a2, "ann", 1);
+  hold(&a1, "avatar", "pic.png", PUB);
+  write_here("ann", "avatar", "pic.png", PUB);
+  assert_int_equal(applied_tell, 1);
+}
+
+/** An unset of a key nobody holds is told to nobody; of a key a client
+ * holds, it is told as that entry was visible. */
+static void our_unset_of_a_key_nobody_holds_is_told_to_nobody(void **state)
+{
+  (void)state;
+  user(&a1, "ann", 1);
+  write_here("ann", "avatar", NULL, PUB);
+  assert_true(applied_null);
+  assert_int_equal(applied_tell, 0);
+
+  hold(&a1, "avatar", "pic.png", PRIV);
+  write_here("ann", "avatar", NULL, PUB);
+  assert_int_equal(applied_tell, 1);
+  assert_int_equal(applied_vis, PRIV);
+}
+
+/** A mode-synced key is told as ever.  The MODE that writes it has
+ * changed its client's entry before the row is written (umode_md_note()),
+ * so memory already holds the new value and cannot say what the row was:
+ * judged by it, a user's own +R would be told to nobody. */
+static void our_mode_key_write_is_told(void **state)
+{
+  (void)state;
+  user(&a1, "ann", 1);
+  hold(&a1, UMODE_KEY, "1", PUB);   /* the MODE's, before the row */
+  write_here("ann", UMODE_KEY, "1", PUB);
+  assert_int_equal(applied_tell, 1);
+
+  hold(&a1, UMODE_KEY, NULL, 0);    /* a -R */
+  write_here("ann", UMODE_KEY, NULL, PUB);
+  assert_int_equal(applied_tell, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -275,6 +435,10 @@ int main(void)
     cmocka_unit_test_setup(a_delete_is_a_change_where_a_client_holds_the_key, setup),
     cmocka_unit_test_setup(with_no_client_of_the_account_there_is_no_row, setup),
     cmocka_unit_test_setup(a_mode_key_is_not_judged_by_a_remote_copy, setup),
+    cmocka_unit_test_setup(our_unchanged_set_is_told_to_nobody, setup),
+    cmocka_unit_test_setup(our_set_a_client_lacks_is_told, setup),
+    cmocka_unit_test_setup(our_unset_of_a_key_nobody_holds_is_told_to_nobody, setup),
+    cmocka_unit_test_setup(our_mode_key_write_is_told, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

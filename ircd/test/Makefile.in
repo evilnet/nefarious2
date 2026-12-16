@@ -1452,10 +1452,10 @@ md_nostore_cmocka: $(MD_NOSTORE_CMOCKA_OBJS)
 
 # md_nostore_memory tests - on a server with no metadata store, what its
 # clients hold of an account's key stands for the stored row (M8): a row
-# is unchanged only when it changes no client's entry.  Built as
-# mdsync_pull is: the real metadata_sync.c, included and
-# garbage-collected, with the real metadata_lww.o; the rest of the ircd
-# it reaches is the test's.
+# is unchanged only when it changes no client's entry, a peer's and this
+# server's own write alike.  Built as mdsync_pull is: the real
+# metadata_sync.c, included and garbage-collected, with the real
+# metadata_lww.o; the rest of the ircd it reaches is the test's.
 MD_NOSTORE_MEMORY_CMOCKA_OBJS = md_nostore_memory_cmocka.o ../metadata_lww.o \
 	../ircd_string.o ../ircd_alloc.o
 md_nostore_memory_cmocka.o: ${srcdir}/md_nostore_memory_cmocka.c ../metadata_sync.c
