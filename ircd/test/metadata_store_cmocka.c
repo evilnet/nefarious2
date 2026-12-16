@@ -2368,10 +2368,18 @@ struct Membership *find_channel_member(struct Client *cptr, struct Channel *chpt
   return (m && !IsZombie(m)) ? m : NULL;
 }
 
-/* find_acting_member(): channel.c's for anyone but a bouncer device (no
- * case here has one) -- its own membership. */
+/* find_acting_member(): channel.c's for anyone but a bouncer device --
+ * its own membership.  Its rule (a device by its primary's, #305) is
+ * reveal_handlers' test; here a case may set one client's answer apart
+ * from its own membership (acting_for / acting_member), so it sees which
+ * of the two the view and write rules read. */
+static const struct Client *acting_for;
+static struct Membership *acting_member;
+
 struct Membership *find_acting_member(struct Channel *chptr, struct Client *cptr)
 {
+  if (acting_for && cptr == acting_for)
+    return acting_member;
   return find_member_link(chptr, cptr);
 }
 
@@ -2434,6 +2442,8 @@ static void cast(void)
   memset(&chan, 0, sizeof(chan));
   SetOper(&ircop);
   SetOper(&opmember);
+  acting_for = NULL;
+  acting_member = NULL;
   nlinks = 0;
   member_of(&chan, &chanop, CHFL_CHANOP);
   member_of(&chan, &halfop, CHFL_HALFOP);
@@ -2544,6 +2554,56 @@ static void who_may_write(void **state)
   /* A connection with no User writes nothing (no membership is looked up). */
   assert_false(metadata_channel_writable(&bare, &chan, 0));
   assert_false(metadata_channel_writable(&bare, &chan, 1));
+}
+
+/* A bouncer device views and writes a channel's entries by the
+ * membership it acts by -- its primary's (#305) -- not by its own alias
+ * membership, which may be stale.  This is what keeps METADATA SET of a
+ * channel key (history.quota: HISTORY SET's other door) to the rule the
+ * channel's other operator commands follow. */
+static void a_device_views_and_writes_by_its_primarys_status(void **state)
+{
+  const int prv = METADATA_VIS_PRIVATE;
+  struct Membership primarys;
+
+  (void)state;
+  cast();
+  memset(&primarys, 0, sizeof(primarys));
+
+  /* Its own membership still says op, its primary's does not. */
+  acting_for = &chanop;
+  acting_member = &primarys;
+  assert_false(metadata_entry_viewable(&chanop, NULL, &chan, prv));
+  assert_false(metadata_channel_writable(&chanop, &chan, 0));
+  assert_false(metadata_channel_writable(&chanop, &chan, 1));
+  /* ... and its primary is a halfop: a public key only, and the view. */
+  primarys.status = CHFL_HALFOP;
+  assert_true(metadata_entry_viewable(&chanop, NULL, &chan, prv));
+  assert_true(metadata_channel_writable(&chanop, &chan, 0));
+  assert_false(metadata_channel_writable(&chanop, &chan, 1));
+
+  /* Its own membership has no status, its primary is op. */
+  acting_for = &plain;
+  primarys.status = CHFL_CHANOP;
+  assert_true(metadata_entry_viewable(&plain, NULL, &chan, prv));
+  assert_true(metadata_channel_writable(&plain, &chan, 0));
+  assert_true(metadata_channel_writable(&plain, &chan, 1));
+  /* ... a zombie: nothing. */
+  primarys.status = CHFL_CHANOP | CHFL_ZOMBIE;
+  assert_false(metadata_entry_viewable(&plain, NULL, &chan, prv));
+  assert_false(metadata_channel_writable(&plain, &chan, 0));
+
+  /* No membership to act by (an orphan, a primary not in the channel):
+   * nothing, whatever its own says. */
+  acting_for = &chanop;
+  acting_member = NULL;
+  assert_false(metadata_entry_viewable(&chanop, NULL, &chan, prv));
+  assert_false(metadata_channel_writable(&chanop, &chan, 0));
+  /* A public entry is everyone's to view. */
+  assert_true(metadata_entry_viewable(&chanop, NULL, &chan, METADATA_VIS_PUBLIC));
+
+  acting_for = NULL;
+  acting_member = NULL;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3007,6 +3067,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_store_error_in_a_walk_is_an_error, setup, teardown),
     cmocka_unit_test(who_may_view),
     cmocka_unit_test(who_may_write),
+    cmocka_unit_test(a_device_views_and_writes_by_its_primarys_status),
     cmocka_unit_test_setup_teardown(a_stranger_is_told_only_of_a_public_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_strangers_walk_passes_the_private_rows, setup, teardown),
     cmocka_unit_test(a_subscription_is_kept_once),

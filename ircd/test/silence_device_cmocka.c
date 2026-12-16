@@ -121,8 +121,8 @@ struct fake_client {
 
 /* We are B.  A and C are linked to us. */
 static struct fake_client me_b, link_a, link_c;
-static struct fake_client sender, primary, device, other, target;
-static struct Ban mask_sender, mask_other, mask_home, mask_phone;
+static struct fake_client sender, primary, device, device2, other, target;
+static struct Ban mask_sender, mask_other, mask_home, mask_phone, mask_user;
 
 static void server_init(struct fake_client *f, const char *name)
 {
@@ -171,6 +171,8 @@ static int setup(void **state)
   strcpy(mask_sender.banstr, "spammer");
   memset(&mask_other, 0, sizeof(mask_other));
   strcpy(mask_other.banstr, "other");
+  memset(&mask_user, 0, sizeof(mask_user));
+  strcpy(mask_user.banstr, "user");
   memset(&mask_home, 0, sizeof(mask_home));
   strcpy(mask_home.banstr, "@home.example");
   memset(&mask_phone, 0, sizeof(mask_phone));
@@ -296,6 +298,42 @@ static void plain_user_unchanged(void **state)
   assert_false(is_silenced(&other.cli, &primary.cli, 0));
 }
 
+/** How often find_ban() was asked for @a list. */
+static int asked_for(struct Ban *list)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nasked && i < 8; i++)
+    if (asked_list[i] == list)
+      n++;
+  return n;
+}
+
+/* The session's own traffic is not judged by the primary's list.  The
+ * primary (behind C) silences its own nick -- a mask as broad as *!*@*
+ * does the same -- and a stranger; a device of the session is ours.  A
+ * line for the device from the primary, or from another device of the
+ * session, is not silenced and the primary's list is not asked; the
+ * stranger's is. */
+static void own_session_not_judged_by_primarys_list(void **state)
+{
+  user_init(&primary, "user", &link_c);
+  user_init(&device, "user", NULL);
+  make_device(&device, &primary);
+  user_init(&device2, "user", &link_a);
+  make_device(&device2, &primary);
+  mask_user.next = &mask_sender;
+  primary.user.silence = &mask_user;
+
+  assert_false(is_silenced(&primary.cli, &device.cli, 0));
+  assert_false(is_silenced(&device2.cli, &device.cli, 0));
+  assert_int_equal(asked_for(&mask_user), 0);
+  assert_int_equal(nsent, 0);
+
+  assert_true(is_silenced(&sender.cli, &device.cli, 0));
+  assert_int_equal(asked_for(&mask_user), 1);
+}
+
 /* A device of ours writes to a user who silences the address its
  * primary connects from: the list is asked about the primary, so the
  * device is silenced as the primary is.  Nothing is sent back -- the
@@ -377,6 +415,7 @@ int main(void)
     cmocka_unit_test_setup(orphan_device_own_list, setup),
     cmocka_unit_test_setup(channel_message_keeps_member_list, setup),
     cmocka_unit_test_setup(plain_user_unchanged, setup),
+    cmocka_unit_test_setup(own_session_not_judged_by_primarys_list, setup),
     cmocka_unit_test_setup(device_sender_matched_as_its_primary, setup),
     cmocka_unit_test_setup(device_own_address_is_not_matched, setup),
     cmocka_unit_test_setup(remote_device_sender_matched_as_its_primary, setup),

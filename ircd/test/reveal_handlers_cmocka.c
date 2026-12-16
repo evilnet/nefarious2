@@ -65,6 +65,7 @@
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
+#include "msg.h"
 #include "msgq.h"
 #include "numeric.h"
 #include "numnicks.h"
@@ -1701,6 +1702,80 @@ static void device_deop_self_by_own_level(void **state)
   assert_false(IsChanOp(pm));
 }
 
+/* ------------------------------------------------------------------ */
+/* A line for the channel's ops reaches a device by its primary's status */
+/* ------------------------------------------------------------------ */
+
+/** How many lines were made with @a needle in them. */
+static int lines_having(const char *needle)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], needle))
+      n++;
+  return n;
+}
+
+/** #w with the watcher (no status), another server's primary and its
+ * device here, which takes server-time: the tagged copy of a channel
+ * line is made only when the device is one of its readers.  Returns the
+ * device's membership. */
+static struct Membership *ops_line_world(struct Channel **w,
+                                         unsigned int pstatus,
+                                         unsigned int dstatus)
+{
+  *w = chan_new("#w", 0, 0);
+  join(*w, &watcher, 0);
+  device_in(*w, pstatus, dstatus);
+  CapSet(cli_active(&actor.cli), CAP_SERVERTIME);
+  CapSet(cli_active_own(&actor.cli), CAP_SERVERTIME);
+  return find_member_link(*w, &actor.cli);
+}
+
+/** The device's alias membership still says op (or voice), its
+ * primary's does not: a line for the ops, halfops or voices skips the
+ * device, in the WALLCHOPS filter and in a local send. */
+static void ops_line_skips_a_device_with_a_stale_op(void **state)
+{
+  struct Channel *w;
+  struct Membership *dm = ops_line_world(&w, 0, CHFL_CHANOP | CHFL_VOICE);
+
+  assert_true(channel_member_skipped(&watcher.cli, dm, SKIP_NONOPS));
+  assert_true(channel_member_skipped(&watcher.cli, dm, SKIP_NONHOPS));
+  assert_true(channel_member_skipped(&watcher.cli, dm, SKIP_NONVOICES));
+  assert_false(channel_member_skipped(&watcher.cli, dm, 0));
+
+  sendcmdto_channel_butserv_butone(&watcher.cli, CMD_NOTICE, w, &watcher.cli,
+                                   SKIP_NONOPS, "%H :%s", w, "ops only");
+  assert_int_equal(lines_having(" NOTICE #w :ops only"), 1);   /* the plain one */
+  assert_null(any_line("@time="));
+}
+
+/** The primary is op and the device's alias membership is not (yet):
+ * the device gets the line; with a voiced primary, the voices' line and
+ * not the ops'. */
+static void ops_line_reaches_a_device_by_its_primarys_op(void **state)
+{
+  struct Channel *w;
+  struct Membership *dm = ops_line_world(&w, CHFL_CHANOP, 0);
+  struct Membership *pm = find_member_link(w, &prim.cli);
+
+  assert_false(channel_member_skipped(&watcher.cli, dm, SKIP_NONOPS));
+  assert_false(channel_member_skipped(&watcher.cli, dm, SKIP_NONHOPS));
+  assert_false(channel_member_skipped(&watcher.cli, dm, SKIP_NONVOICES));
+
+  sendcmdto_channel_butserv_butone(&watcher.cli, CMD_NOTICE, w, &watcher.cli,
+                                   SKIP_NONOPS, "%H :%s", w, "ops only");
+  assert_int_equal(lines_having(" NOTICE #w :ops only"), 2);   /* and the device's */
+  assert_non_null(any_line("@time="));
+
+  pm->status = CHFL_VOICE;
+  assert_true(channel_member_skipped(&watcher.cli, dm, SKIP_NONOPS));
+  assert_true(channel_member_skipped(&watcher.cli, dm, SKIP_NONHOPS));
+  assert_false(channel_member_skipped(&watcher.cli, dm, SKIP_NONVOICES));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1741,6 +1816,8 @@ int main(void)
     cmocka_unit_test_setup(bounced_deop_of_the_primary_is_applied_here, setup),
     cmocka_unit_test_setup(kick_orphan_device_target, setup),
     cmocka_unit_test_setup(device_deop_self_by_own_level, setup),
+    cmocka_unit_test_setup(ops_line_skips_a_device_with_a_stale_op, setup),
+    cmocka_unit_test_setup(ops_line_reaches_a_device_by_its_primarys_op, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
