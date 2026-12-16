@@ -8,7 +8,10 @@
  *  - the account is the name as it was given: another spelling of the
  *    same account is another set of subscriptions (the limit WEBPUSH LIST
  *    and UNREGISTER * inherit until these keys are folded);
- *  - an endpoint of 512 bytes is refused, never cut.
+ *  - an endpoint of 512 bytes is refused, never cut;
+ *  - a store error while an account's subscriptions are walked is an
+ *    error (-1), never a shorter list, a smaller count or a partial
+ *    clear.
  *
  * webpush_store_init() opens its environment with db_env_open(), which
  * the fake refuses (it has no on-disk env): the link wraps it
@@ -226,6 +229,44 @@ static void a_512_byte_endpoint_is_refused(void **state)
   assert_int_equal(webpush_store_count("alice"), 1);
 }
 
+/** A store error in the middle of a walk is reported: the walk does not
+ * end as if the account had no more subscriptions. */
+static void a_walk_error_is_not_the_end_of_the_list(void **state)
+{
+  struct seen s = { 0 };
+  (void)state;
+
+  add("alice", EP1, 100);
+  add("alice", EP2, 100);
+  add("alice", EP3, 100);
+
+  fake_db_fail_step_at(2);
+  assert_int_equal(webpush_store_foreach("alice", seen_cb, &s), -1);
+  fake_db_fail_step_at(2);
+  assert_int_equal(webpush_store_count("alice"), -1);
+
+  /* A clear that could not see every row removes none. */
+  fake_db_fail_step_at(2);
+  assert_int_equal(webpush_store_clear("alice"), -1);
+  assert_int_equal(webpush_store_count("alice"), 3);
+
+  /* Nor is an error at the first row an empty account. */
+  fake_db_fail_next_seek();
+  assert_int_equal(webpush_store_foreach("alice", seen_cb, &s), -1);
+  fake_db_fail_next_seek();
+  assert_int_equal(webpush_store_count("alice"), -1);
+  fake_db_fail_next_seek();
+  assert_int_equal(webpush_store_clear("alice"), -1);
+
+  /* The end of the account's rows, and a callback that stops the walk,
+   * are not errors. */
+  s.n = 0;
+  assert_int_equal(webpush_store_foreach("alice", seen_cb, &s), 3);
+  assert_int_equal(webpush_store_count("alice"), 3);
+  assert_int_equal(webpush_store_clear("alice"), 3);
+  assert_int_equal(webpush_store_count("alice"), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -233,6 +274,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_key_is_the_account_as_given_and_the_id, setup, teardown),
     cmocka_unit_test_setup_teardown(remove_and_clear_touch_only_their_own, setup, teardown),
     cmocka_unit_test_setup_teardown(a_512_byte_endpoint_is_refused, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_walk_error_is_not_the_end_of_the_list, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

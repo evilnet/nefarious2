@@ -273,12 +273,21 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
     char existing[4096];
     if (max > 0
         && webpush_store_get(cli_user(sptr)->account, endpoint,
-                             existing, sizeof(existing)) != 0
-        && webpush_store_count(cli_user(sptr)->account) >= max) {
-      sendrawto_one(sptr, ":%s FAIL WEBPUSH MAX_REGISTRATIONS REGISTER %s "
-                    ":This account already has %d push registrations",
-                    cli_name(&me), endpoint, max);
-      return 0;
+                             existing, sizeof(existing)) != 0) {
+      int held = webpush_store_count(cli_user(sptr)->account);
+
+      /* A count the store could not finish is not room under the cap. */
+      if (held < 0) {
+        send_webpush_fail(sptr, "INTERNAL_ERROR", "REGISTER",
+                          "Could not read your push subscriptions");
+        return 0;
+      }
+      if (held >= max) {
+        sendrawto_one(sptr, ":%s FAIL WEBPUSH MAX_REGISTRATIONS REGISTER %s "
+                      ":This account already has %d push registrations",
+                      cli_name(&me), endpoint, max);
+        return 0;
+      }
     }
   }
 

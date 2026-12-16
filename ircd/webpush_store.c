@@ -95,6 +95,20 @@ static int build_prefix_key(char *key, int keysize, const char *account)
   return acct_len + 1;
 }
 
+/** Whether a walk that stopped with @a rc stopped on a store error: the
+ * end of the data is DB_NOTFOUND, a loop left early is still DB_OK.  A
+ * walk cut short by an error must not pass for a whole one -- a shorter
+ * list, a smaller count, a clear that missed rows. */
+static int walk_failed(int rc, const char *what, const char *account)
+{
+  if (rc == DB_OK || rc == DB_NOTFOUND)
+    return 0;
+  log_write(LS_SYSTEM, L_ERROR, 0,
+            "WebPush store: %s of %s stopped on a store error: %s",
+            what, account, db_strerror(rc));
+  return 1;
+}
+
 /* ---------------------------------------------------------------------------
  * Public API
  * ---------------------------------------------------------------------------*/
@@ -331,6 +345,12 @@ int webpush_store_clear(const char *account)
 
   db_iter_close(it);
 
+  /* Rows it could not see are rows it would leave: remove none. */
+  if (walk_failed(rc, "clear", account)) {
+    db_writebatch_destroy(wb);
+    return -1;
+  }
+
   if (count > 0) {
     if (db_writebatch_commit(wb, /*sync_durably=*/0) != DB_OK) {
       db_writebatch_destroy(wb);
@@ -371,6 +391,8 @@ int webpush_store_count(const char *account)
     rc = db_iter_next(it);
   }
   db_iter_close(it);
+  if (walk_failed(rc, "count", account))
+    return -1;
   return count;
 }
 
@@ -420,6 +442,8 @@ int webpush_store_foreach(const char *account, webpush_store_iter_cb cb,
     rc = db_iter_next(it);
   }
   db_iter_close(it);
+  if (walk_failed(rc, "walk", account))
+    return -1;
   return count;
 }
 

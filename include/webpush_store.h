@@ -58,13 +58,16 @@ int webpush_store_get(const char *account, const char *endpoint,
 
 /*
  * Remove all subscriptions for an account.
- * Returns number of subscriptions removed, or -1 on error.
+ * Returns number of subscriptions removed, or -1 on error.  A store error
+ * while the account's rows are read is an error, and then none is
+ * removed.
  */
 int webpush_store_clear(const char *account);
 
 /*
  * Count subscriptions for an account.
- * Returns count (>= 0), or -1 on error.
+ * Returns count (>= 0), or -1 on error, a store error in the middle of
+ * the count included: never a smaller count.
  */
 int webpush_store_count(const char *account);
 
@@ -79,7 +82,10 @@ typedef int (*webpush_store_iter_cb)(const char *stored, void *data);
 /*
  * Iterate all subscriptions for an account.
  * Calls cb for each subscription.
- * Returns number of subscriptions iterated, or -1 on error.
+ * Returns number of subscriptions iterated, or -1 on error.  A store
+ * error in the middle of the walk is an error (cb has then been called
+ * for the rows before it): the end of the account's rows and a cb that
+ * stops the walk are not.
  */
 int webpush_store_foreach(const char *account, webpush_store_iter_cb cb,
                           void *data);

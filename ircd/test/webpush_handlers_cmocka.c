@@ -448,6 +448,7 @@ static int teardown(void **state)
   struct DLink *lp, *next;
   (void)state;
 
+  fake_db_fail_step_at(0);
   webpush_store_shutdown();
   fake_db_free(env);
   env = NULL;
@@ -706,6 +707,50 @@ static void unregister_by_id_and_all(void **state)
   assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
 }
 
+/** A store error while the account's subscriptions are read is told as
+ * one: LIST does not end its list as if it were whole, UNREGISTER <id>
+ * does not answer "no such id", UNREGISTER * does not echo success, and
+ * REGISTER does not take a count it could not finish for room under the
+ * cap. */
+static void a_store_error_is_not_a_short_list(void **state)
+{
+  struct Client *a = user("a", "alice");
+  int i;
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+  have("alice", "https://push.example/three", NOW - 10);
+
+  fake_db_fail_step_at(2);
+  webpush(a, "LIST", NULL, NULL);
+  assert_non_null(strstr(sent_to(a, sent_count_to(a) - 1),
+                         "FAIL WEBPUSH INTERNAL_ERROR LIST :"));
+  for (i = 0; i < sent_count_to(a); i++)
+    assert_null(strstr(sent_to(a, i), "WEBPUSH LIST *"));
+
+  fake_db_fail_step_at(1);
+  webpush(a, "UNREGISTER", "0123456789abcdef", NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+
+  fake_db_fail_step_at(2);
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+  have("alice", "https://push.example/three", NOW - 10);
+  feat_max_registrations = 3;
+  fake_db_fail_step_at(2);
+  webpush(a, "REGISTER", "https://push.example/four", KEYS);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR REGISTER :"));
+  assert_false(holds("alice", "https://push.example/four"));
+  fake_db_fail_step_at(0);
+}
+
 /* ====================================================================
  * WP from a fork server
  * ==================================================================== */
@@ -866,6 +911,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(unregister_by_endpoint, setup, teardown),
     cmocka_unit_test_setup_teardown(list_shows_the_callers_subscriptions, setup, teardown),
     cmocka_unit_test_setup_teardown(unregister_by_id_and_all, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_error_is_not_a_short_list, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_registration_is_stored_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_record_with_a_separator_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),
