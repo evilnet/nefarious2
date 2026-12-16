@@ -1807,6 +1807,68 @@ static void refused_login_cached_per_address(void **state)
   assert_string_equal(cli_saslaccount(b), "ron");
 }
 
+/** A login Keycloak accepted but gave no id for (no ID token in the grant
+ * reply, or a sub that is no UUID) logs in, and is not kept in the positive
+ * cache: a removed credential, an admin reset and a delete name the user
+ * by id only, so no event could purge the entry and the old password would
+ * go on answering from it until SASL_POSCACHE_TTL.  The same credentials
+ * are asked of Keycloak again; once a login brings the id it is cached,
+ * and a purge by that id reaches it. */
+static void login_without_an_id_is_not_cached(void **state)
+{
+  struct Client *a, *b, *c, *d;
+  struct fake *fa, *fb, *fc;
+  char names[4][ACCOUNTLEN + 1];
+  char id[ACCOUNT_ID_LEN + 1];
+  char data[300];
+  int requests;
+
+  sasl_init_once();
+  plain_b64("noid", "noidpw", data);
+
+  /* A: accepted, no id in the answer -> logged in */
+  grant_has_id = 0;
+  a = new_client(27, "noid", 0, REG_KEEPS);
+  fa = fake_of(a);
+  assert_int_equal(authenticate(a, "PLAIN"), 0);
+  assert_int_equal(authenticate(a, data), 0);
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+  run_event_loop();
+  assert_true(has_numeric(fa, RPL_SASLSUCCESS));
+  assert_string_equal(cli_saslaccount(a), "noid");
+
+  /* B, the same credentials: nothing was cached, Keycloak is asked */
+  b = new_client(28, "noid2", 0, REG_KEEPS);
+  fb = fake_of(b);
+  requests = kc_requests;
+  assert_int_equal(authenticate(b, "PLAIN"), 0);
+  assert_int_equal(authenticate(b, data), 0);
+  assert_int_equal(kc_requests, requests + 1);
+
+  /* ... and this answer carries the id: cached now */
+  grant_has_id = 1;
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+  run_event_loop();
+  assert_true(has_numeric(fb, RPL_SASLSUCCESS));
+  c = new_client(29, "noid3", 0, REG_KEEPS);
+  fc = fake_of(c);
+  requests = kc_requests;
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  assert_int_equal(authenticate(c, data), 0);
+  assert_int_equal(kc_requests, requests);       /* answered from the cache */
+  assert_true(has_numeric(fc, RPL_SASLSUCCESS));
+
+  /* A purge by the id (what a removed credential's event does) reaches
+   * the entry: Keycloak is asked again */
+  assert_int_equal(sasl_cache_invalidate_id(user_id("noid", id), names, 4), 1);
+  assert_string_equal(names[0], "noid");
+  d = new_client(30, "noid4", 0, REG_KEEPS);
+  requests = kc_requests;
+  assert_int_equal(authenticate(d, "PLAIN"), 0);
+  assert_int_equal(authenticate(d, data), 0);
+  assert_int_equal(kc_requests, requests + 1);
+}
+
 /** OAUTHBEARER's local token check completes the login inside AUTHENTICATE. */
 static void oauthbearer_local_check_registration_exits(void **state)
 {
@@ -6660,6 +6722,7 @@ int main(void)
     cmocka_unit_test_setup(plain_passes_client_address, setup),
     cmocka_unit_test_setup(plain_unspecified_address_sends_none, setup),
     cmocka_unit_test_setup(refused_login_cached_per_address, setup),
+    cmocka_unit_test_setup(login_without_an_id_is_not_cached, setup),
     cmocka_unit_test_setup(oauthbearer_local_check_registration_exits, setup),
     cmocka_unit_test_setup(ecdsa_response_registration_exits, setup),
     cmocka_unit_test_setup(scram_ack_registration_exits, setup),

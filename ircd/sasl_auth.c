@@ -718,8 +718,10 @@ void sasl_session_free(struct Client *sptr)
 /** A Keycloak login that yields no id (no ID token in the grant reply --
  * the client lacks the openid scope -- or a sub that is not a UUID) logs
  * in fail-open: the account works, but the webhook and X3 can reach it by
- * name only.  Said at WARNING, at most once a minute with the count of the
- * ones in between, since a misconfigured client does it for every login. */
+ * name only, and for that reason the answer is not kept in the positive
+ * cache (every such login asks Keycloak).  Said at WARNING, at most once a
+ * minute with the count of the ones in between, since a misconfigured
+ * client does it for every login. */
 static void sasl_warn_no_id(const char *authcid, int had_id_token)
 {
   static time_t last;
@@ -730,8 +732,8 @@ static void sasl_warn_no_id(const char *authcid, int had_id_token)
     return;
   }
   log_write(LS_SYSTEM, L_WARNING, 0,
-            "SASL PLAIN: no Keycloak id for %s (%s); logged in without one "
-            "(%u more since the last notice)", authcid,
+            "SASL PLAIN: no Keycloak id for %s (%s); logged in without one, "
+            "and not kept in the login cache (%u more since the last notice)", authcid,
             had_id_token ? "the ID token's sub is not a UUID"
                          : "no ID token in the grant reply: client scope openid?",
             quiet);
@@ -1714,8 +1716,15 @@ static void sasl_plain_answer(int result, const struct kc_access_token *token,
       sasl_warn_no_id(session->authcid, token && token->id_token);
 
     if (session->cred_hash_valid) {
-      poscache_insert(session->authcid, session->authcid, session->cred_hash,
-                      kcid);
+      /* Only an answer that came with the user's id is kept.  A removed
+       * credential, an admin's password reset and a delete name the user
+       * by id alone (sasl_cache_invalidate_id()), so an entry without one
+       * could not be purged by them and would go on answering the old
+       * password until it expired.  A login without an id (already said
+       * by sasl_warn_no_id()) is asked of Keycloak every time. */
+      if (kcid[0])
+        poscache_insert(session->authcid, session->authcid, session->cred_hash,
+                        kcid);
       negcache_remove(session->neg_hash);
     }
 
