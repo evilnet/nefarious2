@@ -1448,7 +1448,8 @@ enum bounce_choose_kind {
                                 *   no primary to reclaim -- for a
                                 *   plaintext login while
                                 *   BOUNCER_REQUIRE_TLS is set (index,
-                                *   #308) */
+                                *   #308): it goes into none, and
+                                *   registers beside this one */
   BOUNCE_CHOOSE_UNREACHABLE,   /**< sessions are left, none can be joined
                                 *   by these rules */
   BOUNCE_CHOOSE_FOREIGN,       /**< the session it would go into has a
@@ -1510,7 +1511,9 @@ struct bounce_choice {
  *     peer's announcement of it is fresh); a primary and room
  *     (ACTIVE_ALIAS); a primary and no room (FULL).  ACTIVE_REMOTE,
  *     ORPHAN and ACTIVE_ALIAS are TLS for a plaintext login under
- *     BOUNCER_REQUIRE_TLS (#308); FULL, WAIT and FOREIGN stay.
+ *     BOUNCER_REQUIRE_TLS (#308); FULL, WAIT and FOREIGN stay.  So a
+ *     plaintext login is answered TLS exactly where a TLS login would be
+ *     attached, and gets a TLS login's answer everywhere else.
  *  4. No session left: NONE.  Sessions left, none of the above:
  *     UNREACHABLE.
  * Wherever the session taken (2. or 3.) has a primary of another identity
@@ -1558,13 +1561,30 @@ enum bounce_resume_route {
                                   *   become its primary */
   BOUNCE_ROUTE_REJECT_KC,        /**< refuse: another Keycloak user's */
   BOUNCE_ROUTE_REJECT_DUPLICATE, /**< refuse: no room */
-  BOUNCE_ROUTE_REJECT_TLS,       /**< refuse: a plaintext login under
-                                  *   BOUNCER_REQUIRE_TLS (#308) */
+  BOUNCE_ROUTE_BESIDE,           /**< a plaintext login under
+                                  *   BOUNCER_REQUIRE_TLS (#308), where a
+                                  *   TLS login would go into a session:
+                                  *   register in no session, beside that
+                                  *   one, and be told why.  Never a
+                                  *   refusal: a login that services make
+                                  *   on a connected client (an AUTH, SASL
+                                  *   after registration) cannot be
+                                  *   refused, so "beside" is the one
+                                  *   answer every path can give */
   BOUNCE_ROUTE_DEFER             /**< wait: the session's primary is on its
                                   *   way (the login is deferred again) */
 };
 
-/** The registration's route for a chooser answer (NULL is PLAIN). */
+/** The registration's route for a chooser answer (NULL is PLAIN).
+ *
+ * This is the registration's rule as the tests read it
+ * (bouncer_wire_cmocka: the route rows, registration_and_hold_on_agree,
+ * a_plaintext_login_is_beside_never_refused_for_tls).  The chooser it
+ * maps is the one bounce_auto_resume() runs; the mapping is not:
+ * bounce_auto_resume() switches on the chooser's kinds itself (a held
+ * revive that fails there falls back to the live-session answer, which
+ * no single route says).  Keep the two in step: a kind whose handling
+ * changes there changes here, and the other way round. */
 extern enum bounce_resume_route
 bounce_resume_route(const struct bounce_choice *c);
 

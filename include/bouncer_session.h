@@ -2616,11 +2616,21 @@ extern int bounce_enabled_for(struct Client *cptr);
 /** Does BOUNCER_REQUIRE_TLS keep @a cptr, a client of ours, out of every
  * session: the setting is on and the connection is not TLS (#308)?  Such a
  * client neither makes a session nor goes into one -- a login registers
- * in none (or is refused, where the account has a session), and a hold
- * turned on is refused.  TLS is FLAG_SSL (+z), the test +Z uses, so a
- * WEBIRC gateway's "secure" connection counts as TLS for both.  Always 0
- * in a build without USE_SSL. */
+ * in none, beside the account's session when it has one, and a hold
+ * turned on is refused.  It is never refused the login itself.  TLS is
+ * FLAG_SSL (+z), the test +Z uses, so a WEBIRC gateway's "secure"
+ * connection counts as TLS for both.  Always 0 in a build without
+ * USE_SSL. */
 extern int bounce_tls_refused(struct Client *cptr);
+/** Tell @a cptr, a plaintext login that BOUNCER_REQUIRE_TLS kept out of
+ * every session (bounce_auto_resume()'s BOUNCE_RESUME_PLAINTEXT), why it
+ * has none and what to do: NOTE BOUNCER TLS_REQUIRED.  Called by
+ * register_user() once the login is certain to register, inside the
+ * labeled batch of the line that completed registration.
+ * @param[in] cptr   The client, registering in no session.
+ * @param[in] beside Non-zero when the account has a session it is
+ *                   registering beside; zero when it has none. */
+extern void bounce_tls_login_note(struct Client *cptr, int beside);
 
 /** Get the number of sessions for an account. */
 extern int bounce_count(const char *account);
@@ -2671,12 +2681,16 @@ extern struct BouncerSession *bounce_find_best_held(const char *account);
  * wait for a new NICK, before the route changes anything (W3 12c-2b
  * carry, Minor 1). */
 #define BOUNCE_RESUME_NICK_HELD 9
-/** A plaintext login under BOUNCER_REQUIRE_TLS where the account has a
- * session it would go into -- held or live, here or on another server
- * (bounce_choose()'s TLS): the login is refused (caller register_user
- * exits the client), never attached and never registered beside it
- * (#308). */
-#define BOUNCE_RESUME_REJECT_TLS 10
+/** A plaintext login under BOUNCER_REQUIRE_TLS (#308): it goes into no
+ * session and makes none.  It is not refused: the caller (register_user)
+ * goes on as for BOUNCE_RESUME_NONE and, once the login registers, tells
+ * it why (bounce_tls_login_note()).  *out_session is the session it
+ * registers beside -- the one a TLS login would have gone into, held or
+ * live, here or on another server (bounce_choose()'s TLS) -- or NULL when
+ * the account has none; the caller attaches it to neither.  A login that
+ * asked for that session's own nick is answered ERR_NICKNAMEINUSE by the
+ * caller's nick check, as any route other than the alias attach is. */
+#define BOUNCE_RESUME_PLAINTEXT 10
 /** Is @a cptr's nick another client's in the nick hash (it holds it
  * unhashed)?  A registration's route other than the alias attach must not
  * go on under it (W3 12c-2b carry, Minor 1). */

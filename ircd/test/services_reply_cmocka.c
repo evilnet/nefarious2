@@ -522,9 +522,14 @@ void metadata_load_account_ex(struct Client *cptr, const char *account, int scru
   load_scrub = scrub;
 }
 
+/* The account's modes given to a connection that has just been logged
+ * in: for whom, and live (told to it) or not. */
+static struct Client *mode_restored;
+static int mode_restore_live = -1;
 void metadata_mode_sync_restore(struct Client *cptr, int live)
 {
-  (void)cptr; (void)live;
+  mode_restored = cptr;
+  mode_restore_live = live;
 }
 
 int account_id_valid(const char *id)
@@ -1433,6 +1438,37 @@ static void test_account_r_tells_the_user(void **state)
   assert_int_equal(load_scrub, 1);   /* ours, logging in: its keys go */
 }
 
+/* BOUNCER_REQUIRE_TLS and a login services make later (AUTH to AuthServ)
+ * on a registered plaintext connection whose account has a session: the
+ * connection is logged in where it is, beside the session.  It is not
+ * refused -- no server can refuse a login services made; exit_client()
+ * fails this suite -- it becomes no device (this handler runs no session
+ * chooser at all), and it takes the account's modes, told live.  That is
+ * the answer registration gives a plaintext SASL login too
+ * (bouncer_wire_cmocka: BOUNCE_ROUTE_BESIDE). */
+static void test_account_r_of_a_plaintext_user_is_beside_its_session(void **state)
+{
+  struct Client *svs, *c;
+  (void)state;
+
+  svs = services_link();
+  c = registered_user("ppp", 10);
+  assert_false(IsSSL(c));
+  mode_restored = NULL;
+  mode_restore_live = -1;
+
+  deliver(ms_account, svs, svs, "%s%s R zed 1700000000", NumNick(c));
+
+  assert_true(IsAccount(c));
+  assert_string_equal(cli_user(c)->account, "zed");
+  assert_true(MyUser(c));
+  assert_false(IsBouncerAlias(c));
+  assert_null(cli_user(c)->alias_primary);
+  assert_ptr_equal(mode_restored, c);
+  assert_int_equal(mode_restore_live, 1);
+  assert_self_notified_once(c);
+}
+
 /* An account change: the same. */
 static void test_account_m_tells_the_user(void **state)
 {
@@ -2046,6 +2082,7 @@ int main(void)
     T(test_loc_cookie_0_server_port),
     T(test_loc_cookie_0_deny),
     T(test_account_r_tells_the_user),
+    T(test_account_r_of_a_plaintext_user_is_beside_its_session),
     T(test_account_m_tells_the_user),
     T(test_account_r_keeps_the_origin_time),
     T(test_account_r_untagged_mints_one_event),

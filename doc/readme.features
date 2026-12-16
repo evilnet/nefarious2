@@ -918,31 +918,38 @@ BOUNCER_REQUIRE_TLS
 Bouncer sessions are for TLS connections only.  A connection counts as
 TLS when it has user mode +z, the test channel mode +Z uses: a TLS
 listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option.
-A plaintext connection neither makes a bouncer session nor goes into
-one, by any route:
+A plaintext connection of this server neither makes a bouncer session
+nor goes into one.  It is never refused the login for that:
 
  - A plaintext login of an account that has no session registers as an
    ordinary client in no session (its disconnect ends it, nothing is
    held), even on a bouncer-class port or with BOUNCER_DEFAULT_HOLD.
    It is told so by NOTE BOUNCER TLS_REQUIRED.
  - A plaintext login of an account that has a session -- held or live,
-   on this server or another -- is refused with "This account's session
-   requires TLS; connect with TLS".  It is not attached, and it cannot
-   register beside the session, whose nick and user@host it would
-   collide with.
+   on this server or another -- is not attached to it.  It registers as
+   an ordinary client beside the session, under a nick of its own, and
+   is told by NOTE BOUNCER TLS_REQUIRED that the session takes TLS
+   connections only and that it should reconnect with TLS to use it.
+   Asking for the session's own nick is answered 433 (nickname in use),
+   as for anyone else.  It is outside the session's channels and gets no
+   replay; other users see it as a second user of the account.
+ - A login made after registration (AuthServ AUTH, SASL on a registered
+   connection) leaves a plaintext connection where it is, beside the
+   session, the same way.  No server can refuse a login services made,
+   which is why every route gives this one answer.
  - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
    on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
    PERSISTENCE, a FAIL otherwise), whether it would join the account's
    session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
-   TLS_REQUIRED the same way.
+   TLS_REQUIRED the same way.  (A connection beside a session still
+   takes the account's stored modes, +b among them when the account has
+   hold on; on a connection in no session that mode holds nothing.)
 
-Upgrading: a session held when this takes effect refuses its own
+Upgrading: a session held when this takes effect takes none of its own
 account's plaintext logins for the rest of its hold, including a session
-a plaintext login made under an older build.  So does a WEBIRC gateway
-that connects over TLS but does not pass "secure": it used to count as
-TLS by its socket, and now counts by +z.  Have such gateways pass
-"secure", and expect plaintext-only users of held sessions to be locked
-out until the hold ends.
+a plaintext login made under an older build: they register beside it.
+A WEBIRC gateway that connects over TLS but does not pass "secure" used
+to count as TLS by its socket, and now counts by +z.
 
 When this is FALSE, plaintext connections make and join sessions as TLS
 ones do (a +Z channel still keeps each plaintext connection out).  The

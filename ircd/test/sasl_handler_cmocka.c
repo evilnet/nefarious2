@@ -2891,6 +2891,37 @@ static void register_success_is_a_sasl_login(void **state)
   }
 }
 
+/** BOUNCER_REQUIRE_TLS and SASL completed after registration on a
+ * plaintext connection whose account has a session: the connection is
+ * logged in where it is, beside the session -- 903, never an exit; it
+ * becomes no device (sasl_complete_login() joins and makes no session);
+ * and it takes the account's modes, told live.  The answer registration
+ * gives a plaintext SASL login too (bouncer_wire_cmocka:
+ * BOUNCE_ROUTE_BESIDE), and the only one a later login can be given. */
+static void a_plaintext_login_after_registration_is_beside_its_session(void **state)
+{
+  struct Client *c;
+  struct fake *f;
+  struct transcript t;
+  char line[TLOG_LEN];
+
+  sasl_init_once();
+  bed_features = 1;
+  c = new_registered(79, "pz");
+  f = fake_of(c);
+  assert_false(IsSSL(c));
+
+  sasl_login_of(c, "beside1", &t);
+
+  assert_true(IsAccount(c));
+  assert_string_equal(cli_user(c)->account, "beside1");
+  assert_string_equal(f->exit_reason, "");
+  assert_false(IsBouncerAlias(c));
+  assert_null(bounce_get_session(c));
+  snprintf(line, sizeof(line), "mode restore %s 1", cli_name(c));
+  assert_true(transcript_has(&t, line));
+}
+
 /** REGISTER's success landing while the client's own SASL exchange is in
  * flight leaves that exchange alone, its hold on registration with it:
  * registration waits for the exchange, which then ends as it would have
@@ -6832,6 +6863,7 @@ int main(void)
     cmocka_unit_test_setup(flow_sasl_then_register_answer, setup),
     cmocka_unit_test_setup(register_answer_after_login_to_the_same_account, setup),
     cmocka_unit_test_setup(register_success_is_a_sasl_login, setup),
+    cmocka_unit_test_setup(a_plaintext_login_after_registration_is_beside_its_session, setup),
     cmocka_unit_test_setup(register_success_mid_sasl_keeps_the_exchange_hold, setup),
     cmocka_unit_test_setup(authenticate_after_register_success_is_as_after_903, setup),
     cmocka_unit_test_setup(register_without_location_looks_up_the_id, setup),

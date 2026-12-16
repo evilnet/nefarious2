@@ -1091,6 +1091,20 @@ int bounce_tls_refused(struct Client *cptr)
 #endif
 }
 
+/** See include/bouncer_session.h. */
+void bounce_tls_login_note(struct Client *cptr, int beside)
+{
+  if (beside)
+    send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
+              "Connected beside your bouncer session, not in it: the "
+              "session takes TLS connections only; reconnect with TLS to "
+              "use it");
+  else
+    send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
+              "Connected without a bouncer session: bouncer sessions "
+              "require a TLS connection");
+}
+
 /* ---------------------------------------------------------------- */
 /* M4b reconciler helpers                                            */
 /* ---------------------------------------------------------------- */
@@ -1940,14 +1954,23 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
 
     case BOUNCE_CHOOSE_TLS:
       /* A plaintext login under BOUNCER_REQUIRE_TLS, where the account has
-       * a session it would go into: held or live, its primary here or on
-       * another server, or none to reclaim (#308).  Registering beside it
-       * would collide with its primary, as for FULL: refuse. */
+       * a session a TLS login would go into: held or live, its primary
+       * here or on another server, or none to reclaim (#308).  It goes
+       * into none.  It is not refused either (owner, 2026-12-16): a login
+       * that services make on a connected client -- an AUTH, SASL after
+       * registration -- cannot be refused by any server and leaves that
+       * client beside the session, so this login registers beside it too
+       * and every path gives one answer.  It registers on its own, as a
+       * login of an account with no session does.  What "would collide
+       * with its primary" is the nick alone: register_user() answers 433
+       * when this login asked for the session's own nick, and tells it why
+       * it has no session once it registers (bounce_tls_login_note()). */
       log_write(LS_USER, L_INFO, 0,
-                "Bouncer: refusing plaintext client of %s: session %s requires "
-                "TLS (BOUNCER_REQUIRE_TLS)", account, session->hs_sessid);
+                "Bouncer: %s for %s registers in no session, beside session "
+                "%s: plaintext under BOUNCER_REQUIRE_TLS", cli_name(cptr),
+                account, session->hs_sessid);
       *out_session = session;
-      return BOUNCE_RESUME_REJECT_TLS;
+      return BOUNCE_RESUME_PLAINTEXT;
 
     case BOUNCE_CHOOSE_FULL:
       /* ACTIVE session with live primary but no alias slot available
@@ -1970,9 +1993,11 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
        * it registers on its own, in no session, as an ordinary client. */
       if (tls_refused) {
         /* The same race guard as a session's creation below: a BS C for
-         * this account may be in the unread bytes, and the drain's retry
-         * would then refuse this login (REJECT_TLS).  Registered at once
-         * it would meet the new primary as an outsider of the same nick. */
+         * this account may be in the unread bytes.  Registered at once,
+         * this login would meet the new primary as an outsider of the
+         * same nick (a collision between servers); the drain's retry
+         * finds the session, registers the login beside it, and answers
+         * 433 when its nick is the primary's. */
         struct Client *link = bounce_peer_has_inbound_data();
 
         if (link) {
@@ -1987,11 +2012,10 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
                   "Bouncer: %s for %s registers in no session: plaintext "
                   "under BOUNCER_REQUIRE_TLS", cli_name(cptr), account);
         /* Told, as a refused attach is (TLS_REQUIRED), so a client that
-         * expected its session knows why it has none. */
-        send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
-                  "Connected without a bouncer session: bouncer sessions "
-                  "require a TLS connection");
-        return 0;
+         * expected its session knows why it has none: by register_user(),
+         * on the run that registers it and inside that line's labeled
+         * batch (bounce_tls_login_note()). */
+        return BOUNCE_RESUME_PLAINTEXT;
       }
       break;
 

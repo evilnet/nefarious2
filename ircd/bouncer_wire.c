@@ -797,7 +797,8 @@ enum bounce_resume_route bounce_resume_route(const struct bounce_choice *c)
   case BOUNCE_CHOOSE_ACTIVE_ALIAS:  return BOUNCE_ROUTE_ALIAS_LOCAL;
   case BOUNCE_CHOOSE_ORPHAN:        return BOUNCE_ROUTE_RECLAIM;
   case BOUNCE_CHOOSE_FULL:         return BOUNCE_ROUTE_REJECT_DUPLICATE;
-  case BOUNCE_CHOOSE_TLS:           return BOUNCE_ROUTE_REJECT_TLS;
+  /* Kept out of the session, not refused: it registers beside it. */
+  case BOUNCE_CHOOSE_TLS:           return BOUNCE_ROUTE_BESIDE;
   case BOUNCE_CHOOSE_UNREACHABLE:   break;
   case BOUNCE_CHOOSE_FOREIGN:       break;   /* never another identity */
   case BOUNCE_CHOOSE_WAIT:          return BOUNCE_ROUTE_DEFER;

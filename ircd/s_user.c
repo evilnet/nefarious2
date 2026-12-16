@@ -618,6 +618,9 @@ int register_user(struct Client *cptr, struct Client *sptr)
   struct Channel*  chptr;
   struct BouncerSession* auto_session = NULL;
   int              auto_resumed = 0;
+  int              tls_note = 0;     /* a plaintext login kept out of every
+                                      * session: 1 the account has none,
+                                      * 2 it registers beside one */
   /* One-shot, consumed here by every call (every return path below
    * leaves it clear); honoured only for a remote client's N relay. */
   int              withhold_legacy = nick_relay_withhold_legacy;
@@ -802,7 +805,8 @@ int register_user(struct Client *cptr, struct Client *sptr)
 
       /* A plaintext login under BOUNCER_REQUIRE_TLS revives nothing: it
        * would be the session's primary.  The chooser in
-       * bounce_auto_resume() below refuses it (#308). */
+       * bounce_auto_resume() below keeps it out of the session, and it
+       * registers beside it (#308). */
       if (revive_target && bounce_tls_refused(sptr))
         revive_target = NULL;
 
@@ -1013,14 +1017,19 @@ int register_user(struct Client *cptr, struct Client *sptr)
     }
 
     /* BOUNCER_REQUIRE_TLS: a plaintext login goes into no session of the
-     * account, and cannot register beside one (#308).  Nothing was
-     * introduced, so no QUIT. */
-    if (auto_resumed == BOUNCE_RESUME_REJECT_TLS) {
-      ++ServerStats->is_ref;
-      SetFlag(sptr, FLAG_KILLED);
-      return exit_client(cptr, sptr, &me,
-                         "This account's session requires TLS; "
-                         "connect with TLS");
+     * account and makes none (#308).  It is not refused: it goes on as a
+     * login of an account without a session does -- beside the session,
+     * when the account has one -- which is what a later login (a services
+     * AUTH, SASL after registration) leaves a connected client with, and
+     * no server can refuse that one.  The session it is beside
+     * (auto_session) is not this route's to use.  It is told below, once
+     * it is certain to register: under the session's own nick it is
+     * answered 433 first (the nick check below), and the next run decides
+     * again. */
+    if (auto_resumed == BOUNCE_RESUME_PLAINTEXT) {
+      tls_note = auto_session ? 2 : 1;
+      auto_session = NULL;
+      auto_resumed = BOUNCE_RESUME_NONE;
     }
 
     /* An ACTIVE bouncer session with a live primary exists for this
@@ -1144,6 +1153,14 @@ int register_user(struct Client *cptr, struct Client *sptr)
      * line is being answered then.  Mirrored on the bouncer fast paths
      * (the revive below, bounce_setup_local_alias()). */
     labeled_batch_start(sptr);
+
+    /* A plaintext login BOUNCER_REQUIRE_TLS kept out of every session is
+     * told why it has none, and what to do: here, on the run that
+     * registers it, as part of the line's answer (sent before the batch
+     * opened, the NOTE took the label and the rest went out unlabelled).
+     * Neither bouncer fast path needs it: such a login takes neither. */
+    if (tls_note)
+      bounce_tls_login_note(sptr, tls_note > 1);
 
     if ((ashun = shun_lookup(sptr, 0))) {
        sendto_opmask_butone_global(&me, SNO_GLINE, "Shun active for %s%s",

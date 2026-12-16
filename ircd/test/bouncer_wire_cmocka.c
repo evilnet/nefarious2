@@ -2507,7 +2507,7 @@ static void choose_held_on_another_server(void **s)
   bounce_choose(r, 1, 0, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_HELD_REMOTE);
   assert_int_equal(c.index, 0);
-  /* A plaintext login under REQUIRE_TLS is refused here too (#308). */
+  /* A plaintext login under REQUIRE_TLS is kept out here too (#308). */
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
@@ -2515,11 +2515,13 @@ static void choose_held_on_another_server(void **s)
 
 static void choose_require_tls_refuses_every_attach(void **s)
 {
-  /* BOUNCER_REQUIRE_TLS refuses a plaintext login wherever it would go
+  /* BOUNCER_REQUIRE_TLS keeps a plaintext login out wherever it would go
    * into a session (#308): a session held here (the revive) or on
    * another server, a live one whose primary is here or on another
    * server, and a live one with no primary (the reclaim).  The index is
-   * the session refused. */
+   * the session it is kept out of.  The attach is refused, the login is
+   * not: it registers beside that session (BESIDE), as a login services
+   * make later does. */
   struct bounce_choose_row r[2];
   struct bounce_choice c;
   (void)s;
@@ -2527,7 +2529,7 @@ static void choose_require_tls_refuses_every_attach(void **s)
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
   r[0] = held_remote(5);
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
@@ -2536,7 +2538,7 @@ static void choose_require_tls_refuses_every_attach(void **s)
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
   r[0] = live_ours();
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
@@ -2545,7 +2547,8 @@ static void choose_require_tls_refuses_every_attach(void **s)
   bounce_choose(r, 1, 1, &c);
   assert_int_equal(c.kind, BOUNCE_CHOOSE_TLS);
   assert_int_equal(c.index, 0);
-  /* The best held session is the one refused, ours before a live one. */
+  /* The best held session is the one it is beside, ours before a live
+   * one. */
   r[0] = live_ours();
   r[1] = held_ours(4);
   bounce_choose(r, 2, 1, &c);
@@ -3088,7 +3091,7 @@ static void registration_routes(void **s)
   c.kind = BOUNCE_CHOOSE_FULL;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_DUPLICATE);
   c.kind = BOUNCE_CHOOSE_TLS;
-  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_REJECT_TLS);
+  assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_BESIDE);
   c.kind = BOUNCE_CHOOSE_UNREACHABLE;
   assert_int_equal(bounce_resume_route(&c), BOUNCE_ROUTE_PLAIN);
   /* Never an alias of (or a revive into) another identity (W3-T12c-2b-f1b). */
@@ -3183,7 +3186,9 @@ static void registration_and_hold_on_agree(void **s)
           assert_true(plan == BOUNCE_HOLD_REFUSE_FULL
                       || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
           break;
-        case BOUNCE_ROUTE_REJECT_TLS:
+        case BOUNCE_ROUTE_BESIDE:
+          /* Beside the session at registration; its own request to hold
+           * a session is still refused, for TLS. */
           assert_true(plan == BOUNCE_HOLD_REFUSE_TLS
                       || (f.choice.end_stale && plan == BOUNCE_HOLD_REFUSE_KC));
           break;
@@ -3236,6 +3241,52 @@ static void registration_and_hold_on_agree(void **s)
           assert_true((f.choice.discard & 3UL) == 3UL);
         }
       }
+}
+
+static int route_attaches(enum bounce_resume_route route)
+{
+  return route == BOUNCE_ROUTE_REVIVE || route == BOUNCE_ROUTE_ALIAS_REMOTE
+         || route == BOUNCE_ROUTE_ALIAS_LOCAL || route == BOUNCE_ROUTE_RECLAIM;
+}
+
+static void a_plaintext_login_is_beside_never_refused_for_tls(void **s)
+{
+  /* BOUNCER_REQUIRE_TLS, every pair of sessions from the grid: where a
+   * TLS login would go into a session (a revive, an attach, a reclaim),
+   * the plaintext login registers beside that same session; where a TLS
+   * login would make a session, it registers in none; and everywhere
+   * else it gets exactly what the TLS login gets (another Keycloak
+   * user's session, a full one, a primary on its way, nothing to reach).
+   * So it is never attached, never makes a session, and is refused only
+   * where a TLS login is refused too: never for being plaintext. */
+  unsigned int a, b;
+  unsigned int grid = 3 * 2048;
+  (void)s;
+  for (a = 0; a < grid; a++)
+    for (b = 0; b < grid; b += 7) {
+      struct bounce_choose_row r[2];
+      struct bounce_choice tls, plain;
+      enum bounce_resume_route tls_route, plain_route;
+
+      r[0] = grid_row(a);
+      r[1] = grid_row(b);
+      bounce_choose(r, 2, 0, &tls);
+      bounce_choose(r, 2, 1, &plain);
+      tls_route = bounce_resume_route(&tls);
+      plain_route = bounce_resume_route(&plain);
+      assert_false(route_attaches(plain_route));
+      assert_int_not_equal(plain_route, BOUNCE_ROUTE_CREATE);
+      if (route_attaches(tls_route)) {
+        assert_int_equal(plain_route, BOUNCE_ROUTE_BESIDE);
+        assert_int_equal(plain.index, tls.index);
+      } else if (tls_route == BOUNCE_ROUTE_CREATE)
+        assert_int_equal(plain_route, BOUNCE_ROUTE_PLAIN);
+      else
+        assert_int_equal(plain_route, tls_route);
+      /* what is ended or dropped first does not depend on TLS */
+      assert_true(plain.end_stale == tls.end_stale);
+      assert_true(plain.discard == tls.discard);
+    }
 }
 
 /* bounce_away_aggregate(members, n, prev, fallback, &msg, &winner): a
@@ -4251,6 +4302,7 @@ int main(void)
     cmocka_unit_test(plan_refuses_a_primary_of_another_identity),
     cmocka_unit_test(plan_refuses_a_member_of_another_identitys_session),
     cmocka_unit_test(registration_and_hold_on_agree),
+    cmocka_unit_test(a_plaintext_login_is_beside_never_refused_for_tls),
     cmocka_unit_test(swap_survivor_takes_the_faces_channel),
     cmocka_unit_test(reconcile_demote_converts_nothing),
     cmocka_unit_test(swap_skips_what_no_server_holds_as_the_sessions),
