@@ -154,6 +154,7 @@ time_t CurrentTime;
 void bounce_broadcast(struct BouncerSession *session, char subcmd,
                       const char *extra) {}
 void bounce_mark_dirty(struct Client *cptr) {}
+const char *bounce_session_kc_id(struct BouncerSession *session) { return ""; }
 int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 { return 0; }
 int m_opermotd(struct Client *cptr, struct Client *sptr, int parc, char *parv[])

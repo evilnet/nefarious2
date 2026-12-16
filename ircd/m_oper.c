@@ -470,6 +470,10 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
       ircd_strncpy(sess->hs_oper_name, aconf->name,
                    sizeof(sess->hs_oper_name));
       sess->hs_oper_granted_at = CurrentTime;
+      /* The Keycloak user it is made for: the session's now, or none
+       * known (a session that takes an id later drops this record). */
+      ircd_strncpy(sess->hs_oper_kc_id, bounce_session_kc_id(sess),
+                   sizeof(sess->hs_oper_kc_id));
       bounce_mark_dirty(sptr);
       bounce_broadcast(sess, 'O', aconf->name);
     }

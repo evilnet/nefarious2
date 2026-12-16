@@ -1473,6 +1473,50 @@ static struct Client *bounce_peer_session_primary(struct Client *cptr,
   return NULL;
 }
 
+/** @a session has just taken the Keycloak id it is bound to from now on
+ * (hs_kc_id): by an adoption here (bounce_session_adopt_kc_id()), or
+ * because another server told a record that had none (BX U kcid=).
+ *
+ * An oper grant the record holds that does not name that id was made
+ * before the session's user was known -- for a user nobody can name now,
+ * the previous owner of a deleted and recreated account perhaps (#309) --
+ * or for another user.  It is not carried over to the id taken: the
+ * STORED grant goes, written durably where the record is ours to write,
+ * so a restart of the session's holder does not give it to the user the
+ * session now belongs to.
+ *
+ * Nothing else (owner, 2026-12-16): no connection loses +o, a privilege
+ * or its oper handler because its session took an id, on any server.  So
+ * nothing is sent either.  The one line that could tell the other
+ * servers, a BS O clear, de-opers the session's user on its own server
+ * (bounce_apply_remote_oper_grant()); instead every server drops its own
+ * copy, here, when it takes the id itself.
+ *
+ * A grant that names the id taken stays: a new copy of a session hears
+ * BS O before BX U kcid= (the burst's order), and that is no adoption.
+ * A fork server one release older sends its grants without the id, so a
+ * copy of ITS opered session here loses the stored grant when it hears
+ * that session's id; it comes back with the next BS O that names it.
+ *
+ * @return 1 if a stored grant was dropped (and the record written). */
+static int bounce_session_id_taken(struct BouncerSession *session)
+{
+  if (!session->hs_oper_name[0]
+      || 0 == strcmp(session->hs_oper_kc_id, session->hs_kc_id))
+    return 0;
+  log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s takes Keycloak id "
+            "%s: the stored oper grant %s, made for %s, is dropped (no "
+            "connection is de-opered)", session->hs_sessid,
+            session->hs_account, session->hs_kc_id, session->hs_oper_name,
+            session->hs_oper_kc_id[0] ? session->hs_oper_kc_id
+                                      : "a user not known then");
+  session->hs_oper_name[0] = '\0';
+  session->hs_oper_granted_at = 0;
+  session->hs_oper_kc_id[0] = '\0';
+  bounce_session_persist_now(session, 1);
+  return 1;
+}
+
 void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
 {
   const char *members;
@@ -1487,21 +1531,12 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
             session->hs_sessid, session->hs_account, id);
   ircd_strncpy(session->hs_kc_id, id, sizeof(session->hs_kc_id));
   bounce_session_fill_member_ids(session);
-  /* An oper grant the session held before its id was known was given to a
-   * user nobody can name now -- the previous owner of a deleted and
-   * recreated account, perhaps (#309).  It is not carried over to the id
-   * adopted: cleared, durably, and the network told; the user opers again
-   * if it is theirs. */
-  if (session->hs_oper_name[0]) {
-    log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s drops the oper "
-              "grant %s it held before its Keycloak id was known",
-              session->hs_sessid, session->hs_account, session->hs_oper_name);
-    session->hs_oper_name[0] = '\0';
-    session->hs_oper_granted_at = 0;
-    bounce_session_persist_now(session, 1);
-    bounce_broadcast(session, 'O', NULL);
-  }
-  bounce_db_put(session);
+  /* The stored grant of before the id, if any, goes with one durable
+   * write; else the record is written with its id. */
+  if (!bounce_session_id_taken(session))
+    bounce_db_put(session);
+  /* The id, and only the id: the other servers drop their own stored
+   * copy of such a grant when they take it. */
   bounce_emit_session_kc_id(session);
 }
 
@@ -5313,7 +5348,8 @@ static void bounce_apply_oper_grant(struct Client *cptr,
 static void bounce_apply_remote_oper_grant(struct Client *cptr,
                                             struct BouncerSession *sess,
                                             const char *opername,
-                                            time_t granted_at);
+                                            time_t granted_at,
+                                            const char *kc);
 
 static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
 {
@@ -6168,6 +6204,11 @@ int bounce_db_restore(void)
     ircd_strncpy(session->hs_oper_name, rec->bsr_oper_name,
                  sizeof(session->hs_oper_name));
     session->hs_oper_granted_at = (time_t)rec->bsr_oper_granted_at;
+    /* The record's own user, if it names one: a grant made before the id
+     * was known does not outlive the record's taking one
+     * (bounce_session_id_taken()). */
+    ircd_strncpy(session->hs_oper_kc_id, session->hs_kc_id,
+                 sizeof(session->hs_oper_kc_id));
     /* The session's own server notice mask (v11+), which the grant below
      * restores in place of the O:line default. */
     session->hs_snomask = rec->bsr_snomask;
@@ -8636,7 +8677,7 @@ bsc_forward:
       for (session = as ? as->as_sessions : NULL; session; session = next) {
         next = session->hs_anext;
         if (0 == strcmp(session->hs_sessid, sessid))
-          bounce_apply_remote_oper_grant(cptr, session, NULL, 0);
+          bounce_apply_remote_oper_grant(cptr, session, NULL, 0, "");
       }
       break;
     }
@@ -8649,7 +8690,8 @@ bsc_forward:
       break;
     }
     if (session)
-      bounce_apply_remote_oper_grant(cptr, session, opername, granted_at);
+      bounce_apply_remote_oper_grant(cptr, session, opername, granted_at,
+                                     line_kc);
     break;
   }
 
@@ -13452,7 +13494,9 @@ static void bounce_apply_oper_grant(struct Client *cptr,
 }
 
 /** Record on @a sess the oper grant another server announced (BS O):
- * @a opername NULL or empty clears it.
+ * @a opername NULL or empty clears it.  @a kc is the Keycloak user the
+ * grant's line named ("" for none: the record's own then, as a missing id
+ * never vetoes), kept with the grant (hs_oper_kc_id).
  *
  * A grant is the record only: it opers nobody.  A clear also de-opers our
  * own user if it is still an oper (below).  The record is what a restart
@@ -13475,7 +13519,8 @@ static void bounce_apply_oper_grant(struct Client *cptr,
 static void bounce_apply_remote_oper_grant(struct Client *cptr,
                                             struct BouncerSession *sess,
                                             const char *opername,
-                                            time_t granted_at)
+                                            time_t granted_at,
+                                            const char *kc)
 {
   int changed;
 
@@ -13486,10 +13531,14 @@ static void bounce_apply_remote_oper_grant(struct Client *cptr,
     changed = 0 != strcmp(sess->hs_oper_name, opername);
     ircd_strncpy(sess->hs_oper_name, opername, sizeof(sess->hs_oper_name));
     sess->hs_oper_granted_at = granted_at ? granted_at : CurrentTime;
+    ircd_strncpy(sess->hs_oper_kc_id,
+                 kc && kc[0] ? kc : bounce_session_kc_id(sess),
+                 sizeof(sess->hs_oper_kc_id));
   } else {
     changed = sess->hs_oper_name[0] != '\0';
     sess->hs_oper_name[0] = '\0';
     sess->hs_oper_granted_at = 0;
+    sess->hs_oper_kc_id[0] = '\0';
   }
   /* Keyed on the session itself (bounce_mark_dirty gates on
    * BOUNCE_ACTIVE, and this path runs for HOLDING sessions too).  A
@@ -16436,6 +16485,9 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
         if (!sess->hs_kc_id[0] && (!have[0] || !strcmp(have, id))) {
           ircd_strncpy(sess->hs_kc_id, id, sizeof(sess->hs_kc_id));
           bounce_session_fill_member_ids(sess);
+          /* Our own copy of a grant made before the id was known goes
+           * with it; our user, if it is an oper, stays one. */
+          bounce_session_id_taken(sess);
         } else if (strcmp(have, id))
           log_write(LS_USER, L_INFO, 0, "Bouncer: BX U kcid=%s for session %s "
                     "of %s, which belongs to %s: kept", id, sess->hs_sessid,

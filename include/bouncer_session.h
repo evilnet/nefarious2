@@ -692,6 +692,16 @@ struct BouncerSession {
    * the session is not opered. */
   char hs_oper_name[NICKLEN + 1];
   time_t hs_oper_granted_at;
+  /** The Keycloak user the stored grant was made for, compact: the
+   * session's when an /OPER here recorded it, the "kcid=" word of the
+   * BS O that brought it (else this record's own then), the record's at
+   * a restore; "" when the session's user was not known.  Read only
+   * while hs_oper_name is set, and written by every writer of it.  When
+   * the record takes a Keycloak id, a stored grant that does not name
+   * that id is dropped (bounce_session_id_taken(), #309).  In memory
+   * only: a record on disk with both a grant and an id was written with
+   * a grant made for that id. */
+  char hs_oper_kc_id[ACCOUNT_ID_LEN + 1];
   /* The session's server notice mask.  close_connection() zeroes a
    * held socket's mask but leaves its modes, +s included, so
    * bounce_hold_client() keeps it here for the revive to give back;

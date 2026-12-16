@@ -1,7 +1,8 @@
 /*
  * session_identity_cmocka.c - what a bouncer session does when the
  * identity it is filed under changes: its account name (a services
- * rename).
+ * rename) and its Keycloak user (an oper grant that names one, and a
+ * session that takes an id it did not have).
  *
  * A services rename (X3's RENAME, "AC <user> M <new>" from a server that
  * is not the user's own) ends the session of the renamed primary on the
@@ -11,6 +12,13 @@
  * any session.  A held ghost has no connection to carry on with: its
  * session ends the same way and the caller exits the ghost once it has
  * relayed the change.
+ *
+ * An oper grant (BS O) names the Keycloak user of the session it was made
+ * on, and a record of another user's session does not take it; a clear
+ * names nobody and reaches every record under the session id.  A session
+ * that takes a Keycloak id drops the STORED grant that does not name that
+ * id, on every server by itself, and nothing else: no connection loses +o
+ * because a session took an id, and no line that would take it is sent.
  *
  * This includes the REAL bouncer_session.c, compiled with
  * -ffunction-sections and linked with --gc-sections, so the program keeps
@@ -69,7 +77,9 @@ static int nexits;
 static char logged[MAXLINES][LINELEN];
 static int nlogged;
 
-static int mode_changes;        /* set_user_mode() calls */
+/** Every set_user_mode(): the numeric it named and the modes. */
+static char mode_target[MAXOBJ][8], mode_text[MAXOBJ][16];
+static int mode_changes;
 
 static void record_line(const char *how, const char *tok, const char *pattern,
                         va_list vl)
@@ -175,6 +185,11 @@ int exit_client(struct Client *cptr, struct Client *victim,
 int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
                   char *parv[], int allow_modes)
 {
+  assert_true(mode_changes < MAXOBJ);
+  ircd_strncpy(mode_target[mode_changes], parc > 1 ? parv[1] : "",
+               sizeof(mode_target[0]));
+  ircd_strncpy(mode_text[mode_changes], parc > 2 ? parv[2] : "",
+               sizeof(mode_text[0]));
   mode_changes++;
   return 0;
 }
@@ -519,18 +534,16 @@ static void join_room(struct Client *c)
   cli_user(c)->joined = 1;
 }
 
-/** Deliver a server line to the BS handler, split as parse_server()
- * splits it. */
-static int deliver_bs(struct Client *link, const char *fmt, ...)
+/** Deliver a server line from @a link to @a handler, split as
+ * parse_server() splits it. */
+static int deliver(int (*handler)(struct Client *, struct Client *, int, char *[]),
+                   struct Client *link, const char *fmt, va_list vl)
 {
   static char buf[LINELEN];
   char *parv[MAXPARA + 2], *line = buf;
-  va_list vl;
   int parc = 1;
 
-  va_start(vl, fmt);
   vsnprintf(buf, sizeof(buf), fmt, vl);
-  va_end(vl);
   parv[0] = cli_name(link);
   while (*line && parc < MAXPARA) {
     while (*line == ' ')
@@ -549,7 +562,31 @@ static int deliver_bs(struct Client *link, const char *fmt, ...)
   }
   parv[parc] = NULL;
   inbound = link;
-  return bounce_handle_bs(link, link, parc, parv);
+  return handler(link, link, parc, parv);
+}
+
+/** A BS line (the session's). */
+static int deliver_bs(struct Client *link, const char *fmt, ...)
+{
+  va_list vl;
+  int rc;
+
+  va_start(vl, fmt);
+  rc = deliver(bounce_handle_bs, link, fmt, vl);
+  va_end(vl);
+  return rc;
+}
+
+/** A BX line (a connection's). */
+static int deliver_bx(struct Client *link, const char *fmt, ...)
+{
+  va_list vl;
+  int rc;
+
+  va_start(vl, fmt);
+  rc = deliver(bounce_handle_bt, link, fmt, vl);
+  va_end(vl);
+  return rc;
 }
 
 static struct Client *far;        /* the other fork server, "AC" */
@@ -807,6 +844,309 @@ static void a_rename_of_no_primary_ends_nothing(void **state)
   assert_int_equal(nexits, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* An oper grant names its Keycloak user (BS O)                        */
+/* ------------------------------------------------------------------ */
+
+#define KC_X "AZOlt8LRfk-KazwBAgMEBQ"
+#define KC_Y "AZOlt8LRfk-KazwBAgMEBg"
+#define SID  "0193a5b7c2d17e4f8a6b3c"
+
+/** Our copy of the session of dave, another server's user, whose record
+ * is bound to Keycloak user @a kc ("" for none known). */
+static struct BouncerSession *copy_of_daves_session(struct Client **dave,
+                                                    const char *kc)
+{
+  struct BouncerSession *s;
+
+  *dave = remote_user("dave", far, "ACAAB", "xavier");
+  s = replica_of(*dave, SID);
+  ircd_strncpy(s->hs_kc_id, kc, sizeof(s->hs_kc_id));
+  ircd_strncpy(cli_user(*dave)->kc_id, kc, sizeof(cli_user(*dave)->kc_id));
+  nlines = 0;
+  return s;
+}
+
+/** A grant that names the record's own Keycloak user is recorded, and
+ * passed on with the id. */
+static void a_grant_naming_the_records_user_is_recorded(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, KC_X);
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=" KC_X);
+
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_int_equal(s->hs_oper_granted_at, 1794400000);
+  assert_int_equal(line_count("v3 BS O xavier " SID " 1794400000 Admin kcid=" KC_X), 1);
+  assert_int_equal(nlines, 1);
+  /* A grant is the record only: it opers nobody. */
+  assert_int_equal(mode_changes, 0);
+}
+
+/** A grant that names another Keycloak user than the record's is passed
+ * on and not recorded: two users' sessions under one id (#309). */
+static void a_grant_naming_another_user_is_not_recorded(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, KC_Y);
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=" KC_X);
+
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(line_count("v3 BS O xavier " SID " 1794400000 Admin kcid=" KC_X), 1);
+  assert_true(was_logged("not applied"));
+}
+
+/** A missing id never vetoes: a grant that names nobody is recorded on a
+ * record that has an id, and a grant that names somebody on a record
+ * that has none. */
+static void a_missing_id_never_vetoes_a_grant(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, KC_X);
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin");
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_int_equal(line_count("v3 BS O xavier " SID " 1794400000 Admin"), 1);
+
+  s->hs_oper_name[0] = '\0';
+  s->hs_kc_id[0] = '\0';
+  cli_user(dave)->kc_id[0] = '\0';
+  deliver_bs(far, "O xavier " SID " 1794400001 Admin kcid=" KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+}
+
+/** A grant whose extra word is not a well-formed id is malformed: neither
+ * recorded nor passed on. */
+static void a_grant_with_a_malformed_id_word_is_dropped(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, KC_X);
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=tooshort");
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin something");
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=");
+
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(nlines, 0);
+}
+
+/** Record on @a s the grant an /OPER on a connection of it makes here
+ * (m_oper.c): the opername, the time and the Keycloak user the session
+ * has then. */
+static void opered_here(struct BouncerSession *s, struct Client *c,
+                        const char *opername)
+{
+  SetOper(c);
+  ircd_strncpy(s->hs_oper_name, opername, sizeof(s->hs_oper_name));
+  s->hs_oper_granted_at = CurrentTime;
+  ircd_strncpy(s->hs_oper_kc_id, bounce_session_kc_id(s),
+               sizeof(s->hs_oper_kc_id));
+  bounce_session_persist_now(s, 0);
+}
+
+/** A clear names nobody and reaches every record under the session id
+ * (it fails closed): each is cleared and written durably, the line is
+ * passed on bare, and our own users are de-opered as by a server's -o. */
+static void a_clear_reaches_every_record_under_the_session_id(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *eve = local_user("eve", 6, "xavier");
+  struct BouncerSession *s1 = session_of(dave);
+  struct BouncerSession *s2 = session_of(eve);
+  struct stored_row *row;
+  char one[8], two[8];
+  int writes;
+
+  /* Two Keycloak users' records under one session id (#309). */
+  ircd_strncpy(s1->hs_kc_id, KC_X, sizeof(s1->hs_kc_id));
+  ircd_strncpy(s2->hs_kc_id, KC_Y, sizeof(s2->hs_kc_id));
+  bounce_db_del(s2->hs_sessid);
+  ircd_strncpy(s2->hs_sessid, s1->hs_sessid, sizeof(s2->hs_sessid));
+  client_set_session_id(eve, s1->hs_sessid);
+  opered_here(s1, dave, "Admin");
+  opered_here(s2, eve, "Helper");
+  row = row_of(s1->hs_sessid);
+  assert_non_null(row);
+  writes = row->writes;
+  ircd_strncpy(one, numeric_of(dave), sizeof(one));
+  ircd_strncpy(two, numeric_of(eve), sizeof(two));
+  nlines = 0;
+
+  deliver_bs(far, "O xavier %s", s1->hs_sessid);
+
+  assert_string_equal(s1->hs_oper_name, "");
+  assert_string_equal(s2->hs_oper_name, "");
+  assert_int_equal(row->writes, writes + 2);
+  assert_int_equal(row->durable, 1);
+  assert_string_equal(row->rec.bsr_oper_name, "");
+  assert_int_equal(nlines, 1);
+  assert_true(0 == strncmp(lines[0], "v3 BS O xavier ", 15));
+  assert_null(strstr(lines[0], "kcid="));
+  assert_int_equal(mode_changes, 2);
+  assert_string_equal(mode_text[0], "-oO");
+  assert_string_equal(mode_text[1], "-oO");
+  assert_true((0 == strcmp(mode_target[0], one) && 0 == strcmp(mode_target[1], two))
+              || (0 == strcmp(mode_target[0], two) && 0 == strcmp(mode_target[1], one)));
+}
+
+/* ------------------------------------------------------------------ */
+/* A session takes a Keycloak id: the stored grant, and nothing else   */
+/* ------------------------------------------------------------------ */
+
+/** No line of @a tok whose text begins with @a start was sent. */
+static int lines_starting(const char *start)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (0 == strncmp(lines[i], start, strlen(start)))
+      n++;
+  return n;
+}
+
+/** The same server.  A session begun by a services login (no Keycloak
+ * id) whose user is an oper takes the id of a login that joins it (an
+ * attach, a revive, a re-login): the grant recorded before the id was
+ * known goes from the record, durably, so a restart of this server does
+ * not give it to the user the session now belongs to.  The connection
+ * that is an oper stays one: nothing changes its modes, and no clear
+ * goes out (it would de-oper the user on every server). */
+static void an_adoption_drops_the_stored_grant_not_the_live_oper(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct stored_row *row;
+  char kcid[LINELEN];
+
+  opered_here(s, dave, "Admin");
+  row = row_of(s->hs_sessid);
+  assert_non_null(row);
+  assert_string_equal(row->rec.bsr_oper_name, "Admin");
+  nlines = 0;
+
+  bounce_session_adopt_kc_id(s, KC_X);
+
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(s->hs_oper_granted_at, 0);
+  assert_string_equal(row->rec.bsr_oper_name, "");
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);
+  assert_int_equal(row->durable, 1);
+  /* The live oper is untouched. */
+  assert_true(IsOper(dave));
+  assert_int_equal(mode_changes, 0);
+  assert_int_equal(nexits, 0);
+  /* The other servers hear the id, and no clear. */
+  snprintf(kcid, sizeof(kcid), "v3 BX U %s :kcid=" KC_X, numeric_of(dave));
+  assert_int_equal(line_count(kcid), 1);
+  assert_int_equal(lines_starting("v3 BS O"), 0);
+  assert_int_equal(nlines, 1);
+  assert_true(was_logged("stored oper grant"));
+}
+
+/** Across servers, where the device attaches.  The session's primary is
+ * an oper on another server; a device of ours brings the id.  Our copy of
+ * the record drops the grant it kept; the only line sent is the id --
+ * never a clear, which the primary's server would act on by de-opering
+ * its user. */
+static void an_adoption_elsewhere_sends_no_clear(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("dave", 5, "xavier");
+
+  SetOper(dave);
+  make_device(s, phone, dave);
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin");
+  assert_string_equal(s->hs_oper_name, "Admin");
+  nlines = 0;
+
+  bounce_session_adopt_kc_id(s, KC_X);
+
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(line_count("v3 BX U ACAAB :kcid=" KC_X), 1);
+  assert_int_equal(lines_starting("v3 BS O"), 0);
+  assert_int_equal(nlines, 1);
+  assert_true(IsOper(dave));
+  assert_int_equal(mode_changes, 0);
+}
+
+/** Across servers, where the primary is.  An oper whose session began
+ * with a services login; a device attaches by SASL on the other server
+ * and that server tells us the id.  Our record takes it and drops the
+ * stored grant, durably -- its own copy, by itself -- and the oper keeps
+ * +o: no mode change, no clear sent on. */
+static void learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct stored_row *row;
+  char numeric[8];
+
+  opered_here(s, dave, "Admin");
+  row = row_of(s->hs_sessid);
+  assert_non_null(row);
+  ircd_strncpy(numeric, numeric_of(dave), sizeof(numeric));
+  nlines = 0;
+
+  deliver_bx(far, "U %s :kcid=" KC_X, numeric);
+
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_string_equal(row->rec.bsr_oper_name, "");
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);
+  assert_int_equal(row->durable, 1);
+  assert_true(IsOper(dave));
+  assert_int_equal(mode_changes, 0);
+  assert_int_equal(nexits, 0);
+  assert_int_equal(lines_starting("v3 BS O"), 0);
+  assert_true(was_logged("stored oper grant"));
+}
+
+/** A new copy of a session hears the grant before the id (the burst
+ * sends BS C, BS O, BS A, then the id).  That is no adoption: the grant
+ * named the user the record then takes, and stays. */
+static void a_copy_that_hears_the_id_after_the_grant_keeps_the_grant(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=" KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+
+  deliver_bx(far, "U ACAAB :kcid=" KC_X);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+
+  /* And an adoption here of the very id the grant named drops nothing. */
+  s->hs_kc_id[0] = '\0';
+  cli_user(dave)->kc_id[0] = '\0';
+  bounce_session_adopt_kc_id(s, KC_X);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_int_equal(lines_starting("v3 BS O xavier " SID " 1794400000 Admin"), 1);
+  assert_int_equal(lines_starting("v3 BS O"), 1);       /* no clear */
+}
+
+/** A grant that named one user does not stay on a record that then
+ * takes another's id. */
+static void a_grant_of_another_user_goes_when_the_record_takes_an_id(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+
+  deliver_bs(far, "O xavier " SID " 1794400000 Admin kcid=" KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+
+  deliver_bx(far, "U ACAAB :kcid=" KC_Y);
+  assert_string_equal(s->hs_kc_id, KC_Y);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(mode_changes, 0);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -817,6 +1157,16 @@ int main(void)
     T(another_servers_session_ends_at_its_holders_word),
     T(only_the_renamed_primarys_session_ends),
     T(a_rename_of_no_primary_ends_nothing),
+    T(a_grant_naming_the_records_user_is_recorded),
+    T(a_grant_naming_another_user_is_not_recorded),
+    T(a_missing_id_never_vetoes_a_grant),
+    T(a_grant_with_a_malformed_id_word_is_dropped),
+    T(a_clear_reaches_every_record_under_the_session_id),
+    T(an_adoption_drops_the_stored_grant_not_the_live_oper),
+    T(an_adoption_elsewhere_sends_no_clear),
+    T(learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper),
+    T(a_copy_that_hears_the_id_after_the_grant_keeps_the_grant),
+    T(a_grant_of_another_user_goes_when_the_record_takes_an_id),
   };
 #undef T
 
