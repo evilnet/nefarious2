@@ -174,7 +174,7 @@ do_clearmode(struct Client *cptr, struct Client *sptr, struct Channel *chptr,
 		MODEBUF_DEST_HACK4));  /* Generate a HACK(4) notice */
 
   modebuf_mode(&mbuf, MODE_DEL | (del_mode & chptr->mode.mode));
-  modebuf_mode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
+  modebuf_exmode(&mbuf, MODE_DEL | (del_exmode & chptr->mode.exmode));
   chptr->mode.mode &= ~del_mode; /* and of course actually delete them */
   chptr->mode.exmode &= ~del_exmode;
 
