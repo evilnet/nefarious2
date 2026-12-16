@@ -2620,7 +2620,12 @@ extern int bounce_enabled_for(struct Client *cptr);
  * turned on is refused.  It is never refused the login itself.  TLS is
  * FLAG_SSL (+z), the test +Z uses, so a WEBIRC gateway's "secure"
  * connection counts as TLS for both.  Always 0 in a build without
- * USE_SSL. */
+ * USE_SSL.
+ *
+ * The setting is this server's, and this asks about its own clients
+ * only: a device or a primary that another server announces (BX C, BS C,
+ * N) is taken as that server decided, with no check here.  Every server
+ * of a network is meant to run the same setting (doc/readme.features). */
 extern int bounce_tls_refused(struct Client *cptr);
 /** Tell @a cptr, a plaintext login that BOUNCER_REQUIRE_TLS kept out of
  * every session (bounce_auto_resume()'s BOUNCE_RESUME_PLAINTEXT), why it

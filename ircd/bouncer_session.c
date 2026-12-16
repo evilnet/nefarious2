@@ -15375,6 +15375,11 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   if (parc < 7)
     return protocol_violation(sptr, "BX C requires 5 parameters");
 
+  /* No BOUNCER_REQUIRE_TLS rule here, on purpose (owner, 2026-12-16): the
+   * setting is each server's own (bounce_tls_refused()), and the device's
+   * server decided by its.  A plaintext device another server let into
+   * the session is filed -- out of every +Z channel, by the FLAG_SSL the
+   * line's modes carry (below). */
   primary_numeric = parv[2];
   alias_numeric = parv[3];
   account = parv[4];

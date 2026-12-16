@@ -917,7 +917,9 @@ BOUNCER_REQUIRE_TLS
 
 Bouncer sessions are for TLS connections only.  A connection counts as
 TLS when it has user mode +z, the test channel mode +Z uses: a TLS
-listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option.
+listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option
+(read only from a WebIRC block with "enableoptions"; without it the
+connection counts by the gateway's own socket to the IRCd).
 A plaintext connection of this server neither makes a bouncer session
 nor goes into one.  It is never refused the login for that:
 
@@ -944,6 +946,23 @@ nor goes into one.  It is never refused the login for that:
    TLS_REQUIRED the same way.  (A connection beside a session still
    takes the account's stored modes, +b among them when the account has
    hold on; on a connection in no session that mode holds nothing.)
+
+Set this the same on every server of the network.  The setting is this
+server's own and is not sent to the others: each server applies it to
+the connections it accepts, and takes a session's connection that
+another server announces as that server decided.  A server with it
+FALSE (or one release older) therefore still lets its own plaintext
+logins into a session held or live anywhere on the network, and its
+plaintext primary's session is accepted by the others.
+
+A TLS client that reaches the IRCd without the secure flag counts as
+plaintext, for this setting and for +Z alike: a TLS-terminating proxy in
+front of a plaintext listener, a WebIRC gateway that connects to the
+IRCd in plaintext through a WebIRC block without "enableoptions", a
+WebIRC gateway that does not pass "secure".  That is a misconfiguration
+of the gateway and is fixed there (pass "secure" to a WebIRC block with
+"enableoptions", or let the clients reach a TLS listener); the IRCd
+cannot tell such a client from a plaintext one.
 
 Upgrading: a session held when this takes effect takes none of its own
 account's plaintext logins for the rest of its hold, including a session
