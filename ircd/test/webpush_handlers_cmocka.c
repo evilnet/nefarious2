@@ -1046,8 +1046,11 @@ static void a_peers_record_with_a_separator_is_dropped(void **state)
   assert_int_equal(nwarnings, 1);
 }
 
-/** A peer's arming time is taken as now when it sent none, and when it
- * is more than a day ahead of this server's clock. */
+/** A peer's arming time more than a day ahead of this server's clock is
+ * taken as now.  A live registration (WP R) that says none is happening
+ * now: its time is the time it arrives, and it is relayed as it came.  A
+ * burst row (WP B) that says none is a copy whose age is unknown: it is
+ * stored as that (0), never stamped, and never replaces a copy held. */
 static void a_peers_arming_time_is_bounded(void **state)
 {
   char want[LINE];
@@ -1064,9 +1067,25 @@ static void a_peers_arming_time_is_bounded(void **state)
   snprintf(want, sizeof(want), EP2 "|PPPP|AAAA|%lld|" KEYID, NOW + DAY);
   assert_string_equal(record_of("alice", EP2), want);
 
+  wp(peer1, "R carol " EP1 " PPPP AAAA");
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|", NOW);
+  assert_string_equal(record_of("carol", EP1), want);
+  assert_string_equal(sent_to(peer2, 0), "WP R carol " EP1 " PPPP AAAA 0 -");
+  wp(peer1, "R carol " EP2 " PPPP AAAA 0 " KEYID);
+  snprintf(want, sizeof(want), EP2 "|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("carol", EP2), want);
+
   wp(peer1, "B bob " EP1 " PPPP AAAA 0 " KEYID);
-  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW);
-  assert_string_equal(record_of("bob", EP1), want);
+  assert_string_equal(record_of("bob", EP1), EP1 "|PPPP|AAAA|0|" KEYID);
+  assert_string_equal(sent_to(peer2, 0), "WP B bob " EP1 " PPPP AAAA 0 " KEYID);
+
+  /* Over a copy held, timed or not, it changes nothing. */
+  wp(peer1, "B bob " EP1 " NEWP NEWA 0 " KEYID);
+  assert_string_equal(record_of("bob", EP1), EP1 "|PPPP|AAAA|0|" KEYID);
+  have("bob", EP2, NOW - 500);
+  wp(peer1, "B bob " EP2 " NEWP NEWA 0 " KEYID);
+  snprintf(want, sizeof(want), EP2 "|P256|AUTH|%lld|" KEYID, NOW - 500);
+  assert_string_equal(record_of("bob", EP2), want);
 }
 
 /** A peer's copy never replaces one armed at the same time or later. */
@@ -1199,10 +1218,10 @@ static void an_unregister_of_what_cannot_be_stored_is_not_sent(void **state)
  * behind a burst gate when the removal was sent, or a registration that
  * crossed it -- is not stored and not relayed, and the link it came from
  * is told the removal, with its time, so that it drops its copy.  A
- * record that says no arming time cannot show it is newer: refused, with
- * no answer (its sender may be a server that reads none of its arming
- * times and holds a newer one).  A record armed after the removal is a
- * later REGISTER: stored, and the marker goes. */
+ * burst row that says no arming time is a copy of unknown age, which is
+ * never newer than a removal: refused and answered the same way.  A
+ * record armed after the removal is a later REGISTER: stored, and the
+ * marker goes. */
 static void a_removed_subscription_does_not_come_back(void **state)
 {
   struct Client *a = user("a", "alice");
@@ -1231,7 +1250,10 @@ static void a_removed_subscription_does_not_come_back(void **state)
 
   wp(peer1, "B alice " EP1 " PPPP AAAA 0 " KEYID);
   assert_false(holds("alice", EP1));
-  assert_int_equal(nsent, 0);
+  assert_int_equal(sent_count_to(peer2), 0);
+  assert_int_equal(sent_count_to(peer1), 1);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_int_equal(removed_at("alice", EP1), NOW);
 
   /* The marker is the account's under any spelling of its name. */
   snprintf(line, sizeof(line), "B ALICE " EP1 " PPPP AAAA %lld " KEYID, NOW - 10);
@@ -1256,6 +1278,78 @@ static void a_removed_subscription_does_not_come_back(void **state)
   assert_int_equal(removed_at("alice", EP1), 0);
   assert_int_equal(sent_count_to(peer2), 1);
   assert_int_equal(sent_count_to(peer1), 0);
+}
+
+/** Whether @a text is among the lines that went to @a to. */
+static int was_sent(struct Client *to, const char *text)
+{
+  int i;
+  for (i = 0; i < nsent; i++)
+    if (sent[i].to == to && 0 == strcmp(sent[i].text, text))
+      return 1;
+  return 0;
+}
+
+/** A copy whose age is unknown is never newer than a removal, on this
+ * server or on the next.  A burst row with no arming time (every row of a
+ * server one release older that has a key id) taken by a server that
+ * holds no marker is stored as unknown, goes out in that server's own
+ * burst as unknown, and is refused there by a server that holds the
+ * marker, which keeps its marker and answers; the answer removes the
+ * copy here.  (Stamped with the time it arrived it would have been newer
+ * than the removal, been taken everywhere, and deleted the markers.) */
+static void a_copy_of_unknown_age_is_never_newer_than_a_removal(void **state)
+{
+  char line[LINE], want[LINE];
+  (void)state;
+
+  /* This server as the one without the marker. */
+  wp(peer1, "B bob " EP1 " PPPP AAAA 0 " KEYID);
+  assert_string_equal(record_of("bob", EP1), EP1 "|PPPP|AAAA|0|" KEYID);
+  have("bob", EP2, NOW - 10);
+
+  forget();
+  webpush_burst(peer2);
+  assert_int_equal(sent_count_to(peer2), 3);   /* the ring's key, two rows */
+  assert_true(was_sent(peer2, "WP B bob " EP1 " PPPP AAAA 0 " KEYID));
+  snprintf(want, sizeof(want), "WP B bob " EP2 " P256 AUTH %lld " KEYID, NOW - 10);
+  assert_true(was_sent(peer2, want));
+
+  /* The marker holder's answer to that row arrives: the copy goes, with
+   * the removal's marker, and the removal is passed on. */
+  snprintf(line, sizeof(line), "U bob " EP1 " %lld", NOW - 100);
+  wp(peer2, line);
+  assert_false(holds("bob", EP1));
+  assert_int_equal(removed_at("bob", EP1), NOW - 100);
+  snprintf(want, sizeof(want), "WP U bob " EP1 " %lld", NOW - 100);
+  assert_string_equal(sent_to(peer1, 0), want);
+
+  /* This server as the one that holds the marker: the row of the burst
+   * above is refused, not relayed, and answered. */
+  wp(peer2, "B bob " EP1 " PPPP AAAA 0 " KEYID);
+  assert_false(holds("bob", EP1));
+  assert_int_equal(removed_at("bob", EP1), NOW - 100);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(sent_count_to(peer2), 1);
+  assert_string_equal(sent_to(peer2, 0), want);
+
+  /* A live registration with no time is happening now, after that
+   * removal: taken, and the marker has done its work. */
+  wp(peer2, "R bob " EP1 " PPPP AAAA 0 " KEYID);
+  snprintf(want, sizeof(want), EP1 "|PPPP|AAAA|%lld|" KEYID, NOW);
+  assert_string_equal(record_of("bob", EP1), want);
+  assert_int_equal(removed_at("bob", EP1), 0);
+  assert_int_equal(sent_count_to(peer2), 0);
+  assert_string_equal(sent_to(peer1, 0), "WP R bob " EP1 " PPPP AAAA 0 " KEYID);
+
+  /* In the removal's own second the removal wins, as for a timed one. */
+  snprintf(line, sizeof(line), "U carol " EP1 " %lld", NOW);
+  wp(peer2, line);
+  wp(peer1, "R carol " EP1 " PPPP AAAA 0 " KEYID);
+  assert_false(holds("carol", EP1));
+  snprintf(want, sizeof(want), "WP U carol " EP1 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_int_equal(sent_count_to(peer2), 0);
 }
 
 /** A peer's removal carries its time (WP U <account> <endpoint> <time>).
@@ -1516,9 +1610,10 @@ static void an_expired_record_from_a_peer_is_not_taken(void **state)
   wp(peer1, line);
   assert_true(holds("alice", EP1));
 
-  /* A record that carries no arming time is stamped now, as before. */
+  /* A row that carries no arming time is of unknown age, not expired:
+   * taken, and kept as unknown. */
   wp(peer1, "B alice " EP2 " PPPP AAAA 0 " KEYID);
-  assert_true(holds("alice", EP2));
+  assert_string_equal(record_of("alice", EP2), EP2 "|PPPP|AAAA|0|" KEYID);
 
   feat_expire = 0;
   wp(peer1, "B bob " EP1 " PPPP AAAA 1000 " KEYID);
@@ -1586,6 +1681,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_unregister_leaves_a_marker_and_sends_its_time, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unregister_of_what_cannot_be_stored_is_not_sent, setup, teardown),
     cmocka_unit_test_setup_teardown(a_removed_subscription_does_not_come_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_copy_of_unknown_age_is_never_newer_than_a_removal, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_carries_its_time, setup, teardown),
     cmocka_unit_test_setup_teardown(an_older_servers_removal_and_registration, setup, teardown),
     cmocka_unit_test_setup_teardown(a_register_after_a_removal_is_newer_than_it, setup, teardown),

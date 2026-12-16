@@ -107,7 +107,7 @@ static const char *webpush_wire_keyid(int parc, char *parv[]);
 static int webpush_store_receive(const char *account, const char *endpoint,
                                  const char *p256dh, const char *auth_secret,
                                  long long armed, const char *keyid,
-                                 long long *removed);
+                                 int live, long long *removed);
 static int webpush_removed_max(void);
 static long long webpush_removal_now(const char *account, const char *endpoint);
 static void webpush_drop_and_tell(const char *account, const char *endpoint);
@@ -1490,22 +1490,36 @@ static const char *webpush_wire_keyid(int parc, char *parv[])
   return "";
 }
 
-/** Store a subscription received from a peer.  The record keeps the
- * newer of the arming times we hold and the one the peer sent (a peer
- * without one is stamped now), so a burst never re-arms a record.  A
- * record that is already expired by this server's clock and lifetime
+/** Store a subscription received from a peer: a registration as it
+ * happens (@a live, WP R) or a row of a peer's burst (WP B).  The record
+ * keeps the newer of the arming times we hold and the one the peer sent,
+ * so a burst never re-arms a record.
+ *
+ * A row that says no arming time (@a armed 0 or less):
+ *  - live, it is a registration happening now, and its time is the time
+ *    it arrives here.  (A server one release older sends its time; this
+ *    is the line of an older one still.)
+ *  - in a burst, it is a copy whose age is unknown -- every record with a
+ *    key id that a server one release older bursts, and a record from
+ *    before arming times were kept.  It is stored as that (0), never
+ *    stamped, and it replaces no copy held: a copy of unknown age is
+ *    never newer than a removal, here or on the server this one bursts
+ *    it to.  Stamped with the time it arrived, it would beat a marker
+ *    there and delete it.
+ *
+ * A record that is already expired by this server's clock and lifetime
  * (WEBPUSH_EXPIRE) is not stored: each server ages its own copy, and a
  * peer's burst must not bring back what the sweep here removed.  Nor is
  * a record this server holds a removal marker against
  * (webpush_expiry.h): a removed subscription does not come back.
  * @return 1 when a removal refused the record: the caller does not relay
- * it, and tells its sender the removal when @a removed was set to its
- * time; 0 otherwise (stored, kept ours, or dropped for another reason:
- * relayed as ever). */
+ * it, and tells its sender the removal, whose time @a removed is set to;
+ * 0 otherwise (stored, kept ours, or dropped for another reason: relayed
+ * as ever). */
 static int webpush_store_receive(const char *account, const char *endpoint,
                                  const char *p256dh, const char *auth_secret,
                                  long long armed, const char *keyid,
-                                 long long *removed)
+                                 int live, long long *removed)
 {
   char stored[4096];
   char existing[4096];
@@ -1525,33 +1539,37 @@ static int webpush_store_receive(const char *account, const char *endpoint,
     return 0;
   }
   /* An arming time in the future (a record armed then would outlive the
-   * expiry window): now. */
-  if (armed > (long long)CurrentTime + 86400)
+   * expiry window): now.  None, on a live registration: now, the time it
+   * happens.  None, on a burst row: it stays unknown (0). */
+  if (armed > (long long)CurrentTime + 86400
+      || (armed <= 0 && live))
     armed = (long long)CurrentTime;
+  else if (armed < 0)
+    armed = 0;
 
   /* Removed here, at or after the time this record was armed: it is the
-   * copy of a server that missed the removal, and it stays out.  A record
-   * with no arming time cannot show it is newer.  A marker that cannot be
-   * read is not "none": the record is not taken (the peer's next burst
-   * brings it again). */
+   * copy of a server that missed the removal, and it stays out.  So does
+   * a copy of unknown age, which cannot show it is newer.  Its sender is
+   * told either way.  For the copy of unknown age that has a price while
+   * a server is a release behind: such a server reads none of its key
+   * ring records' arming times, so the row may be a registration made
+   * there after the removal, which this server never saw (it was split);
+   * that server obeys the answer without looking and the registration is
+   * undone, until the client's next REGISTER.  The removal wins when the
+   * age is unknown.  A marker that cannot be read is not "none": the
+   * record is not taken (the peer's next burst brings it again). */
   marker = webpush_store_removed_at(account, endpoint);
   if (marker < 0)
     return 0;
   if (webpush_removal_refuses(marker, armed)) {
     wp_refused.removed++;
-    /* The sender is told only when its record says when it was armed: a
-     * server one release older sends no arming time for a record it may
-     * have had re-registered since, and obeys a removal without looking. */
-    if (armed > 0)
-      *removed = marker;
+    *removed = marker;
     return 1;
   }
 
-  /* No arming time: now. */
-  if (armed <= 0)
-    armed = (long long)CurrentTime;
-  /* Expired here already (never with WEBPUSH_EXPIRE 0): the sweep would
-   * remove it at its next pass, and until then it would be pushed to. */
+  /* Expired here already (never with WEBPUSH_EXPIRE 0, and never a copy
+   * of unknown age): the sweep would remove it at its next pass, and
+   * until then it would be pushed to. */
   if (webpush_expired(armed, CurrentTime,
                       (long long)feature_int(FEAT_WEBPUSH_EXPIRE))) {
     wp_refused.expired++;
@@ -1953,7 +1971,8 @@ static int burst_iter_cb(const char *account, const char *stored, void *data)
   /* Send burst entry to target server:
    *   WP B <account> <endpoint> <p256dh> <auth> <armed> <keyid|->
    * The arming time rides along so the peer ages the record from the
-   * same instant we do (0 = timestamp-less record; the peer stamps it);
+   * same instant we do (0 = a record whose age is unknown; the peer
+   * keeps it as that, and refuses it where it holds a removal);
    * the key id so the peer signs with the key the client subscribed
    * under. */
   if (webpush_record_key_id(stored, keyid, sizeof(keyid)) != 0)
@@ -2682,12 +2701,12 @@ void webpush_report_stats(struct Client *to, const struct StatDesc *sd, char *pa
  * ---------------------------------------------------------------------------*/
 
 /** A record that link @a cptr sent was refused by a removal marker
- * (webpush_store_receive() returned 1): it is not relayed, and when the
- * record said when it was armed (@a removed is then the marker's time)
- * the link is told the removal, so that the server that still holds the
- * record drops it instead of pushing to it until its lifetime runs out.
- * A receiver judges the line by its own copy, relays it away from us, and
- * answers nothing: this cannot loop. */
+ * (webpush_store_receive() returned 1, @a removed is the marker's time):
+ * it is not relayed, and the link is told the removal, so that the
+ * server that still holds the record drops it instead of pushing to it.
+ * A current receiver judges the line by its own copy -- one of unknown
+ * age goes --, one a release older removes its copy without looking;
+ * both relay it away from us and answer nothing: this cannot loop. */
 static void webpush_answer_removed(struct Client *cptr, const char *account,
                                    const char *endpoint, long long removed)
 {
@@ -2778,12 +2797,14 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     long long removed;
 
     if (webpush_store_receive(account, endpoint, p256dh, auth_secret, armed,
-                              keyid, &removed)) {
+                              keyid, /*live=*/1, &removed)) {
       webpush_answer_removed(cptr, account, endpoint, removed);
       return 0;
     }
 
-    /* Propagate to other servers, arming time and key id included */
+    /* Propagate to other servers, arming time and key id included (a
+     * line that came with no time goes on with none: each server times
+     * it as it arrives) */
     sendcmdto_serv_butone_v3(sptr, CMD_WEBPUSH, cptr, "R %s %s %s %s %lld %s",
                           account, endpoint, p256dh, auth_secret, armed,
                           keyid[0] ? keyid : "-");
@@ -2852,10 +2873,10 @@ int ms_webpush(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     /* A burst is a peer's copy: it must never re-arm a record we hold
      * with a newer stamp, and one that is expired here is not taken, or
      * every relink would resurrect what the sweep removed; nor one that
-     * was removed here since it was armed, or the relink of a server
-     * that missed an UNREGISTER would undo it. */
+     * was removed here since it was armed, or whose age is unknown, or
+     * the relink of a server that missed an UNREGISTER would undo it. */
     if (webpush_store_receive(account, endpoint, p256dh, auth_secret, armed,
-                              keyid, &removed)) {
+                              keyid, /*live=*/0, &removed)) {
       webpush_answer_removed(cptr, account, endpoint, removed);
       return 0;
     }

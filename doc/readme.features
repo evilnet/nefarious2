@@ -3066,8 +3066,9 @@ each ages its own copy by its own clock and its own WEBPUSH_EXPIRE, and
 a subscription another server sends (a registration as it happens, or a
 burst at link time) is not taken when it is already that old here.  A
 subscription whose record carries no arming time (one stored before
-arming times were kept) is never swept until its client registers it
-again.  The first pass after expiry is turned on removes every
+arming times were kept, or taken from the burst of a server that sent
+none) is never swept until its client registers it again.  The first
+pass after expiry is turned on removes every
 subscription not registered within the last WEBPUSH_EXPIRE seconds,
 however long the server has held it: until then no pass has ever
 removed one.
@@ -3094,28 +3095,53 @@ A REGISTER made after the removal is newer than it and is taken
 everywhere; where the clock has not passed the removal's second, the
 REGISTER is timed one second after it.
 
+A copy whose age is unknown is never newer than a removal.  A copy in a
+server's burst that says no arming time -- one stored before arming
+times were kept, and every subscription with a key id in the burst of a
+fork server one release older, which reads none of their arming times --
+is refused by a server that holds the marker, and that server tells the
+sender, like any other.  A server that holds no marker takes such a copy
+as it is, with no arming time (it does not stamp it with the time it
+arrived), so the copy is still refused by the first server it reaches
+that holds the marker.  A registration as it happens always has a time:
+its own, or the time it arrives.
+
 How long a marker is kept follows from the subscription's own lifetime,
 never from how long a server may be away.  With expiry on, a marker is
 dropped (by the hourly pass) once it is WEBPUSH_EXPIRE seconds old:
-every copy it could refuse was last registered at or before the removal,
-so by then it is expired on any server that still holds it and is not
-taken for that reason.  With expiry off (0) a subscription never
-expires, a copy on a server that was away for any length of time can
-still be sent, and no age makes a marker safe to drop: a marker is then
-kept until a later REGISTER of the same subscription replaces it, and
-markers are bounded by their number alone.  An account holds at most
-WEBPUSH_MAX_REGISTRATIONS markers (64 when that is 0, and never more
-than 1024); past that its oldest marker is dropped, and the removal it
-stood for can again be undone by a server that still holds the
-subscription.  A marker is found under any spelling of the account's
-name.
+every copy it could refuse that says when it was registered was last
+registered at or before the removal, so by then it is expired on any
+server that still holds it and is not taken for that reason.  (A copy
+with no arming time never expires; one that a server still holds when
+the marker is dropped can come back.)  With expiry off (0) a
+subscription never expires, a copy on a server that was away for any
+length of time can still be sent, and no age makes a marker safe to
+drop: a marker is then kept until a later REGISTER of the same
+subscription replaces it, and markers are bounded by their number alone.
+An account holds at most WEBPUSH_MAX_REGISTRATIONS markers (64 when that
+is 0, and never more than 1024); past that its oldest marker is dropped,
+and the removal it stood for can again be undone by a server that still
+holds the subscription.  A marker is found under any spelling of the
+account's name.
 
-Two limits.  A fork server one release older keeps no markers and passes
-a removal on without its time: a removal that reaches a server only
-through one is applied there as before and leaves no marker there.  And
-a removal made while a link is held in its burst (the bouncer's burst
-gate) is not sent to that link; the server behind it keeps its copy, and
-pushes to it, until it next links, when its copy is refused as above.
+The limits:
+
+ - A fork server one release older keeps no markers and passes a removal
+   on without its time: a removal that reaches a server only through one
+   is applied there as before and leaves no marker there.
+ - While a fork server is one release older, a subscription that was
+   removed and then registered again through that server can be lost
+   once more.  A server that still holds the marker (it was split away
+   when the registration was made) sees the older server's copy in a
+   later burst with no arming time, cannot tell it from the copy that
+   was removed, and refuses it; the older server obeys the answer, and
+   the registration is undone wherever it had reached.  The client is
+   told nothing and has to register again.  The removal wins when the
+   age is unknown.
+ - A removal made while a link is held in its burst (the bouncer's burst
+   gate) is not sent to that link; the server behind it keeps its copy,
+   and pushes to it, until it next links, when its copy is refused as
+   above.
 
 A retired VAPID key is kept while subscriptions here reference it; with
 expiry on, one retired for longer than WEBPUSH_EXPIRE is dropped.  STATS

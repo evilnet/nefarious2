@@ -44,6 +44,9 @@ int webpush_expired(long long armed, time_t now, long long max_age);
  *
  *  - a record armed at or before the removal is refused (the removal
  *    wins a tie);
+ *  - a copy whose age is unknown (no arming time) is never newer than a
+ *    removal: refused where a marker is held, and kept as unknown where
+ *    none is, so that it is refused by the next server that holds one;
  *  - a record armed after it is a REGISTER the removal did not see: it is
  *    taken, and the marker has done its work.
  *
