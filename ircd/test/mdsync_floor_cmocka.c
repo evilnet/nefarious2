@@ -134,6 +134,38 @@ int metadata_account_foreach_version(const char *account,
   cb(MD_KEY_CLEAR_FLOOR, &v, arg);
   return 2;
 }
+
+/* The fingerprinted pull answer's reads: this server's fingerprint of the
+ * account (no rows counted, so an asker with none is in step), and the
+ * account's rows from a key on: fp_rows of them, keys k000, k001, ... */
+static int fp_rows;
+int metadata_account_fingerprint(const char *account, struct md_fp *out)
+{
+  (void)account;
+  md_fp_init(out);
+  return 0;
+}
+int metadata_account_foreach_version_from(const char *account, const char *after,
+                       int (*cb)(const char *, const struct md_version *, void *),
+                       void *arg)
+{
+  struct md_version v;
+  char key[16];
+  int i, n = 0;
+
+  (void)account;
+  for (i = after ? atoi(after + 1) + 1 : 0; i < fp_rows; i++) {
+    memset(&v, 0, sizeof(v));
+    v.st.ms = 1000 + i;
+    v.value = "x";
+    v.vlen = 1;
+    snprintf(key, sizeof(key), "k%03d", i);
+    n++;
+    if (cb(key, &v, arg))
+      break;
+  }
+  return n;
+}
 int metadata_readmarker_foreach(const char *account,
                                 int (*cb)(const char *, const char *, void *),
                                 void *arg)
@@ -220,7 +252,7 @@ void metadata_notify_subscribers(const char *target, const char *key,
 }
 
 /** Lines sent: to whom (NULL: every link but butone), and the line. */
-#define MAX_SENT 8
+#define MAX_SENT 140   /* a full page of a fingerprinted answer, and its end */
 static struct { struct Client *to, *butone, *from; char line[256]; } sent[MAX_SENT];
 static int n_sent;
 
@@ -387,6 +419,62 @@ static void a_pull_answer_carries_the_floor_after_its_rows(void **state)
   assert_non_null(strstr(sent[0].line, " bio "));
   is_floor_line(1, "=ann");                       /* after the rows */
   assert_ptr_equal(sent[1].to, &link_);
+  assert_non_null(strstr(sent[2].line, ". 3"));
+}
+
+/* The fingerprinted form of the answer carries the floor too, once the
+ * account's rows are through: after a page that is the last, and at once
+ * for an asker that is in step -- never after a page that says more
+ * follows, which would have the asker sweep before the rows that settle
+ * its keys have come. */
+static void a_fingerprinted_answer_carries_the_floor_after_its_last_page(void **state)
+{
+  struct md_pull_item it;
+  char last[16];
+  (void)state;
+  have_floor = 1;
+  send_floor = 1;
+  memset(&it, 0, sizeof(it));
+  it.account = "ann";
+
+  /* in step (both hold no row): no row, the floor, the end */
+  md_fp_init(&it.fp);
+  fp_rows = 0;
+  mdsync_answer_pull_items(&link_, 3, 'R', &it, 1);
+  assert_int_equal(n_sent, 2);
+  is_floor_line(0, "=ann");
+  assert_ptr_equal(sent[0].to, &link_);
+  assert_non_null(strstr(sent[1].line, ". 3"));
+
+  /* not in step, one page holds it all: its rows, the floor, the end */
+  n_sent = 0;
+  md_fp_mark_unknown(&it.fp);
+  fp_rows = 2;
+  mdsync_answer_pull_items(&link_, 3, 'R', &it, 1);
+  assert_int_equal(n_sent, 4);
+  assert_non_null(strstr(sent[0].line, " k000 "));
+  assert_non_null(strstr(sent[1].line, " k001 "));
+  is_floor_line(2, "=ann");
+  assert_non_null(strstr(sent[3].line, ". 3"));
+
+  /* more than a page: the page, "MD +", the end -- and no floor yet */
+  n_sent = 0;
+  fp_rows = MDSYNC_PAGE_ROWS + 1;
+  mdsync_answer_pull_items(&link_, 3, 'R', &it, 1);
+  assert_int_equal(n_sent, MDSYNC_PAGE_ROWS + 2);
+  snprintf(last, sizeof(last), "k%03d", MDSYNC_PAGE_ROWS - 1);
+  assert_non_null(strstr(sent[MDSYNC_PAGE_ROWS].line, "+ 3 ann "));
+  assert_non_null(strstr(sent[MDSYNC_PAGE_ROWS].line, last));
+  assert_null(strstr(sent[MDSYNC_PAGE_ROWS].line, "$cleared"));
+  assert_non_null(strstr(sent[MDSYNC_PAGE_ROWS + 1].line, ". 3"));
+
+  /* the page after it, the last: its row, the floor, the end */
+  n_sent = 0;
+  it.after = last;
+  mdsync_answer_pull_items(&link_, 3, 'R', &it, 1);
+  assert_int_equal(n_sent, 3);
+  assert_non_null(strstr(sent[0].line, " k128 "));
+  is_floor_line(1, "=ann");
   assert_non_null(strstr(sent[2].line, ". 3"));
 }
 
@@ -604,6 +692,7 @@ int main(void)
     cmocka_unit_test_setup(without_a_floor_kept_here_it_is_relayed, setup),
     cmocka_unit_test_setup(sending_waits_for_the_feature, setup),
     cmocka_unit_test_setup(a_pull_answer_carries_the_floor_after_its_rows, setup),
+    cmocka_unit_test_setup(a_fingerprinted_answer_carries_the_floor_after_its_last_page, setup),
     cmocka_unit_test_setup(a_raised_floor_sweeps_the_rows_held, setup),
     cmocka_unit_test_setup(a_sweeps_tombstone_goes_toward_the_floor_too, setup),
     cmocka_unit_test_setup(a_local_channels_floor_stays_here, setup),

@@ -1224,13 +1224,17 @@ static int mdsync_page_cb(const char *key, const struct md_version *v,
  * this server's fingerprint of the account equals the asker's, else the
  * account's first page; a continuation item gets the page after its key.
  * A page that did not reach the end is followed by "MD + seq acct key".
- * Scope 'A' adds the read markers after a fingerprint item's rows (in step
- * or not), never after a continuation. */
+ * The account's CLEAR floor follows the rows once they are through: after
+ * a page that is the last, or at once for an asker in step.  Scope 'A'
+ * adds the read markers after a fingerprint item's rows (in step or not),
+ * never after a continuation. */
 static void mdsync_answer_item(struct Client *link, unsigned long seq,
                                char scope, const struct md_pull_item *it)
 {
   struct mdsync_page pg;
+  struct md_stamp floor;
   int in_step = 0;
+  int more = 0;
 
   /* Without a store this server holds no rows: markers only, as before. */
   if (!metadata_lmdb_is_available())
@@ -1253,7 +1257,7 @@ static void mdsync_answer_item(struct Client *link, unsigned long seq,
       in_step = md_fp_equal(&ours, &it->fp);
   }
   if (in_step)
-    goto markers;
+    goto the_floor;
 
   memset(&pg, 0, sizeof(pg));
   pg.link = link;
@@ -1277,9 +1281,20 @@ static void mdsync_answer_item(struct Client *link, unsigned long seq,
     if (pg.sent)
       pg.more = 1;
   }
-  if (pg.more)
+  if (pg.more) {
     sendcmdto_one(&me, CMD_METADATA, link, "+ %lu %s %s",
                   seq, it->account, pg.last);
+    more = 1;
+  }
+
+the_floor:
+  /* The CLEAR floor once the account's rows are through (M4), as the
+   * names form sends it after its rows (mdsync_answer_pull says why it
+   * comes after them).  Not after a page that says more follows: the
+   * asker would sweep its keys before the rows that settle them had
+   * come; the page that ends the account carries it. */
+  if (!more && metadata_account_floor_get(it->account, &floor))
+    mdsync_floor_send(link, '=', it->account, &floor);
 
 markers:
   if (scope == 'A' && !it->after)
