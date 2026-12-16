@@ -1046,9 +1046,10 @@ static void mdsync_marker_log(struct Client *link, const char *account,
 
 static void mdsync_pull_key(char *out, const char *account);
 static int mdsync_send_pull(struct Client *link, unsigned long seq,
-                            char scope, const char * const *accounts, int n);
+                            char scope, const char * const *accounts, int n,
+                            const char *fp1);
 static int mdsync_ask_one(struct Client *link, char scope,
-                          const char *account);
+                          const char *account, const char *fp);
 
 /** Send @a account's newest MDSYNC_MAX_MARKERS read markers to @a link as
  * "MR account target ts" (the channel's canonical spelling when the target
@@ -1207,7 +1208,7 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
     if (!metadata_account_floor_in_force(accounts[i])
         || !mdsync_pullback_due(link, accounts[i]))
       continue;
-    mdsync_ask_one(link, 'R', accounts[i]);
+    mdsync_ask_one(link, 'R', accounts[i], NULL);
   }
 }
 
@@ -1366,7 +1367,7 @@ void mdsync_answer_pull_items(struct Client *link, unsigned long seq,
       continue;
     /* Ship 2: asked with a fingerprint, and paged
      * (mdsync_ask_one()). */
-    mdsync_ask_one(link, 'R', items[i].account);
+    mdsync_ask_one(link, 'R', items[i].account, NULL);
   }
 }
 
@@ -1575,11 +1576,15 @@ static void mdsync_ask_fp(char *buf, size_t len, const char *account)
  * @param[in] scope 'A' (rows + markers) or 'R' (rows only).
  * @param[in] accounts Account names to ask about.
  * @param[in] n Number of entries in @a accounts.
+ * @param[in] fp1 NULL, or for a request of one account its fingerprint
+ *   text, already computed (mdsync_ask_fp()): an attach asks every link
+ *   and walks the account once.
  * @return 1 when the request went in the fingerprinted form, 0 when in
  *   the form of bare names, -1 when nothing was sent.
  */
 static int mdsync_send_pull(struct Client *link, unsigned long seq,
-                            char scope, const char * const *accounts, int n)
+                            char scope, const char * const *accounts, int n,
+                            const char *fp1)
 {
   char joined[MD_PULL_MAX_ACCOUNTS * (ACCOUNTLEN + 1 + MD_FP_BUFSIZE)];
   size_t len = 0;
@@ -1599,7 +1604,10 @@ static int mdsync_send_pull(struct Client *link, unsigned long seq,
     size_t flen = 0;
 
     if (items) {
-      mdsync_ask_fp(fp, sizeof(fp), accounts[i]);
+      if (fp1 && n == 1)
+        ircd_strncpy(fp, fp1, sizeof(fp));
+      else
+        mdsync_ask_fp(fp, sizeof(fp), accounts[i]);
       flen = 1 + strlen(fp);
     }
     if (len + (i > 0) + alen + flen >= sizeof(joined))
@@ -1653,10 +1661,11 @@ static struct MdSyncCursor *mdsync_attach_find(struct MdSyncLink *st,
  * last paging from this link spent its turn (deferred), a continuation
  * from where it stopped, rows only, which starts the account's next turn.
  * An account the fingerprinted form cannot carry is asked by name and
- * not noted: its answer never pages.
+ * not noted: its answer never pages.  @a fp: NULL, or the account's
+ * fingerprint text already computed (mdsync_ask_fp()).
  * @return 1 when a request went to @a link. */
 static int mdsync_ask_one(struct Client *link, char scope,
-                          const char *account)
+                          const char *account, const char *fp)
 {
   struct MdSyncLink *st;
   struct MdSyncCursor *c;
@@ -1668,7 +1677,7 @@ static int mdsync_ask_one(struct Client *link, char scope,
     return 0;
   one[0] = account;
   if (!md_pull_account_wire_ok(account) || !(st = mdsync_link_state(link)))
-    return mdsync_send_pull(link, 0, scope, one, 1) >= 0;
+    return mdsync_send_pull(link, 0, scope, one, 1, fp) >= 0;
 
   mdsync_pull_key(key, account);
   c = mdsync_attach_find(st, key, &r);
@@ -1688,7 +1697,7 @@ static int mdsync_ask_one(struct Client *link, char scope,
     c = &st->attach_ask[r].c;
     ircd_strncpy(c->account, key, sizeof(c->account));
   }
-  if (mdsync_send_pull(link, 0, scope, one, 1) < 0)
+  if (mdsync_send_pull(link, 0, scope, one, 1, fp) < 0)
     return 0;
   c->key[0] = '\0';
   c->pages = 1;
@@ -1700,6 +1709,8 @@ static int mdsync_ask_one(struct Client *link, char scope,
 void mdsync_on_attach(struct Client *cptr, const char *account)
 {
   struct DLink *lp;
+  char fp[MD_FP_BUFSIZE];
+  int have_fp = 0;
 
   if (!cptr || !account || !account[0])
     return;
@@ -1730,7 +1741,13 @@ void mdsync_on_attach(struct Client *cptr, const char *account)
      * on the far side reaches the account's own server. */
     if (mdsync_pull_recent(link, account))
       continue;
-    if (mdsync_ask_one(link, 'A', account))
+    /* The account is walked for its fingerprint once, for the first
+     * link that is asked, not once per link. */
+    if (!have_fp) {
+      mdsync_ask_fp(fp, sizeof(fp), account);
+      have_fp = 1;
+    }
+    if (mdsync_ask_one(link, 'A', account, fp))
       mdsync_note_pulled(link, account);
   }
 }
@@ -1901,7 +1918,8 @@ static void mdsync_eob_send_next(struct Client *link, struct MdSyncLink *st)
        i++)
     batch[n++] = st->eob_queue[i].account;
 
-  if (mdsync_send_pull(link, mdsync_eob_next_seq(st), 'A', batch, n) == 1)
+  if (mdsync_send_pull(link, mdsync_eob_next_seq(st), 'A', batch, n, NULL)
+      == 1)
     for (i = 0; i < (unsigned int)n; i++)
       ircd_strncpy(st->eob_asked[i], batch[i], sizeof(st->eob_asked[i]));
   /* Noted as its batch goes, not when it is queued (M2 fix round): an

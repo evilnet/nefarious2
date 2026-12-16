@@ -121,8 +121,10 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
 
 /** What this server holds: "ann" three rows, "big" too many rows for a
  * fingerprint, "err" a store that fails; every other account nothing. */
+static int fp_walks;   /* how many times an account was fingerprinted */
 int metadata_account_fingerprint(const char *account, struct md_fp *out)
 {
+  fp_walks++;
   md_fp_init(out);
   if (!strcmp(account, "ann") || !strcmp(account, "Ann")) {
     out->rows = 3;
@@ -178,7 +180,7 @@ static int setup(void **state)
   cli_from(&user) = &user;          /* MyConnect */
   memset(mdsync_pull_table, 0, sizeof(mdsync_pull_table));
   mdsync_pull_table_used = 0;
-  n_sent = drops = deferrals_said = goes_on_said = ends_said = 0;
+  n_sent = drops = deferrals_said = goes_on_said = ends_said = fp_walks = 0;
   differs_said = completions = 0;
   st = mdsync_link_state(&link_cli);
   assert_non_null(st);
@@ -239,6 +241,35 @@ static void an_attach_asks_with_a_fingerprint(void **state)
   assert_string_equal(sent[2].line, "? 0 A zed=" EMPTY);
 }
 
+/** An attach asks every link with the one fingerprint: the account is
+ * walked once, not once per link. */
+static void an_attach_walks_the_account_once(void **state)
+{
+  static struct Client other;
+  static struct Server other_serv;
+  static struct Connection other_con;
+  static struct DLink other_dl;
+  (void)state;
+
+  memset(&other, 0, sizeof(other));
+  memset(&other_serv, 0, sizeof(other_serv));
+  memset(&other_dl, 0, sizeof(other_dl));
+  cli_serv(&other) = &other_serv;
+  cli_connect(&other) = &other_con;
+  cli_from(&other) = &other;
+  SetIRCv3Aware(&other);
+  other_dl.value.cptr = &other;
+  link_dl.next = &other_dl;
+  mdsync_on_attach(&user, "Ann");
+  link_dl.next = NULL;
+  assert_int_equal(n_sent, 2);
+  assert_string_equal(sent[0].line, "? 0 A Ann=" ANN);
+  assert_string_equal(sent[1].line, "? 0 A Ann=" ANN);
+  assert_ptr_equal(sent[1].to, &other);
+  assert_int_equal(fp_walks, 1);
+  mdsync_link_free(&other);
+}
+
 /** The sweep asks eight accounts to a request, each with its
  * fingerprint; an account the form cannot carry goes alone, by name. */
 static void the_sweep_asks_eight_with_fingerprints(void **state)
@@ -270,7 +301,7 @@ static void the_sweep_asks_eight_with_fingerprints(void **state)
 static void a_pull_back_asks_with_a_fingerprint(void **state)
 {
   (void)state;
-  assert_int_equal(mdsync_ask_one(&link_cli, 'R', "ann"), 1);
+  assert_int_equal(mdsync_ask_one(&link_cli, 'R', "ann", NULL), 1);
   assert_string_equal(sent[0].line, "? 0 R ann=" ANN);
   mdsync_on_pull_more(&link_cli, 0, "ann", "k1");
   assert_int_equal(n_sent, 2);
@@ -533,6 +564,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(an_attach_asks_with_a_fingerprint, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_attach_walks_the_account_once, setup, teardown),
     cmocka_unit_test_setup_teardown(the_sweep_asks_eight_with_fingerprints, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pull_back_asks_with_a_fingerprint, setup, teardown),
     cmocka_unit_test_setup_teardown(an_attach_pull_follows_its_pages, setup, teardown),
