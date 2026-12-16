@@ -18,6 +18,8 @@
  *  - the notice names five, the log every one;
  *  - each server is told once per boot: a relink is quiet, a new server
  *    is named alone;
+ *  - past the names the memory holds, a server is told at every end of
+ *    burst that brings it;
  *  - a fork server joining behind a stock server already linked is told
  *    at its own (relayed) end of burst, with that stock server.
  *
@@ -82,7 +84,7 @@ void sendto_opmask_butone(struct Client *one, unsigned int mask,
 /* A tree of servers                                                   */
 /* ------------------------------------------------------------------ */
 
-#define MAX_SRV 64
+#define MAX_SRV (MDSYNC_LEGACY_TOLD_MAX + 8)    /* more than the memory holds */
 static struct srv {
   struct Client cli;
   struct Server serv;
@@ -252,6 +254,47 @@ static void each_server_is_told_once(void **state)
   assert_non_null(strstr(logged, "new.net (via s.net)"));
 }
 
+/* The memory holds MDSYNC_LEGACY_TOLD_MAX names and is never cleared.  A
+ * server that finds no room in it is not remembered, so it is told again
+ * at every end of burst that brings it: louder, never silent.  The servers
+ * that did fit stay quiet. */
+static void past_the_memory_a_server_is_told_every_time(void **state)
+{
+  struct Client *s = server("s.net", &me, 0);
+  char text[64], last[64];
+  int i, round;
+  (void)state;
+  for (i = 0; i < MDSYNC_LEGACY_TOLD_MAX; i++) {
+    snprintf(last, sizeof(last), "l%03d.net", i);
+    server(last, s, 0);
+  }
+  eob(s);                                       /* fills the memory */
+  assert_int_equal(n_notices, 1);
+  snprintf(text, sizeof(text), "%d servers newly reach",
+           MDSYNC_LEGACY_TOLD_MAX);
+  assert_non_null(strstr(notice, text));
+  assert_int_equal(mdsync_legacy_n_told, MDSYNC_LEGACY_TOLD_MAX);
+  eob(s);                                       /* every one remembered */
+  assert_int_equal(n_notices, 0);
+  assert_int_equal(n_logged, 0);
+
+  server("late1.net", s, 0);                    /* no room for these two */
+  server("late2.net", s, 0);
+  for (round = 0; round < 3; round++) {
+    eob(s);
+    assert_int_equal(n_notices, 1);
+    assert_non_null(strstr(notice, "2 servers newly reach"));
+    assert_non_null(strstr(notice, "late1.net (via s.net)"));
+    assert_non_null(strstr(notice, "late2.net (via s.net)"));
+    assert_int_equal(n_logged, 2);              /* the count, the two names */
+    assert_non_null(strstr(logged, "late1.net (via s.net)"));
+    assert_non_null(strstr(logged, "late2.net (via s.net)"));
+    assert_null(strstr(logged, "l000.net"));    /* the remembered stay quiet */
+    assert_null(strstr(logged, last));
+    assert_int_equal(mdsync_legacy_n_told, MDSYNC_LEGACY_TOLD_MAX);
+  }
+}
+
 /* Fork hub b, stock s behind it, both linked: a fork server joining
  * behind s is told at its own end of burst, relayed through b, with s;
  * the servers behind it too. */
@@ -282,6 +325,7 @@ int main(void)
     cmocka_unit_test_setup(past_five_the_rest_are_counted, setup),
     cmocka_unit_test_setup(the_log_names_every_one, setup),
     cmocka_unit_test_setup(each_server_is_told_once, setup),
+    cmocka_unit_test_setup(past_the_memory_a_server_is_told_every_time, setup),
     cmocka_unit_test_setup(a_fork_server_joining_behind_a_linked_stock_one_is_told,
                            setup),
   };
