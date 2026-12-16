@@ -864,6 +864,8 @@ struct mdsync_marker_arg {
                       *   MDSYNC_MAX_MARKER_VISIT with a row still to
                       *   come: the targets from that one on were not
                       *   looked at. */
+  int failed;   /**< 1 when the store's walk ended in an error: the rows
+                 *   after the last one handed over were not read */
   int slot[MDSYNC_MAX_MARKERS];
   struct mdsync_marker markers[MDSYNC_MAX_MARKERS];
 };
@@ -963,8 +965,10 @@ static int mdsync_marker_log_due(time_t *last, unsigned long *held,
  *    at it either while the account holds that many.
  *  - Every row was read and not every one was sent: how many were read
  *    and how many sent (the newest MDSYNC_MAX_MARKERS at most).
+ *  - The store's walk failed: what it read and sent up to the error,
+ *    and that the rest was not read.
  *
- * Both say how many of the rows read are no marker and could not be
+ * Each says how many of the rows read are no marker and could not be
  * sent (mdsync_marker_cb()): none, unless a server stored one.
  *
  * Each of the two lines is written at most once per link per
@@ -980,8 +984,8 @@ static void mdsync_marker_log(struct Client *link, const char *account,
   struct MdSyncLink *st;
   unsigned long held = 0;
 
-  if (!a->visit_capped && a->visited <= a->count)
-    return;   /* every row read was sent */
+  if (!a->visit_capped && !a->failed && a->visited <= a->count)
+    return;   /* every row was read, and every row read was sent */
 
   /* A link with no state cannot be held back; no link a pull comes from
    * is without (it has a Server block). */
@@ -1009,12 +1013,14 @@ static void mdsync_marker_log(struct Client *link, const char *account,
     return;
   log_write(LS_SYSTEM, L_WARNING, 0,
             "mdsync_answer_pull: not every read marker of account %s was "
-            "sent to %C: %d rows read, %d sent (the newest; an answer "
+            "sent to %C: %d rows read%s, %d sent (the newest; an answer "
             "carries at most %d), %d could not be sent (a target or "
             "timestamp too long) (%lu more such answers to this link not "
             "logged since the last such line)",
-            account, link, a->visited, a->count, MDSYNC_MAX_MARKERS,
-            a->unsendable, held);
+            account, link, a->visited,
+            a->failed ? " before the store's walk failed (the rest was "
+                        "not read)" : "",
+            a->count, MDSYNC_MAX_MARKERS, a->unsendable, held);
 }
 
 /** Minimum gap between two attach-triggered pulls for the SAME account
@@ -1060,8 +1066,12 @@ static void mdsync_send_markers(struct Client *link, const char *account)
   ma->visited = 0;
   ma->unsendable = 0;
   ma->visit_capped = 0;
+  ma->failed = 0;
 
-  metadata_readmarker_foreach(account, mdsync_marker_cb, ma);
+  /* A store error is not the end of the markers: what the walk handed
+   * over is sent, and the log says the rest was not read. */
+  if (metadata_readmarker_foreach(account, mdsync_marker_cb, ma) < 0)
+    ma->failed = 1;
   mdsync_marker_log(link, account, ma);
 
   for (j = 0; j < ma->count; j++) {

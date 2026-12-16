@@ -129,6 +129,8 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
  * with no target and no timestamp, as the store does. */
 static int n_markers;
 static int n_unreadable;
+/** The walk ends in a store error (-1), after the rows it handed over. */
+static int walk_fails;
 static int marker_ts_of(int i);
 static int markers_visited;       /* the rows the walk read */
 
@@ -159,7 +161,7 @@ int metadata_readmarker_foreach(const char *account,
     if (cb(target, ts, arg) != 0)
       break;
   }
-  return markers_visited;
+  return walk_fails ? -1 : markers_visited;
 }
 
 int metadata_account_floor_in_force(const char *account)
@@ -288,6 +290,7 @@ static int setup(void **state)
   n_warned = 0;
   warned[0] = '\0';
   n_unreadable = 0;
+  walk_fails = 0;
   return 0;
 }
 
@@ -609,6 +612,23 @@ static void a_cut_answer_says_how_many_it_read_and_sent(void **state)
   assert_null(strstr(warned, "not looked at"));
 }
 
+/** A store error in the marker walk is not "every marker sent": the
+ * answer still sends the markers the walk handed over, and the log says
+ * the walk failed and the rest was not read. */
+static void a_failed_marker_walk_is_said(void **state)
+{
+  (void)state;
+  link_up(&b);
+  strcpy(cli_name(&b.cli), "b.test");
+  walk_fails = 1;
+  answer("Ann", 10, 0);
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "account Ann"));
+  assert_non_null(strstr(warned, "b.test"));
+  assert_non_null(strstr(warned, "walk failed"));
+  assert_non_null(strstr(warned, "10 rows read"));
+}
+
 /** An answer that sends every marker the account has logs nothing: one
  * marker more than it carries is the first that does. */
 static void a_whole_answer_logs_nothing(void **state)
@@ -775,6 +795,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_answer_sends_the_newest_markers, setup, teardown),
     cmocka_unit_test_setup_teardown(a_stopped_walk_says_what_it_left_out, setup, teardown),
     cmocka_unit_test_setup_teardown(a_cut_answer_says_how_many_it_read_and_sent, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_failed_marker_walk_is_said, setup, teardown),
     cmocka_unit_test_setup_teardown(a_whole_answer_logs_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_that_is_no_marker_counts_against_the_bound, setup, teardown),
     cmocka_unit_test_setup_teardown(rows_that_are_no_marker_are_logged, setup, teardown),
