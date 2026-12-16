@@ -1036,6 +1036,9 @@ process_request(struct wh_conn *conn, const char **msg)
                 if (!acts) {
                     stats.events_received++;
                     stats.events_not_acted++;
+                    /* Never dispatched, so the time is taken here: it is
+                     * a delivery the sender got through all the same. */
+                    stats.last_event_time = (time_t)now;
                     json_decref(root);
                     return 200;
                 }

@@ -155,6 +155,9 @@ struct kc_webhook_stats {
     unsigned long connections_active;
     unsigned long connections_rejected; /* Over max_connections */
     unsigned long bytes_received;
+    /* The last delivery accepted: one handed to the host, or one answered
+     * as an event the host does not act on.  It says the sender reaches
+     * the listener with the right secret, not that anything was done. */
     time_t        last_event_time;
     unsigned long events_rejected_auth;   /* bad or missing signature (or no secret configured) */
     unsigned long events_rejected_realm;  /* realmName differs from ours */

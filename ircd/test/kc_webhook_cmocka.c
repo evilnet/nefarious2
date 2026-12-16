@@ -588,6 +588,37 @@ static void test_event_not_acted_on_takes_no_slot(void **s)
   assert_int_equal(events_seen, 1);                                  /* the delete, not the logins */
 }
 
+/* "Last event" in STATS webhook is how an operator sees that Keycloak
+ * still reaches the listener with the right secret.  An event that is
+ * answered and not acted on is such a delivery too -- with an SPI set to
+ * send every event a login is the commonest one there is -- so it moves the
+ * time, still without taking a place in the replay store.  A delivery that
+ * is refused does not. */
+static void test_event_not_acted_on_moves_last_event(void **s)
+{
+  struct kc_webhook_stats before, st;
+  long long t;
+  char sig[128];
+  (void)s;
+  run_queue();
+  start(0);                              /* a start zeroes the listener's counters */
+  kc_webhook_stats_get(&before);
+  assert_int_equal(before.last_event_time, 0);
+
+  assert_int_equal(post("/", LOGIN_EVENT("login-2"), NULL), 401);    /* no signature */
+  kc_webhook_stats_get(&st);
+  assert_int_equal(st.last_event_time, 0);
+
+  t = (long long)time(NULL);
+  sign(LOGIN_EVENT("login-2"), t, sig, sizeof(sig));
+  assert_int_equal(post("/", LOGIN_EVENT("login-2"), sig), 200);
+  kc_webhook_stats_get(&st);
+  assert_true(st.last_event_time >= (time_t)t);
+  assert_int_equal(st.events_not_acted, 1);
+  assert_int_equal(st.replay_ids, before.replay_ids);
+  assert_int_equal(st.queue_depth, 0);
+}
+
 /* A vhost given as a host name that has an address of each family
  * (localhost: ::1 and 127.0.0.1) is bound on the IPv4 one, where it was
  * before an IPv6 address could be configured: this suite's client, like a
@@ -641,6 +672,7 @@ int main(void)
     cmocka_unit_test(test_content_length_must_be_a_length),
     cmocka_unit_test(test_user_event_subject_is_its_user_id),
     cmocka_unit_test(test_event_not_acted_on_takes_no_slot),
+    cmocka_unit_test(test_event_not_acted_on_moves_last_event),
     cmocka_unit_test(test_host_name_is_bound_on_its_ipv4_address),
     cmocka_unit_test(test_ipv6_literal_is_bound),
     cmocka_unit_test(test_widened_window_does_not_reopen_replay),   /* last: it steps the clock */

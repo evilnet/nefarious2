@@ -950,8 +950,13 @@ void sasl_webhook_report_stats(struct Client *to, const struct StatDesc *sd, cha
              wh_stats.catchup_sent, wh_stats.catchup_received,
              webhook_eventlog_count(),
              webhook_eventlog_oldest() ? (long long)(CurrentTime - webhook_eventlog_oldest()) : 0LL);
+  /* The sign that Keycloak reaches this listener with the right secret:
+   * the last delivery accepted, whether it was acted on or only answered
+   * (an SPI set to send every event delivers a login far more often than
+   * anything this server acts on). */
   if (t.last_event_time)
-    send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, "W :  Last event: %lld s ago",
+    send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+               "W :  Last event: %lld s ago (accepted; acted on or not)",
                (long long)(CurrentTime - t.last_event_time));
 }
 
