@@ -1615,19 +1615,29 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
    * goes on from where it stood, however long it waited: the answer to
    * its first request sends the next batch below; after any other
    * "MD ." that request, its deadline long gone, is passed over at the
-   * next check.  Logged once, as the wait was (eob_waiting is set once
-   * per sweep), with how long the link took: the request went out one
-   * deadline before eob_deadline, which a wait leaves as it was. */
+   * next check.  Said once, where the wait was said: eob_waiting is set
+   * only as the wait's warning and notice go out, so opers who were told
+   * a sweep waits are told when it goes on, and nobody else is told
+   * anything -- at most two notices a sweep.  With how long the link
+   * took: the request went out one deadline before eob_deadline, which
+   * a wait leaves as it was. */
   if (st) {
     st->eob_heard = 1;
     if (st->eob_waiting) {
+      long waited = (long)(CurrentTime - st->eob_deadline) +
+                    MDSYNC_PULL_DEADLINE;
+
       st->eob_waiting = 0;
-      log_write(LS_SYSTEM, L_INFO, 0,
+      /* L_WARNING, as the wait's line: a log that shows one shows both */
+      log_write(LS_SYSTEM, L_WARNING, 0,
                 "metadata sync with %C: an answer came %ld s after its "
                 "sweep's first request - the sweep of %u accounts goes on",
-                link,
-                (long)(CurrentTime - st->eob_deadline) + MDSYNC_PULL_DEADLINE,
-                st->eob_queue_count);
+                link, waited, st->eob_queue_count);
+      sendto_opmask_butone(0, SNO_NETWORK,
+                           "Metadata sync with %C: an answer came %ld s "
+                           "after its sweep's first request; the sweep of "
+                           "%u accounts goes on",
+                           link, waited, st->eob_queue_count);
     }
   }
 
@@ -1660,9 +1670,10 @@ void mdsync_on_pull_end(struct Client *link, unsigned long seq)
  * guess at how slow a linked peer may be cost the rest of the sweep
  * when it was wrong.  The wait is said once per sweep, in the log and
  * to opers on SNO_NETWORK -- eob_waiting is that "said" mark, and a
- * link once heard from never waits again -- and each request passed
- * over is logged.  Timed by CurrentTime, the wall clock, as every ircd
- * timer is: a step of the clock moves a deadline with it. */
+ * link once heard from never waits again -- its end is said once the
+ * same way (mdsync_on_pull_end), and each request passed over is
+ * logged.  Timed by CurrentTime, the wall clock, as every ircd timer
+ * is: a step of the clock moves a deadline with it. */
 static void mdsync_sweep_check(void)
 {
   struct DLink *lp;

@@ -17,8 +17,9 @@
  *    first answer, however late, sends the next batch and the rest of
  *    the queue is asked;
  *  - the link's end frees a waiting sweep's queue;
- *  - a sweep that starts to wait says so once, in the log and to opers;
- *    when it goes on that is logged once, and opers are told no more;
+ *  - a sweep that starts to wait says so once, in the log and to opers,
+ *    and once more when it goes on, with how long the link took: at the
+ *    same log level, and to opers only if they were told of the wait;
  *  - any "MD ." from the link (a stale sequence number, or the 0 that
  *    closes an attach pull) shows it serves pulls, so its first request
  *    is passed over like any other, also once its sweep waits;
@@ -78,26 +79,41 @@ void db_casefold_bytes(char *out, const char *in, size_t len)
 }
 static int warnings;
 static int resume_lines;    /* "... goes on", at any level */
+static int wait_level, resume_level;   /* the level each was logged at */
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
   (void)subsys; (void)flags;
   if (severity == L_WARNING)
     warnings++;
-  if (strstr(fmt, "goes on"))
+  if (strstr(fmt, "waits for it"))
+    wait_level = (int)severity;
+  if (strstr(fmt, "goes on")) {
     resume_lines++;
+    resume_level = (int)severity;
+  }
 }
 
-/** The oper notices: the sweep has one, to SNO_NETWORK. */
-static int wait_notices;
+/** The oper notices: the sweep has two, both to SNO_NETWORK -- it waits,
+ * and it goes on, with the seconds the link took. */
+static int wait_notices, resume_notices;
+static long resume_waited;
 void sendto_opmask_butone(struct Client *one, unsigned int mask,
                           const char *pattern, ...)
 {
   assert_null(one);
   assert_int_equal(mask, SNO_NETWORK);
-  if (!strstr(pattern, "waits for it"))
+  if (strstr(pattern, "waits for it"))
+    wait_notices++;
+  else if (strstr(pattern, "goes on")) {
+    va_list ap;
+    va_start(ap, pattern);
+    (void)va_arg(ap, struct Client *);             /* %C: the link */
+    resume_waited = va_arg(ap, long);              /* %ld: seconds */
+    va_end(ap);
+    resume_notices++;
+  } else
     fail_msg("an oper notice the sweep does not have: %s", pattern);
-  wait_notices++;
 }
 
 static int timers_added;
@@ -164,7 +180,9 @@ static int setup(void **state)
   link_dl.value.cptr = &link_cli;
   me_serv.down = &link_dl;
   n_sent = warnings = resume_lines = 0;
-  wait_notices = 0;
+  wait_level = resume_level = -1;
+  wait_notices = resume_notices = 0;
+  resume_waited = -1;
 
   st = mdsync_link_state(&link_cli);
   assert_non_null(st);
@@ -185,6 +203,10 @@ static int teardown(void **state)
 {
   (void)state;
   assert_int_equal(timers_added, 1);    /* started once, by any sweep */
+  /* opers hear that a sweep goes on only after hearing that it waits,
+   * and whenever the log does */
+  assert_true(resume_notices <= wait_notices);
+  assert_int_equal(resume_notices, resume_lines);
   mdsync_link_free(&link_cli);
   return 0;
 }
@@ -259,6 +281,9 @@ static void a_link_that_never_answers_waits(void **state)
   assert_int_equal(n_sent, 2);
   assert_string_equal(sent[1].first, "acct16");
   assert_int_equal(resume_lines, 1);
+  assert_int_equal(resume_notices, 1);
+  assert_int_equal(resume_waited, 2 * MDSYNC_PULL_DEADLINE);
+  assert_int_equal(resume_level, wait_level);      /* one log shows both */
   assert_int_equal(st->eob_unanswered, 0);         /* answered, not passed */
 }
 
@@ -293,6 +318,8 @@ static void a_silent_link_s_sweep_goes_on_at_its_first_answer(void **state)
   assert_int_equal(n_sent, 2);
   assert_string_equal(sent[1].first, "acct16");
   assert_int_equal(resume_lines, 1);
+  assert_int_equal(resume_notices, 1);
+  assert_int_equal(resume_waited, MDSYNC_PULL_DEADLINE + 24 * 3600L);
 
   CurrentTime += MDSYNC_PULL_DEADLINE - 1;         /* the second's own */
   mdsync_sweep_check();
@@ -305,9 +332,9 @@ static void a_silent_link_s_sweep_goes_on_at_its_first_answer(void **state)
   assert_int_equal(st->eob_deadline, 0);
   assert_int_equal(st->eob_unanswered, 0);
   assert_int_equal(n_sent, 3);
-  assert_int_equal(warnings, 1);
   assert_int_equal(wait_notices, 1);
-  assert_int_equal(resume_lines, 1);
+  assert_int_equal(resume_lines, 1);               /* said once, not at */
+  assert_int_equal(resume_notices, 1);             /* each later answer */
 }
 
 /** A link that never answers holds its queue and is sent nothing more,
@@ -324,6 +351,7 @@ static void a_link_that_never_answers_holds_its_queue(void **state)
   assert_int_equal(warnings, 1);
   assert_int_equal(wait_notices, 1);
   assert_int_equal(resume_lines, 0);
+  assert_int_equal(resume_notices, 0);
 
   queue = (uintptr_t)st->eob_queue;
   state_block = (uintptr_t)st;
@@ -401,8 +429,9 @@ static void a_link_heard_from_passes_its_first_request_over(void **state)
   assert_string_equal(sent[1].first, "acct16");
   assert_int_equal(st->eob_unanswered, 1);
   assert_int_equal(st->eob_waiting, 0);
-  assert_int_equal(wait_notices, 0);               /* it never waited */
-  assert_int_equal(resume_lines, 0);
+  assert_int_equal(wait_notices, 0);               /* it never waited: */
+  assert_int_equal(resume_lines, 0);               /* nothing to pair */
+  assert_int_equal(resume_notices, 0);
 }
 
 /** The same once the sweep waits, however long it has: a stale "MD ."
@@ -420,9 +449,13 @@ static void a_link_heard_from_while_its_sweep_waits_moves_on(void **state)
   mdsync_on_pull_end(&link_cli, sent[0].seq + 1000); /* stale */
   assert_int_equal(n_sent, 1);
   assert_int_equal(resume_lines, 1);
+  assert_int_equal(resume_notices, 1);
+  assert_int_equal(resume_waited, MDSYNC_PULL_DEADLINE + 2 * 3600L);
+  assert_int_equal(resume_level, wait_level);
+  warnings = 0;
   CurrentTime += MDSYNC_PULL_DEADLINE / 4;         /* the next check */
   mdsync_sweep_check();
-  assert_int_equal(warnings, 2);
+  assert_int_equal(warnings, 1);                   /* the pass-over's */
   assert_int_equal(n_sent, 2);
   assert_string_equal(sent[1].first, "acct16");
   assert_int_equal(st->eob_unanswered, 1);

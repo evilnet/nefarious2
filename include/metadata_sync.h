@@ -92,7 +92,8 @@ struct MdSyncLink {
                                       *   sweep waits for one, and that
                                       *   has been said (log, opers) --
                                       *   set once per sweep, cleared
-                                      *   when it goes on (logged) */
+                                      *   when it goes on (said the
+                                      *   same way, once) */
   time_t eob_deadline;             /**< when the outstanding one is
                                       *   passed over if the link has
                                       *   been heard from, or its sweep
@@ -373,9 +374,9 @@ extern void mdsync_on_attach(struct Client *cptr, const char *account);
  * "MD .", and is not asked again by the sweep.  A link that has sent
  * none is sent nothing after its first request: its sweep waits, said
  * once in the log and to opers (SNO_NETWORK), and goes on from where it
- * stood when an "MD ." comes from the link, however late (M6,
- * metadata_sync.c).  No wait ends a sweep: the queue is freed when it
- * has drained, or with the link (mdsync_link_free).
+ * stood when an "MD ." comes from the link, however late, said once the
+ * same way (M6, metadata_sync.c).  No wait ends a sweep: the queue is
+ * freed when it has drained, or with the link (mdsync_link_free).
  * @param[in] link The directly-connected server that just finished its
  *            burst to us.
  */
@@ -393,7 +394,8 @@ extern void mdsync_link_eob(struct Client *link);
  * Any "MD ." from a link that has state, matching or not, marks it as
  * one that serves pulls (eob_heard), so its sweep passes an unanswered
  * first request over rather than waiting on it (M6); a sweep already
- * waiting goes on, which is logged once (L_INFO).
+ * waiting goes on, which is said once as the wait was: one L_WARNING
+ * and one SNO_NETWORK notice, with the seconds the link took.
  * @param[in] link The link whose pull-end this is.
  * @param[in] seq The sequence number it echoed back.
  */
