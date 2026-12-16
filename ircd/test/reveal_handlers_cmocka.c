@@ -9,7 +9,8 @@
  * handler reveals, mints and sends as in the ircd, and the end of a line
  * is the ircd's (sendcmdto_reset_s2s_overrides()).  Only msgq_make() is
  * ours: it formats each line (the real ircd_vsnprintf()) and keeps it.
- * The rest of what the kept code reaches is stubbed below.
+ * The rest of what the kept code reaches is stubbed below; what it names
+ * and never reaches is in reveal_handlers_stubs.c.
  *
  * A watcher with message-tags and server-time is in every channel, so
  * each JOIN, MODE and TOPIC is formatted with its msgid and time; a
@@ -29,7 +30,12 @@
  *    The relay carries a tag only when the line came with one, and then
  *    that one: this release does not tag a CLEARMODE where it starts.
  *  - A hidden member's JOIN stores no row; a QUIT's or a NICK's row is
- *    not stored where the member is hidden or a zombie.
+ *    not stored where the member is hidden or a zombie -- the gate, and
+ *    the two loops that store those rows (the REAL s_misc.c and
+ *    s_user.c): a row where the channel saw the member, none where it
+ *    is hidden.
+ *  - A KICK of a hidden member (the REAL m_kick.c): told to the member's
+ *    device here and to nobody else in the channel, and not stored.
  */
 #include "config.h"
 
@@ -57,6 +63,8 @@
 #include "numeric.h"
 #include "numnicks.h"
 #include "s_conf.h"
+#include "s_misc.h"
+#include "s_user.h"
 #include "send.h"
 #include "struct.h"
 #include "querycmds.h"
@@ -67,6 +75,7 @@
 
 #define MAXLINES 64
 static char lines[MAXLINES][1024];
+static struct Client *line_to[MAXLINES];   /* whom a one-client send made it for */
 static int nlines;
 
 struct MsgBuf *msgq_make(struct Client *dest, const char *format, ...)
@@ -78,6 +87,7 @@ struct MsgBuf *msgq_make(struct Client *dest, const char *format, ...)
     va_start(ap, format);
     ircd_vsnprintf(dest, lines[nlines], sizeof(lines[0]), format, ap);
     va_end(ap);
+    line_to[nlines] = dest;
     nlines++;
   }
   if (!dummy)
@@ -219,10 +229,14 @@ uint64_t history_event_time_ms(struct Client *link)
   return hlc_global()->physical_ms;
 }
 /* No history store, unless a case opens one (store_on): then each row
- * written is kept, by type and msgid; else a row is a failure. */
+ * written is kept, by type, msgid and target; else a row is a failure. */
 static int store_on;
 #define MAXROWS 8
-static struct { enum HistoryMessageType type; char msgid[32]; } rows[MAXROWS];
+static struct {
+  enum HistoryMessageType type;
+  char msgid[32];
+  char target[32];
+} rows[MAXROWS];
 static int nrows;
 int history_is_available(void) { return store_on; }
 void history_format_ms(char *buf, size_t buflen, uint64_t ms) { buf[0] = '\0'; }
@@ -239,6 +253,7 @@ int history_store_message(const char *msgid, const char *timestamp,
   if (nrows < MAXROWS) {
     rows[nrows].type = type;
     ircd_strncpy(rows[nrows].msgid, msgid ? msgid : "", sizeof(rows[0].msgid));
+    ircd_strncpy(rows[nrows].target, target, sizeof(rows[0].target));
     nrows++;
   }
   return 0;
@@ -264,8 +279,11 @@ unsigned int get_sendq(struct Client *cptr) { return 1u << 30; }
 unsigned int deliver_it(struct Client *cptr, struct MsgQ *buf) { return 0; }
 int ws_flush_txrem(struct Client *cptr, unsigned int *wrote_out) { return 0; }
 void update_write(struct Client *cptr) {}
-int exit_client(struct Client *cptr, struct Client *bcptr, struct Client *sptr,
-                const char *comment) { fail(); return 0; }
+/* Wrapped (--wrap): the real exit_client() is in the program too
+ * (s_misc.c), and no case may reach either. */
+int __wrap_exit_client(struct Client *cptr, struct Client *bcptr,
+                       struct Client *sptr, const char *comment)
+{ fail(); return 0; }
 struct ConfItem *find_conf_byhost(struct SLink *lp, const char *host, int statmask)
 { return NULL; }
 
@@ -275,8 +293,9 @@ int find_mark_match(struct Client *sptr, const char *mask) { return 0; }
 const char *find_quarantine(const char *chname) { return NULL; }
 void free_link(struct SLink *lp) {}
 struct Client *get_history(const char *nick, time_t timelimit) { return NULL; }
-int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
-                  char *parv[], int allow_modes) { fail(); return 0; }
+/* Wrapped, as exit_client is: a channel MODE never sets a user's. */
+int __wrap_set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
+                         char *parv[], int allow_modes) { fail(); return 0; }
 void schedule_destruct_event_1m(struct Channel *chptr) {}
 void relocate_channel_restamped(struct Channel *chptr, time_t old_ts) {}
 void relocate_tombstone_marks_changed(struct Channel *chptr) {}
@@ -318,6 +337,18 @@ void remove_destruct_event(struct Channel *chptr) {}
 void schedule_destruct_event_48h(struct Channel *chptr) {}
 void relocate_tombstone_channel_gone(struct Channel *chptr) {}
 int hRemChannel(struct Channel *chptr) { return 0; }
+
+/* What a user's NICK change (set_nick_name) and a face's departure
+ * (exit_face_departs) reach besides: the nick hash, WATCH and the nick
+ * history do nothing here, no connection is in the local table, and
+ * nobody is in a bouncer session. */
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+void check_status_watch(struct Client *sptr, int raw) {}
+void add_history(struct Client *cptr, int still_on) {}
+int hAddClient(struct Client *cptr) { return 0; }
+int hRemClient(struct Client *cptr) { return 0; }
+struct BouncerSession *bounce_session_of_primary(struct Client *c) { return NULL; }
 
 /* ------------------------------------------------------------------ */
 /* Servers, users, channels                                            */
@@ -434,6 +465,7 @@ static int setup(void **state)
   memset(rows, 0, sizeof(rows));
   nlines = nreplies = 0;
   memset(lines, 0, sizeof(lines));
+  memset(line_to, 0, sizeof(line_to));
   sendcmdto_set_inbound_link(NULL);
   sendcmdto_reset_s2s_overrides();
   return 0;
@@ -891,6 +923,219 @@ static void member_event_rows_skip_hidden_and_zombie(void **state)
   assert_false(channel_store_member_wanted(m, 1));
 }
 
+/* ------------------------------------------------------------------ */
+/* The two loops that store a member's QUIT and NICK rows (H9)         */
+/* ------------------------------------------------------------------ */
+
+/** How many rows of @a type the store got for @a chname. */
+static int rows_in(const char *chname, enum HistoryMessageType type)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nrows; i++)
+    if (rows[i].type == type && !strcmp(rows[i].target, chname))
+      n++;
+  return n;
+}
+
+/** @a f in #v, where the channel saw it join, and in #h, hidden (+D);
+ * the watcher, a user of ours, is in both. */
+static void seen_in_v_hidden_in_h(struct fake_client *f)
+{
+  struct Channel *v = chan_new("#v", 0, 0);
+  struct Channel *h = chan_new("#h", MODE_DELJOINS, 0);
+
+  join(v, &watcher, 0);
+  join(h, &watcher, 0);
+  join(v, f, 0);
+  join(h, f, CHFL_DELAYED);
+  store_on = 1;
+}
+
+/** A user of ours leaves under its face (exit_face_departs(), which
+ * stores through store_quit_events(), the one loop every QUIT's rows come
+ * from): #v gets the QUIT's row, under the id its members were shown;
+ * #h, which was not shown the QUIT, gets none. */
+static void quit_row_only_where_the_member_was_seen(void **state)
+{
+  const char *quit_line;
+
+  user_init(&actor, &me, "quitter", "AAB");
+  seen_in_v_hidden_in_h(&actor);
+
+  exit_face_departs(&actor.cli, "gone away");
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(rows_in("#v", HISTORY_QUIT), 1);
+  assert_int_equal(rows_in("#h", HISTORY_QUIT), 0);
+  assert_int_equal(nrows, 1);
+  quit_line = line_with("quitter!", " QUIT :gone away", 0);
+  assert_string_equal(rows[0].msgid, id_of(quit_line));
+}
+
+/** A user of ours changes nick (set_nick_name(), the NICK rows' loop):
+ * a row in #v under the id its members were shown, none in #h. */
+static void nick_row_only_where_the_member_was_seen(void **state)
+{
+  char oldnick[] = "before", newnick[] = "after";
+  char *parv[] = { oldnick, newnick, NULL };
+  const char *nick_line;
+
+  user_init(&actor, &me, "before", "AAB");
+  seen_in_v_hidden_in_h(&actor);
+
+  assert_int_equal(set_nick_name(&actor.cli, &actor.cli, newnick, 2, parv, 0), 0);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_string_equal(cli_name(&actor.cli), "after");
+  assert_int_equal(rows_in("#v", HISTORY_NICK), 1);
+  assert_int_equal(rows_in("#h", HISTORY_NICK), 0);
+  assert_int_equal(nrows, 1);
+  nick_line = line_with("before!", " NICK :after", 0);
+  assert_string_equal(rows[0].msgid, id_of(nick_line));
+}
+
+/** Another server's user changes nick, its line tagged: the same -- the
+ * row in #v, where a member of ours saw it, under the line's id; none in
+ * #h, where this server holds it hidden. */
+static void remote_nick_row_only_where_the_member_was_seen(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  char oldnick[] = "before", newnick[] = "after", ts[] = "1700000100";
+  char *parv[] = { oldnick, newnick, ts, NULL };
+  char event[16], t7[8];
+
+  user_init(&actor, &peer, "before", "AAB");
+  seen_in_v_hidden_in_h(&actor);
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  strcpy(cli_s2s_msgid(&peer), event);
+  cli_s2s_time_ms(&peer) = now;
+  sendcmdto_set_inbound_link(&peer);
+
+  assert_int_equal(set_nick_name(&peer, &actor.cli, newnick, 3, parv, 0), 0);
+  sendcmdto_reset_s2s_overrides();
+  sendcmdto_set_inbound_link(NULL);
+  cli_s2s_msgid(&peer)[0] = '\0';
+  cli_s2s_time_ms(&peer) = 0;
+
+  assert_int_equal(rows_in("#v", HISTORY_NICK), 1);
+  assert_int_equal(rows_in("#h", HISTORY_NICK), 0);
+  assert_int_equal(nrows, 1);
+  assert_string_equal(rows[0].msgid, event);
+}
+
+/* ------------------------------------------------------------------ */
+/* A KICK of a hidden member: its device here is told (H9)             */
+/* ------------------------------------------------------------------ */
+
+/** How many KICK lines were made for @a to alone (a one-client send). */
+static int kicks_made_for(struct fake_client *to)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (line_to[i] == &to->cli && strstr(lines[i], " KICK #c "))
+      n++;
+  return n;
+}
+
+/** How many KICK lines for clients were made in all (not the relay's). */
+static int kicks_made(void)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], " KICK #c "))
+      n++;
+  return n;
+}
+
+/** An op of ours kicks hid1, another server's user still hidden in #c,
+ * whose session has a device here.  The device is told, with the kicker
+ * (shown the hidden member's JOIN first); the channel, which never saw
+ * the member, is told nothing -- no line is made for the watcher -- and
+ * no row is stored. */
+static void kick_of_a_hidden_member_tells_its_device(void **state)
+{
+  struct Membership *hm, *dm, *om;
+  struct Channel *c = clearmode_world(&hm, &dm);
+  char chname[] = "#c", nick[] = "hiddennick", why[] = "out";
+  char *parv[] = { "op", chname, nick, why, NULL };
+  int i, joins = 0;
+
+  user_init(&actor, &me, "op", "AAB");
+  om = join(c, &actor, CHFL_CHANOP);
+  om->oplevel = hm->oplevel = MAXOPLEVEL;
+  store_on = 1;
+
+  m_kick(&actor.cli, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+
+  assert_int_equal(nreplies, 0);
+  assert_int_equal(kicks_made_for(&dev), 1);
+  assert_int_equal(kicks_made_for(&actor), 1);
+  assert_int_equal(kicks_made_for(&watcher), 0);
+  assert_int_equal(kicks_made(), 2);              /* and no line for the channel */
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], "hiddennick!") && strstr(lines[i], " JOIN #c")) {
+      assert_ptr_equal(line_to[i], &actor.cli);
+      joins++;
+    }
+  assert_int_equal(joins, 1);
+  assert_non_null(line_with("ABAAB K #c ACAAC :out", "", 0));   /* the relay */
+  assert_int_equal(nrows, 0);
+  assert_true(IsZombie(hm));
+}
+
+/** The same KICK arriving from the member's server, by an op there: the
+ * device here is told, the channel nothing, and no row is stored. */
+static void relayed_kick_of_a_hidden_member_tells_its_device(void **state)
+{
+  uint64_t now = hlc_wall_clock_ms();
+  struct Membership *hm, *dm, *om;
+  struct Channel *c = clearmode_world(&hm, &dm);
+  char chname[] = "#c", numeric[] = "ACAAC", why[] = "out";
+  char *parv[] = { "remoteop", chname, numeric, why, NULL };
+  char event[16], t7[8];
+  int i;
+
+  user_init(&actor, &peer, "remoteop", "AAB");
+  om = join(c, &actor, CHFL_CHANOP);
+  om->oplevel = hm->oplevel = MAXOPLEVEL;
+  /* ms_kick finds its victim by numeric */
+  SetServerYXX(&peer, &peer, "AC]]]");
+  SetRemoteNumNick(&hid1.cli, numeric);
+  /* the device takes tags: its KICK shows the id it was sent under */
+  CapSet(cli_active(&dev.cli), CAP_MSGTAGS);
+  CapSet(cli_active_own(&dev.cli), CAP_MSGTAGS);
+  store_on = 1;
+  inttobase64_64(t7, now, 7);
+  snprintf(event, sizeof(event), "ACAAB%sAB", t7);
+  strcpy(cli_s2s_msgid(&peer), event);
+  cli_s2s_time_ms(&peer) = now;
+  sendcmdto_set_inbound_link(&peer);
+
+  ms_kick(&peer, &actor.cli, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+  sendcmdto_set_inbound_link(NULL);
+  cli_s2s_msgid(&peer)[0] = '\0';
+  cli_s2s_time_ms(&peer) = 0;
+
+  assert_int_equal(kicks_made_for(&dev), 1);
+  assert_int_equal(kicks_made_for(&watcher), 0);
+  assert_int_equal(kicks_made(), 1);              /* and no line for the channel */
+  for (i = 0; i < nlines; i++)
+    if (line_to[i] == &dev.cli && strstr(lines[i], " KICK #c ")) {
+      assert_non_null(strstr(lines[i], "remoteop!"));
+      assert_non_null(strstr(lines[i], " KICK #c hiddennick :out"));
+      assert_string_equal(id_of(lines[i]), event);
+    }
+  assert_int_equal(nrows, 0);
+  /* its own server's KICK: the member is gone here, not a zombie */
+  assert_null(find_member_link(c, &hid1.cli));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -905,6 +1150,11 @@ int main(void)
     cmocka_unit_test_setup(clearmode_replaced_time_join_before_its_mode, setup),
     cmocka_unit_test_setup(hidden_join_stores_no_row, setup),
     cmocka_unit_test_setup(member_event_rows_skip_hidden_and_zombie, setup),
+    cmocka_unit_test_setup(quit_row_only_where_the_member_was_seen, setup),
+    cmocka_unit_test_setup(nick_row_only_where_the_member_was_seen, setup),
+    cmocka_unit_test_setup(remote_nick_row_only_where_the_member_was_seen, setup),
+    cmocka_unit_test_setup(kick_of_a_hidden_member_tells_its_device, setup),
+    cmocka_unit_test_setup(relayed_kick_of_a_hidden_member_tells_its_device, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

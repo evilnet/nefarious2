@@ -1,0 +1,309 @@
+/*
+ * swap_kick_cmocka.c - the Net Rider KICK of a bouncer swap
+ * (bounce_swap_kick): whom it tells here and whether it stores a row.
+ *
+ * A same-nick swap whose survivor may not be in a channel by its
+ * admission modes makes the face being demoted leave it, as a netjoin's
+ * Net Rider KICK does.  A face the channel saw is kicked before the
+ * channel and the KICK is stored.  A face still hidden (+D) is kicked
+ * before its own connections alone -- the user and its session's devices
+ * here -- and nothing is stored: the channel never saw it join (H9).
+ * Either way the KICK of the survivor goes toward the other servers and
+ * the face leaves the channel.
+ *
+ * This includes the REAL bouncer_session.c, compiled with
+ * -ffunction-sections and linked with --gc-sections, so the program keeps
+ * bounce_swap_kick() and what it calls; and the real m_burst.c, built the
+ * same way, for channel_show_netrider_kick() and channel_kick_hidden().
+ * The send layer, the store and the channel's own code are stubbed below:
+ * each send is counted, not formatted.
+ */
+#include "config.h"
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cmocka.h>
+
+#include "../bouncer_session.c"
+
+/* ------------------------------------------------------------------ */
+/* The ircd around the KICK                                            */
+/* ------------------------------------------------------------------ */
+
+struct Client me, his;
+int log_inassert;
+
+static int msgid_off;
+int feature_bool(enum Feature feat) { return feat == FEAT_MSGID && !msgid_off; }
+void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
+               const char *fmt, ...) {}
+
+/* One event: its id and time. */
+char *generate_msgid(char *buf, size_t buflen)
+{
+  ircd_strncpy(buf, "ABAAAZp6]R57AB", buflen);
+  return buf;
+}
+uint64_t history_event_time_ms(struct Client *link) { return 1794500000000ULL; }
+int64_t presence_event_time(const char *msgid, uint64_t event_ms) { return 0; }
+void presence_set_event_time(int64_t t) {}
+
+static struct Client *inbound;
+struct Client *sendcmdto_inbound_link(void) { return inbound; }
+void sendcmdto_set_inbound_link(struct Client *link) { inbound = link; }
+void sendcmdto_set_client_event(const char *msgid, uint64_t event_ms) {}
+void sendcmdto_set_client_msgid(const char *msgid) {}
+void sendcmdto_set_s2s_tags(uint64_t time_ms, const char *msgid) {}
+void sendcmdto_want_s2s_tags(int want) {}
+
+/* What was sent: the KICK toward the other servers, a line to the whole
+ * channel, and each line to one connection. */
+#define MAXTOLD 8
+static int serv_kicks, chan_kicks, ntold;
+static struct Client *serv_kick_from, *serv_kick_butone;
+static struct Client *told[MAXTOLD];
+
+void sendcmdto_serv_butone(struct Client *from, const char *cmd,
+                           const char *tok, struct Client *one,
+                           const char *pattern, ...)
+{
+  assert_string_equal(cmd, "KICK");
+  serv_kicks++;
+  serv_kick_from = from;
+  serv_kick_butone = one;
+}
+void sendcmdto_channel_butserv_butone(struct Client *from, const char *cmd,
+                                      const char *tok, struct Channel *to,
+                                      struct Client *one, unsigned int skip,
+                                      const char *pattern, ...)
+{
+  assert_string_equal(cmd, "KICK");
+  assert_ptr_equal(from, &his);
+  chan_kicks++;
+}
+void sendcmdto_one_event(struct Client *from, const char *cmd, const char *tok,
+                         struct Client *to, int respond, const char *pattern, ...)
+{
+  assert_string_equal(cmd, "KICK");
+  assert_ptr_equal(from, &his);
+  if (ntold < MAXTOLD)
+    told[ntold++] = to;
+}
+
+static int was_told(struct Client *c)
+{
+  int i;
+
+  for (i = 0; i < ntold; i++)
+    if (told[i] == c)
+      return 1;
+  return 0;
+}
+
+/* The store: the rows asked for. */
+static int kick_rows, kick_row_wanted;
+static char kick_row_victim[NICKLEN + 1], kick_row_msgid[32];
+int channel_store_wanted(const struct Channel *chptr, int ours) { return 1; }
+#ifdef USE_ROCKSDB
+void channel_store_kick(struct Client *src, struct Channel *chptr,
+                        const char *victim, const char *comment,
+                        const char *msgid, uint64_t event_ms, int wanted)
+{
+  assert_ptr_equal(src, &his);
+  assert_string_equal(comment, "Net Rider");
+  kick_rows++;
+  kick_row_wanted = wanted;
+  ircd_strncpy(kick_row_victim, victim, sizeof(kick_row_victim));
+  ircd_strncpy(kick_row_msgid, msgid ? msgid : "", sizeof(kick_row_msgid));
+}
+#endif
+
+/* The channel: a member list, and who was taken off it. */
+struct Membership *find_member_link(struct Channel *chptr,
+                                    const struct Client *cptr)
+{
+  struct Membership *m;
+
+  for (m = chptr->members; m; m = m->next_member)
+    if (m->user == cptr)
+      return m;
+  return NULL;
+}
+static int removed;
+static struct Client *removed_who;
+void remove_user_from_channel(struct Client *cptr, struct Channel *chptr)
+{
+  removed++;
+  removed_who = cptr;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fixtures                                                            */
+/* ------------------------------------------------------------------ */
+
+struct fake_client {
+  struct Client cli;
+  struct Connection con;
+  struct User user;
+};
+
+static struct Connection me_con, far_con;
+static struct Server me_serv, far_serv;
+static struct Client far;                      /* the survivor's server */
+static struct fake_client face, phone, erin, survivor;
+static struct Channel *chan;
+static struct Membership members[3];
+
+static void server_init(struct Client *c, struct Connection *con,
+                        struct Server *serv, const char *name)
+{
+  memset(c, 0, sizeof(*c));
+  memset(con, 0, sizeof(*con));
+  memset(serv, 0, sizeof(*serv));
+  cli_connect(c) = con;
+  con_client(con) = c;
+  cli_serv(c) = serv;
+  strcpy(cli_name(c), name);
+}
+
+static void user_init(struct fake_client *f, struct Client *server,
+                      const char *nick)
+{
+  memset(f, 0, sizeof(*f));
+  cli_user(&f->cli) = &f->user;
+  cli_status(&f->cli) = STAT_USER;
+  f->user.server = server;
+  if (server == &me) {
+    cli_connect(&f->cli) = &f->con;
+    con_client(&f->con) = &f->cli;
+  } else
+    cli_connect(&f->cli) = cli_connect(server);
+  strcpy(cli_name(&f->cli), nick);
+}
+
+static void join(int slot, struct fake_client *f, unsigned int status)
+{
+  struct Membership *m = &members[slot];
+
+  memset(m, 0, sizeof(*m));
+  m->user = &f->cli;
+  m->channel = chan;
+  m->status = status;
+  m->next_member = chan->members;
+  chan->members = m;
+}
+
+/** #sw with erin, the face (its membership @a face_status) and the
+ * face's device here; the survivor is another server's user. */
+static void world(unsigned int face_status)
+{
+  server_init(&me, &me_con, &me_serv, "hub.test");
+  cli_status(&me) = STAT_ME;
+  server_init(&far, &far_con, &far_serv, "leaf.test");
+  cli_status(&far) = STAT_SERVER;
+  his = me;
+
+  user_init(&face, &me, "dave");
+  user_init(&phone, &me, "dave");
+  SetBouncerAlias(&phone.cli);
+  phone.user.alias_primary = &face.cli;
+  user_init(&erin, &me, "erin");
+  user_init(&survivor, &far, "dave");
+
+  free(chan);
+  chan = calloc(1, sizeof(*chan) + sizeof("#sw"));
+  assert_non_null(chan);
+  strcpy(chan->chname, "#sw");
+  join(0, &erin, 0);
+  join(1, &phone, CHFL_ALIAS);
+  join(2, &face, face_status);
+
+  msgid_off = 0;
+  serv_kicks = chan_kicks = ntold = 0;
+  serv_kick_from = serv_kick_butone = NULL;
+  memset(told, 0, sizeof(told));
+  kick_rows = kick_row_wanted = 0;
+  kick_row_victim[0] = kick_row_msgid[0] = '\0';
+  removed = 0;
+  removed_who = NULL;
+  inbound = &far;
+}
+
+/** What every swap kick does, whoever is told here: the KICK of the
+ * survivor, as its own server's, toward every link but the survivor's;
+ * the face off the channel; the inbound link put back. */
+static void assert_kicked_everywhere_else(void)
+{
+  assert_int_equal(serv_kicks, 1);
+  assert_ptr_equal(serv_kick_from, &far);
+  assert_ptr_equal(serv_kick_butone, &survivor.cli);
+  assert_int_equal(removed, 1);
+  assert_ptr_equal(removed_who, &face.cli);
+  assert_ptr_equal(inbound, &far);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cases                                                               */
+/* ------------------------------------------------------------------ */
+
+/** A face the channel saw: the channel is told, nobody one by one, and
+ * the KICK is stored under its msgid. */
+static void a_seen_face_is_kicked_before_the_channel(void **state)
+{
+  world(0);
+  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+
+  assert_int_equal(chan_kicks, 1);
+  assert_int_equal(ntold, 0);
+#ifdef USE_ROCKSDB
+  assert_int_equal(kick_rows, 1);
+  assert_int_equal(kick_row_wanted, 1);
+  assert_string_equal(kick_row_victim, "dave");
+  assert_string_equal(kick_row_msgid, "ABAAAZp6]R57AB");
+#endif
+  assert_kicked_everywhere_else();
+}
+
+/** A face still hidden (+D): its own connections here are told -- the
+ * user and its device -- the channel is not, erin is not, and no row is
+ * stored. */
+static void a_hidden_face_is_kicked_before_its_own_connections(void **state)
+{
+  world(CHFL_DELAYED);
+  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+
+  assert_int_equal(chan_kicks, 0);
+  assert_int_equal(ntold, 2);
+  assert_true(was_told(&face.cli));
+  assert_true(was_told(&phone.cli));
+  assert_false(was_told(&erin.cli));
+  assert_int_equal(kick_rows, 0);
+  assert_kicked_everywhere_else();
+}
+
+/** With msgids off there is no row for a seen face either (as before). */
+static void no_row_without_a_msgid(void **state)
+{
+  world(0);
+  msgid_off = 1;
+  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+
+  assert_int_equal(chan_kicks, 1);
+  assert_int_equal(kick_rows, 0);
+  assert_kicked_everywhere_else();
+}
+
+int main(void)
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(a_seen_face_is_kicked_before_the_channel),
+    cmocka_unit_test(a_hidden_face_is_kicked_before_its_own_connections),
+    cmocka_unit_test(no_row_without_a_msgid),
+  };
+
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
