@@ -66,7 +66,8 @@ extern struct HistoryMessage *hm_merge(struct HistoryMessage *a,
  * caller owns, such as hm_merge's result.
  * @return The cut list. */
 /* ------------------------------------------------------------------ */
-/* A page from rows held in memory (the ephemeral PM ring, issue 215)  */
+/* A page from rows held in memory (a connection's PM ring: issue      */
+/* 215's conversations, and a sender's own sender-only rows)           */
 /* by the rules the store walks follow (history.c): rows ordered by    */
 /* (time, msgid); a selector is a row (time + msgid) or a whole        */
 /* millisecond (a timestamp selector); every selector exclusive.       */

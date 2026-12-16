@@ -835,10 +835,15 @@ struct Client {
    * multi-match the caller interprets, not a single answer. */
   struct SessidLink     cli_sesslink;
 
-  /* Phase C: in-memory PM ring for ephemeral↔ephemeral conversations.
-   * NULL until first insert; freed in ephemeral_purge_session.  Defined
-   * opaque here to avoid pulling chathistory_ephemeral.h everywhere
-   * that includes client.h; full type lives in that header. */
+  /* The connection's in-memory PM history (chathistory_ephemeral.h): the
+   * conversations of two parties without an account, and -- for any
+   * sender, with an account or without -- the rows of the private
+   * messages a recipient's SILENCE kept from being delivered, which only
+   * the sending connection reads.  NULL until first insert; freed at
+   * exit (ephemeral_purge_session), when a bouncer hold closes the
+   * socket (bounce_hold_session) and by free_client.  Defined opaque
+   * here to avoid pulling chathistory_ephemeral.h everywhere that
+   * includes client.h; full type lives in that header. */
   struct EphemeralPmRing *cli_ephemeral_pm;
 };
 
@@ -1093,7 +1098,7 @@ struct Client {
 #define cli_metadata_lastcmd(cli) ((cli)->cli_metadata_lastcmd)
 /** Get metadata command count for current second. */
 #define cli_metadata_cmdcnt(cli)  ((cli)->cli_metadata_cmdcnt)
-/** Get/set the ephemeral PM ring pointer. */
+/** Get/set the connection's in-memory PM ring pointer. */
 #define cli_ephemeral_pm(cli)    ((cli)->cli_ephemeral_pm)
 
 /** Get number of incoming bytes queued for client. */

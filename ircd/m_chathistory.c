@@ -2703,7 +2703,9 @@ static int query_page_complete(struct HistoryRowFilter *hook, int count,
  * ring -- a DM between two parties without an account, never stored
  * (ircd_relay.c store_private_history), keyed by two session ids that no
  * stored pair ever is?  check_history_access admitted the requester by
- * its ring. */
+ * its ring.  Not the ring's other kind of row: a sender-only row belongs
+ * to a stored pair's conversation and joins the store's page
+ * (page_join_sender_rows). */
 static int ring_only_pair(struct Client *sptr, const char *lookup_target)
 {
   return !IsChannelName(lookup_target) && !IsAccount(sptr)
@@ -3889,7 +3891,10 @@ static void targets_push(struct HistoryTarget **list, const char *name, const ch
  * that LATEST returned).  Uncapped: bounded by the requester's own
  * memberships and conversations.  Works for a remote @a rq too (a
  * responder): membership and identity are network-wide; a ring is held
- * by its client's own server alone, which lists it.
+ * by its client's own server alone, which lists it.  The conversations
+ * a requester holds only sender-only rows of are not collected here:
+ * they are joined where its own client is answered (targets_answer),
+ * so a responder never lists one.
  * @return The count, or -1 on a storage error (*out NULL). */
 static int targets_collect(struct Client *rq, uint64_t lo_ms, struct HistoryTarget **out)
 {

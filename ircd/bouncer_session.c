@@ -18175,7 +18175,8 @@ char bounce_burst_stamp_for(struct Client *c, struct Client *link)
  * subsystem that maintains session-anchored state.  No-op for clients
  * whose state is owned by a persistent backing (bouncer-attached
  * accounts continue to hold their state in the bouncer record /
- * account-anchored CFs).
+ * account-anchored CFs), but for the PM ring, which every connection
+ * may have.
  *
  * METADATA state is keyed by Client* (cli_metadata) and freed alongside
  * the Client struct itself, so no explicit purge hook is needed there.
@@ -18188,9 +18189,12 @@ void ephemeral_purge_session(struct Client *cli)
     presence_purge_session(cli_session_id(cli));
     readmarker_ephemeral_purge(cli_session_id(cli));
   }
-  /* Phase C: free the per-Client PM ring.  Safe to call even when the
-   * ring was never allocated (no-op).  Doesn't need cli_session_id
-   * because the ring is keyed by Client* directly. */
+  /* Free the per-Client PM ring: a connection's own, whether or not
+   * the client has an account (a bouncer session's device has one too:
+   * the private messages a recipient's SILENCE kept from being
+   * delivered).  Safe to call even when the ring was never allocated
+   * (no-op).  Doesn't need cli_session_id because the ring is keyed by
+   * Client* directly. */
   chathistory_ephemeral_purge(cli);
 }
 

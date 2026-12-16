@@ -1612,10 +1612,10 @@ extern void generate_sessid(char *buf);
  * each register their cleanup here as those phases land.  Bouncer-
  * backed clients have their persistent state owned by the bouncer
  * record; each subsystem short-circuits in that case based on its
- * own key.
- *
- * Skeleton in Phase A — no consumers yet.  Phases C / D / E fill in
- * the dispatched calls.
+ * own key.  The PM ring is the exception: it is the connection's, with
+ * an account or without (chathistory_ephemeral.h), and is freed for
+ * every client -- here, and where a Client loses its socket without
+ * exiting (bounce_hold_session(), bounce_revive(), free_client()).
  *
  * @param[in] cli Client being exited.
  */

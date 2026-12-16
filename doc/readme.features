@@ -2468,6 +2468,59 @@ target is counted, then answered 461.
 This is separate from the meter (MULTILINE_METER_WINDOW,
 METADATA_BATCH_METER_WINDOW), which never refuses an opening.
 
+EPHEMERAL_HISTORY_BYTES
+ * Type: integer
+ * Default: 65536
+
+The bytes of private-message history one connection may keep in this
+server's memory.  Two kinds of message are kept there and in no history
+store.  Both are kept on the connection's own server only, are sent to
+no other server, and are gone when the connection ends: at its exit, or
+when a bouncer session is held and its socket closes.
+
+ - The conversation of two users who both have no account (with an
+   account on either side the conversation is in the history store).
+   Each party's connection keeps its own copy and reads it with
+   CHATHISTORY.  Not kept under CHATHISTORY_REQUIRE_AUTH, nor when
+   either party opted out of private history.
+
+ - A private message whose recipient silences the sender (SILENCE): a
+   PRIVMSG, a NOTICE, a reaction (a TAGMSG that is not a typing notice)
+   or a multiline batch.  Such a message is answered as if it had been
+   delivered, and is put in no history store, where the user who
+   silenced the sender could read it back.  It is kept for the
+   connection that sent it, so that the sender's own history does not
+   tell either: that connection's CHATHISTORY LATEST, BEFORE, AFTER,
+   AROUND and BETWEEN pages of the conversation show it among the stored
+   messages, in order, under the msgid and time its echo carried, and
+   TARGETS lists the conversation even when it holds nothing else.
+   Nobody else is shown it: not the recipient, not another connection
+   of the sender's account or bouncer session, not a connection made
+   later.  It is kept only where a delivered message would have been
+   stored: a history store on this server, MSGID, CHATHISTORY_STORE and
+   CHATHISTORY_PRIVATE on, not a message to a service; a pair that opted
+   out of private history, or a +Y sender, keeps the gap marker a
+   delivered message leaves.  Of a multiline batch the whole lines that
+   fit one row are kept (4095 bytes, a separator between lines
+   included), and it gets no paste link.  CHATHISTORY SEARCH does not
+   find these messages.  CPRIVMSG and CNOTICE keep none: a delivered
+   one is not stored either.
+
+Both kinds share the one limit, counted per connection, and the oldest
+row is dropped first: a user silenced by many people uses no more than
+this.  A row counts for about 5 KB, however short the message, plus
+the length of its text and tags, so the default keeps a connection's
+newest 12 rows or so.  The setting is read whenever a row is added; lowering
+it drops a connection's rows at its next one.
+
+A value smaller than one row keeps nothing (0 is the plain way to write
+it).  The conversation of two users without an account then has no
+history at all, and a silenced message leaves nothing in its sender's
+history: the sender is answered as before, and can tell the message
+from a delivered one by asking for it (CHATHISTORY AROUND
+msgid=<the echoed id>), or by having sent more silenced messages than
+the limit keeps.
+
 CAP_evilnet_metadata_batch
  * Type: boolean
  * Default: TRUE
