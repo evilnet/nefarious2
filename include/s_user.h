@@ -184,14 +184,17 @@ extern int is_silenced(struct Client *sptr, struct Client *acptr, int ischanmsg)
  * the list holds (*!*@*, or the user's own host), and no list is read.
  * Anything else is is_silenced()'s to judge, with the client handed in:
  * a device that sends is matched as its session's primary there, so the
- * sender's server and the target's judge one face.  A handler on the
- * receiving server hands in the primary for another server's device (a
- * mask is then sent back toward the primary); the sender's server hands
- * in the device, and nothing is sent back for it.  Every private-message
- * path asks this, on the sender's server and on the target's: PRIVMSG
- * and NOTICE (relay_private_refused(), the user@server forms, the
- * receiving relay), a multiline batch, TAGMSG, INVITE and
- * CPRIVMSG/CNOTICE.  Channel messages and web push ask is_silenced().
+ * sender's server and the target's judge one face.  On the receiving
+ * server the PRIVMSG, NOTICE, multiline and TAGMSG handlers hand in the
+ * primary for another server's device (a mask is then sent back toward
+ * the primary); ms_invite() hands in the line's source as it came, with
+ * the same verdict (a mask goes back toward the device's server, naming
+ * the device).  The sender's server hands in the device, and nothing is
+ * sent back for it.  Every private-message path asks this, on the
+ * sender's server and on the target's: PRIVMSG and NOTICE
+ * (relay_private_refused(), the user@server forms, the receiving relay),
+ * a multiline batch, TAGMSG, INVITE and CPRIVMSG/CNOTICE.  Channel
+ * messages and web push ask is_silenced().
  * @param[in] sptr The sender.
  * @param[in] acptr The target user.
  * @return Non-zero when the message is silenced. */
