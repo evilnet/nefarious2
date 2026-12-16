@@ -55,6 +55,7 @@ CMOCKA_TESTPROGS = \
 	history_trim_cmocka \
 	chathistory_presence_cmocka \
 	chathistory_merge_cmocka \
+	chathistory_ephemeral_cmocka \
 	chathistory_recv_cmocka \
 	pm_pair_index_cmocka \
 	cap_line_cmocka \
@@ -207,6 +208,7 @@ DEP_SRC = \
 	history_trim_cmocka.c \
 	chathistory_presence_cmocka.c \
 	chathistory_merge_cmocka.c \
+	chathistory_ephemeral_cmocka.c \
 	chathistory_recv_cmocka.c \
 	pm_pair_index_cmocka.c \
 	cap_line_cmocka.c \
@@ -513,6 +515,18 @@ chathistory_presence_cmocka: $(CHATHISTORY_PRESENCE_CMOCKA_OBJS)
 CHATHISTORY_MERGE_CMOCKA_OBJS = chathistory_merge_cmocka.o test_stub.o ../chathistory_merge.o ../ircd_alloc.o ../ircd_string.o
 chathistory_merge_cmocka: $(CHATHISTORY_MERGE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_MERGE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# chathistory_ephemeral tests - the in-memory PM ring of a connection and
+# the sender-only rows it holds (a private message its recipient's SILENCE
+# kept from being delivered, remembered for the sender's connection
+# alone): where a row is kept, who reads it, the page cut, the byte cap.
+# Links the REAL ../chathistory_ephemeral.o and ../chathistory_merge.o;
+# the clients, the feature value and the PM identity are the suite's.
+CHATHISTORY_EPHEMERAL_CMOCKA_OBJS = chathistory_ephemeral_cmocka.o test_stub.o \
+	../chathistory_ephemeral.o ../chathistory_merge.o ../ircd_alloc.o \
+	../ircd_string.o ../ircd_snprintf.o
+chathistory_ephemeral_cmocka: $(CHATHISTORY_EPHEMERAL_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_EPHEMERAL_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # chathistory_recv tests - receive windows (W5 Task 8): what a peer
 # relationship has already received of one channel's history

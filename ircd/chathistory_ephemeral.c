@@ -13,12 +13,15 @@
  * GNU General Public License for more details.
  */
 /** @file
- * @brief In-memory PM ring for ephemeral↔ephemeral conversations.
+ * @brief In-memory PM ring of a connection: the conversation of two
+ *   parties without an account, and the sender-only rows of a private
+ *   message its recipient's SILENCE kept from being delivered.
  */
 #include "config.h"
 
 #include "chathistory_ephemeral.h"
 
+#include "chathistory_merge.h"
 #include "client.h"
 #include "history.h"
 #include "ircd_alloc.h"
@@ -32,10 +35,11 @@
 #include <stddef.h>
 #include <string.h>
 
-/** Conservative per-Client byte cap floor.  Even with a misconfigured
- * FEAT_EPHEMERAL_HISTORY_BYTES we keep enough space for at least a
- * couple of messages, otherwise insertion would drop entries faster
- * than it can add them and the ring would always be empty. */
+/** The least EPHEMERAL_HISTORY_BYTES is read as.  One entry is larger
+ * than this (its text and tag buffers are in the entry), and an entry
+ * that does not fit the cap is not kept: a setting below one entry's
+ * size -- 0 is the plain way to write it -- leaves every ring empty,
+ * which is how the ring is switched off. */
 #define EPHEMERAL_RING_MIN_BYTES 2048u
 
 static size_t ring_byte_cap(void)
@@ -156,6 +160,23 @@ static struct EphemeralPmEntry *make_entry(struct Client *sender,
   return e;
 }
 
+/** Put the row of @a sender's message to @a recipient, two parties
+ * without an account, on @a holder's ring (one of the two, and ours). */
+static void pair_row_put(struct Client *holder, struct Client *sender,
+                         struct Client *recipient, const char *text,
+                         enum HistoryMessageType type, const char *msgid,
+                         const char *timestamp, const char *client_tags)
+{
+  struct EphemeralPmEntry *e =
+      make_entry(sender, recipient, text, type, msgid, timestamp, client_tags);
+
+  if (e) {
+    struct EphemeralPmRing *r = ring_get(holder);
+    if (r) ring_append(r, e);
+    else   MyFree(e);
+  }
+}
+
 void chathistory_ephemeral_store_pair(struct Client *sender,
                                        struct Client *recipient,
                                        const char *text,
@@ -176,26 +197,91 @@ void chathistory_ephemeral_store_pair(struct Client *sender,
    * sides are local we allocate two entries rather than aliasing one
    * (a shared entry would be a use-after-free hazard when one side
    * hits the cap and frees while the other still references it). */
-  if (MyConnect(sender)) {
-    struct EphemeralPmEntry *e =
-        make_entry(sender, recipient, text, type, msgid, timestamp, client_tags);
-    if (e) {
-      struct EphemeralPmRing *r = ring_get(sender);
-      if (r) ring_append(r, e);
-      else   MyFree(e);
-    }
-  }
+  if (MyConnect(sender))
+    pair_row_put(sender, sender, recipient, text, type, msgid, timestamp,
+                 client_tags);
   /* A DM to yourself: one ring, one copy (it was appended twice, and
    * replayed twice). */
-  if (MyConnect(recipient) && recipient != sender) {
-    struct EphemeralPmEntry *e =
-        make_entry(sender, recipient, text, type, msgid, timestamp, client_tags);
-    if (e) {
-      struct EphemeralPmRing *r = ring_get(recipient);
-      if (r) ring_append(r, e);
-      else   MyFree(e);
-    }
-  }
+  if (MyConnect(recipient) && recipient != sender)
+    pair_row_put(recipient, sender, recipient, text, type, msgid, timestamp,
+                 client_tags);
+}
+
+void chathistory_ephemeral_store_silenced(struct Client *sender,
+                                          struct Client *recipient,
+                                          const char *text,
+                                          enum HistoryMessageType type,
+                                          const char *msgid,
+                                          const char *timestamp,
+                                          const char *client_tags)
+{
+  if (!sender || !recipient || !text || !msgid || !timestamp)
+    return;
+  /* The recipient never saw it: its ring gets nothing, here or on its
+   * own server (nothing was sent there). */
+  if (MyConnect(sender))
+    pair_row_put(sender, sender, recipient, text, type, msgid, timestamp,
+                 client_tags);
+}
+
+/** How much of the multiline body @a content (lines joined by \x1F) an
+ * entry keeps: all of it when it fits, else its whole lines that do --
+ * never a cut line (the first line is cut only when it alone is too long,
+ * which a line off the wire never is). */
+static size_t multiline_keep(const char *content)
+{
+  size_t len = strlen(content), max = HISTORY_CONTENT_LEN - 1, cut;
+
+  if (len <= max)
+    return len;
+  for (cut = max; cut > 0 && content[cut] != '\x1F'; cut--)
+    ;
+  return cut ? cut : max;
+}
+
+void chathistory_sender_remember(struct Client *sender, const char *pair,
+                                 const char *original_target,
+                                 const char *sender_mask, const char *account,
+                                 enum HistoryMessageType type,
+                                 const char *content, const char *client_tags,
+                                 const char *msgid, const char *timestamp)
+{
+  struct EphemeralPmEntry *e;
+  struct EphemeralPmRing *r;
+  size_t keep, bytes;
+
+  if (!sender || !MyConnect(sender) || !pair || !*pair || !sender_mask
+      || !msgid || !*msgid || !timestamp || !*timestamp)
+    return;
+  if (!content)
+    content = "";
+  if (!client_tags)
+    client_tags = "";
+  keep = type == HISTORY_MULTILINE ? multiline_keep(content) : strlen(content);
+  if (keep > HISTORY_CONTENT_LEN - 1)
+    keep = HISTORY_CONTENT_LEN - 1;
+  /* The same accounting as a pair's row (entry_bytes), on what is kept. */
+  bytes = sizeof(struct EphemeralPmEntry) + keep + strlen(client_tags);
+  if (bytes > ring_byte_cap())
+    return;
+  if (!(r = ring_get(sender)))
+    return;
+
+  e = (struct EphemeralPmEntry *)MyCalloc(1, sizeof(*e));
+  e->sender_only = 1;
+  ircd_strncpy(e->msgid, msgid, sizeof(e->msgid));
+  ircd_strncpy(e->timestamp, timestamp, sizeof(e->timestamp));
+  ircd_strncpy(e->target, pair, sizeof(e->target));
+  ircd_strncpy(e->original_target, original_target ? original_target : "",
+               sizeof(e->original_target));
+  ircd_strncpy(e->sender, sender_mask, sizeof(e->sender));
+  ircd_strncpy(e->account, account ? account : "", sizeof(e->account));
+  e->type = type;
+  memcpy(e->content, content, keep);
+  e->content[keep] = '\0';
+  ircd_strncpy(e->client_tags, client_tags, sizeof(e->client_tags));
+  e->bytes = bytes;
+  ring_append(r, e);
 }
 
 /** Allocate a HistoryMessage and copy fields from a ring entry.
@@ -215,9 +301,67 @@ static struct HistoryMessage *entry_to_history(const struct EphemeralPmEntry *e)
   m->type = e->type;
   ircd_strncpy(m->content, e->content, sizeof(m->content) - 1);
   ircd_strncpy(m->client_tags, e->client_tags, sizeof(m->client_tags) - 1);
-  /* account, dyn_content, raw_content all stay zero — ephemeral
-   * conversations have no account anchor and no multiline carrier. */
+  /* The sender's account: empty for a pair's row (neither party has
+   * one), the sender's own for a sender-only row.  dyn_content and
+   * raw_content stay zero: the ring has no multiline carrier, and a
+   * sender-only multiline row's lines are inline (send_history_message
+   * splits a HISTORY_MULTILINE row's content either way). */
+  ircd_strncpy(m->account, e->account, sizeof(m->account));
   return m;
+}
+
+/** Copies of @a cli's sender-only rows of @a pair whose type @a type_mask
+ * lets through, in ring order, on *@a head. */
+static void sender_rows_of(struct Client *cli, const char *pair,
+                           unsigned int type_mask, struct HistoryMessage **head)
+{
+  struct EphemeralPmRing *r = cli_ephemeral_pm(cli);
+  struct EphemeralPmEntry *e;
+  struct HistoryMessage **tail = head, *m;
+
+  *head = NULL;
+  for (e = r ? r->head : NULL; e; e = e->next) {
+    if (!e->sender_only || 0 != ircd_strcmp(e->target, pair)
+        || !history_type_wanted(type_mask, e->type))
+      continue;
+    if (!(m = entry_to_history(e)))
+      break;
+    *tail = m;
+    tail = &m->next;
+  }
+}
+
+int chathistory_sender_rows(struct Client *cli, const char *pair,
+                            unsigned int type_mask, enum hm_page_op op,
+                            const struct hm_pos *p1, const struct hm_pos *p2,
+                            int limit, struct HistoryMessage **out,
+                            int *complete)
+{
+  struct HistoryMessage *rows = NULL;
+  int count = 0, done = 1;
+
+  if (out)
+    *out = NULL;
+  if (complete)
+    *complete = 1;
+  if (!cli || !pair || !out || !MyConnect(cli))
+    return 0;
+  /* A subcommand without the selector it is cut by reads nothing. */
+  if (((op == HM_PAGE_BEFORE || op == HM_PAGE_AFTER || op == HM_PAGE_AROUND
+        || op == HM_PAGE_BETWEEN) && !p1)
+      || (op == HM_PAGE_BETWEEN && !p2))
+    return 0;
+
+  /* This connection's own ring, and nothing else: the ring is found by
+   * the Client, never by an account or a session id, so another
+   * connection of the same user reads its own. */
+  sender_rows_of(cli, pair, type_mask, &rows);
+  if (!rows)
+    return 0;
+  *out = hm_page_select(rows, op, p1, p2, limit, &count, &done);
+  if (complete)
+    *complete = done;
+  return count;
 }
 
 int chathistory_ephemeral_rows(struct Client *cli,
@@ -244,7 +388,7 @@ int chathistory_ephemeral_rows(struct Client *cli,
 
   for (e = r->head; e; e = e->next) {
     struct HistoryMessage *m;
-    if (0 != ircd_strcmp(e->target, canonical_target))
+    if (e->sender_only || 0 != ircd_strcmp(e->target, canonical_target))
       continue;
     m = entry_to_history(e);
     if (!m)
@@ -271,14 +415,16 @@ int chathistory_ephemeral_has_target(struct Client *cli,
   if (!r)
     return 0;
   for (e = r->head; e; e = e->next) {
-    if (0 == ircd_strcmp(e->target, canonical_target))
+    if (!e->sender_only && 0 == ircd_strcmp(e->target, canonical_target))
       return 1;
   }
   return 0;
 }
 
-int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
-                                  struct HistoryTarget **out)
+/** The pairs of @a cli's ring of one kind (@a sender_only), each at its
+ * newest entry, above @a lo_ms. */
+static int ring_targets(struct Client *cli, uint64_t lo_ms,
+                        struct HistoryTarget **out, int sender_only)
 {
   struct EphemeralPmRing *r;
   struct EphemeralPmEntry *e;
@@ -297,6 +443,8 @@ int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
    * cap per client) and its pairs fewer, so a list walk per entry is
    * fine. */
   for (e = r->head; e; e = e->next) {
+    if (!e->sender_only != !sender_only)
+      continue;
     for (t = list; t; t = t->next)
       if (0 == ircd_strcmp(t->target, e->target))
         break;
@@ -323,6 +471,22 @@ int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
       MyFree(t);
   }
   return n;
+}
+
+int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
+                                  struct HistoryTarget **out)
+{
+  return ring_targets(cli, lo_ms, out, 0);
+}
+
+int chathistory_sender_targets(struct Client *cli, uint64_t lo_ms,
+                               struct HistoryTarget **out)
+{
+  if (out)
+    *out = NULL;
+  if (!cli || !MyConnect(cli))
+    return 0;
+  return ring_targets(cli, lo_ms, out, 1);
 }
 
 void chathistory_ephemeral_purge(struct Client *cli)

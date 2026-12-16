@@ -4,14 +4,28 @@
  * IRC - Internet Relay Chat, include/chathistory_ephemeral.h
  * Copyright (C) 2026 Nefarious Development Team
  *
- * In-memory PM ring for ephemeral↔ephemeral conversations.  When neither
- * party of a PM has an account, the LMDB-backed store is skipped (no
- * durable anchor) and the message is instead appended to a per-Client
- * ring on both ends.  Queried by CHATHISTORY for ephemeral senders;
- * freed on exit_client via ephemeral_purge_session.
+ * In-memory PM ring, one per local Client.  It holds two kinds of row:
  *
- * Authed↔authed and authed↔ephemeral PMs continue to use the LMDB path
- * (with Phase 5a's sessid-tag participant check) and are unaffected.
+ *  - The conversation of two parties without an account.  Such a pair has
+ *    no durable anchor, so the history store is skipped and each message
+ *    is appended to the ring of both ends (chathistory_ephemeral_store_
+ *    pair).  CHATHISTORY pages it from the requester's own ring.
+ *
+ *  - A sender-only row: a private message its recipient's SILENCE kept
+ *    from being delivered, of a pair whose delivered messages are in the
+ *    history store (at least one party has an account).  The sender is
+ *    answered as if it had been delivered, so its own history must show
+ *    it too, and nobody else's may: the row is kept for the sender's
+ *    connection alone (chathistory_sender_remember), under the pair key,
+ *    msgid and time a stored row would have, and CHATHISTORY shows it to
+ *    that connection merged into the store's rows (chathistory_sender_
+ *    rows, chathistory_sender_targets).  It never reaches the store, the
+ *    recipient, another connection of the sender or another server.
+ *
+ * Both kinds share one byte cap per client (EPHEMERAL_HISTORY_BYTES,
+ * oldest evicted first) and go when the connection does: at exit, and
+ * when a bouncer session's primary is held (the Client stays as a ghost
+ * and may get another socket; chathistory_ephemeral_purge).
  */
 
 #ifndef INCLUDED_history_h
@@ -27,12 +41,18 @@
 #include "client.h"       /* PM_PAIRKEY_BUFSIZE */
 #endif
 
+#ifndef INCLUDED_chathistory_merge_h
+#include "chathistory_merge.h"   /* enum hm_page_op, struct hm_pos */
+#endif
+
 struct Client;
 
 /** Single ring entry — same fields as we'd populate in a HistoryMessage
  * at query time.  Capped at HISTORY_CONTENT_LEN to match the LMDB
- * record cap; multiline isn't supported here (an ephemeral session
- * doesn't have multiline persistence backing it). */
+ * record cap.  There is no multiline storage here: a conversation of two
+ * parties without an account keeps no multiline batch at all, and a
+ * sender-only multiline row keeps as many whole lines of its body as fit
+ * the entry (chathistory_sender_remember). */
 struct EphemeralPmEntry {
   struct EphemeralPmEntry *next;       /**< Singly-linked, oldest-first */
   char  msgid[HISTORY_MSGID_LEN];
@@ -40,6 +60,11 @@ struct EphemeralPmEntry {
   char  target[PM_PAIRKEY_BUFSIZE];    /**< Canonical identity pair-key */
   char  original_target[CHANNELLEN + 1]; /**< Receiver nick at send time */
   char  sender[HISTORY_SENDER_LEN];    /**< nick!user@host */
+  char  account[ACCOUNTLEN + 1];       /**< Sender's account ("" for none) */
+  /** A sender-only row: it stands in, for this connection alone, for the
+   * store row a delivered message of the pair would have.  0: a row of a
+   * conversation the ring itself holds (two parties without an account). */
+  unsigned char sender_only;
   enum HistoryMessageType type;
   char  content[HISTORY_CONTENT_LEN];
   char  client_tags[512];
@@ -66,6 +91,79 @@ extern void chathistory_ephemeral_store_pair(struct Client *sender,
                                               const char *timestamp,
                                               const char *client_tags);
 
+/** chathistory_ephemeral_store_pair() for a message the recipient's
+ * SILENCE kept from being delivered: the conversation's row goes on the
+ * @a sender's ring alone (a local sender), never on the recipient's. */
+extern void chathistory_ephemeral_store_silenced(struct Client *sender,
+                                                 struct Client *recipient,
+                                                 const char *text,
+                                                 enum HistoryMessageType type,
+                                                 const char *msgid,
+                                                 const char *timestamp,
+                                                 const char *client_tags);
+
+/* ------------------------------------------------------------------ */
+/* Sender-only rows.  The three functions below are the only way in    */
+/* and out: whoever stores such rows elsewhere later (a table for a    */
+/* sender with an account) changes these and nothing that calls them.  */
+/* ------------------------------------------------------------------ */
+
+/** Remember, for @a sender's connection alone, a private message that was
+ * not delivered because its recipient silences @a sender.  The row is
+ * what the history store would have been given for the delivered message
+ * (ircd_relay.c store_silenced_private_history builds it): @a pair the
+ * conversation's pair key, @a original_target the recipient's nick,
+ * @a sender_mask nick!user@host, @a account the sender's ("" or NULL for
+ * none), @a client_tags as stored (the server's own session tags
+ * included; stripped on playback), @a msgid and @a timestamp the ones the
+ * sender's echo carried.  A HISTORY_GAP row has no content.  A
+ * HISTORY_MULTILINE row's @a content is its lines joined by \x1F; when
+ * that is longer than an entry holds, the whole lines that fit are kept
+ * (the ring has no multiline storage).  Nothing is kept for a client that
+ * is not ours, or when one entry does not fit EPHEMERAL_HISTORY_BYTES. */
+extern void chathistory_sender_remember(struct Client *sender,
+                                        const char *pair,
+                                        const char *original_target,
+                                        const char *sender_mask,
+                                        const char *account,
+                                        enum HistoryMessageType type,
+                                        const char *content,
+                                        const char *client_tags,
+                                        const char *msgid,
+                                        const char *timestamp);
+
+/** @a cli's own sender-only rows of the conversation @a pair, cut as one
+ * CHATHISTORY page by the store's rules (hm_page_select: @a op, its
+ * selectors @a p1 and @a p2 -- NULL for none --, @a limit), after the
+ * rows of a type outside @a type_mask (0: every type) are left out, as
+ * inside a store walk.  Only @a cli's own connection is read: never
+ * another client's rows, whatever its account or session.
+ * @param[out] out The page, ascending (history_free_messages); NULL when
+ *   empty.
+ * @param[out] complete 1 when nothing lies beyond the page in its
+ *   direction (for AROUND: on either side).
+ * @return The number of rows in *@a out. */
+extern int chathistory_sender_rows(struct Client *cli, const char *pair,
+                                   unsigned int type_mask,
+                                   enum hm_page_op op,
+                                   const struct hm_pos *p1,
+                                   const struct hm_pos *p2, int limit,
+                                   struct HistoryMessage **out,
+                                   int *complete);
+
+/** The conversations @a cli has sender-only rows of, for CHATHISTORY
+ * TARGETS: one HistoryTarget per pair key whose newest such row is later
+ * than @a lo_ms (epoch ms), stamped with that row's time.  *@a out is a
+ * new list the caller frees with history_free_targets.
+ * @return The number of targets. */
+extern int chathistory_sender_targets(struct Client *cli, uint64_t lo_ms,
+                                      struct HistoryTarget **out);
+
+/* ------------------------------------------------------------------ */
+/* The conversation of two parties without an account (never a         */
+/* sender-only row: the readers below skip those).                     */
+/* ------------------------------------------------------------------ */
+
 /** Append a copy of EVERY entry of @a cli's ring whose target matches
  * @a canonical_target to *@a result_head, in ring (delivery) order;
  * returns how many.  The caller cuts the page (hm_page_select: the
@@ -90,7 +188,8 @@ extern int chathistory_ephemeral_has_target(struct Client *cli,
 extern int chathistory_ephemeral_targets(struct Client *cli, uint64_t lo_ms,
                                          struct HistoryTarget **out);
 
-/** Free @a cli's ring and detach it from the Client.  Idempotent. */
+/** Free @a cli's ring, both kinds of row, and detach it from the Client.
+ * Idempotent. */
 extern void chathistory_ephemeral_purge(struct Client *cli);
 
 #endif /* INCLUDED_chathistory_ephemeral_h */
