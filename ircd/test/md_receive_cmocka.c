@@ -1,6 +1,7 @@
 /*
- * md_receive_cmocka.c - the stamped account receiver (MD =account,
- * ms_metadata_stamped()) against a peer's clock (M5):
+ * md_receive_cmocka.c - the stamped receivers (MD =account,
+ * ms_metadata_stamped(); MD %#channel, ms_metadata_channel_stamped())
+ * against a peer's clock (M5):
  *
  *  - a row up to twice HLC_MAX_FORWARD_MS ahead of our wall clock (a
  *    writer that adopted a peer the bound fast, seen from a server behind
@@ -171,6 +172,75 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
   relayed = v->st;
 }
 
+/* The channel receiver's side: one channel, its merge and its relay
+ * recorded as the account's are. */
+static struct Channel *chan;
+struct Channel *hSeekChannel(const char *name)
+{
+  return (chan && !strcmp(name, chan->chname)) ? chan : NULL;
+}
+int metadata_burst_lost(struct Client *cptr, struct Channel *chptr)
+{
+  (void)cptr; (void)chptr;
+  return 0;
+}
+int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
+                                    const struct md_version *in,
+                                    struct md_stamp *floor)
+{
+  (void)chptr; (void)key; (void)in; (void)floor;
+  return 0;
+}
+int metadata_channel_get_version(struct Channel *chptr, const char *key,
+                                 struct md_version *out, char *valbuf,
+                                 size_t vlen)
+{
+  (void)chptr; (void)key; (void)out; (void)valbuf; (void)vlen;
+  return 1;   /* no row */
+}
+int metadata_channel_merge(struct Channel *chptr, const char *key,
+                           const struct md_version *in, int *old_vis)
+{
+  (void)chptr; (void)key;
+  merges++;
+  merged = in->st;
+  if (old_vis)
+    *old_vis = in->vis;
+  return 1;
+}
+void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
+                                     struct Client *butone, const char *chname,
+                                     const char *key,
+                                     const struct md_version *v)
+{
+  (void)src; (void)chname; (void)key;
+  if (one)
+    return;
+  relays++;
+  relay_butone = butone;
+  relayed = v->st;
+}
+/* Telling the channel's subscribers (the real
+ * metadata_notify_subscribers_change()): nobody is connected here. */
+struct Client *GlobalClientList;
+struct Client *LocalClientArray[MAXCONNECTIONS];
+int HighestFd = -1;
+struct Membership *find_member_link(struct Channel *chptr,
+                                    const struct Client *cptr)
+{ (void)chptr; (void)cptr; return NULL; }
+struct Membership *find_channel_member(struct Client *cptr,
+                                       struct Channel *chptr)
+{ (void)cptr; (void)chptr; return NULL; }
+struct Client *hSeekClient(const char *name, int TMask)
+{ (void)name; (void)TMask; return NULL; }
+int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
+                            struct Channel *chptr, int visibility)
+{ (void)viewer; (void)owner; (void)chptr; (void)visibility; return 0; }
+int metadata_sub_check(struct Client *cptr, const char *key)
+{ (void)cptr; (void)key; return 0; }
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{ (void)to; (void)pattern; }
+
 static int warnings;
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
@@ -237,6 +307,56 @@ static void a_row_65s_ahead_is_taken_and_relayed(void **state)
   assert_int_equal(md_stamp_cmp(&relayed, &st), 0);
 }
 
+/** Hand the channel receiver one whole row
+ * "MD %#chan <stamp> topicx * :value". */
+static void receive_channel(const struct md_stamp *st)
+{
+  char stamp[MD_STAMP_BUFSIZE + 1];
+  char target[] = "%#chan";
+  char key[] = "topicx";
+  char flags[] = "*";
+  char value[] = "peer";
+  char *parv[7];
+
+  assert_true(md_stamp_format(stamp, sizeof(stamp), st) > 0);
+  parv[0] = "MD";
+  parv[1] = target;
+  parv[2] = stamp;
+  parv[3] = key;
+  parv[4] = flags;
+  parv[5] = value;
+  parv[6] = NULL;
+  assert_int_equal(ms_metadata_channel_stamped(&link_cli, &origin, 6, parv,
+                                               target), 0);
+}
+
+/* The same row for a channel: the channel receiver takes it under its
+ * own stamp and relays it to every link but the one it came from; one
+ * past twice the bound is dropped there too, with a warning. */
+static void a_channel_row_65s_ahead_is_taken_and_relayed(void **state)
+{
+  struct md_stamp st = { wall_ms + 65000, 3, 9 };
+  struct md_stamp past = { wall_ms + 120001, 0, 9 };
+
+  (void)state;
+  chan = calloc(1, sizeof(*chan) + sizeof("#chan"));
+  strcpy(chan->chname, "#chan");
+  receive_channel(&st);
+  assert_int_equal(merges, 1);
+  assert_int_equal(md_stamp_cmp(&merged, &st), 0);
+  assert_int_equal(relays, 1);
+  assert_ptr_equal(relay_butone, &link_cli);
+  assert_int_equal(md_stamp_cmp(&relayed, &st), 0);
+  assert_int_equal(warnings, 0);
+
+  receive_channel(&past);
+  assert_int_equal(merges, 1);
+  assert_int_equal(relays, 1);
+  assert_int_equal(warnings, 1);
+  free(chan);
+  chan = NULL;
+}
+
 /* Past twice the bound: a clock gone wrong, dropped and not relayed. */
 static void a_row_past_twice_the_bound_is_dropped(void **state)
 {
@@ -279,6 +399,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(a_row_65s_ahead_is_taken_and_relayed, setup),
+    cmocka_unit_test_setup(a_channel_row_65s_ahead_is_taken_and_relayed, setup),
     cmocka_unit_test_setup(a_row_past_twice_the_bound_is_dropped, setup),
     cmocka_unit_test_setup(a_row_with_no_successor_is_dropped, setup),
   };
