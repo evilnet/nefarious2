@@ -88,8 +88,20 @@ int metadata_account_get(const char *account, const char *key, char *value)
   value[1] = '\0';
   return 0;
 }
+/* The last line logged, kept when a case asks (log_kept). */
+static int log_kept;
+static char last_log[512];
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
-               const char *fmt, ...) {}
+               const char *fmt, ...)
+{
+  va_list vl;
+
+  if (!log_kept)
+    return;
+  va_start(vl, fmt);
+  ircd_vsnprintf(0, last_log, sizeof(last_log), fmt, vl);
+  va_end(vl);
+}
 
 /* One event: its id and time. */
 char *generate_msgid(char *buf, size_t buflen)
@@ -389,6 +401,8 @@ static void world(unsigned int face_status)
   notes = 0;
   note_to = NULL;
   note_code[0] = note_text[0] = '\0';
+  log_kept = 0;
+  last_log[0] = '\0';
   memset(accountHash, 0, sizeof(accountHash));
   bxv_device = &tablet.cli;
   bxv_lines = filed = shown = 0;
@@ -563,15 +577,16 @@ static void a_session_of_dave(void)
   accountHash[account_hash("dave")] = &dave_sessions;
 }
 
+static void a_live_session_of_dave(void);
+
 /** A login made on a registered plaintext connection under
- * BOUNCER_REQUIRE_TLS, to an account that has a session: told it is
- * beside the session and why -- once for the connection, whatever logs in
- * on it again. */
+ * BOUNCER_REQUIRE_TLS, to an account that has a session a TLS login would
+ * go into: told it is beside the session, why, and what to do -- once for
+ * the connection, whatever logs in on it again. */
 static void a_later_plaintext_login_is_told_it_is_beside_once(void **state)
 {
-  world(0);
+  a_live_session_of_dave();
   require_tls = 1;
-  a_session_of_dave();
   /* erin is a registered connection of ours, plaintext, in no session */
 
   bounce_tls_login_beside(&erin.cli, "dave");
@@ -584,9 +599,90 @@ static void a_later_plaintext_login_is_told_it_is_beside_once(void **state)
 
   /* a second login on the same connection: nothing more */
   bounce_tls_login_beside(&erin.cli, "dave");
-  bounce_tls_login_note(&erin.cli, 1);
-  bounce_tls_login_note(&erin.cli, 0);
+  bounce_tls_login_note(&erin.cli, "dave");
+  bounce_tls_login_note(&erin.cli, NULL);
   assert_int_equal(notes, 1);
+}
+
+/** The NOTE promises a session only where a TLS login would get it.
+ * Beside a session no login can go into -- its primary logged in to
+ * another account now; held where nothing here reaches it; no room for
+ * another device -- a TLS login registers alone or is refused, so the
+ * plaintext one is told it is beside the account's session and why, and
+ * is not told to reconnect with TLS "to use it".  The same text on both
+ * paths: a later login (bounce_tls_login_beside()) and a registration
+ * (register_user() calls bounce_tls_login_note() with the account).
+ * With no session of the account there is nothing to be beside. */
+static void the_note_promises_a_session_only_where_tls_would_get_it(void **state)
+{
+  /* the primary is another identity now: passed over */
+  a_live_session_of_dave();
+  require_tls = 1;
+  strcpy(face.user.account, "renamed");
+  bounce_tls_login_beside(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_string_equal(note_code, "TLS_REQUIRED");
+  assert_non_null(strstr(note_text, "beside your account's bouncer session"));
+  assert_non_null(strstr(note_text, "TLS connections only"));
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* ... and at registration */
+  a_live_session_of_dave();
+  require_tls = 1;
+  strcpy(face.user.account, "renamed");
+  bounce_tls_login_note(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* held, by nothing this server can reach: passed over */
+  a_live_session_of_dave();
+  require_tls = 1;
+  dave_session.hs_state = BOUNCE_HOLDING;
+  dave_session.hs_client = NULL;
+  strcpy(dave_session.hs_ghost_numeric, "ACAAA");
+  bxv_device = NULL;                              /* findNUser(): nobody */
+  bounce_tls_login_note(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "beside your account's bouncer session"));
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* no room: a TLS login is the duplicate that is refused */
+  a_live_session_of_dave();
+  require_tls = 1;
+  dave_session.hs_alias_count = max_aliases;
+  bounce_tls_login_note(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* the bouncer off for this connection: a TLS login here gets no
+   * session either */
+  a_live_session_of_dave();
+  require_tls = 1;
+  bouncer_on = 0;
+  bounce_tls_login_note(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "beside your account's bouncer session"));
+  assert_null(strstr(note_text, "reconnect"));
+
+  /* the control: room again, and the promise is back */
+  a_live_session_of_dave();
+  require_tls = 1;
+  bounce_tls_login_note(&erin.cli, "dave");
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "beside your bouncer session"));
+  assert_non_null(strstr(note_text, "reconnect with TLS to use it"));
+
+  /* no session of the account, named or not */
+  a_live_session_of_dave();
+  require_tls = 1;
+  bounce_tls_login_note(&erin.cli, "nobody");
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "without a bouncer session"));
+  a_live_session_of_dave();
+  require_tls = 1;
+  bounce_tls_login_note(&erin.cli, NULL);
+  assert_int_equal(notes, 1);
+  assert_non_null(strstr(note_text, "without a bouncer session"));
 }
 
 /** Nothing where the rule does not apply: the setting off, a TLS
@@ -727,13 +823,42 @@ static void a_plaintext_registration_is_beside_a_session_passed_over(void **stat
   a_live_session_of_dave();
   strcpy(face.user.account, "renamed");
   require_tls = 1;
+  log_kept = 1;
 
   assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
   assert_ptr_equal(out, &dave_session);
+  /* the log says what else stood in the way, as a TLS login's does */
+  assert_non_null(strstr(last_log, "beside session sess1"));
+  assert_non_null(strstr(last_log, "primary dave is not that identity "
+                                   "(account renamed)"));
+  assert_non_null(strstr(last_log, "plaintext under BOUNCER_REQUIRE_TLS"));
 
   SetSSL(&erin.cli);
   assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_NONE);
   assert_null(out);
+  assert_non_null(strstr(last_log, "primary dave is not that identity "
+                                   "(account renamed)"));
+
+  /* held where nothing here reaches it: passed over too, and said */
+  a_live_session_of_dave();
+  require_tls = 1;
+  log_kept = 1;
+  dave_session.hs_state = BOUNCE_HOLDING;
+  dave_session.hs_client = NULL;
+  strcpy(dave_session.hs_ghost_numeric, "ACAAA");
+  bxv_device = NULL;                              /* findNUser(): nobody */
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_ptr_equal(out, &dave_session);
+  assert_non_null(strstr(last_log, "beside session sess1"));
+  assert_non_null(strstr(last_log, "no login can join"));
+
+  /* a session it would have gone into: no other reason to give */
+  a_live_session_of_dave();
+  require_tls = 1;
+  log_kept = 1;
+  assert_int_equal(registers(&erin, &out), BOUNCE_RESUME_PLAINTEXT);
+  assert_non_null(strstr(last_log, "beside session sess1: plaintext under "
+                                   "BOUNCER_REQUIRE_TLS"));
 }
 
 /** A plaintext login under the setting to an account with no session.
@@ -830,6 +955,7 @@ int main(void)
     cmocka_unit_test(bx_v_plus_files_a_tls_device_into_plus_z),
     cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
     cmocka_unit_test(a_later_plaintext_login_is_told_it_is_beside_once),
+    cmocka_unit_test(the_note_promises_a_session_only_where_tls_would_get_it),
     cmocka_unit_test(a_later_login_is_told_nothing_where_the_rule_does_not_apply),
     cmocka_unit_test(a_plaintext_registration_is_beside_its_accounts_session),
     cmocka_unit_test(a_login_the_setting_lets_in_is_a_device_or_a_duplicate),

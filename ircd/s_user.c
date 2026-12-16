@@ -1160,7 +1160,7 @@ int register_user(struct Client *cptr, struct Client *sptr)
      * opened, the NOTE took the label and the rest went out unlabelled).
      * Neither bouncer fast path needs it: such a login takes neither. */
     if (tls_note)
-      bounce_tls_login_note(sptr, tls_note > 1);
+      bounce_tls_login_note(sptr, tls_note > 1 ? cli_account(sptr) : NULL);
 
     if ((ashun = shun_lookup(sptr, 0))) {
        sendto_opmask_butone_global(&me, SNO_GLINE, "Shun active for %s%s",

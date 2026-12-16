@@ -1107,23 +1107,81 @@ int bounce_tls_kept_out(struct Client *cptr)
   return !IsBouncerAlias(cptr) && !bounce_get_session(cptr);
 }
 
+static int bounce_choose_read(struct Client *cptr, const char *account,
+                              struct BouncerSession **sessions,
+                              struct bounce_choose_row *rows,
+                              const char *site, int may_end);
+
+/** What a TLS login to @a account from @a cptr would find, for the wording
+ * of the NOTE a plaintext one gets (bounce_tls_login_note()).
+ *
+ * Asked of the chooser and the route rule a registration uses
+ * (bounce_choose(), bounce_resume_route()), with TLS allowed, so the NOTE
+ * promises what the server would do.  It reads only: nothing is ended or
+ * dropped (may_end 0, as a hold turned on reads).
+ *
+ * @return 0 when the account has no session; 1 when it has one that login
+ * would go into (a revive, a device of it, a reclaim, or the wait for
+ * one); 2 when it has sessions and that login would go into none (passed
+ * over, its primary another identity, no room for a device, another
+ * Keycloak user's, or the bouncer off for this connection: no login here
+ * goes into a session at all). */
+static int tls_login_would_find(struct Client *cptr, const char *account)
+{
+  struct BouncerSession *sessions[BOUNCE_CHOOSE_MAX_ROWS];
+  struct bounce_choose_row rows[BOUNCE_CHOOSE_MAX_ROWS];
+  struct bounce_choice ch;
+  int n;
+
+  if (BadPtr(account))
+    return 0;
+  n = bounce_choose_read(cptr, account, sessions, rows, "TLS note", 0);
+  if (n <= 0)
+    return 0;
+  if (!bounce_enabled_for(cptr))
+    return 2;
+  bounce_choose(rows, n, 0, &ch);
+  switch (bounce_resume_route(&ch)) {
+  case BOUNCE_ROUTE_REVIVE:
+  case BOUNCE_ROUTE_ALIAS_REMOTE:
+  case BOUNCE_ROUTE_ALIAS_LOCAL:
+  case BOUNCE_ROUTE_RECLAIM:
+  case BOUNCE_ROUTE_DEFER:
+    return 1;
+  default:
+    return 2;
+  }
+}
+
 /** See include/bouncer_session.h. */
-void bounce_tls_login_note(struct Client *cptr, int beside)
+void bounce_tls_login_note(struct Client *cptr, const char *account)
 {
   /* Once for the connection: a second login on it (a services AUTH after
    * a SASL login, a re-authentication) changes nothing it was told. */
   if (!cptr || !MyConnect(cptr) || cli_bnc_tls_noted(cptr))
     return;
   cli_bnc_tls_noted(cptr) = 1;
-  if (beside)
+  switch (tls_login_would_find(cptr, account)) {
+  case 1:
     send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
               "Connected beside your bouncer session, not in it: the "
               "session takes TLS connections only; reconnect with TLS to "
               "use it");
-  else
+    break;
+  case 2:
+    /* No promise: a TLS login here would not get that session either
+     * (it registers alone, or is refused), as bounce_hold_on_fail()
+     * promises nothing for a session that cannot be joined. */
+    send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
+              "Connected beside your account's bouncer session, not in "
+              "it: bouncer sessions take TLS connections only");
+    break;
+  default:
     send_note(cptr, "BOUNCER", "TLS_REQUIRED", NULL,
               "Connected without a bouncer session: bouncer sessions "
               "require a TLS connection");
+    break;
+  }
 }
 
 /** See include/bouncer_session.h. */
@@ -1146,7 +1204,7 @@ void bounce_tls_login_beside(struct Client *cptr, const char *account)
             "Bouncer: %s logged in to %s on a registered connection, beside "
             "its session: plaintext under BOUNCER_REQUIRE_TLS",
             cli_name(cptr), account);
-  bounce_tls_login_note(cptr, 1);
+  bounce_tls_login_note(cptr, account);
 }
 
 /* ---------------------------------------------------------------- */
@@ -2015,16 +2073,33 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
        * The same for sessions no login can go into (one passed over, one
        * whose primary is another identity): the rule keeps this
        * connection out of every session whatever else stands in the way,
-       * so it is beside them and told the same.  A passed-over answer
-       * names no session: the account's first stands for it. */
+       * so it is beside them and told it is (without the promise that
+       * TLS would get it that session: bounce_tls_login_note() asks what
+       * a TLS login would find).  A passed-over answer names no session:
+       * the account's first stands for it.  The log line keeps what else
+       * stood in the way, as the PLAIN route's does for a TLS login. */
       if (!session && n > 0)
         session = sessions[0];
       if (!session)
         return 0;   /* (never: BESIDE is answered only with a session left) */
-      log_write(LS_USER, L_INFO, 0,
-                "Bouncer: %s for %s registers in no session, beside session "
-                "%s: plaintext under BOUNCER_REQUIRE_TLS", cli_name(cptr),
-                account, session->hs_sessid);
+      if (kind == BOUNCE_CHOOSE_FOREIGN)
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session, beside session "
+                  "%s, whose primary %s is not that identity (account %s): "
+                  "plaintext under BOUNCER_REQUIRE_TLS", cli_name(cptr),
+                  account, session->hs_sessid, cli_name(session->hs_client),
+                  IsAccount(session->hs_client) ? cli_account(session->hs_client) : "*");
+      else if (kind == BOUNCE_CHOOSE_UNREACHABLE)
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session, beside session "
+                  "%s, which no login can join from here: plaintext under "
+                  "BOUNCER_REQUIRE_TLS", cli_name(cptr), account,
+                  session->hs_sessid);
+      else
+        log_write(LS_USER, L_INFO, 0,
+                  "Bouncer: %s for %s registers in no session, beside session "
+                  "%s: plaintext under BOUNCER_REQUIRE_TLS", cli_name(cptr),
+                  account, session->hs_sessid);
       *out_session = session;
       return BOUNCE_RESUME_PLAINTEXT;
 

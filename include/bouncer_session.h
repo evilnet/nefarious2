@@ -2659,12 +2659,21 @@ extern int bounce_tls_kept_out(struct Client *cptr);
  * labeled batch of the line that completed registration, and by
  * bounce_tls_login_beside() for a later login.
  *
+ * The wording promises what a TLS login would get, asked of the chooser
+ * and the route rule a registration uses: beside a session that login
+ * would go into, "reconnect with TLS to use it"; beside sessions it would
+ * go into none of (passed over, a primary of another identity, no room,
+ * another Keycloak user's, the bouncer off for this connection), only
+ * that it is beside the account's session and that sessions take TLS
+ * connections only -- a TLS login there registers alone or is refused;
+ * with no session of the account, that it has none.
+ *
  * Once for a connection (cli_bnc_tls_noted()): a second call on the same
  * connection sends nothing.
- * @param[in] cptr   The client, registering in no session.
- * @param[in] beside Non-zero when the account has a session it is
- *                   registering beside; zero when it has none. */
-extern void bounce_tls_login_note(struct Client *cptr, int beside);
+ * @param[in] cptr    The client, registering in no session.
+ * @param[in] account The account whose session it is beside; NULL when
+ *                    the account has none (it made none). */
+extern void bounce_tls_login_note(struct Client *cptr, const char *account);
 /** A login to @a account has completed on @a cptr, a registered
  * connection of ours (a services AUTH, SASL after registration, an
  * SVSMODE +r).  Such a login joins and makes no session, TLS or not; a

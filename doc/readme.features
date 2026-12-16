@@ -931,7 +931,8 @@ nor goes into one.  It is never refused the login for that:
    on this server or another -- is not attached to it.  It registers as
    an ordinary client beside the session, under a nick of its own, and
    is told by NOTE BOUNCER TLS_REQUIRED that the session takes TLS
-   connections only and that it should reconnect with TLS to use it.
+   connections only and, where a TLS login would get that session, that
+   it should reconnect with TLS to use it.
    Asking for the session's own nick is answered 433 (nickname in use),
    as for anyone else.  It is outside the session's channels and gets no
    replay; other users see it as a second user of the account.  This
@@ -953,7 +954,11 @@ nor goes into one.  It is never refused the login for that:
    connection repeats nothing.  It is sent wherever the account has a
    session and the connection is in none, also when something besides
    TLS stands between a login and that session (its primary cannot be
-   reached, or is another identity's).
+   reached, or is another identity's, or the session has no room for
+   another device).  A TLS login would not get that session either, so
+   there the NOTE says only that the connection is beside the account's
+   session and that sessions take TLS connections only; it does not say
+   to reconnect with TLS to use it.
  - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
    on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
    PERSISTENCE, a FAIL otherwise), whether it would join the account's
