@@ -1024,6 +1024,23 @@ static void a_children_leg_store_leaving_costs_context_only(void **state)
   assert_int_equal(timer_chgs, 0);
 }
 
+/** A store counted off as it leaves never sends the E that ends its
+ * answer: what it declared and never sent goes with it, on each leg, as
+ * its E would have taken it, and another store's declarations stay. */
+static void a_store_counted_off_drops_what_it_declared(void **state)
+{
+  asked_x_and_y();
+  c_line(&store_x, REQID, "P", "C1");
+  c_line(&store_y, REQID, "P", "C2");
+  c_line(&store_x, REQID "K", "P", "C3");
+  assert_int_equal(req->leg.ndecl, 2);
+  assert_int_equal(req->k_decl_count, 1);
+  clear_server_ad(&store_x);
+  assert_int_equal(req->leg.ndecl, 1);
+  assert_string_equal(req->leg.decl[0].child, "C2");
+  assert_int_equal(req->k_decl_count, 0);
+}
+
 /** A store not asked changes nothing at its departure; nor does any store
  * for a request already answered. */
 static void a_store_not_waited_for_changes_nothing(void **state)
@@ -1187,6 +1204,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_row_after_a_store_is_counted_off_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_second_e_changes_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(a_children_leg_store_leaving_costs_context_only, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_store_counted_off_drops_what_it_declared, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, setup, teardown),
     cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_answered_unanswered, setup, teardown),

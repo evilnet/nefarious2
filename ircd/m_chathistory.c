@@ -5004,11 +5004,17 @@ static int fed_settle(struct FedStores *set, int si)
  * left with nothing to wait for completes from its own timer, moved to
  * expire now: completion sends to clients, and this runs inside the
  * server's exit.  Without this a request waited CHATHISTORY_TIMEOUT for
- * a store that was gone (H6). */
+ * a store that was gone (H6).  Its answer on a leg is over as with its
+ * E, which will not come: a child it declared there and never sent goes
+ * too, or its declaration would hold a slot to the request's end. */
 static void chathistory_fed_store_gone(int si)
 {
+  char yxx[4];
   int i;
 
+  if (si < 0 || si >= MAX_AD_SERVERS)
+    return;
+  inttobase64(yxx, si, 2);
   for (i = 0; i < MAX_FED_REQUESTS; i++) {
     struct FedRequest *req = fed_requests[i];
     int changed = 0;
@@ -5021,11 +5027,13 @@ static void chathistory_fed_store_gone(int si)
       req->cut = 1;
       req->store_left = 1;
       fed_stores_counted_off++;
+      hm_decl_drop_from(req->leg.decl, &req->leg.ndecl, yxx);
       changed = 1;
     }
     if (fed_settle(&req->k_owed, si)) {
       req->k_pending--;
       fed_children_unanswered++;
+      hm_decl_drop_from(req->k_decl, &req->k_decl_count, yxx);
       changed = 1;
     }
     if (changed && req->servers_pending <= 0 && req->k_pending <= 0
