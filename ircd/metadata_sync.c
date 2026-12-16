@@ -451,7 +451,9 @@ int metadata_client_write(struct Client *src, struct Client *target,
 
 /** Minimum gap between SNO_NETWORK notices for the same link's
  * over-limit MD writes (W4 plan 1.8: "at most once per link per
- * 600 s"), and likewise for its unresolved "!sessid" rows. */
+ * 600 s"), and likewise for its unresolved "!sessid" rows, and between
+ * two log lines of one kind about the read markers an answer to its pull
+ * left out (mdsync_marker_log()). */
 #define MDSYNC_LIMIT_NOTICE_INTERVAL_S 600
 
 void mdsync_session_miss_notice(struct Client *link, struct Client *sptr,
@@ -697,7 +699,8 @@ struct mdsync_marker {
  * sends the newest MDSYNC_MAX_MARKERS among the first visited targets;
  * a marker on a target that sorts after those is not looked at, however
  * new it is.  The requester is not told (the answer ends as any other):
- * mdsync_marker_log() says it in this server's log. */
+ * mdsync_marker_log() says it in this server's log, once per link per
+ * MDSYNC_LIMIT_NOTICE_INTERVAL_S. */
 #define MDSYNC_MAX_MARKER_VISIT (32 * MDSYNC_MAX_MARKERS)
 
 /** A pull reply's marker selection.  The kept markers sit in a pool and
@@ -779,6 +782,29 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   return 0;
 }
 
+/** Whether a log line held to one per MDSYNC_LIMIT_NOTICE_INTERVAL_S may
+ * be written now: the first one, one a full interval after the last, or
+ * one after the clock went back past the last.  Then the time is noted,
+ * @a *before gets how many were held back since the last line and the
+ * count starts again; otherwise this one is counted.
+ * @param[in,out] last CurrentTime of the last line written, 0 = none.
+ * @param[in,out] held The lines held back since.
+ * @param[out] before On 1, the lines held back since the last one.
+ * @return 1 to write the line, 0 to hold it back. */
+static int mdsync_marker_log_due(time_t *last, unsigned long *held,
+                                 unsigned long *before)
+{
+  if (*last && CurrentTime >= *last
+      && (CurrentTime - *last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S) {
+    (*held)++;
+    return 0;
+  }
+  *before = *held;
+  *held = 0;
+  *last = CurrentTime;
+  return 1;
+}
+
 /** Log what the answer to @a link's pull of @a account left out of the
  * account's read markers, once its walk @a a has ended: nothing when
  * every marker was sent, else one line.  The requester is told nothing on
@@ -794,29 +820,56 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
  *    and how many sent (the newest MDSYNC_MAX_MARKERS at most).
  *
  * Both say how many of the rows read are no marker and could not be
- * sent (mdsync_marker_cb()): none, unless a server stored one. */
+ * sent (mdsync_marker_cb()): none, unless a server stored one.
+ *
+ * Each of the two lines is written at most once per link per
+ * MDSYNC_LIMIT_NOTICE_INTERVAL_S (struct MdSyncLink says why), whichever
+ * account the answer is for, and carries the count of the answers of its
+ * kind to this link that went unlogged since the last.  The two keep
+ * apart, so the common line (an account with more markers than an answer
+ * carries) never holds back the one that says targets were not looked
+ * at. */
 static void mdsync_marker_log(struct Client *link, const char *account,
                               const struct mdsync_marker_arg *a)
 {
+  struct MdSyncLink *st;
+  unsigned long held = 0;
+
+  if (!a->visit_capped && a->visited <= a->count)
+    return;   /* every row read was sent */
+
+  /* A link with no state cannot be held back; no link a pull comes from
+   * is without (it has a Server block). */
+  st = mdsync_link_state(link);
+
   if (a->visit_capped) {
+    if (st && !mdsync_marker_log_due(&st->marker_stop_logged,
+                                     &st->marker_stop_held, &held))
+      return;
     log_write(LS_SYSTEM, L_WARNING, 0,
               "mdsync_answer_pull: read-marker walk for account %s pulled "
               "by %C stopped at its bound of %d rows: %d sent (the newest "
               "of those read), %d could not be sent (a target or "
               "timestamp too long); the walk is in target-name order, so "
-              "the targets sorting after those read were not looked at",
+              "the targets sorting after those read were not looked at "
+              "(%lu more such answers to this link not logged since the "
+              "last such line)",
               account, link, MDSYNC_MAX_MARKER_VISIT, a->count,
-              a->unsendable);
+              a->unsendable, held);
     return;
   }
-  if (a->visited > a->count)
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "mdsync_answer_pull: not every read marker of account %s "
-              "was sent to %C: %d rows read, %d sent (the newest; an "
-              "answer carries at most %d), %d could not be sent (a target "
-              "or timestamp too long)",
-              account, link, a->visited, a->count, MDSYNC_MAX_MARKERS,
-              a->unsendable);
+
+  if (st && !mdsync_marker_log_due(&st->marker_cut_logged,
+                                   &st->marker_cut_held, &held))
+    return;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "mdsync_answer_pull: not every read marker of account %s was "
+            "sent to %C: %d rows read, %d sent (the newest; an answer "
+            "carries at most %d), %d could not be sent (a target or "
+            "timestamp too long) (%lu more such answers to this link not "
+            "logged since the last such line)",
+            account, link, a->visited, a->count, MDSYNC_MAX_MARKERS,
+            a->unsendable, held);
 }
 
 /** Minimum gap between two attach-triggered pulls for the SAME account

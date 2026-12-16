@@ -26,7 +26,10 @@
  *    stopped at its bound that it goes in target-name order;
  *  - a row the store holds that is no marker (a timestamp too long for
  *    one: a server's MR line is stored as it came) counts against the
- *    walk's bound like any other, and the line says how many there were.
+ *    walk's bound like any other, and the line says how many there were;
+ *  - each of the two lines is written once per link per
+ *    MDSYNC_LIMIT_NOTICE_INTERVAL_S, with the count of the answers that
+ *    went unlogged since the last.
  *
  * metadata_sync.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_absence_cmocka does), so the
@@ -536,8 +539,8 @@ static void the_answer_sends_the_newest_markers(void **state)
 /* What an answer that leaves markers out logs                         */
 /* ------------------------------------------------------------------ */
 
-/** Answer B's pull of @a account from a store of @a n markers. */
-static void answer(const char *account, int n, int order)
+/** Answer @a l's pull of @a account from a store of @a n markers. */
+static void answer_to(struct link *l, const char *account, int n, int order)
 {
   char name[ACCOUNTLEN + 1];
   char *names[1];
@@ -547,7 +550,13 @@ static void answer(const char *account, int n, int order)
   marker_order = order;
   n_markers = n;
   n_sent = 0;
-  mdsync_answer_pull(&b.cli, 7, 'A', names, 1);
+  mdsync_answer_pull(&l->cli, 7, 'A', names, 1);
+}
+
+/** Answer B's. */
+static void answer(const char *account, int n, int order)
+{
+  answer_to(&b, account, n, order);
 }
 
 /** A walk that stopped at its bound says so in ONE line: the rows it
@@ -643,6 +652,104 @@ static void rows_that_are_no_marker_are_logged(void **state)
   assert_non_null(strstr(warned, " 3 could not be sent"));
 }
 
+/* ------------------------------------------------------------------ */
+/* How often those lines are written                                   */
+/* ------------------------------------------------------------------ */
+
+/** With every attach and every sweep asking for markers, an account that
+ * holds more than an answer carries is answered so at each of its logins,
+ * on every server, for every link.  The line is written once per link per
+ * MDSYNC_LIMIT_NOTICE_INTERVAL_S, whichever account the answer is for;
+ * the answers between are counted, and the next line carries the count.
+ * Another link has its own interval; an answer that leaves nothing out
+ * is not counted. */
+static void a_cut_answer_is_logged_once_per_link_per_interval(void **state)
+{
+  (void)state;
+  link_up(&b);
+  link_up(&c);
+  strcpy(cli_name(&b.cli), "b.test");
+  strcpy(cli_name(&c.cli), "c.test");
+
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 1);
+  assert_non_null(strstr(warned, "account Ann"));
+  assert_non_null(strstr(warned, "b.test"));
+  assert_non_null(strstr(warned, "(0 more "));
+
+  CurrentTime += 10;
+  answer_to(&b, "Ann", 1000, 1);                /* her next login */
+  assert_int_equal(n_warned, 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);   /* answered all the same */
+  answer_to(&b, "Bob", 1000, 1);                /* another account */
+  assert_int_equal(n_warned, 1);
+  answer_to(&b, "Dee", 10, 0);                  /* nothing left out */
+  assert_int_equal(n_warned, 1);
+
+  answer_to(&c, "Ann", 1000, 1);                /* another link */
+  assert_int_equal(n_warned, 2);
+  assert_non_null(strstr(warned, "c.test"));
+  assert_non_null(strstr(warned, "(0 more "));
+
+  CurrentTime = T0 + MDSYNC_LIMIT_NOTICE_INTERVAL_S - 1;
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 2);
+
+  CurrentTime = T0 + MDSYNC_LIMIT_NOTICE_INTERVAL_S;
+  answer_to(&b, "Bob", 1000, 1);
+  assert_int_equal(n_warned, 3);
+  assert_non_null(strstr(warned, "account Bob"));
+  assert_non_null(strstr(warned, "b.test"));
+  assert_non_null(strstr(warned, "(3 more "));  /* Ann, Bob, Ann */
+
+  CurrentTime += 1;
+  answer_to(&b, "Ann", 1000, 1);                /* a new interval */
+  assert_int_equal(n_warned, 3);
+}
+
+/** The line of a walk that stopped at its bound keeps an interval of its
+ * own: a cut answer just logged does not hold it back (it is the one that
+ * says targets were not looked at), and it is itself written once per
+ * link per interval, with its own count. */
+static void a_stopped_walk_keeps_its_own_interval(void **state)
+{
+  (void)state;
+  link_up(&b);
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 1);
+  assert_null(strstr(warned, "stopped at its bound"));
+
+  answer_to(&b, "Bob", MDSYNC_MAX_MARKER_VISIT + 1, 0);
+  assert_int_equal(n_warned, 2);
+  assert_non_null(strstr(warned, "stopped at its bound"));
+  assert_non_null(strstr(warned, "(0 more "));
+  answer_to(&b, "Cid", MDSYNC_MAX_MARKER_VISIT + 1, 0);
+  assert_int_equal(n_warned, 2);
+
+  CurrentTime += MDSYNC_LIMIT_NOTICE_INTERVAL_S;
+  answer_to(&b, "Cid", MDSYNC_MAX_MARKER_VISIT + 1, 0);
+  assert_int_equal(n_warned, 3);
+  assert_non_null(strstr(warned, "account Cid"));
+  assert_non_null(strstr(warned, "stopped at its bound"));
+  assert_non_null(strstr(warned, "(1 more "));
+}
+
+/** A clock set back past the last line does not silence the next one
+ * until the clock has caught up. */
+static void a_clock_set_back_does_not_silence_the_line(void **state)
+{
+  (void)state;
+  link_up(&b);
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 1);
+  CurrentTime = T0 - 3600;
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 2);
+  CurrentTime += 10;                            /* from there, as before */
+  answer_to(&b, "Ann", 1000, 1);
+  assert_int_equal(n_warned, 2);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -661,6 +768,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_whole_answer_logs_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_that_is_no_marker_counts_against_the_bound, setup, teardown),
     cmocka_unit_test_setup_teardown(rows_that_are_no_marker_are_logged, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_cut_answer_is_logged_once_per_link_per_interval, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stopped_walk_keeps_its_own_interval, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clock_set_back_does_not_silence_the_line, setup, teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

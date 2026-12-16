@@ -118,6 +118,19 @@ struct MdSyncLink {
     time_t at;
   } pullback[MDSYNC_PULLBACK_RING];
   unsigned int pullback_next;      /**< the ring's next slot to reuse */
+
+  /** The two log lines about an answer to this link's pull that left
+   * read markers out (mdsync_marker_log()): each is written at most once
+   * per MDSYNC_LIMIT_NOTICE_INTERVAL_S, whichever account the answer is
+   * for.  Every attach and every sweep asks for markers, so an account
+   * holding more than an answer carries is answered so at each of its
+   * logins, by every server, for every link.  CurrentTime of the last
+   * line of the kind (0 = none yet), and the answers of the kind not
+   * logged since: the next line carries that count. */
+  time_t marker_cut_logged;        /**< "not every read marker was sent" */
+  unsigned long marker_cut_held;
+  time_t marker_stop_logged;       /**< "walk stopped at its bound" */
+  unsigned long marker_stop_held;
 };
 
 /** Return this link's chunk-reassembly state, lazily allocating
