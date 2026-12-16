@@ -114,6 +114,7 @@ static int free_port(void)
  * stands for any setting other than the secret. */
 static int legacy_on;          /* the next start takes the plain secret header */
 static size_t max_size;        /* the next start's max_request_size (0: default) */
+static const char *bind_name;  /* the next start's bind address (NULL: 127.0.0.1) */
 
 static void start_window(int batch, int window)
 {
@@ -124,7 +125,7 @@ static void start_window(int batch, int window)
   cfg.port = port;
   cfg.legacy_secret = legacy_on;
   cfg.max_request_size = max_size;
-  cfg.bind_address = "127.0.0.1";
+  cfg.bind_address = bind_name ? bind_name : "127.0.0.1";
   cfg.secret = SECRET;
   cfg.batch_size = batch;
   cfg.signature_window = window;
@@ -408,6 +409,44 @@ static void test_overlong_id_is_refused_on_the_legacy_path(void **s)
   start(0);                                          /* legacy off again */
 }
 
+/* A vhost given as a host name that has an address of each family
+ * (localhost: ::1 and 127.0.0.1) is bound on the IPv4 one, where it was
+ * before an IPv6 address could be configured: this suite's client, like a
+ * sender given 127.0.0.1, connects over IPv4. */
+static void test_host_name_is_bound_on_its_ipv4_address(void **s)
+{
+  (void)s;
+  bind_name = "localhost";
+  start(0);
+  bind_name = NULL;
+  assert_string_equal(kc_webhook_bound_address(), "127.0.0.1");
+  assert_int_equal(post("/", "{}", NULL), 401);       /* answered: no signature */
+  start(0);
+}
+
+/* An IPv6 literal is still bound as written, and the listener names it.
+ * Skipped where the host has no IPv6 loopback (a container without IPv6). */
+static void test_ipv6_literal_is_bound(void **s)
+{
+  struct sockaddr_in6 a6;
+  int probe = socket(AF_INET6, SOCK_STREAM, 0), ok;
+  (void)s;
+  memset(&a6, 0, sizeof(a6));
+  a6.sin6_family = AF_INET6;
+  a6.sin6_addr = in6addr_loopback;
+  ok = probe >= 0 && bind(probe, (struct sockaddr *)&a6, sizeof(a6)) == 0;
+  if (probe >= 0)
+    close(probe);
+  if (!ok)
+    skip();
+  bind_name = "::1";
+  start(0);
+  bind_name = NULL;
+  assert_string_equal(kc_webhook_bound_address(), "::1");
+  start(0);
+  assert_string_equal(kc_webhook_bound_address(), "127.0.0.1");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -421,6 +460,8 @@ int main(void)
     cmocka_unit_test(test_exactly_full_first_read_is_parsed),
     cmocka_unit_test(test_too_large_is_refused),
     cmocka_unit_test(test_overlong_id_is_refused_on_the_legacy_path),
+    cmocka_unit_test(test_host_name_is_bound_on_its_ipv4_address),
+    cmocka_unit_test(test_ipv6_literal_is_bound),
   };
   return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }

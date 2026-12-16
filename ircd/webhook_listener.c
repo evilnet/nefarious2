@@ -70,6 +70,7 @@ static long long   replay_floor = 0;
 
 /* Listener */
 static int         listener_fd = -1;
+static char        bound_address[INET6_ADDRSTRLEN] = "";   /* numeric; "" while closed */
 
 /* Callback */
 static kc_webhook_event_cb  event_callback = NULL;
@@ -180,8 +181,9 @@ kc_webhook_init(const struct kc_webhook_config *config,
                 kc_webhook_event_cb cb, void *cb_data)
 {
     const struct kc_event_ops *ops;
-    struct addrinfo hints, *ai;
+    struct addrinfo hints, *ai, *ai_list;
     char port_str[16];
+    char numeric[INET6_ADDRSTRLEN];
     int res, optval = 1;
 
     if (!config || !cb)
@@ -258,6 +260,7 @@ kc_webhook_init(const struct kc_webhook_config *config,
         close(listener_fd);
         listener_fd = -1;
     }
+    bound_address[0] = '\0';
 
     /* Resolve address */
     memset(&hints, 0, sizeof(hints));
@@ -268,11 +271,36 @@ kc_webhook_init(const struct kc_webhook_config *config,
     hints.ai_socktype = SOCK_STREAM;
 
     snprintf(port_str, sizeof(port_str), "%d", cfg_port);
-    res = getaddrinfo(cfg_bind_address, port_str, &hints, &ai);
+    res = getaddrinfo(cfg_bind_address, port_str, &hints, &ai_list);
     if (res) {
         kc_log_error("kc_webhook: getaddrinfo failed: %s", gai_strerror(res));
         return -1;
     }
+
+    /* A host name can have an address of each family (localhost: ::1 and
+     * 127.0.0.1), and the one socket binds one of them.  Its IPv4 address
+     * is taken when it has one, as it was before an IPv6 address could be
+     * configured, so a sender given 127.0.0.1 still reaches a listener on
+     * "localhost"; only a name or a literal with no IPv4 address is bound
+     * on IPv6.  The lines below print the address taken, not the name. */
+    ai = ai_list;
+    {
+        struct addrinfo *p;
+
+        for (p = ai_list; p; p = p->ai_next)
+            if (p->ai_family == AF_INET) {
+                ai = p;
+                break;
+            }
+    }
+    if (!(ai->ai_family == AF_INET6
+          ? inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)ai->ai_addr)->sin6_addr,
+                      numeric, sizeof(numeric))
+          : ai->ai_family == AF_INET
+          ? inet_ntop(AF_INET, &((const struct sockaddr_in *)ai->ai_addr)->sin_addr,
+                      numeric, sizeof(numeric))
+          : NULL))
+        snprintf(numeric, sizeof(numeric), "?");
 
     /* The listener speaks plain HTTP.  The signature keeps a delivery from
      * being forged or altered, not from being read: the event (who was
@@ -284,19 +312,19 @@ kc_webhook_init(const struct kc_webhook_config *config,
           && (ntohl(((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr) >> 24) == 127)
         && !(ai->ai_family == AF_INET6
              && IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)ai->ai_addr)->sin6_addr)))
-        kc_log_warning("kc_webhook: listening on %s:%d, not a loopback address: deliveries "
+        kc_log_warning("kc_webhook: listening on %s port %d, not a loopback address: deliveries "
                        "arrive as plain HTTP (signed, but readable, and the SPI sends the "
                        "secret itself in an X-Webhook-Secret header with every one%s); bind "
                        "to 127.0.0.1 behind a TLS proxy, or keep the path between Keycloak "
                        "and this server private",
-                       cfg_bind_address ? cfg_bind_address : "*", cfg_port,
+                       numeric, cfg_port,
                        cfg_legacy_secret ? ", which legacy_secret accepts on its own" : "");
 
     /* Create, bind, listen */
     listener_fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (listener_fd < 0) {
         kc_log_error("kc_webhook: socket() failed: %s", strerror(errno));
-        freeaddrinfo(ai);
+        freeaddrinfo(ai_list);
         return -1;
     }
 
@@ -310,15 +338,15 @@ kc_webhook_init(const struct kc_webhook_config *config,
     }
 
     if (bind(listener_fd, ai->ai_addr, ai->ai_addrlen) < 0) {
-        kc_log_error("kc_webhook: bind() failed on port %d: %s",
-                     cfg_port, strerror(errno));
+        kc_log_error("kc_webhook: bind() failed on %s port %d: %s",
+                     numeric, cfg_port, strerror(errno));
         close(listener_fd);
         listener_fd = -1;
-        freeaddrinfo(ai);
+        freeaddrinfo(ai_list);
         return -1;
     }
 
-    freeaddrinfo(ai);
+    freeaddrinfo(ai_list);
 
     if (listen(listener_fd, 16) < 0) {
         kc_log_error("kc_webhook: listen() failed: %s", strerror(errno));
@@ -337,7 +365,8 @@ kc_webhook_init(const struct kc_webhook_config *config,
     }
 
     memset(&stats, 0, sizeof(stats));
-    kc_log_info("kc_webhook: listening on port %d", cfg_port);
+    snprintf(bound_address, sizeof(bound_address), "%s", numeric);
+    kc_log_info("kc_webhook: listening on %s port %d", bound_address, cfg_port);
     return 0;
 }
 
@@ -354,6 +383,7 @@ kc_webhook_shutdown(void)
         listener_fd = -1;
         kc_log_info("kc_webhook: listener closed");
     }
+    bound_address[0] = '\0';
 
     /* Cancel queue timer */
     if (queue_timer && ops) {
@@ -391,6 +421,12 @@ int
 kc_webhook_is_running(void)
 {
     return listener_fd >= 0;
+}
+
+const char *
+kc_webhook_bound_address(void)
+{
+    return bound_address;
 }
 
 void

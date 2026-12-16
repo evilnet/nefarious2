@@ -800,9 +800,14 @@ int sasl_webhook_init(const struct kc_webhook_config *cfg_in)
   webhook_initialized = 1;
   eventlog_ensure();
 
+  /* The address bound, not the vhost as written: a host name is bound on
+   * one of its addresses (its IPv4 one when it has one), and no vhost is
+   * every IPv4 interface. */
   log_write(LS_SYSTEM, L_NOTICE, 0,
-            "WEBHOOK: Keycloak webhook listener on %s:%d path %s; signature required%s; realm %s",
-            cfg.bind_address ? cfg.bind_address : "*", cfg.port,
+            "WEBHOOK: Keycloak webhook listener on %s port %d (vhost %s) path %s; "
+            "signature required%s; realm %s",
+            kc_webhook_bound_address(), cfg.port,
+            cfg.bind_address ? cfg.bind_address : "not set",
             cfg.path ? cfg.path : "(default)",
             cfg.legacy_secret ? " (plain secret accepted during the deploy window)" : "",
             cfg.realm_name ? cfg.realm_name : "(not checked)");

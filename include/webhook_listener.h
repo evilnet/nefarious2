@@ -186,6 +186,13 @@ void kc_webhook_shutdown(void);
 int kc_webhook_is_running(void);
 
 /*
+ * The address the listener is bound to, as a numeric string ("127.0.0.1",
+ * "::1", "0.0.0.0" for every IPv4 interface); "" while it is not running.
+ * A configured host name is bound on one of its addresses: this says which.
+ */
+const char *kc_webhook_bound_address(void);
+
+/*
  * Update the webhook secret at runtime (e.g. on rehash).
  */
 void kc_webhook_set_secret(const char *secret);
