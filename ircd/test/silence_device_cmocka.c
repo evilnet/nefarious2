@@ -16,9 +16,15 @@
  * user and shown host but its own socket's IP and real host, which a
  * mask can match and nobody else ever sees.
  *
- * This drives the REAL is_silenced(): s_user.c is compiled with
- * -ffunction-sections and the program is linked with --gc-sections, so it
- * keeps is_silenced() and nothing else of s_user.c.  find_ban() is ours:
+ * And what every private-message path asks, is_silenced_private(): one
+ * user never silences itself, so a message to oneself or between a
+ * session's own connections is not judged at all -- the list is not even
+ * asked -- and anyone else's goes to is_silenced() as it stands.
+ *
+ * This drives the REAL is_silenced() and is_silenced_private(): s_user.c
+ * is compiled with -ffunction-sections and the program is linked with
+ * --gc-sections, so it keeps those and nothing else of s_user.c.
+ * find_ban() is ours:
  * a positive mask matches a sender whose nick is the mask, or, written
  * "@host", one whose real host it names; it keeps which client it was
  * asked about, and for which list.
@@ -405,6 +411,103 @@ static void orphan_device_sender_matched_as_itself(void **state)
   assert_ptr_equal(asked_about[0], &device.cli);
 }
 
+/* ------------------------------------------------------------------ */
+/* is_silenced_private()                                               */
+/* ------------------------------------------------------------------ */
+
+/** A session whose every list silences its own nick and the stranger:
+ * the primary behind C, a device of ours, a second device behind A. */
+static void silencing_session(void)
+{
+  user_init(&primary, "user", &link_c);
+  user_init(&device, "user", NULL);
+  make_device(&device, &primary);
+  user_init(&device2, "user", &link_a);
+  make_device(&device2, &primary);
+  mask_user.next = &mask_sender;
+  primary.user.silence = &mask_user;
+  device.user.silence = &mask_user;
+  device2.user.silence = &mask_user;
+}
+
+/* A message to oneself is never silenced, and no list is asked. */
+static void private_to_oneself_is_never_judged(void **state)
+{
+  silencing_session();
+
+  assert_false(is_silenced_private(&primary.cli, &primary.cli));
+  assert_false(is_silenced_private(&device.cli, &device.cli));
+  assert_int_equal(nasked, 0);
+  assert_int_equal(nsent, 0);
+}
+
+/* Nor is one between a session's own connections: a device to its
+ * primary (a device writing to its own nick), the primary to a device, a
+ * device to another device.  No list is asked, the primary's or a
+ * device's own, and no mask is sent back. */
+static void private_within_a_session_is_never_judged(void **state)
+{
+  silencing_session();
+
+  assert_false(is_silenced_private(&device.cli, &primary.cli));
+  assert_false(is_silenced_private(&device2.cli, &primary.cli));
+  assert_false(is_silenced_private(&primary.cli, &device.cli));
+  assert_false(is_silenced_private(&device2.cli, &device.cli));
+  assert_false(is_silenced_private(&device.cli, &device2.cli));
+  assert_int_equal(nasked, 0);
+  assert_int_equal(nsent, 0);
+}
+
+/* A stranger is judged: by the primary's list when the primary is
+ * addressed, and by it again when a device is. */
+static void private_from_a_stranger_is_judged(void **state)
+{
+  silencing_session();
+
+  assert_true(is_silenced_private(&sender.cli, &primary.cli));
+  assert_int_equal(nasked, 1);
+  assert_ptr_equal(asked_about[0], &sender.cli);
+  assert_true(is_silenced_private(&sender.cli, &device.cli));
+  assert_int_equal(asked_for(&mask_user), 2);
+  assert_false(is_silenced_private(&other.cli, &primary.cli));
+}
+
+/* A device that sends is asked about as its primary here too, on the
+ * sender's server: a mask on the primary's address silences the device,
+ * one on the device's own address silences nobody, and nothing is sent
+ * back for a device of ours whose primary is another server's. */
+static void private_device_sender_matched_as_its_primary(void **state)
+{
+  sending_session(&link_c, NULL);
+  target.user.silence = &mask_home;
+
+  assert_true(is_silenced_private(&device.cli, &target.cli));
+  assert_int_equal(nasked, 1);
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  assert_int_equal(nsent, 0);
+
+  target.user.silence = &mask_phone;
+  assert_false(is_silenced_private(&device.cli, &target.cli));
+  assert_ptr_equal(asked_about[1], &primary.cli);
+  assert_int_equal(nsent, 0);
+}
+
+/* The receiving server hands in the primary for another server's device
+ * (ms_tagmsg(), the relay's receive side): the same client is asked
+ * about, and the mask goes back toward the primary, as before. */
+static void private_receive_side_judges_the_primary(void **state)
+{
+  sending_session(&link_c, &link_a);
+  target.user.silence = &mask_home;
+
+  assert_true(is_silenced_private(&primary.cli, &target.cli));
+  assert_ptr_equal(asked_about[0], &primary.cli);
+  assert_int_equal(nsent, 1);
+  assert_ptr_equal(sent_from[0], &target.cli);
+  assert_ptr_equal(sent_to[0], &link_c.cli);
+  assert_ptr_equal(sent_naming[0], &primary.cli);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -421,6 +524,11 @@ int main(void)
     cmocka_unit_test_setup(remote_device_sender_matched_as_its_primary, setup),
     cmocka_unit_test_setup(device_sender_channel_message_matched_as_its_primary, setup),
     cmocka_unit_test_setup(orphan_device_sender_matched_as_itself, setup),
+    cmocka_unit_test_setup(private_to_oneself_is_never_judged, setup),
+    cmocka_unit_test_setup(private_within_a_session_is_never_judged, setup),
+    cmocka_unit_test_setup(private_from_a_stranger_is_judged, setup),
+    cmocka_unit_test_setup(private_device_sender_matched_as_its_primary, setup),
+    cmocka_unit_test_setup(private_receive_side_judges_the_primary, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

@@ -125,6 +125,7 @@ CMOCKA_TESTPROGS = \
 	iauth_held_cmocka \
 	channel_speak_cmocka \
 	silence_device_cmocka \
+	tagmsg_silence_cmocka \
 	burst_modes_cmocka \
 	reveal_handlers_cmocka \
 	swap_kick_cmocka \
@@ -285,6 +286,7 @@ DEP_SRC = \
 	iauth_held_cmocka.c \
 	channel_speak_cmocka.c \
 	silence_device_cmocka.c \
+	tagmsg_silence_cmocka.c \
 	burst_modes_cmocka.c \
 	reveal_handlers_cmocka.c \
 	swap_kick_cmocka.c \
@@ -915,15 +917,30 @@ channel_speak_cmocka: $(CHANNEL_SPEAK_CMOCKA_OBJS)
 # silence_device tests - a private message for a bouncer device is judged
 # by its session primary's SILENCE list (and its own), and a device that
 # sends is matched against a list as its primary: the REAL
-# is_silenced().  s_user.c is compiled here with -ffunction-sections and
-# the program linked with --gc-sections, so only is_silenced() is kept;
-# find_ban() and the send are stubbed in the test.
+# is_silenced().  And is_silenced_private(), what every private-message
+# path asks: a message to oneself or within a session is never judged.
+# s_user.c is compiled here with -ffunction-sections and the program
+# linked with --gc-sections, so only those two are kept; find_ban() and
+# the send are stubbed in the test.
 sd_s_user.o: ../s_user.c
 	${CC} ${CFLAGS} -Wno-address -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../s_user.c
 
 SILENCE_DEVICE_CMOCKA_OBJS = silence_device_cmocka.o sd_s_user.o
 silence_device_cmocka: $(SILENCE_DEVICE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SILENCE_DEVICE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# tagmsg_silence tests - a TAGMSG to a user who silences the sender: the
+# REAL m_tagmsg() and ms_tagmsg() (m_tagmsg.c compiled here with
+# -ffunction-sections, the program linked with --gc-sections).  Whether a
+# pair is silenced is the test's answer; the sends and the history row
+# are kept in the test.
+tm_m_tagmsg.o: ../m_tagmsg.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../m_tagmsg.c
+
+TAGMSG_SILENCE_CMOCKA_OBJS = tagmsg_silence_cmocka.o tm_m_tagmsg.o \
+	../ircd_string.o ../ircd_snprintf.o
+tagmsg_silence_cmocka: $(TAGMSG_SILENCE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(TAGMSG_SILENCE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # burst_modes tests - the modes a relayed BURST carries: the REAL
 # modebuf_extract() and mode_parse().  The test includes channel.c,
