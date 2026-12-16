@@ -408,10 +408,11 @@ extern void mdsync_limit_notice(struct Client *link, const char *target,
 /** A row from @a link that this server's store failed to take (the
  * merge's -1: a clock read or a write failed) is relayed unchanged, not
  * applied here: the servers behind this one judge it by their own
- * stores.  Logged and told to opers on SNO_NETWORK at most once per link
- * per MDSYNC_LIMIT_NOTICE_INTERVAL_S, with the count since the last
- * warning, so a failing store is seen without flooding the log it may
- * share a disk with. */
+ * stores.  (A row older than the account's CLEAR floor goes on as the
+ * delete it is taken as, to every link.)  Logged and told to opers on
+ * SNO_NETWORK at most once per link per MDSYNC_LIMIT_NOTICE_INTERVAL_S,
+ * with the count since the last warning, so a failing store is seen
+ * without flooding the log it may share a disk with. */
 extern void mdsync_store_error_notice(struct Client *link, const char *target,
                                       const char *key);
 

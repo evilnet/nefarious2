@@ -3492,6 +3492,16 @@ static int ms_metadata_stamped(struct Client *cptr, struct Client *sptr,
         if (metadata_account_get_version(account_name, wire_key, &cur, valbuf,
                                          sizeof(valbuf)) == 0)
           metadata_emit_versioned(&me, cptr, NULL, account_name, wire_key, &cur);
+      } else {
+        /* The store failed on the delete (the merge's -1; the floor was
+         * read, so the row is known to be older than the CLEAR).  Every
+         * link still needs the delete, the sender above all -- it holds
+         * the value the CLEAR did not reach -- and each judges it by its
+         * own store.  Sent as above, not applied here, and the failure
+         * told once per link per interval, as for a row the store failed
+         * on below. */
+        mdsync_store_error_notice(cptr, target, wire_key);
+        metadata_emit_versioned(&me, NULL, NULL, account_name, wire_key, &t);
       }
       return 0;
     }

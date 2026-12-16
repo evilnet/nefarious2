@@ -69,7 +69,7 @@ static char applied_value[64];
 static int applied_null;
 static int applied_vis, applied_tell;
 static int emitted;
-static struct Client *emitted_butone;
+static struct Client *emitted_src, *emitted_butone;
 static int emitted_tombstone;
 
 int metadata_lmdb_is_available(void) { return store_up; }
@@ -99,11 +99,16 @@ int metadata_account_memory_keys(const char *a, const char *k, int *held)
 struct md_chunk *mdsync_link_chunk(struct Client *link) { (void)link; return &chunk; }
 uint64_t hlc_wall_clock_ms(void) { return NOW_MS; }
 uint64_t hlc_max_forward_ms(void) { return 60000; }
+static int floor_converts;        /**< the account's CLEAR floor is above the row */
 int metadata_floor_converts(const char *account, const char *key,
                             const struct md_version *in, struct md_stamp *floor)
 {
-  (void)account; (void)key; (void)in; (void)floor;
-  return 0;
+  (void)account; (void)key;
+  if (!floor_converts || in->tombstone)
+    return 0;
+  *floor = in->st;
+  floor->ms += 1000;
+  return 1;
 }
 int metadata_account_get_version(const char *account, const char *key,
                                  struct md_version *out, char *valbuf, size_t vlen)
@@ -134,9 +139,10 @@ void metadata_emit_versioned(struct Client *src, struct Client *one,
                              struct Client *butone, const char *account,
                              const char *key, const struct md_version *v)
 {
-  (void)src; (void)account; (void)key;
+  (void)account; (void)key;
   assert_null(one);
   emitted++;
+  emitted_src = src;
   emitted_butone = butone;
   emitted_tombstone = v->tombstone;
 }
@@ -315,6 +321,7 @@ static int setup(void **state)
   live_vis = -1;
   live_value = "held.png";
   another_lacks = 0;
+  floor_converts = 0;
   row_key = "avatar";
   stamps_seen = key_counts = memory_keys = memory_held = limit_notices = 0;
   store_errors = relayed_unstamped = 0;
@@ -833,6 +840,36 @@ static void with_a_store_the_merge_decides(void **state)
   assert_int_equal(store_errors, 1);
 }
 
+/** With a store, a live row older than the account's CLEAR floor is taken
+ * as a delete at the floor, which goes to every link, the sender included
+ * (it holds the value the CLEAR did not reach).  A store that fails on
+ * that delete (the merge's -1) does not end it there: the delete is still
+ * sent, not applied here, and the failure told once per link, as for a
+ * row the store failed on.  The live row itself is never relayed. */
+static void with_a_store_a_floor_delete_survives_a_store_error(void **state)
+{
+  (void)state;
+  store_up = 1;
+  floor_converts = 1;
+  merge_answer = 1;                               /* the store takes it */
+  row_from_peer("*", "old.png");
+  assert_int_equal(applied, 1);
+  assert_true(applied_null);
+  assert_int_equal(emitted, 1);
+  assert_int_equal(emitted_tombstone, 1);
+  assert_null(emitted_butone);
+  assert_int_equal(store_errors, 0);
+
+  merge_answer = -1;                              /* the store fails */
+  row_from_peer("*", "old.png");
+  assert_int_equal(applied, 0);
+  assert_int_equal(emitted, 1);
+  assert_int_equal(emitted_tombstone, 1);
+  assert_ptr_equal(emitted_src, &me);
+  assert_null(emitted_butone);                    /* the sender included */
+  assert_int_equal(store_errors, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -854,6 +891,7 @@ int main(void)
     cmocka_unit_test_setup(with_no_store_a_full_count_over_an_empty_list_is_put_right, setup),
     cmocka_unit_test_setup(with_no_store_a_victim_with_an_empty_list_is_put_right, setup),
     cmocka_unit_test_setup(with_a_store_the_merge_decides, setup),
+    cmocka_unit_test_setup(with_a_store_a_floor_delete_survives_a_store_error, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
