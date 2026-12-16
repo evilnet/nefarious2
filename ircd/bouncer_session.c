@@ -100,6 +100,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <limits.h>
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
@@ -772,6 +773,7 @@ static struct BouncerSession *bounce_find_by_token_sessid(const char *account,
 static void bounce_arm_hold_timer(struct BouncerSession *session, time_t min_delay);
 static void bounce_emit_connect_count(struct BouncerSession *session);
 static void bounce_count_device_connect(struct BouncerSession *session);
+static void bounce_count_one(struct BouncerSession *session);
 static void bounce_emit_total_active(struct BouncerSession *session);
 static void bounce_emit_last_active(const char *full_numeric, time_t la);
 static void bounce_repair_realname(struct Client *ghost, const char *realname);
@@ -3601,7 +3603,7 @@ int bounce_attach(struct BouncerSession *session, struct Client *cptr,
   presence_purge_session(cli_session_id(cptr));
   client_set_session_id(cptr, session->hs_sessid);
   session->hs_attach_count++;
-  session->hs_connect_count++;
+  bounce_count_one(session);
   if (active)
     session->hs_last_active = CurrentTime;
   else if (prior > 0 && cli_user(cptr))
@@ -9835,13 +9837,24 @@ static void bounce_emit_connect_count(struct BouncerSession *session)
  * resume on the holder, a device anywhere), so, like ta=, the count only
  * grows and the larger figure wins whatever the order: a copy that missed
  * a connection never takes one back from the others.  A figure taken goes
- * into the record at the next persist tick (a holder's only). */
+ * into the record at the next persist tick, on a server that keeps one
+ * (the primary's, or one with a device of the session).  Nothing brings
+ * the figure down again: a wrong one from a peer stays, on every copy. */
 static void bounce_count_heard(struct BouncerSession *sess, unsigned int cc)
 {
   if (cc <= sess->hs_connect_count)
     return;
   sess->hs_connect_count = cc;
   bounce_session_mark_dirty(sess);
+}
+
+/** One more connection of @a session.  The count stops at its ceiling:
+ * it never wraps to a session with no connections, whatever figure a
+ * peer stated. */
+static void bounce_count_one(struct BouncerSession *session)
+{
+  if (session->hs_connect_count < UINT_MAX)
+    session->hs_connect_count++;
 }
 
 /** A connection of ours joins @a session as a device: a login's alias
@@ -9858,7 +9871,7 @@ static void bounce_count_heard(struct BouncerSession *sess, unsigned int cc)
  * no new connection. */
 static void bounce_count_device_connect(struct BouncerSession *session)
 {
-  session->hs_connect_count++;
+  bounce_count_one(session);
   bounce_emit_connect_count(session);
   bounce_session_mark_dirty(session);
 }
@@ -10813,7 +10826,7 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
   session->hs_client = ghost;
   handoff_set(session, NULL);   /* every install drops the hand-off */
   session->hs_attach_count++;
-  session->hs_connect_count++;
+  bounce_count_one(session);
   if (active)                   /* Step 9: an away revive is no activity */
     session->hs_last_active = CurrentTime;
   session->hs_attach_time = CurrentTime;
@@ -16961,13 +16974,16 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
           bounce_count_heard(sess, cc);
           named = 1;
         }
-      /* No copy names this user as its primary.  A build from before the
-       * count was sent after the BS A sends it between a burst's BS C and
-       * BS A, while the copy that BS C made has no primary yet: the count
-       * is then for the copy without a primary that carries the user's
-       * own session id (its N's), unless that copy is another Keycloak
-       * user's (two sessions kept apart under one id).  A copy whose
-       * primary is somebody else is never counted through this user. */
+      /* No copy names this user as its primary.  Two senders state a
+       * count for a copy that has none yet: a server that announces a
+       * session whose primary is another server's (it sends BS C and the
+       * count, and no BS A: only the primary's own server names it), and
+       * a build from before the count was sent after the BS A (between a
+       * burst's BS C and BS A).  The count is then for the copy without
+       * a primary that carries the user's own session id (its N's),
+       * unless that copy is another Keycloak user's (two sessions kept
+       * apart under one id).  A copy whose primary is somebody else is
+       * never counted through this user. */
       if (!named && cli_session_id(who)[0])
         for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext)
           if (!sess->hs_client

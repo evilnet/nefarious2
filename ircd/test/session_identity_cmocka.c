@@ -46,6 +46,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <cmocka.h>
 
@@ -1990,6 +1991,53 @@ static void an_announcement_says_the_count_after_the_primary(void **state)
   assert_true(line_at(ta) > line_at("one:leaf.test BS A xavier "));
 }
 
+/** The same order when the session is announced again outside a burst
+ * while it is held: BS C, the BS D that names the ghost, then the count
+ * and the active time. */
+static void a_held_sessions_announcement_says_the_count_after_its_bs_d(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  char cc[64], ta[64];
+
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_connect_count = 7;
+  s->hs_total_active = 86400;
+  nlines = 0;
+
+  bounce_announce_session_to(s, far, 0);
+
+  ircd_snprintf(0, cc, sizeof(cc), "one:leaf.test BX U %s :cc=7", numeric_of(ghost));
+  ircd_snprintf(0, ta, sizeof(ta), "one:leaf.test BX U %s :ta=86400", numeric_of(ghost));
+  assert_int_equal(line_count(cc), 1);
+  assert_int_equal(line_count(ta), 1);
+  assert_true(line_at("one:leaf.test BS D xavier ") >= 0);
+  assert_true(line_at("one:leaf.test BS A xavier ") < 0);
+  assert_true(line_at(cc) > line_at("one:leaf.test BS D xavier "));
+  assert_true(line_at(ta) > line_at("one:leaf.test BS D xavier "));
+}
+
+/** The count stops at its ceiling: one more connection never wraps it to
+ * a session that looks as if nobody had ever connected. */
+static void the_connection_count_stops_at_its_ceiling(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  char cc[64];
+
+  s->hs_connect_count = UINT_MAX;               /* as a peer stated it */
+  nlines = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_true(s->hs_connect_count == UINT_MAX);
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U ACAAB :cc=%u", UINT_MAX);
+  assert_int_equal(line_count(cc), 1);
+}
+
 /** A login that takes over a session of its account while it registers
  * (bounce_attach() from registration) has no numeric yet: nothing can be
  * said about it then.  Its count goes out with the BS A registration
@@ -2121,6 +2169,8 @@ int main(void)
     T(a_bursts_count_reaches_a_copy_made_by_that_burst),
     T(a_count_for_an_unknown_primary_goes_by_its_session_id_alone),
     T(an_announcement_says_the_count_after_the_primary),
+    T(a_held_sessions_announcement_says_the_count_after_its_bs_d),
+    T(the_connection_count_stops_at_its_ceiling),
     T(a_registering_attach_says_the_count_with_its_bs_a),
     T(a_resume_says_the_count_once),
     T(the_hold_shown_counts_the_time_attached_so_far),
