@@ -223,13 +223,19 @@ static int cmd_with(const char *text)
   return n;
 }
 
-/* No stored row names a PM pair's other party here, and nobody is in the
- * caller's ring: a pair is named by its other half when that is a name. */
+/* No stored row names a PM pair's other party here, nobody is in the
+ * caller's ring and it holds no sender-only row: a pair is named by its
+ * other half when that is a name. */
 int history_query_latest(const char *target, enum HistoryRefType ref_type,
                          const char *reference, int limit,
                          struct HistoryMessage **result, struct HistoryRowFilter *hook)
 { (void)target; (void)ref_type; (void)reference; (void)limit; (void)hook; *result = NULL; return 0; }
 int chathistory_ephemeral_has_target(struct Client *c, const char *t) { (void)c; (void)t; return 0; }
+int chathistory_sender_rows(struct Client *c, const char *pair, unsigned int mask,
+                            enum hm_page_op op, const struct hm_pos *p1,
+                            const struct hm_pos *p2, int limit,
+                            struct HistoryMessage **out, int *complete)
+{ (void)c; (void)pair; (void)mask; (void)op; (void)p1; (void)p2; (void)limit; *out = NULL; *complete = 1; return 0; }
 size_t client_find_by_session_id(const char *s, struct Client **out, size_t max)
 { (void)s; (void)out; (void)max; return 0; }
 struct Client *hSeekClient(const char *n, int m) { (void)n; (void)m; return NULL; }

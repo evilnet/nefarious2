@@ -411,11 +411,28 @@ int replay_pm_display_nick(struct Client *sptr, const char *pair_key,
   }
 
   /* The newest rows: the nick the other party held this conversation
-   * with, as they wrote it, else the nick the caller addressed. */
+   * with, as they wrote it, else the nick the caller addressed.  The
+   * caller's own sender-only rows of the pair (private messages the other
+   * party's SILENCE kept from being delivered; this connection's alone,
+   * chathistory_sender_rows) are rows of the conversation as the caller
+   * reads it, and name it as its stored rows do: a conversation that
+   * holds nothing else is named after the nick the caller wrote to, as it
+   * would be had the messages been delivered. */
   {
-    struct HistoryMessage *msgs = NULL;
-    if (history_query_latest(pair_key, HISTORY_REF_NONE, NULL, 20, &msgs, NULL) > 0
+    struct HistoryMessage *msgs = NULL, *own = NULL, **tail = &msgs;
+    int complete;
+
+    if (history_query_latest(pair_key, HISTORY_REF_NONE, NULL, 20, &msgs, NULL) <= 0
         && msgs) {
+      history_free_messages(msgs);
+      msgs = NULL;
+    }
+    chathistory_sender_rows(sptr, pair_key, 0, HM_PAGE_LATEST, NULL, NULL, 20,
+                            &own, &complete);
+    while (*tail)
+      tail = &(*tail)->next;
+    *tail = own;
+    if (msgs) {
       named = pm_other_nick_from_messages(sptr, msgs, buf, buflen);
       history_free_messages(msgs);
     }
@@ -457,6 +474,45 @@ int replay_pm_display_nick(struct Client *sptr, const char *pair_key,
   return 1;
 }
 
+/** Add to @a *list -- the caller's stored PM pairs, newest first -- the
+ * conversations @a sptr's connection holds sender-only rows of
+ * (chathistory_sender_targets): each at the later of its two stamps, in
+ * its place by that stamp.  A conversation that holds nothing else is in
+ * no index, and the name TARGETS lists it under must still find it. */
+static void pm_pairs_add_own(struct Client *sptr, struct HistoryTarget **list)
+{
+  struct HistoryTarget *own = NULL, *o, *next, **pp;
+
+  if (chathistory_sender_targets(sptr, 0, &own) <= 0)
+    return;
+  for (o = own; o; o = next) {
+    uint64_t ms = history_parse_ms(o->last_timestamp);
+    int older = 0;
+
+    next = o->next;
+    for (pp = list; *pp; pp = &(*pp)->next)
+      if (ircd_strcmp((*pp)->target, o->target) == 0) {
+        if (history_parse_ms((*pp)->last_timestamp) >= ms)
+          older = 1;   /* the stored pair is the newer: it stays as it is */
+        else {
+          struct HistoryTarget *stored = *pp;
+          *pp = stored->next;
+          MyFree(stored);
+        }
+        break;
+      }
+    if (older) {
+      MyFree(o);
+      continue;
+    }
+    for (pp = list; *pp && history_parse_ms((*pp)->last_timestamp) >= ms;
+         pp = &(*pp)->next)
+      ;
+    o->next = *pp;
+    *pp = o;
+  }
+}
+
 int replay_pm_pair_for_nick(struct Client *sptr, const char *nick,
                             char *out, size_t outsz)
 {
@@ -481,8 +537,10 @@ int replay_pm_pair_for_nick(struct Client *sptr, const char *nick,
    * is no direct lookup; the walk itself is one point read per pair.) */
   history_pm_identity(sptr, identity, sizeof(identity));
   if (history_identity_pm_targets(identity, 0, UINT64_MAX, /*include_newer=*/1,
-                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0
-      || !list)
+                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0)
+    list = NULL;
+  pm_pairs_add_own(sptr, &list);
+  if (!list)
     return 0;
   for (t = list; t; t = t->next) {
     char name[NICKLEN + 1];
@@ -520,8 +578,10 @@ struct PmNickMap *replay_pm_nick_map(struct Client *sptr)
    * name (ircd_strcmp), so a find answers what that function would. */
   history_pm_identity(sptr, identity, sizeof(identity));
   if (history_identity_pm_targets(identity, 0, UINT64_MAX, /*include_newer=*/1,
-                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0
-      || !list)
+                                  REPLAY_PM_TARGETS_MAX, &list, NULL, NULL) <= 0)
+    list = NULL;
+  pm_pairs_add_own(sptr, &list);
+  if (!list)
     return map;
   for (t = list; t; t = t->next)
     max++;

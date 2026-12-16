@@ -1211,6 +1211,8 @@ static int redact_filter_messages(const char *target,
                                   struct HistoryMessage **head, int count,
                                   const struct hm_idset *extra);
 
+static int sender_rows_held(struct Client *sptr, const char *pair);
+
 /** Normalize a PM target to the canonical nick1:nick2 format.
  * Clients can query with just a nickname (per IRCv3 spec), but internally
  * PM history is stored with target key "lowerNick:higherNick" (sorted).
@@ -1279,8 +1281,11 @@ static int normalize_pm_target(struct Client *sptr, const char *target,
       /* Also when the nick IS held right now but by an identity with no
        * rows under this pair: TARGETS named the conversation after the
        * stored rows' nick, so a reused nick must still reach them
-       * (audit 2026-09-06 #19). */
-      if (history_has_channel(normalized) == 0) {
+       * (audit 2026-09-06 #19).  The requester's own sender-only rows
+       * are rows of the pair too: a conversation that holds nothing else
+       * is the one this name reads. */
+      if (history_has_channel(normalized) == 0
+          && !sender_rows_held(sptr, normalized)) {
         char pair[PM_PAIRKEY_BUFSIZE];
         if (names ? replay_pm_nick_map_find(names, target, pair, sizeof(pair))
                   : replay_pm_pair_for_nick(sptr, target, pair, sizeof(pair)))
@@ -1390,14 +1395,19 @@ static int check_history_access_ex(struct Client *sptr, const char *target,
       char canonical[PM_PAIRKEY_BUFSIZE];
       if (normalize_pm_target(sptr, target, canonical, sizeof(canonical), names) != 0)
         return -1;
-      /* Two sources for ephemerals:
+      /* Three sources for ephemerals:
        *   - LMDB records bearing our sessid tag (Phase 5a — applies
        *     when the counterparty was authed at message time)
        *   - The in-memory ring (Phase C — applies for
        *     ephemeral↔ephemeral conversations, which never reach LMDB)
-       * If either source has data, the sender clearly participated. */
+       *   - Its own sender-only rows of the pair: messages the
+       *     counterparty's SILENCE kept from being delivered, each of
+       *     which would have been such a record (a pair whose every
+       *     message was silenced holds no other)
+       * If any source has data, the sender clearly participated. */
       if (!history_pm_target_has_sessid(canonical, cli_session_id(sptr))
-          && !chathistory_ephemeral_has_target(sptr, canonical))
+          && !chathistory_ephemeral_has_target(sptr, canonical)
+          && !sender_rows_held(sptr, canonical))
         return -1;
       if (normalized_target && normalized_len > 0)
         ircd_strncpy(normalized_target, canonical, normalized_len);
@@ -2775,6 +2785,221 @@ static int ring_answer(struct Client *sptr, const char *subcmd,
   return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* The requester's own sender-only rows on a page of a PM conversation  */
+/*                                                                    */
+/* A private message its recipient's SILENCE kept from being delivered */
+/* is answered as if delivered, and is in no store: it is remembered   */
+/* for the sending connection alone (chathistory_ephemeral.h).  That   */
+/* connection's history must not tell it from a delivered one, so its  */
+/* page of the conversation is the store's rows -- this server's and,  */
+/* for a federated page, its peers' -- and its own sender-only rows as */
+/* one list: merged as a federated page's lists are (hm_merge), cut by */
+/* the same selectors and limit.  The rows are read for the client     */
+/* being answered, at the time it is answered, and for nobody else:    */
+/* never to answer another server (ms_chathistory reads the store      */
+/* alone), never for a bouncer catch-up.                               */
+/* ------------------------------------------------------------------ */
+
+/** What a page of a PM conversation asked for: its subcommand and where
+ * its selectors lie in the store's key order (time, then msgid), so the
+ * requester's sender-only rows are cut by them as the store's walk was --
+ * now, or when a federated request ends (struct FedRequest keeps a
+ * copy). */
+struct PageAsk {
+  int set;                          /**< a PM page whose selectors resolved */
+  enum hm_page_op op;
+  int npos;                         /**< selectors given: 0, 1 or 2 */
+  uint64_t ms[2];                   /**< each one's time */
+  char id[2][HISTORY_MSGID_LEN];    /**< its row; "": the whole millisecond */
+};
+
+/** Selector @a i of @a a: placed as the store places it -- a msgid by the
+ * stamp of the row @a pair holds under it, else by the time the id
+ * carries (history_msgid_ref_timestamp; a sender-only row's id is minted
+ * here, at its row's time); a timestamp as its whole millisecond.
+ * @return 1 placed, 0 no selector, -1 it cannot be placed. */
+static int page_ask_pos(struct PageAsk *a, int i, const char *pair,
+                        enum HistoryRefType t, const char *v)
+{
+  char ts[HISTORY_TIMESTAMP_LEN];
+
+  if (t == HISTORY_REF_NONE || !v)
+    return 0;
+  if (t == HISTORY_REF_TIMESTAMP)
+    return hm_targets_ref_ms(v, &a->ms[i]) == 0 ? 1 : -1;
+  if (history_msgid_ref_timestamp(pair, v, ts) < 0)
+    return -1;
+  a->ms[i] = history_parse_ms(ts);
+  ircd_strncpy(a->id[i], v, sizeof(a->id[i]));
+  return 1;
+}
+
+/** Note what the page of @a lookup_target asked for.  Left unset for a
+ * channel (it has no sender-only rows) and for a selector that cannot be
+ * placed (the store's walk fails on it too). */
+static void page_ask_init(struct PageAsk *a, enum hm_page_op op,
+                          const char *lookup_target,
+                          enum HistoryRefType t1, const char *v1,
+                          enum HistoryRefType t2, const char *v2)
+{
+  int r1, r2;
+
+  memset(a, 0, sizeof(*a));
+  if (IsChannelName(lookup_target))
+    return;
+  r1 = page_ask_pos(a, 0, lookup_target, t1, v1);
+  r2 = page_ask_pos(a, 1, lookup_target, t2, v2);
+  if (r1 < 0 || r2 < 0 || (r2 > 0 && r1 == 0))
+    return;
+  a->op = op;
+  a->npos = r1 + r2;
+  a->set = 1;
+}
+
+/** Does a BETWEEN page run from its first selector down to its second
+ * (the rule hm_page_select cuts by)? */
+static int page_ask_descending(const struct PageAsk *a)
+{
+  if (a->ms[0] != a->ms[1])
+    return a->ms[0] > a->ms[1];
+  return strcmp(a->id[0], a->id[1]) > 0;
+}
+
+/** The ONE place a page reads sender-only rows: @a sptr's own, of the
+ * conversation @a pair, cut as the page @a a describes with @a limit and
+ * the page's type mask.  Only for a client of ours, and only its own
+ * connection's (chathistory_sender_rows).
+ * @param[out] complete 1 when none lies beyond the cut.
+ * @return The rows, ascending (history_free_messages), or NULL. */
+static struct HistoryMessage *page_sender_rows(struct Client *sptr,
+                                               const char *pair,
+                                               unsigned int type_mask,
+                                               const struct PageAsk *a,
+                                               int limit, int *complete)
+{
+  struct HistoryMessage *rows = NULL;
+  struct hm_pos p[2];
+  int i;
+
+  *complete = 1;
+  if (!a->set || !sptr || !MyConnect(sptr))
+    return NULL;
+  for (i = 0; i < 2; i++) {
+    p[i].ms = a->ms[i];
+    p[i].msgid = a->id[i][0] ? a->id[i] : NULL;
+  }
+  chathistory_sender_rows(sptr, pair, type_mask, a->op,
+                          a->npos > 0 ? &p[0] : NULL,
+                          a->npos > 1 ? &p[1] : NULL, limit, &rows, complete);
+  return rows;
+}
+
+/** Does @a sptr's connection hold a sender-only row of @a pair? */
+static int sender_rows_held(struct Client *sptr, const char *pair)
+{
+  struct HistoryMessage *row = NULL;
+  int complete, n;
+
+  if (!MyConnect(sptr))
+    return 0;
+  n = chathistory_sender_rows(sptr, pair, 0, HM_PAGE_LATEST, NULL, NULL, 1,
+                              &row, &complete);
+  history_free_messages(row);
+  return n > 0;
+}
+
+/** Join a page the store alone answered (@a *rows, @a *count of them,
+ * @a *complete its walk's exhaustion) with the requester's own
+ * sender-only rows for the same page: one list in store-key order,
+ * merged as a federated page's lists are (hm_merge) and cut to @a limit
+ * in the page's direction -- the oldest when @a keep_oldest, else the
+ * newest; an AROUND page centred on its reference (hm_trim_around).
+ * Complete only when the store's walk and the sender-only rows are both
+ * exhausted and the cut dropped nothing.  Nothing changes when the
+ * requester holds no such row. */
+static void page_join_sender_rows(struct Client *sptr, const char *pair,
+                                  const struct PageAsk *a, int limit,
+                                  int keep_oldest, struct HistoryMessage **rows,
+                                  int *count, int *complete)
+{
+  struct HistoryMessage *own, *joined, *m;
+  int own_complete, uncut = *count, n = 0;
+
+  own = page_sender_rows(sptr, pair, requester_type_mask(sptr), a, limit,
+                         &own_complete);
+  if (!own)
+    return;
+  for (m = own; m; m = m->next)
+    uncut++;
+  if (a->op == HM_PAGE_AROUND) {
+    joined = hm_merge(*rows, own, INT_MAX, 0);
+    uncut = 0;
+    for (m = joined; m; m = m->next)
+      uncut++;
+    joined = hm_trim_around(joined, limit, a->ms[0], a->id[0]);
+  } else
+    joined = hm_merge(*rows, own, limit, keep_oldest);
+  for (m = joined; m; m = m->next)
+    n++;
+  /* A row the cut dropped lies beyond the page; so does whatever either
+   * source still held past its own page. */
+  if (!own_complete || n < uncut)
+    *complete = 0;
+  history_free_messages(*rows);
+  history_free_messages(own);
+  *rows = joined;
+  *count = n;
+}
+
+/** The most sender-only rows looked at for the reactions of one page. */
+#define SENDER_CONTEXT_MAX 500
+
+/** Hang the requester's own sender-only reactions on the rows of @a page
+ * they react to, where a stored reaction is shown: after its parent, as
+ * context (history_attach_context does that for the store's; a reaction
+ * that is a row of the page already is not repeated, hm_splice_context).
+ * A reaction is later than its parent, so the ones of this page are among
+ * the sender-only rows after the page's oldest row. */
+static void page_splice_sender_context(struct Client *sptr, const char *pair,
+                                       unsigned int type_mask,
+                                       const struct PageAsk *a,
+                                       struct HistoryMessage *page)
+{
+  struct HistoryMessage *m, *next, *kids = NULL, *ctx = NULL, **tail = &ctx;
+  struct hm_pos from;
+  int complete;
+
+  if (!a->set || !sptr || !MyConnect(sptr))
+    return;
+  for (m = page; m && m->is_context; m = m->next)
+    ;
+  if (!m)
+    return;
+  from.ms = history_parse_ms(m->timestamp);
+  from.msgid = m->msgid;
+  chathistory_sender_rows(sptr, pair, type_mask, HM_PAGE_AFTER, &from, NULL,
+                          SENDER_CONTEXT_MAX, &kids, &complete);
+  for (m = kids; m; m = next) {
+    char parent[HISTORY_MSGID_LEN];
+
+    next = m->next;
+    m->next = NULL;
+    if (m->type == HISTORY_TAGMSG && hm_context_parent(m, parent, sizeof(parent))) {
+      m->is_context = 1;
+      ircd_strncpy(m->ctx_parent, parent, sizeof(m->ctx_parent));
+      *tail = m;
+      tail = &m->next;
+    } else
+      history_free_messages(m);
+  }
+  hm_splice_context(page, ctx);
+}
+
+/** A federated request keeps what its page asked for (below, with the
+ * struct). */
+static void fed_request_set_ask(struct FedRequest *req, const struct PageAsk *a);
+
 /** Handle CHATHISTORY LATEST subcommand.
  * @param[in] sptr Client sending the command.
  * @param[in] target Target channel or nick.
@@ -2795,6 +3020,7 @@ static int chathistory_latest(struct Client *sptr, const char *target,
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
+  struct PageAsk ask;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -2823,6 +3049,7 @@ static int chathistory_latest(struct Client *sptr, const char *target,
   if (ring_only_pair(sptr, lookup_target))
     return ring_answer(sptr, "LATEST", HM_PAGE_LATEST, target, lookup_target,
                        ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
+  page_ask_init(&ask, HM_PAGE_LATEST, lookup_target, ref_type, ref_value, HISTORY_REF_NONE, NULL);
 
   /* Query local history using normalized target.  Presence-aware
    * paging: the walk skips rows outside the caller's presence without
@@ -2865,6 +3092,8 @@ static int chathistory_latest(struct Client *sptr, const char *target,
     }
     if (req)
       fed_request_set_why(req, fed_why, partial);
+    if (req)
+      fed_request_set_ask(req, &ask);
     if (req) {
       /* Federation started - response will be sent when complete */
       /* Note: messages ownership transferred to req */
@@ -2873,8 +3102,15 @@ static int chathistory_latest(struct Client *sptr, const char *target,
     /* Federation failed to start, fall through to local-only response */
   }
 
+  /* The requester's own sender-only rows of the conversation join the
+   * store's page (page_join_sender_rows), and its own reactions the rows
+   * they react to. */
+  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
+                        &count, &complete);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
+  page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
+                             &ask, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
   /* Completeness = QUERY EXHAUSTION: judged on the raw row count
    * BEFORE reply-side filters (redact originals, cap-gated REDACT
@@ -2909,6 +3145,7 @@ static int chathistory_before(struct Client *sptr, const char *target,
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
+  struct PageAsk ask;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -2936,6 +3173,7 @@ static int chathistory_before(struct Client *sptr, const char *target,
   if (ring_only_pair(sptr, lookup_target))
     return ring_answer(sptr, "BEFORE", HM_PAGE_BEFORE, target, lookup_target,
                        ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
+  page_ask_init(&ask, HM_PAGE_BEFORE, lookup_target, ref_type, ref_value, HISTORY_REF_NONE, NULL);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
@@ -2976,11 +3214,20 @@ static int chathistory_before(struct Client *sptr, const char *target,
     if (req)
       fed_request_set_why(req, fed_why, partial);
     if (req)
+      fed_request_set_ask(req, &ask);
+    if (req)
       return 0;
   }
 
+  /* The requester's own sender-only rows of the conversation join the
+   * store's page (page_join_sender_rows), and its own reactions the rows
+   * they react to. */
+  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
+                        &count, &complete);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
+  page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
+                             &ask, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
   /* Completeness = QUERY EXHAUSTION: judged on the raw row count
    * BEFORE reply-side filters (redact originals, cap-gated REDACT
@@ -3015,6 +3262,7 @@ static int chathistory_after(struct Client *sptr, const char *target,
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
+  struct PageAsk ask;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3042,6 +3290,7 @@ static int chathistory_after(struct Client *sptr, const char *target,
   if (ring_only_pair(sptr, lookup_target))
     return ring_answer(sptr, "AFTER", HM_PAGE_AFTER, target, lookup_target,
                        ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
+  page_ask_init(&ask, HM_PAGE_AFTER, lookup_target, ref_type, ref_value, HISTORY_REF_NONE, NULL);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
@@ -3082,11 +3331,20 @@ static int chathistory_after(struct Client *sptr, const char *target,
     if (req)
       fed_request_set_why(req, fed_why, partial);
     if (req)
+      fed_request_set_ask(req, &ask);
+    if (req)
       return 0;
   }
 
+  /* The requester's own sender-only rows of the conversation join the
+   * store's page (page_join_sender_rows), and its own reactions the rows
+   * they react to. */
+  page_join_sender_rows(sptr, lookup_target, &ask, limit, 1, &messages,
+                        &count, &complete);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
+  page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
+                             &ask, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
   /* Completeness = QUERY EXHAUSTION: judged on the raw row count
    * BEFORE reply-side filters (redact originals, cap-gated REDACT
@@ -3122,6 +3380,7 @@ static int chathistory_around(struct Client *sptr, const char *target,
   int around_exhausted = 0;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
+  struct PageAsk ask;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3149,6 +3408,7 @@ static int chathistory_around(struct Client *sptr, const char *target,
   if (ring_only_pair(sptr, lookup_target))
     return ring_answer(sptr, "AROUND", HM_PAGE_AROUND, target, lookup_target,
                        ref_type, ref_value, HISTORY_REF_NONE, NULL, limit);
+  page_ask_init(&ask, HM_PAGE_AROUND, lookup_target, ref_type, ref_value, HISTORY_REF_NONE, NULL);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
@@ -3192,11 +3452,20 @@ static int chathistory_around(struct Client *sptr, const char *target,
     if (req)
       fed_request_set_why(req, fed_why, partial);
     if (req)
+      fed_request_set_ask(req, &ask);
+    if (req)
       return 0;
   }
 
+  /* The requester's own sender-only rows of the conversation join the
+   * store's page (page_join_sender_rows), and its own reactions the rows
+   * they react to. */
+  page_join_sender_rows(sptr, lookup_target, &ask, limit, 0, &messages,
+                        &count, &complete);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
+  page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
+                             &ask, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
   /* Completeness = QUERY EXHAUSTION: judged on the raw row count
    * BEFORE reply-side filters (redact originals, cap-gated REDACT
@@ -3232,6 +3501,7 @@ static int chathistory_between(struct Client *sptr, const char *target,
   int complete = 1;
   struct PresenceQueryFilter *pf = NULL;
   struct HistoryRowFilter bare, *hook;
+  struct PageAsk ask;
   char lookup_target[CHANNELLEN + 1];  /* must fit a channel name (CHANNELLEN) or a
                                        * PM identity pair-key (PM_PAIRKEY_BUFSIZE); CHANNELLEN+1 dominates */
 
@@ -3267,6 +3537,8 @@ static int chathistory_between(struct Client *sptr, const char *target,
   if (ring_only_pair(sptr, lookup_target))
     return ring_answer(sptr, "BETWEEN", HM_PAGE_BETWEEN, target, lookup_target,
                        ref_type1, ref_value1, ref_type2, ref_value2, limit);
+  page_ask_init(&ask, HM_PAGE_BETWEEN, lookup_target, ref_type1, ref_value1,
+                ref_type2, ref_value2);
 
   if (open_query_presence(sptr, lookup_target, ops_override, &pf) < 0) {
     presence_filter_and_replay(sptr, lookup_target, &messages, 0,
@@ -3310,11 +3582,20 @@ static int chathistory_between(struct Client *sptr, const char *target,
     if (req)
       fed_request_set_why(req, fed_why, partial);
     if (req)
+      fed_request_set_ask(req, &ask);
+    if (req)
       return 0;  /* messages ownership transferred to req */
   }
 
+  /* The requester's own sender-only rows of the conversation join the
+   * store's page (page_join_sender_rows), and its own reactions the rows
+   * they react to. */
+  page_join_sender_rows(sptr, lookup_target, &ask, limit, !page_ask_descending(&ask), &messages,
+                        &count, &complete);
   /* Attach context messages (reactions, redacts) to their parents */
   history_attach_context(lookup_target, messages);
+  page_splice_sender_context(sptr, lookup_target, requester_type_mask(sptr),
+                             &ask, messages);
   /* Async replay — ownership of messages transfers to ReplayState */
   /* Completeness = QUERY EXHAUSTION: judged on the raw row count
    * BEFORE reply-side filters (redact originals, cap-gated REDACT
@@ -3436,6 +3717,11 @@ struct FedRequest {
                                        *   the merge is centred on it (hm_trim_around) */
   uint64_t around_ms;                 /**< That reference's time (epoch ms) */
   char around_msgid[HISTORY_MSGID_LEN]; /**< ... and row, for a msgid reference (else empty) */
+  /** What a PM page asked for (page_ask_init), so the requester's own
+   * sender-only rows join the merge when the request ends -- read then,
+   * from the client being answered, never kept here.  Unset for every
+   * other request. */
+  struct PageAsk ask;
   int peer_walk_wider;                /**< The responders' walks are not filtered as
                                        *   this page's was: strict presence, and a
                                        *   requester with no account (a responder
@@ -3476,6 +3762,11 @@ static void fed_request_set_why(struct FedRequest *req, int why, int partial)
 {
   req->partial = partial;
   req->context_only = (why == FED_WHY_CONTEXT);
+}
+
+static void fed_request_set_ask(struct FedRequest *req, const struct PageAsk *a)
+{
+  req->ask = *a;
 }
 
 /** Global array of pending federation requests */
@@ -3914,6 +4205,23 @@ static void targets_answer(struct Client *sptr, struct HistoryTarget *list,
 {
   int more = 0;
   struct TargetsEligible te;
+
+  /* The conversations the requester holds sender-only rows of (private
+   * messages the other party's SILENCE kept from being delivered): each
+   * is listed at the later of its stamp in the stores and its newest such
+   * row, and one that holds nothing else is listed all the same -- a
+   * missing conversation would tell the sender what the answer to its
+   * message did not.  Joined here, where the client is answered, for a
+   * local answer and a federated one alike: the rows are that client's
+   * own connection's, and no server is ever sent them (a TARGETS
+   * answered to another server is targets_collect's alone). */
+  if (MyConnect(sptr) && feature_bool(FEAT_CHATHISTORY_PRIVATE)) {
+    struct HistoryTarget *own = NULL;
+
+    if (chathistory_sender_targets(sptr, first_ms < second_ms ? first_ms : second_ms,
+                                   &own) > 0)
+      list = hm_targets_merge(list, own);
+  }
 
   te.sptr = sptr;
   te.names = NULL;
@@ -6971,8 +7279,12 @@ static struct HistoryMessage *context_only_peer_rows(struct FedRequest *req,
 /** @a req's page as send_fed_response sends it, before the presence and
  * redaction filters: the local and the peers' rows merged, their context
  * (both legs') spliced after its parent; *@a total is the rows, counted
- * before the context.  The caller owns the list. */
-static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total)
+ * before the context.  For a page of a PM conversation the rows of
+ * @a client, the requester being answered, that only its own connection
+ * holds (page_sender_rows) are one more list of the merge, and its own
+ * reactions context of the page's rows.  The caller owns the list. */
+static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total,
+                                              struct Client *client)
 {
   /* Merge local and federated results.  Context children declared by
    * remote responders (CH C) are pulled aside first -- they splice
@@ -6993,7 +7305,9 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
      * child of ours; a duplicate of ours lends it its client-only tags
      * (context_only_peer_rows).  The local list goes to the replay engine
      * whole; it leaves the request so free_fed_request does not free it
-     * too. */
+     * too.  Only a channel page is ever federated this way
+     * (federation_wanted), and a channel has no sender-only rows: nothing
+     * of the requester's own to join here. */
     merged = req->local_msgs;
     req->local_msgs = NULL;
     fed_ctx = context_only_peer_rows(req, merged, fed_ctx);
@@ -7004,14 +7318,29 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
      * arrived after it, from another responder (add_fed_message took the
      * rest).  A child whose parent the merge drops is freed by the
      * splice. */
+    struct HistoryMessage *own, *with_own = NULL, *local = req->local_msgs;
+    int own_complete;
+
     hm_leg_derive(&req->leg, req->local_msgs, &fed_ctx);
+    /* The requester's own sender-only rows for this page, read now: one
+     * more list beside the local rows.  Joined here, after everything
+     * that reads the local rows as "what this store holds" (the children
+     * asks, the lost-row settlements), so no id of theirs is ever named
+     * to a peer.  A page they fill to its limit is not complete
+     * (send_fed_response's rule: fewer rows than the limit). */
+    own = page_sender_rows(client, req->target, req->type_mask, &req->ask,
+                           req->limit, &own_complete);
+    if (own)
+      local = with_own = hm_merge(req->local_msgs, own, INT_MAX, 0);
     if (req->around) {
       /* Merged uncut, then centred on the reference (hm_trim_around frees
        * the rows it cuts, which are the merge's own copies). */
-      merged = hm_trim_around(hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0),
+      merged = hm_trim_around(hm_merge(local, req->leg.msgs, INT_MAX, 0),
                               req->limit, req->around_ms, req->around_msgid);
     } else
-      merged = hm_merge(req->local_msgs, req->leg.msgs, req->limit, req->keep_oldest);
+      merged = hm_merge(local, req->leg.msgs, req->limit, req->keep_oldest);
+    history_free_messages(with_own);
+    history_free_messages(own);
   }
 
   /* The children leg's (CH Q K, W5 Task 14) go after the page leg's
@@ -7040,6 +7369,8 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
    * attach by msgid). */
   history_attach_context(req->target, merged);
   hm_splice_context(merged, fed_ctx);
+  page_splice_sender_context(client, req->target, req->type_mask, &req->ask,
+                             merged);
   /* A REDACT lost with its target unknown: the page fails closed. */
   fed_close_page(req, &merged);
   return merged;
@@ -7066,7 +7397,7 @@ static void send_fed_response(struct FedRequest *req)
     return;
   }
 
-  merged = fed_merged_page(req, &total);
+  merged = fed_merged_page(req, &total, client);
   /* Async replay — ownership of merged list transfers to ReplayState.
    * Completeness judged on the PRE-filter merged total (see the
    * query_count note in the subcommand handlers). */

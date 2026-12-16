@@ -56,6 +56,7 @@ CMOCKA_TESTPROGS = \
 	chathistory_presence_cmocka \
 	chathistory_merge_cmocka \
 	chathistory_ephemeral_cmocka \
+	chathistory_sender_page_cmocka \
 	chathistory_recv_cmocka \
 	pm_pair_index_cmocka \
 	cap_line_cmocka \
@@ -209,6 +210,7 @@ DEP_SRC = \
 	chathistory_presence_cmocka.c \
 	chathistory_merge_cmocka.c \
 	chathistory_ephemeral_cmocka.c \
+	chathistory_sender_page_cmocka.c \
 	chathistory_recv_cmocka.c \
 	pm_pair_index_cmocka.c \
 	cap_line_cmocka.c \
@@ -1219,6 +1221,22 @@ catchup_slots_cmocka.o: ${srcdir}/catchup_slots_cmocka.c ../ircd_events.c ../rep
 
 catchup_slots_cmocka: $(CATCHUP_SLOTS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CATCHUP_SLOTS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
+
+# chathistory_sender_page tests - what CHATHISTORY shows the sender of a
+# private message its recipient's SILENCE kept from being delivered, and
+# everybody else: the real m_chathistory.c and replay.c (and the timer
+# queue a request's timer needs), included and garbage-collected, with
+# the REAL ring (../chathistory_ephemeral.o) and merge; the store is a
+# table of rows, the network one storage server, the clients the test's.
+CHATHISTORY_SENDER_PAGE_CMOCKA_OBJS = chathistory_sender_page_cmocka.o \
+	../chathistory_ephemeral.o ../chathistory_merge.o ../chathistory_ref.o \
+	../chathistory_recv.o ../ircd_string.o ../ircd_snprintf.o \
+	../ircd_alloc.o ../stale.o
+chathistory_sender_page_cmocka.o: ${srcdir}/chathistory_sender_page_cmocka.c ../ircd_events.c ../replay.c ../m_chathistory.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/chathistory_sender_page_cmocka.c
+
+chathistory_sender_page_cmocka: $(CHATHISTORY_SENDER_PAGE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CHATHISTORY_SENDER_PAGE_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS) -lpthread
 
 # chathistory_absence tests - the storage-server absence table and the
 # partial decision over it: an absent store is forgotten after

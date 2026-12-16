@@ -180,6 +180,7 @@ static void never(const char *what)
   abort();
 }
 struct Client *findNUser(const char *p0) { never("findNUser"); }
+int chathistory_sender_rows(struct Client *p0, const char *p1, unsigned int p2, enum hm_page_op p3, const struct hm_pos *p4, const struct hm_pos *p5, int p6, struct HistoryMessage **p7, int *p8) { never("chathistory_sender_rows"); }
 struct Membership *find_member_link(struct Channel *p0, const struct Client *p1) { never("find_member_link"); }
 struct Membership *find_acting_member(struct Channel *p0, struct Client *p1) { never("find_acting_member"); }
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { never("history_attach_context"); }

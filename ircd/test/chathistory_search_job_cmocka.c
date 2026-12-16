@@ -1688,6 +1688,8 @@ size_t ch_ad_letters(const char *p0, char *p1, size_t p2) { never("ch_ad_letters
 unsigned int ch_e_flags(const char *p0) { never("ch_e_flags"); }
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
+int chathistory_sender_rows(struct Client *p0, const char *p1, unsigned int p2, enum hm_page_op p3, const struct hm_pos *p4, const struct hm_pos *p5, int p6, struct HistoryMessage **p7, int *p8) { never("chathistory_sender_rows"); }
+int chathistory_sender_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_sender_targets"); }
 size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { return 0; }
 void del_isupport(const char *p0) { never("del_isupport"); }
 struct ConfItem *find_conf_byhost(struct SLink *p0, const char *p1, int p2) { return NULL; }

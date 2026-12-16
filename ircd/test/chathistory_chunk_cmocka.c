@@ -1650,7 +1650,7 @@ static void a_child_on_the_second_ask_is_shown_after_its_row(void **state)
   assert_int_equal(completions, 1);
   assert_int_equal(k_children("R", "P"), 1);
 
-  page = fed_merged_page(req, &total);
+  page = fed_merged_page(req, &total, &requester);
   assert_int_equal(total, 2);
   m = page;
   assert_non_null(m);
@@ -1874,6 +1874,8 @@ enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decid
 enum rdx_wm rdx_watermark_decide(int p0, int p1, int p2, int p3, uint64_t p4, uint64_t p5, uint64_t *p6) { never("rdx_watermark_decide"); }
 int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never("chathistory_ephemeral_has_target"); }
 int chathistory_ephemeral_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_ephemeral_targets"); }
+int chathistory_sender_rows(struct Client *p0, const char *p1, unsigned int p2, enum hm_page_op p3, const struct hm_pos *p4, const struct hm_pos *p5, int p6, struct HistoryMessage **p7, int *p8) { never("chathistory_sender_rows"); }
+int chathistory_sender_targets(struct Client *p0, uint64_t p1, struct HistoryTarget **p2) { never("chathistory_sender_targets"); }
 /* The page's local context (fed_merged_page): none here. */
 int history_attach_context(const char *p0, struct HistoryMessage *p1) { return 0; }
 /* Called by m_chathistory.c once the bounded attach (H10) and the catch-up
