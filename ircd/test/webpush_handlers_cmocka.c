@@ -1213,6 +1213,133 @@ static void an_unregister_of_what_cannot_be_stored_is_not_sent(void **state)
   assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER * 1999999999");
 }
 
+/** A long https URL of @a len bytes, in @a buf. */
+static const char *long_endpoint(char *buf, size_t len)
+{
+  static const char head[] = "https://push.example/";
+
+  memset(buf, 'x', len);
+  memcpy(buf, head, sizeof(head) - 1);
+  buf[len] = '\0';
+  return buf;
+}
+
+/** An UNREGISTER of what REGISTER would refuse, and this server does not
+ * hold, names no subscription anywhere: echoed, as ever, and nothing
+ * else.  It leaves no marker, so such lines cannot push an account's
+ * real markers out, here or on the peers; and it is not sent, so an
+ * endpoint too long for the line cannot cut the peers' WP U.  What
+ * REGISTER would take is marked and sent although this server does not
+ * hold it: a server that is split may. */
+static void an_unregister_of_what_register_refuses_leaves_no_marker(void **state)
+{
+  static const char *const bad[] = {
+    "x1", "x2", "x3", "http://push.example/plain", "https://127.0.0.1/x",
+    "https://", "0123456789abcdef",
+  };
+  struct Client *a = user("a", "alice");
+  char big[600], want[LINE + 64];
+  int i;
+  (void)state;
+
+  feat_max_registrations = 2;       /* two markers per account */
+  have("alice", EP1, NOW - 10);
+  webpush(a, "UNREGISTER", EP1, NULL);
+  assert_int_equal(removed_at("alice", EP1), NOW);
+  without_manage(a);                /* every parameter is an endpoint */
+
+  for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
+    webpush(a, "UNREGISTER", bad[i], NULL);
+    snprintf(want, sizeof(want), ":irc.test WEBPUSH UNREGISTER %s", bad[i]);
+    assert_int_equal(sent_count_to(a), 1);
+    assert_string_equal(sent_to(a, 0), want);
+    assert_int_equal(sent_count_to(peer1), 0);
+    assert_int_equal(webpush_store_removed_count("alice"), 1);
+  }
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(webpush_store_removed_count("alice"), 1);
+
+  /* Longer than REGISTER takes, and one REGISTER takes whose WP U would
+   * not fit a server line with its time. */
+  webpush(a, "UNREGISTER", long_endpoint(big, 512), NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_int_equal(sent_count_to(peer1), 0);
+  webpush(a, "UNREGISTER", long_endpoint(big, 490), NULL);
+  assert_int_equal(sent_count_to(a), 1);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(webpush_store_removed_count("alice"), 1);
+  assert_int_equal(removed_at("alice", EP1), NOW);
+
+  /* What REGISTER would take. */
+  webpush(a, "UNREGISTER", EP2, NULL);
+  assert_int_equal(removed_at("alice", EP2), NOW);
+  snprintf(want, sizeof(want), "WP U alice " EP2 " %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+}
+
+/** A record this server holds can be removed by its endpoint and by its
+ * id whatever its bytes: one that REGISTER would refuse today (stored by
+ * an earlier build, or taken from a peer) is removed, marked and sent
+ * like any other.  One whose removal cannot be sent as a WP U line -- a
+ * space in the endpoint, or a line too long to carry its time -- is
+ * removed here all the same; no line is sent, no marker is left, and one
+ * log line says so. */
+static void a_stored_record_is_removable_whatever_its_bytes(void **state)
+{
+  struct Client *a = user("a", "alice");
+  char big[600], want[LINE + 64];
+  (void)state;
+
+  /* A control character, and a '|' apart, by endpoint and by id. */
+  have("alice", "https://push.example/a\tb", NOW - 10);
+  webpush(a, "UNREGISTER", "https://push.example/a\tb", NULL);
+  assert_false(holds("alice", "https://push.example/a\tb"));
+  assert_int_equal(removed_at("alice", "https://push.example/a\tb"), NOW);
+  snprintf(want, sizeof(want), "WP U alice https://push.example/a\tb %lld", NOW);
+  assert_string_equal(sent_to(peer1, 0), want);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test WEBPUSH UNREGISTER https://push.example/a\tb");
+
+  have("alice", "https://push.example/c\001d", NOW - 10);
+  webpush(a, "UNREGISTER", id_of("https://push.example/c\001d"), NULL);
+  assert_false(holds("alice", "https://push.example/c\001d"));
+  assert_int_equal(sent_count_to(peer1), 1);
+
+  /* Not an endpoint REGISTER takes today. */
+  have("alice", "http://legacy.example/x", NOW - 10);
+  webpush(a, "UNREGISTER", "http://legacy.example/x", NULL);
+  assert_false(holds("alice", "http://legacy.example/x"));
+  assert_int_equal(removed_at("alice", "http://legacy.example/x"), NOW);
+  assert_int_equal(sent_count_to(peer1), 1);
+
+  /* Cannot be one parameter of a line. */
+  have("alice", "https://push.example/a b", NOW - 10);
+  webpush(a, "UNREGISTER", "https://push.example/a b", NULL);
+  assert_false(holds("alice", "https://push.example/a b"));
+  assert_int_equal(removed_at("alice", "https://push.example/a b"), 0);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(nwarnings, 1);
+  assert_string_equal(sent_to(a, 0),
+                      ":irc.test WEBPUSH UNREGISTER https://push.example/a b");
+
+  /* Too long for the line with its time, by id. */
+  have("alice", long_endpoint(big, 490), NOW - 10);
+  webpush(a, "UNREGISTER", id_of(big), NULL);
+  assert_false(holds("alice", big));
+  assert_int_equal(removed_at("alice", big), 0);
+  assert_int_equal(sent_count_to(peer1), 0);
+  assert_int_equal(nwarnings, 1);
+
+  /* A write that fails is still an error, and the record stays. */
+  have("alice", "https://push.example/c d", NOW - 10);
+  fake_db_fail_next_commit(env);
+  webpush(a, "UNREGISTER", "https://push.example/c d", NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+  assert_true(holds("alice", "https://push.example/c d"));
+}
+
 /** A removed subscription does not come back: a peer's record no newer
  * than the removal -- a burst row of a server that was split, down or
  * behind a burst gate when the removal was sent, or a registration that
@@ -1680,6 +1807,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unregister_leaves_a_marker_and_sends_its_time, setup, teardown),
     cmocka_unit_test_setup_teardown(an_unregister_of_what_cannot_be_stored_is_not_sent, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_unregister_of_what_register_refuses_leaves_no_marker, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stored_record_is_removable_whatever_its_bytes, setup, teardown),
     cmocka_unit_test_setup_teardown(a_removed_subscription_does_not_come_back, setup, teardown),
     cmocka_unit_test_setup_teardown(a_copy_of_unknown_age_is_never_newer_than_a_removal, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_carries_its_time, setup, teardown),

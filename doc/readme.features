@@ -3093,7 +3093,9 @@ a subscription whose last REGISTER is no later than the removal, does
 not pass it on, and tells the server that sent it, which drops its copy.
 A REGISTER made after the removal is newer than it and is taken
 everywhere; where the clock has not passed the removal's second, the
-REGISTER is timed one second after it.
+REGISTER is timed one second after it.  An UNREGISTER of something this
+server does not hold and REGISTER would refuse is answered as any other
+and leaves no marker.
 
 A copy whose age is unknown is never newer than a removal.  A copy in a
 server's burst that says no arming time -- one stored before arming

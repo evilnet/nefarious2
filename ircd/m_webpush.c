@@ -384,6 +384,19 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
   return 0;
 }
 
+/** Whether the removal of @a account's subscription for @a endpoint can
+ * be sent to the peers as "<numeric> WP U <account> <endpoint> <removed>":
+ * the endpoint is one parameter of that line (no space, no leading ':'),
+ * and the line fits whole in the 510 bytes a server line is cut to, so
+ * that its last parameter, the removal's time, arrives as it was sent.
+ * "<numeric> WP U " is 8 bytes; a time has at most the 12 digits of
+ * WEBPUSH_ARMED_MAX. */
+static int webpush_removal_fits_wire(const char *account, const char *endpoint)
+{
+  return endpoint[0] && endpoint[0] != ':' && !strchr(endpoint, ' ')
+         && 8 + strlen(account) + 1 + strlen(endpoint) + 1 + 12 <= 510;
+}
+
 /** Drop one of sptr's account's subscriptions: locally, on every peer,
  * and echo it to sptr (draft/webpush: the echo is the success reply).
  * @param[in] sptr Source client (logged in).
@@ -391,21 +404,53 @@ static int webpush_cmd_register(struct Client *sptr, int parc, char *parv[])
  */
 static void webpush_unregister_one(struct Client *sptr, const char *endpoint)
 {
+  const char *account = cli_user(sptr)->account;
+  char existing[4096];
   long long removed;
+  int held = webpush_store_available()
+             && webpush_store_get(account, endpoint, existing,
+                                  sizeof(existing)) == 0;
+  int sendable = webpush_removal_fits_wire(account, endpoint);
 
-  /* What REGISTER could not have stored (webpush_record_field_ok(): a
-   * space, a control character, a '|' or a leading ':' in it) names no
-   * subscription on any server.  There is nothing to remove and no marker
-   * to leave, and it is not sent on: it would shift the parameters of the
-   * peers' WP U, where a number after a space would be read as the
-   * removal's time.  Echoed all the same -- the draft's UNREGISTER
-   * succeeds for an endpoint that is not registered. */
-  if (!webpush_record_field_ok(endpoint)) {
+  /* Not held here, and nothing REGISTER would have stored
+   * (is_valid_endpoint(), webpush_record_field_ok()) or whose removal a
+   * WP U line can carry: it names no subscription on any server.  There
+   * is nothing to remove; no marker is left, so such lines cannot push
+   * the account's real markers out, here or on the peers; and it is not
+   * sent on -- a space in it would shift the parameters of the peers'
+   * WP U, where a number after it would be read as the removal's time,
+   * and a long one would cut that time off.  Echoed all the same: the
+   * draft's UNREGISTER succeeds for an endpoint that is not registered. */
+  if (!held && !(sendable && webpush_record_field_ok(endpoint)
+                 && is_valid_endpoint(endpoint))) {
     sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
     return;
   }
 
-  removed = webpush_removal_now(cli_user(sptr)->account, endpoint);
+  /* Held here (stored by an earlier build, or taken from a peer), but its
+   * removal cannot be sent: a record that exists is removed whatever its
+   * bytes.  Here only, with no marker (a refused copy would be answered
+   * with the line that cannot be sent), and one log line. */
+  if (!sendable) {
+    webpush_subs_cache_invalidate(account);
+    if (webpush_store_remove(account, endpoint) != 0) {
+      send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
+                        "Failed to remove push subscription");
+      return;
+    }
+    log_write(LS_SYSTEM, L_WARNING, 0,
+              "WEBPUSH: removed a subscription of %s on this server only: "
+              "its endpoint (%d bytes) holds a space or is too long to send "
+              "the other servers its removal",
+              account, (int)strlen(endpoint));
+    sendrawto_one_answer(sptr, ":%s WEBPUSH UNREGISTER %s", cli_name(&me), endpoint);
+    return;
+  }
+
+  /* The removal's time: the clock's, read once, or the record's own
+   * arming time when a faster clock armed it (webpush_removal_time()). */
+  removed = webpush_removal_time((long long)CurrentTime,
+                                 held ? webpush_armed_at(existing) : 0);
 
   /* Remove locally, with the removal's marker; a write that fails is
    * reported, and not sent on. */
