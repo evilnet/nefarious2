@@ -3029,9 +3029,11 @@ labeled-response batch.
 
 This one setting both offers the capability and enables the
 subcommands.  A connection that does not hold the capability, and every
-connection while this is FALSE, gets what draft/webpush defines: LIST is
-answered as any unknown subcommand (FAIL WEBPUSH INVALID_PARAMS LIST),
-and the parameter of UNREGISTER is an endpoint whatever it looks like.
+connection while this or CAP_draft_webpush is FALSE (also one that kept
+the capability because it was sent no CAP DEL), gets what draft/webpush
+defines: LIST is answered as any unknown subcommand (FAIL WEBPUSH
+INVALID_PARAMS LIST), and the parameter of UNREGISTER is an endpoint
+whatever it looks like.
 Switching this setting or CAP_draft_webpush sends clients with
 cap-notify CAP NEW or CAP DEL of the capability when that changes
 whether it is offered.

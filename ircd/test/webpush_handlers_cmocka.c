@@ -74,11 +74,14 @@ int feature_int(enum Feature feat)
 }
 
 static int feat_manage;             /**< CAP_evilnet_webpush_manage */
+static int feat_webpush;            /**< CAP_draft_webpush */
 
 int feature_bool(enum Feature feat)
 {
   if (feat == FEAT_CAP_evilnet_webpush_manage)
     return feat_manage;
+  if (feat == FEAT_CAP_draft_webpush)
+    return feat_webpush;
   return 1;
 }
 const char *feature_str(enum Feature feat) { (void)feat; return ""; }
@@ -521,6 +524,7 @@ static int setup(void **state)
   feat_expire = 0;
   feat_max_registrations = 30;
   feat_manage = 1;
+  feat_webpush = 1;
 
   legacy = linked("legacy.test", 0);
   peer2 = linked("peer2.test", 1);
@@ -815,7 +819,8 @@ static void unregister_by_id_and_all(void **state)
 /** LIST, UNREGISTER <id> and UNREGISTER * are not draft/webpush's: they
  * are this server's own, for a client that holds
  * evilnet.github.io/webpush-manage while CAP_evilnet_webpush_manage is
- * on.  Any other client gets what draft/webpush says: LIST is an unknown
+ * on and CAP_draft_webpush, whose sub-flag it is, is on too.  Any other
+ * client gets what draft/webpush says: LIST is an unknown
  * subcommand, and UNREGISTER's parameter is an endpoint whatever it looks
  * like -- echoed, as the draft has it for an endpoint that is not
  * registered, and nothing is removed. */
@@ -829,13 +834,16 @@ static void the_extensions_need_their_capability(void **state)
   have("alice", EP1, NOW - 10);
   have("alice", EP2, NOW - 10);
 
-  for (pass = 0; pass < 2; pass++) {
+  for (pass = 0; pass < 3; pass++) {
     if (pass == 0)
       without_manage(a);              /* the client did not ask for it */
-    else {
+    else if (pass == 1) {
       CapSet(cli_active(a), CAP_EVILNET_WEBPUSH_MANAGE);
       CapSet(cli_active_own(a), CAP_EVILNET_WEBPUSH_MANAGE);
       feat_manage = 0;                /* or the server switched it off */
+    } else {
+      feat_manage = 1;                /* or switched draft/webpush off */
+      feat_webpush = 0;
     }
 
     webpush(a, "LIST", NULL, NULL);
@@ -868,8 +876,8 @@ static void the_extensions_need_their_capability(void **state)
     have("alice", EP2, NOW - 10);
   }
 
-  /* With both, they answer. */
-  feat_manage = 1;
+  /* With the capability and both switches, they answer. */
+  feat_webpush = 1;
   webpush(a, "LIST", NULL, NULL);
   assert_int_equal(sent_count_to(a), 3);
   webpush(a, "FROB", NULL, NULL);

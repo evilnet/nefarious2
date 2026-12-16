@@ -128,12 +128,14 @@ static int webpush_cooldown_ok(const char *account, const char *origin,
 
 /** Whether @a sptr may use the subcommands draft/webpush does not define
  * (LIST, UNREGISTER <id>, UNREGISTER *): this connection holds
- * evilnet.github.io/webpush-manage and the capability's switch is on.
- * The switch is asked too, so that switching it off also stops a client
- * that kept the capability (one without cap-notify is sent no CAP DEL). */
+ * evilnet.github.io/webpush-manage, the capability's switch is on, and
+ * so is CAP_draft_webpush, whose sub-flag it is.  The switches are asked
+ * too, so that switching either off also stops a client that kept the
+ * capability (one without cap-notify is sent no CAP DEL). */
 static int webpush_manage_ok(struct Client *sptr)
 {
-  return feature_bool(FEAT_CAP_evilnet_webpush_manage)
+  return feature_bool(FEAT_CAP_draft_webpush)
+         && feature_bool(FEAT_CAP_evilnet_webpush_manage)
          && CapOwnHas(sptr, CAP_EVILNET_WEBPUSH_MANAGE);
 }
 
