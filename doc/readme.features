@@ -911,112 +911,6 @@ gates new attach attempts.  A connection refused here (and unable to
 attach any other way) is rejected with "Account already has an active
 session on this network".
 
-BOUNCER_REQUIRE_TLS
- * Type: boolean
- * Default: TRUE
-
-Bouncer sessions are for TLS connections only.  A connection counts as
-TLS when it has user mode +z, the test channel mode +Z uses: a TLS
-listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option
-(read only from a WebIRC block with "enableoptions"; without it the
-connection counts by the gateway's own socket to the IRCd).
-A plaintext connection of this server neither makes a bouncer session
-nor goes into one.  It is never refused the login for that:
-
- - A plaintext login of an account that has no session registers as an
-   ordinary client in no session (its disconnect ends it, nothing is
-   held), even on a bouncer-class port or with BOUNCER_DEFAULT_HOLD.
-   It is told so by NOTE BOUNCER TLS_REQUIRED.
- - A plaintext login of an account that has a session -- held or live,
-   on this server or another -- is not attached to it.  It registers as
-   an ordinary client beside the session, under a nick of its own, and
-   is told by NOTE BOUNCER TLS_REQUIRED that the session takes TLS
-   connections only and, where a TLS login would get that session, that
-   it should reconnect with TLS to use it.
-   Asking for the session's own nick is answered 433 (nickname in use),
-   as for anyone else.  It is outside the session's channels and gets no
-   replay; other users see it as a second user of the account.  This
-   holds for a session that has no room for another device as well: the
-   plaintext login takes none of its places.
- - Joining, parting and channel traffic on that connection leave the
-   account's persistence profiles alone: its JOIN and PART are an
-   ordinary client's (they change no profile's channel list and no
-   channel of the session's connections), a PART the session's profiles
-   keep from the network is not told to it, and no profile's channel
-   list limits the channels it is shown.
-   The same holds for a plaintext login whose account has no session:
-   on a server that requires TLS and runs the bouncer, a logged-in
-   plaintext connection in no session never changes the account's
-   profile channel lists by joining or parting and is never filtered by
-   them, for as long as it is connected, whether a session of the
-   account exists, ends or is made meanwhile.
-   Turning BOUNCER_REQUIRE_TLS or the bouncer off while such a
-   connection is on puts it under the account's profiles again, and
-   hides the channels it joined while kept out (they are in no profile's
-   list) until it joins them again.
- - A login made after registration (AuthServ AUTH, SASL on a registered
-   connection, a services SVSMODE +r) leaves a plaintext connection where
-   it is, beside the session, the same way, and it is told by the same
-   NOTE (inside the labeled-response batch of a labeled AUTHENTICATE).
-   No server can refuse a login services made, which is why every route
-   gives this one answer.
- - The NOTE is sent once for a connection: a second login on the same
-   connection repeats nothing.  It is sent wherever the account has a
-   session and the connection is in none, also when something besides
-   TLS stands between a login and that session (its primary cannot be
-   reached, or is another identity's, or the session has no room for
-   another device, or belongs to another Keycloak user of the same
-   name).  A TLS login would not get that session either, so
-   there the NOTE says only that the connection is beside the account's
-   session and that sessions take TLS connections only; it does not say
-   to reconnect with TLS to use it.
-   No NOTE is sent where the bouncer is off for the connection
-   (BOUNCER_ENABLE off and no bouncer class): no login there goes into a
-   session, TLS or not, so the setting keeps it out of nothing.
- - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
-   on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
-   PERSISTENCE, a FAIL otherwise), whether it would join the account's
-   session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
-   TLS_REQUIRED the same way.  (A connection beside a session still
-   takes the account's stored modes, +b among them when the account has
-   hold on; on a connection in no session that mode holds nothing.)
-
-Set this the same on every server of the network.  The setting is this
-server's own and is not sent to the others: each server applies it to
-the connections it accepts, and takes a session's connection that
-another server announces as that server decided.  A server with it
-FALSE (or one release older) therefore still lets its own plaintext
-logins into a session held or live anywhere on the network, and its
-plaintext primary's session is accepted by the others.
-
-A TLS client that reaches the IRCd without the secure flag counts as
-plaintext, for this setting and for +Z alike: a TLS-terminating proxy in
-front of a plaintext listener, a WebIRC gateway that connects to the
-IRCd in plaintext through a WebIRC block without "enableoptions", a
-WebIRC gateway that does not pass "secure".  That is a misconfiguration
-of the gateway and is fixed there (pass "secure" to a WebIRC block with
-"enableoptions", or let the clients reach a TLS listener); the IRCd
-cannot tell such a client from a plaintext one.
-
-Upgrading: a session held when this takes effect takes none of its own
-account's plaintext logins for the rest of its hold, including a session
-a plaintext login made under an older build: they register beside it.
-A WEBIRC gateway that connects over TLS but does not pass "secure" used
-to count as TLS by its socket, and now counts by +z.
-
-Upgrading, +Z channels: a server one release older keeps the plaintext
-devices it has in a channel that turns +Z (it has no rule that takes
-them out; it refused a +Z set by its own users instead, see
-CHMODE_Z_STRICT).  While the network runs both builds, a +Z that a user
-sets on a server with this build is accepted there, and a plaintext
-device connected to an older server stays in the channel, reading it,
-until that server is upgraded.  Upgrade every server before relying on
-+Z for a channel that bouncer sessions are in.
-
-When this is FALSE, plaintext connections make and join sessions as TLS
-ones do (a +Z channel still keeps each plaintext connection out).  The
-setting is read only in a build with TLS support.
-
 Idle time of a bouncer session.  WHOIS idle is answered by the server of
 the session's face, from the most recent activity of any of its
 connections.  The public last_present metadata key is the session's
@@ -1123,6 +1017,112 @@ behind, a new OPER that arrives unnamed (given on, or passed on by, a
 server one release older) shortly after the taking is not recorded there:
 an OPER again after a restart, nothing else.  Keep the servers' clocks
 together.
+
+BOUNCER_REQUIRE_TLS
+ * Type: boolean
+ * Default: TRUE
+
+Bouncer sessions are for TLS connections only.  A connection counts as
+TLS when it has user mode +z, the test channel mode +Z uses: a TLS
+listener, STARTTLS, or a WEBIRC gateway that passes the "secure" option
+(read only from a WebIRC block with "enableoptions"; without it the
+connection counts by the gateway's own socket to the IRCd).
+A plaintext connection of this server neither makes a bouncer session
+nor goes into one.  It is never refused the login for that:
+
+ - A plaintext login of an account that has no session registers as an
+   ordinary client in no session (its disconnect ends it, nothing is
+   held), even on a bouncer-class port or with BOUNCER_DEFAULT_HOLD.
+   It is told so by NOTE BOUNCER TLS_REQUIRED.
+ - A plaintext login of an account that has a session -- held or live,
+   on this server or another -- is not attached to it.  It registers as
+   an ordinary client beside the session, under a nick of its own, and
+   is told by NOTE BOUNCER TLS_REQUIRED that the session takes TLS
+   connections only and, where a TLS login would get that session, that
+   it should reconnect with TLS to use it.
+   Asking for the session's own nick is answered 433 (nickname in use),
+   as for anyone else.  It is outside the session's channels and gets no
+   replay; other users see it as a second user of the account.  This
+   holds for a session that has no room for another device as well: the
+   plaintext login takes none of its places.
+ - Joining, parting and channel traffic on that connection leave the
+   account's persistence profiles alone: its JOIN and PART are an
+   ordinary client's (they change no profile's channel list and no
+   channel of the session's connections), a PART the session's profiles
+   keep from the network is not told to it, and no profile's channel
+   list limits the channels it is shown.
+   The same holds for a plaintext login whose account has no session:
+   on a server that requires TLS and runs the bouncer, a logged-in
+   plaintext connection in no session never changes the account's
+   profile channel lists by joining or parting and is never filtered by
+   them, for as long as it is connected, whether a session of the
+   account exists, ends or is made meanwhile.
+   Turning BOUNCER_REQUIRE_TLS or the bouncer off while such a
+   connection is on puts it under the account's profiles again, and
+   hides the channels it joined while kept out (they are in no profile's
+   list) until it joins them again.
+ - A login made after registration (AuthServ AUTH, SASL on a registered
+   connection, a services SVSMODE +r) leaves a plaintext connection where
+   it is, beside the session, the same way, and it is told by the same
+   NOTE (inside the labeled-response batch of a labeled AUTHENTICATE).
+   No server can refuse a login services made, which is why every route
+   gives this one answer.
+ - The NOTE is sent once for a connection: a second login on the same
+   connection repeats nothing.  It is sent wherever the account has a
+   session and the connection is in none, also when something besides
+   TLS stands between a login and that session (its primary cannot be
+   reached, or is another identity's, or the session has no room for
+   another device, or belongs to another Keycloak user of the same
+   name).  A TLS login would not get that session either, so
+   there the NOTE says only that the connection is beside the account's
+   session and that sessions take TLS connections only; it does not say
+   to reconnect with TLS to use it.
+   No NOTE is sent where the bouncer is off for the connection
+   (BOUNCER_ENABLE off and no bouncer class): no login there goes into a
+   session, TLS or not, so the setting keeps it out of nothing.
+ - Turning hold on from a plaintext connection (MODE +b, BOUNCER SET HOLD
+   on, PERSISTENCE SET ON) is refused with code TLS_REQUIRED (a WARN for
+   PERSISTENCE, a FAIL otherwise), whether it would join the account's
+   session or make one; BOUNCER TOKEN and BOUNCER RESUME answer FAIL
+   TLS_REQUIRED the same way.  (A connection beside a session still
+   takes the account's stored modes, +b among them when the account has
+   hold on; on a connection in no session that mode holds nothing.)
+
+Set this the same on every server of the network.  The setting is this
+server's own and is not sent to the others: each server applies it to
+the connections it accepts, and takes a session's connection that
+another server announces as that server decided.  A server with it
+FALSE (or one release older) therefore still lets its own plaintext
+logins into a session held or live anywhere on the network, and its
+plaintext primary's session is accepted by the others.
+
+A TLS client that reaches the IRCd without the secure flag counts as
+plaintext, for this setting and for +Z alike: a TLS-terminating proxy in
+front of a plaintext listener, a WebIRC gateway that connects to the
+IRCd in plaintext through a WebIRC block without "enableoptions", a
+WebIRC gateway that does not pass "secure".  That is a misconfiguration
+of the gateway and is fixed there (pass "secure" to a WebIRC block with
+"enableoptions", or let the clients reach a TLS listener); the IRCd
+cannot tell such a client from a plaintext one.
+
+Upgrading: a session held when this takes effect takes none of its own
+account's plaintext logins for the rest of its hold, including a session
+a plaintext login made under an older build: they register beside it.
+A WEBIRC gateway that connects over TLS but does not pass "secure" used
+to count as TLS by its socket, and now counts by +z.
+
+Upgrading, +Z channels: a server one release older keeps the plaintext
+devices it has in a channel that turns +Z (it has no rule that takes
+them out; it refused a +Z set by its own users instead, see
+CHMODE_Z_STRICT).  While the network runs both builds, a +Z that a user
+sets on a server with this build is accepted there, and a plaintext
+device connected to an older server stays in the channel, reading it,
+until that server is upgraded.  Upgrade every server before relying on
++Z for a channel that bouncer sessions are in.
+
+When this is FALSE, plaintext connections make and join sessions as TLS
+ones do (a +Z channel still keeps each plaintext connection out).  The
+setting is read only in a build with TLS support.
 
 IPCHECK_CLONE_LIMIT
  * Type: integer
