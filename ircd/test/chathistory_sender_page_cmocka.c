@@ -967,6 +967,53 @@ static void a_silenced_reaction_shows_where_a_stored_one_does(void **state)
   assert_string_equal(rows_sent(ANN), "m1 m2 r7+ m3");
 }
 
+/* Two messages written in one segment are minted in one millisecond and
+ * may say the same: they are two rows, as two stored ones are.  (The
+ * merge of a federated page's lists takes such a pair for one message two
+ * servers stored; the sender's own rows are joined by msgid alone.)  The
+ * same for two reactions sent together, as rows of a page and as context
+ * of the row they react to. */
+static void two_messages_of_one_millisecond_are_two_rows(void **state)
+{
+  store_row("ann:bob", "m1", ANN, "bob", HISTORY_PRIVMSG, "one", NULL);
+  ann_was_silenced("ann:bob", "m3", "bob", HISTORY_PRIVMSG, "same", NULL);
+  ann_was_silenced("ann:bob", "m3b", "bob", HISTORY_PRIVMSG, "same", NULL);
+
+  chathistory(ANN, "LATEST bob * 10");
+  assert_string_equal(rows_sent(ANN), "m1 m3 m3b");
+  chathistory(ANN, "AROUND bob msgid=m3 10");
+  assert_string_equal(rows_sent(ANN), "m1 m3 m3b");
+  chathistory(ANN, "AFTER bob msgid=m1 10");
+  assert_string_equal(rows_sent(ANN), "m3 m3b");
+  chathistory(ANN, "BETWEEN bob msgid=m1 msgid=m9 10");
+  assert_string_equal(rows_sent(ANN), "m3 m3b");
+
+  ann_was_silenced("ann:bob", "r5", "bob", HISTORY_TAGMSG, "",
+                   "+draft/react=a;+reply=m1");
+  ann_was_silenced("ann:bob", "r5b", "bob", HISTORY_TAGMSG, "",
+                   "+draft/react=b;+reply=m1");
+  chathistory(ANN, "LATEST bob * 10");
+  assert_string_equal(rows_sent(ANN), "m1 m3 m3b r5 r5b");
+  chathistory(ANN, "BEFORE bob msgid=m3 10");
+  assert_string_equal(rows_sent(ANN), "m1 r5+ r5b+");
+}
+
+/* Nor does a row of her own on the page make one of two such stored rows:
+ * the page of the store's rows alone shows both, and so does the joined
+ * one. */
+static void stored_rows_of_one_millisecond_stay_two_beside_her_own(void **state)
+{
+  store_row("ann:bob", "m1", BOB, "ann", HISTORY_PRIVMSG, "same", NULL);
+  store_row("ann:bob", "m1b", BOB, "ann", HISTORY_PRIVMSG, "same", NULL);
+
+  chathistory(ANN, "LATEST bob * 10");
+  assert_string_equal(rows_sent(ANN), "m1 m1b");
+
+  ann_was_silenced("ann:bob", "m3", "bob", HISTORY_PRIVMSG, "three", NULL);
+  chathistory(ANN, "LATEST bob * 10");
+  assert_string_equal(rows_sent(ANN), "m1 m1b m3");
+}
+
 /* A requester that is sent no TAGMSG: the reaction takes no place on its
  * page. */
 static void a_type_the_requester_is_not_sent_takes_no_place(void **state)
@@ -1391,6 +1438,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(before_and_after_page_through_both, setup, teardown),
     cmocka_unit_test_setup_teardown(between_in_both_directions, setup, teardown),
     cmocka_unit_test_setup_teardown(a_silenced_reaction_shows_where_a_stored_one_does, setup, teardown),
+    cmocka_unit_test_setup_teardown(two_messages_of_one_millisecond_are_two_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(stored_rows_of_one_millisecond_stay_two_beside_her_own, setup, teardown),
     cmocka_unit_test_setup_teardown(a_type_the_requester_is_not_sent_takes_no_place, setup, teardown),
     cmocka_unit_test_setup_teardown(the_recipient_is_not_shown_it, setup, teardown),
     cmocka_unit_test_setup_teardown(a_third_party_is_not_shown_it, setup, teardown),

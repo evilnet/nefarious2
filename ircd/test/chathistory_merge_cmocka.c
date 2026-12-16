@@ -130,6 +130,8 @@ static int count(const struct HistoryMessage *m)
   return n;
 }
 
+static const char *ids(const struct HistoryMessage *m);
+
 /* ---- hm_page_select: a page from the ephemeral ring (issue 215) ---- */
 
 /** Six rows r1..r6, one per millisecond, given out of order (the ring is
@@ -296,6 +298,66 @@ static void test_merge_semantic_dup(void **s)
   assert_string_equal(m->msgid, "AAAAAAAAAAAAA1");
   assert_string_equal(m->client_tags, "+reply=Z");
   assert_ptr_equal(hm_find_dup(m, b), m);
+  history_free_messages(m);
+  history_free_messages(a);
+  history_free_messages(b);
+}
+
+/* hm_merge_by_id: two lists of ONE server's rows, where a msgid is a
+ * message.  Rows of one sender, millisecond, type and text under two
+ * msgids are two messages (written in one segment): all are kept, in one
+ * list or across both, where hm_merge keeps one.  A msgid in both lists
+ * is one row, and the kept one takes the other's tags as in hm_merge. */
+static void test_merge_by_id_keeps_same_ms_twins(void **s)
+{
+  struct HistoryMessage *a = chain(2, row("AAAAAAAAAAAAA1", "1790000000.000", ""),
+                                      row("AAAAAAAAAAAAA3", "1790000000.000", ""));
+  struct HistoryMessage *b = chain(2, row("AAAAAAAAAAAAA2", "1790000000.000", ""),
+                                      row("AAAAAAAAAAAAA3", "1790000000.000", "+reply=Z"));
+  struct HistoryMessage *m;
+
+  (void)s;
+  m = hm_merge(a, b, 10, 0);
+  assert_int_equal(count(m), 1);          /* the federated rule: one message */
+  history_free_messages(m);
+
+  m = hm_merge_by_id(a, b, 10, 0);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA1 AAAAAAAAAAAAA2 AAAAAAAAAAAAA3");
+  assert_string_equal(m->next->next->client_tags, "+reply=Z");
+  history_free_messages(m);
+
+  /* the cut and its direction are hm_merge's */
+  m = hm_merge_by_id(a, b, 2, 0);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA2 AAAAAAAAAAAAA3");
+  history_free_messages(m);
+  m = hm_merge_by_id(a, b, 2, 1);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA1 AAAAAAAAAAAAA2");
+  history_free_messages(m);
+  m = hm_merge_by_id(a, NULL, 10, 0);
+  assert_string_equal(ids(m), "AAAAAAAAAAAAA1 AAAAAAAAAAAAA3");
+  history_free_messages(m);
+  assert_null(hm_merge_by_id(NULL, NULL, 10, 0));
+  history_free_messages(a);
+  history_free_messages(b);
+}
+
+/* It hands the heap content of the rows it keeps to its copies, as
+ * hm_merge does. */
+static void test_merge_by_id_moves_heap_content(void **s)
+{
+  struct HistoryMessage *a = row("AAAAAAAAAAAAA1", "1790000001.000", "");
+  struct HistoryMessage *b = row("AAAAAAAAAAAAA2", "1790000001.000", "");
+  char *dyn = (char *)MyMalloc(8);
+  struct HistoryMessage *m;
+
+  (void)s;
+  strcpy(dyn, "multi");
+  a->dyn_content = dyn;
+  a->dyn_content_len = 5;
+  m = hm_merge_by_id(a, b, 10, 0);
+  assert_int_equal(count(m), 2);
+  assert_ptr_equal(m->dyn_content, dyn);
+  assert_null(a->dyn_content);
   history_free_messages(m);
   history_free_messages(a);
   history_free_messages(b);
@@ -994,6 +1056,47 @@ static void test_splice_drops_dup_and_orphan(void **s)
                                      ctx_row("w", "2.400", "x")));
   assert_int_equal(count(merged), before);
   assert_string_equal(ids(merged), "P x Q");
+  history_free_messages(merged);
+}
+
+/* hm_splice_context_by_id: children that are rows of this server, where
+ * a msgid is a message.  Two reactions of one sender in one millisecond
+ * are two children, and a child that only resembles a row of the page
+ * (same sender, time, type and empty content) still hangs on its parent;
+ * hm_splice_context drops both.  A child whose msgid the page holds, or
+ * whose parent it does not, goes as there. */
+static void test_splice_by_id_keeps_same_ms_twins(void **s)
+{
+  struct HistoryMessage *e = row("E", "2.000", "+draft/react=a;+reply=Q");
+  struct HistoryMessage *merged;
+  struct HistoryMessage *c1, *c2, *c3, *c4;
+
+  (void)s;
+  e->type = HISTORY_TAGMSG;
+  e->content[0] = '\0';
+  merged = chain(3, row("P", "1.000", ""), e, row("Q", "3.000", ""));
+  c1 = ctx_row("X", "2.000", "P");
+  c2 = ctx_row("Y", "2.000", "P");
+  c3 = ctx_row("E", "2.000", "P");      /* on the page under its msgid */
+  c4 = ctx_row("Z", "2.000", "NOPE");   /* its parent is not on the page */
+  c1->type = c2->type = c3->type = c4->type = HISTORY_TAGMSG;
+  c1->content[0] = c2->content[0] = c3->content[0] = c4->content[0] = '\0';
+
+  hm_splice_context_by_id(merged, chain(4, c1, c2, c3, c4));
+  assert_string_equal(ids(merged), "P X Y E Q");
+  history_free_messages(merged);
+
+  /* the federated rule, for the same children */
+  e = row("E", "2.000", "");
+  e->type = HISTORY_TAGMSG;
+  e->content[0] = '\0';
+  merged = chain(3, row("P", "1.000", ""), e, row("Q", "3.000", ""));
+  c1 = ctx_row("X", "2.000", "P");
+  c2 = ctx_row("Y", "2.000", "P");
+  c1->type = c2->type = HISTORY_TAGMSG;
+  c1->content[0] = c2->content[0] = '\0';
+  hm_splice_context(merged, chain(2, c1, c2));
+  assert_string_equal(ids(merged), "P E Q");
   history_free_messages(merged);
 }
 
@@ -2753,6 +2856,7 @@ int main(void)
     cmocka_unit_test(test_splice_lends_to_the_exact_row),
     cmocka_unit_test(test_splice_after_context_run),
     cmocka_unit_test(test_splice_drops_dup_and_orphan),
+    cmocka_unit_test(test_splice_by_id_keeps_same_ms_twins),
     cmocka_unit_test(test_merge_adopts_tags_from_duplicate),
     cmocka_unit_test(test_page_latest),
     cmocka_unit_test(test_page_before_after),
@@ -2761,6 +2865,8 @@ int main(void)
     cmocka_unit_test(test_page_empty),
     cmocka_unit_test(test_merge_keeps_first_tags),
     cmocka_unit_test(test_merge_semantic_dup),
+    cmocka_unit_test(test_merge_by_id_keeps_same_ms_twins),
+    cmocka_unit_test(test_merge_by_id_moves_heap_content),
     cmocka_unit_test(test_merge_semantic_match_lends_no_reply),
     cmocka_unit_test(test_merge_two_responders_runs),
     cmocka_unit_test(test_merge_trim_direction),

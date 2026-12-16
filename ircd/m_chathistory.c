@@ -2796,11 +2796,14 @@ static int ring_answer(struct Client *sptr, const char *subcmd,
 /* connection's history must not tell it from a delivered one, so its  */
 /* page of the conversation is the store's rows -- this server's and,  */
 /* for a federated page, its peers' -- and its own sender-only rows as */
-/* one list: merged as a federated page's lists are (hm_merge), cut by */
-/* the same selectors and limit.  The rows are read for the client     */
-/* being answered, at the time it is answered, and for nobody else:    */
-/* never to answer another server (ms_chathistory reads the store      */
-/* alone), never for a bouncer catch-up.                               */
+/* one list: joined by the merge a federated page's lists go through,  */
+/* told that a msgid is a message (hm_merge_by_id: these are one       */
+/* server's rows, and two of one millisecond that say the same are two */
+/* messages, not one stored twice), and cut by the same selectors and  */
+/* limit.  The rows are read for the client being answered, at the     */
+/* time it is answered, and for nobody else: never to answer another   */
+/* server (ms_chathistory reads the store alone), never for a bouncer  */
+/* catch-up.                                                           */
 /* ------------------------------------------------------------------ */
 
 /** What a page of a PM conversation asked for: its subcommand and where
@@ -2914,7 +2917,7 @@ static int sender_rows_held(struct Client *sptr, const char *pair)
 /** Join a page the store alone answered (@a *rows, @a *count of them,
  * @a *complete its walk's exhaustion) with the requester's own
  * sender-only rows for the same page: one list in store-key order,
- * merged as a federated page's lists are (hm_merge) and cut to @a limit
+ * joined by msgid (hm_merge_by_id) and cut to @a limit
  * in the page's direction -- the oldest when @a keep_oldest, else the
  * newest; an AROUND page centred on its reference (hm_trim_around).
  * Complete only when the store's walk and the sender-only rows are both
@@ -2935,13 +2938,13 @@ static void page_join_sender_rows(struct Client *sptr, const char *pair,
   for (m = own; m; m = m->next)
     uncut++;
   if (a->op == HM_PAGE_AROUND) {
-    joined = hm_merge(*rows, own, INT_MAX, 0);
+    joined = hm_merge_by_id(*rows, own, INT_MAX, 0);
     uncut = 0;
     for (m = joined; m; m = m->next)
       uncut++;
     joined = hm_trim_around(joined, limit, a->ms[0], a->id[0]);
   } else
-    joined = hm_merge(*rows, own, limit, keep_oldest);
+    joined = hm_merge_by_id(*rows, own, limit, keep_oldest);
   for (m = joined; m; m = m->next)
     n++;
   /* A row the cut dropped lies beyond the page; so does whatever either
@@ -2960,7 +2963,9 @@ static void page_join_sender_rows(struct Client *sptr, const char *pair,
 /** Hang the requester's own sender-only reactions on the rows of @a page
  * they react to, where a stored reaction is shown: after its parent, as
  * context (history_attach_context does that for the store's; a reaction
- * that is a row of the page already is not repeated, hm_splice_context).
+ * that is a row of the page already is not repeated; one that only
+ * resembles a row -- another reaction of the same millisecond -- is its
+ * own message, hm_splice_context_by_id).
  * A reaction is later than its parent, so the ones of this page are among
  * the sender-only rows after the page's oldest row. */
 static void page_splice_sender_context(struct Client *sptr, const char *pair,
@@ -2995,7 +3000,7 @@ static void page_splice_sender_context(struct Client *sptr, const char *pair,
     } else
       history_free_messages(m);
   }
-  hm_splice_context(page, ctx);
+  hm_splice_context_by_id(page, ctx);
 }
 
 /** A federated request keeps what its page asked for (below, with the
@@ -7332,11 +7337,14 @@ static struct HistoryMessage *fed_merged_page(struct FedRequest *req, int *total
      * that reads the local rows as "what this store holds" (the children
      * asks, the lost-row settlements), so no id of theirs is ever named
      * to a peer.  A page they fill to its limit is not complete
-     * (send_fed_response's rule: fewer rows than the limit). */
+     * (send_fed_response's rule: fewer rows than the limit).  They join
+     * the local rows by msgid (hm_merge_by_id: one server's rows); the
+     * merge with the peers' rows below then treats them as it treats the
+     * local rows of a page nobody was silenced on. */
     own = page_sender_rows(client, req->target, req->type_mask, &req->ask,
                            req->limit, &own_complete);
     if (own)
-      local = with_own = hm_merge(req->local_msgs, own, INT_MAX, 0);
+      local = with_own = hm_merge_by_id(req->local_msgs, own, INT_MAX, 0);
     if (req->around) {
       /* Merged uncut, then centred on the reference (hm_trim_around frees
        * the rows it cuts, which are the merge's own copies). */

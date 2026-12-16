@@ -54,6 +54,19 @@ extern struct HistoryMessage *hm_merge(struct HistoryMessage *a,
                                        struct HistoryMessage *b,
                                        int limit, int keep_oldest);
 
+/** hm_merge() for two lists of ONE server's rows -- the rows its store
+ * holds of a conversation and the rows only the requester's connection
+ * holds (chathistory_ephemeral.h) -- where a msgid is a message: only a
+ * row under the msgid of one already kept is dropped.  hm_merge's other
+ * test is for one message that two servers stored under two msgids; no
+ * server stores a message twice, and two rows of one sender, millisecond,
+ * type and text here are two messages (written in one segment: two equal
+ * lines, two reactions), which a page of stored rows shows as two.
+ * Order, tags, heap content and the cut are hm_merge's. */
+extern struct HistoryMessage *hm_merge_by_id(struct HistoryMessage *a,
+                                             struct HistoryMessage *b,
+                                             int limit, int keep_oldest);
+
 /** Cut a time-ordered row list to @a limit rows centred on an AROUND
  * page's reference, as a local AROUND page is cut (history_query_around):
  * the newest limit/2 rows before the reference, then the reference row and
@@ -125,6 +138,14 @@ extern const char *hm_context_parent(const struct HistoryMessage *m,
  * unchanged from m_chathistory.c's splice_fed_context (W5 Task 14). */
 extern void hm_splice_context(struct HistoryMessage *merged,
                               struct HistoryMessage *ctx_list);
+
+/** hm_splice_context() for children that are rows of this server (the
+ * requester's own reactions, chathistory_ephemeral.h), where a msgid is a
+ * message: a child is freed as already there only when @a merged holds
+ * its msgid, never because it resembles a row (hm_merge_by_id says why).
+ * The rest is hm_splice_context's. */
+extern void hm_splice_context_by_id(struct HistoryMessage *merged,
+                                    struct HistoryMessage *ctx_list);
 
 /** The msgids of the rows of @a rows (time order) whose children a peer may
  * hold and this store lacks (the children request, CH Q K; W5 Task 14):

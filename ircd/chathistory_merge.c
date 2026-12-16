@@ -185,11 +185,12 @@ static struct HistoryMessage **hm_rows_vec(struct HistoryMessage *list,
  * the same message as one already kept (hm_same_message) dropped.  Ties
  * on the millisecond go in msgid order, @a a first on a full tie.  With
  * @a lend, a kept row takes a dropped copy's client-only tags as
- * hm_lend_copy_tags lends them.
+ * hm_lend_copy_tags lends them.  With @a by_id only a row under the msgid
+ * of one already kept is the same message (hm_merge_by_id).
  * @return How many rows @a out holds (uncut). */
 static int hm_merge_walk(struct HistoryMessage **a, int na,
                          struct HistoryMessage **b, int nb, int lend,
-                         struct HistoryMessage **out)
+                         int by_id, struct HistoryMessage **out)
 {
   int i = 0, j = 0, n = 0, k;
 
@@ -206,8 +207,10 @@ static int hm_merge_walk(struct HistoryMessage **a, int na,
     /* Deduplicate; the kept row takes the dropped one's tags when it has
      * none (W5 Task 1), and its reply tag only from a copy of the same
      * message (hm_lend_copy_tags). */
-    for (k = 0; k < n && !hm_same_message(out[k], pick); k++)
-      ;
+    for (k = 0; k < n; k++)
+      if (by_id ? strcmp(out[k]->msgid, pick->msgid) == 0
+                : hm_same_message(out[k], pick))
+        break;
     if (k < n) {
       if (lend)
         hm_lend_copy_tags(out[k], pick);
@@ -234,9 +237,12 @@ static void hm_limit_range(int n, int limit, int keep_oldest, int *lo, int *hi)
   }
 }
 
-struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
-                                struct HistoryMessage *list2,
-                                int limit, int keep_oldest)
+/** hm_merge and hm_merge_by_id: one merge, told which rows are one
+ * message (@a by_id: only those under one msgid). */
+static struct HistoryMessage *hm_merge_rule(struct HistoryMessage *list1,
+                                            struct HistoryMessage *list2,
+                                            int limit, int keep_oldest,
+                                            int by_id)
 {
   struct HistoryMessage *result = NULL, **tail = &result, **va, **vb, **out;
   int na, nb, n, lo, hi, i;
@@ -251,7 +257,7 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
   if (na + nb == 0)
     return NULL;
   out = (struct HistoryMessage **)MyMalloc((size_t)(na + nb) * sizeof(*out));
-  n = hm_merge_walk(va, na, vb, nb, 1, out);
+  n = hm_merge_walk(va, na, vb, nb, 1, by_id, out);
 
   /* Trim to `limit`.  Direction matters: LATEST/BEFORE and a
    * descending BETWEEN keep the NEWEST `limit` (drop from the front);
@@ -289,6 +295,20 @@ struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
   if (vb)
     MyFree(vb);
   return result;
+}
+
+struct HistoryMessage *hm_merge(struct HistoryMessage *list1,
+                                struct HistoryMessage *list2,
+                                int limit, int keep_oldest)
+{
+  return hm_merge_rule(list1, list2, limit, keep_oldest, 0);
+}
+
+struct HistoryMessage *hm_merge_by_id(struct HistoryMessage *list1,
+                                      struct HistoryMessage *list2,
+                                      int limit, int keep_oldest)
+{
+  return hm_merge_rule(list1, list2, limit, keep_oldest, 1);
 }
 
 /** Epoch ms of a row's "sec.mmm" timestamp (a shorter fraction is scaled:
@@ -584,8 +604,10 @@ const char *hm_context_parent(const struct HistoryMessage *m, char *buf,
   return NULL;
 }
 
-void hm_splice_context(struct HistoryMessage *merged,
-                       struct HistoryMessage *ctx_list)
+/** hm_splice_context and hm_splice_context_by_id: one splice, told which
+ * child the page already holds (@a by_id: only one under its msgid). */
+static void hm_splice_rule(struct HistoryMessage *merged,
+                           struct HistoryMessage *ctx_list, int by_id)
 {
   struct HistoryMessage *ctx = ctx_list;
 
@@ -600,7 +622,7 @@ void hm_splice_context(struct HistoryMessage *merged,
      * hide the row that needs the tags. */
     for (dup = merged; dup && strcmp(dup->msgid, ctx->msgid) != 0; dup = dup->next)
       ;
-    if (dup || (dup = hm_find_dup(merged, ctx)) != NULL) {
+    if (dup || (!by_id && (dup = hm_find_dup(merged, ctx)) != NULL)) {
       /* A copy of a row the page holds: it goes, and lends that row the
        * tags a bare copy of it lacks (a reaction a store sent as a page row
        * without its +draft/reply, another as a context child with it). */
@@ -628,6 +650,18 @@ void hm_splice_context(struct HistoryMessage *merged,
     }
     ctx = next_ctx;
   }
+}
+
+void hm_splice_context(struct HistoryMessage *merged,
+                       struct HistoryMessage *ctx_list)
+{
+  hm_splice_rule(merged, ctx_list, 0);
+}
+
+void hm_splice_context_by_id(struct HistoryMessage *merged,
+                             struct HistoryMessage *ctx_list)
+{
+  hm_splice_rule(merged, ctx_list, 1);
 }
 
 /** The cut shared by both children asks: @a v holds @a n rows oldest
@@ -709,7 +743,7 @@ int hm_peer_children_wanted(struct HistoryMessage *peer,
    * the limit or centred on an AROUND reference (H2 fix round: a cut of
    * our own let a row the page drops crowd out one it keeps). */
   out = (struct HistoryMessage **)MyMalloc((size_t)(na + nb) * sizeof(*out));
-  n = hm_merge_walk(va, na, vb, nb, 0, out);
+  n = hm_merge_walk(va, na, vb, nb, 0, 0, out);
   if (around) {
     int before = 0, kb, ka;
 
