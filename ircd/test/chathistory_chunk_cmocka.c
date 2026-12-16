@@ -27,11 +27,10 @@
  * from a store not asked there, a second one, or one after the store was
  * counted off as it left changes nothing, flags included; a departure
  * that leaves nothing to wait for moves the request's timer to now.  A
- * hop that gets a query addressed to a store it no longer knows answers
- * E <id> 0 U for it, neither forwarding it nor answering it from its own
- * store, and an origin that sent per-store ids takes that E from no one
- * but the store the id names.  A store asked twice on one leg still owes
- * one E, and a SEARCH line is measured with the id it goes out under.
+ * hop that gets a query addressed to a store it no longer knows drops it:
+ * it neither forwards it, nor answers it from its own store, nor sends
+ * anything back for it.  A store asked twice on one leg still owes one E,
+ * and a SEARCH line is measured with the id it goes out under.
  *
  * m_chathistory.c is included, compiled with -ffunction-sections and
  * linked with --gc-sections (as chathistory_search_job_cmocka does), so
@@ -931,10 +930,11 @@ static void e_line(struct Client *link, struct Client *store, const char *reqid,
   ms_chathistory(link, store, parc, parv);
 }
 
-/** A hop that lost X while X's query was on its way answered for itself,
- * under its own numeric (it was never asked), and X then left: the hop's
- * E counts for nobody, X is counted off, and the request still waits for
- * Y, whose rows are not lost. */
+/** A hop that was never asked sends an E of its own (one a release older
+ * answered for itself when it had lost X while X's query was on its way;
+ * this build's drops such a query), and X then left: the hop's E counts
+ * for nobody, X is counted off, and the request still waits for Y, whose
+ * rows are not lost. */
 static void an_e_from_a_store_not_asked_changes_nothing(void **state)
 {
   unsigned long off = fed_stores_counted_off;
@@ -1085,25 +1085,30 @@ static void the_last_asked_store_leaving_completes_the_page(void **state)
 }
 
 /** A hop gets a query addressed to a store it no longer knows (it left
- * while the query was on its way): neither forwarded nor answered from
- * this server's own store as if it were that store's answer, but told
- * unanswered, E <id> 0 U, once per query. */
-static void a_query_for_a_store_gone_from_here_is_answered_unanswered(void **state)
+ * while the query was on its way): the query is dropped.  It is not
+ * forwarded, not answered from this server's own store as if it were that
+ * store's answer (every read of the store here is never()), and nothing
+ * goes back to the asker, whichever query it is: a page, a children
+ * request's line (more to follow, or its last), the REDACT lookup, the
+ * REDACT catch-up, or an older origin's page under a bare id. */
+static void a_query_for_a_store_gone_from_here_is_dropped(void **state)
 {
-  char *parv[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9.IJ", "IJ", NULL };
+  char *page[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9.IJ", "IJ", NULL };
   char *kmore[] = { "a.test", "Q", "#chan", "K", "+", "500", "ABq9K.IJ", "IJ", "*",
                     "Pa", "0", "AB-1", NULL };
+  char *klast[] = { "a.test", "Q", "#chan", "K", "*", "500", "ABq9K.IJ", "IJ", "*",
+                    "Pa", "0", "AB-2", NULL };
+  char *exact[] = { "a.test", "Q", "#chan", "X", "MAB-1", "1", "ABq9.IJ", "IJ", NULL };
+  char *catchup[] = { "a.test", "Q", "*", "D", "0", "200", "ABq9.IJ", "IJ", NULL };
+  char *older[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9", "IJ", NULL };
 
-  /* Answered unanswered (U) for an older origin, which would else wait out
-   * its deadline: an origin that sends per-store ids takes it from no one
-   * but that store (fed_reply_request). */
-  assert_int_equal(ms_chathistory(&hub, &hub, 8, parv), 0);
-  assert_int_equal(nsends, 1);
-  assert_ptr_equal(last_send_to, &hub);
-  assert_string_equal(last_send, "E ABq9.IJ 0 U");
-  /* A children request's '+' line is not its last: no E for it. */
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, page), 0);
   assert_int_equal(ms_chathistory(&hub, &hub, 12, kmore), 0);
-  sends_expected = 1;
+  assert_int_equal(ms_chathistory(&hub, &hub, 12, klast), 0);
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, exact), 0);
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, catchup), 0);
+  assert_int_equal(ms_chathistory(&hub, &hub, 8, older), 0);
+  assert_int_equal(nsends, 0);
 }
 
 /** A send site that asks the same store twice on one leg (a loop that
@@ -1207,7 +1212,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_store_counted_off_drops_what_it_declared, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_not_waited_for_changes_nothing, setup, teardown),
     cmocka_unit_test_setup_teardown(the_last_asked_store_leaving_completes_the_page, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_answered_unanswered, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_query_for_a_store_gone_from_here_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_asked_twice_still_owes_one_e, setup, teardown),
     cmocka_unit_test_setup_teardown(a_search_line_is_measured_with_its_wire_id, setup, teardown),
   };

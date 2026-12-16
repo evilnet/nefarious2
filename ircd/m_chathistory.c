@@ -9399,18 +9399,16 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
         return 0;
       }
       /* A destination gone from here (it left while the query was on its
-       * way): never answered from here as if this server were the store.
-       * The requester counts it off when its departure gets there; an
-       * older one, which does not, counts one E per store asked and would
-       * wait out its deadline for this one, so it is told unanswered (U),
-       * once per query (a children request's '+' lines are not its last).
-       * A requester that sends per-store ids takes that E from nobody but
-       * the store its id names (fed_reply_request; H6). */
-      if (!dest) {
-        if (!(query_subcmd_str && !strcmp(query_subcmd_str, "K") && !strcmp(ref, "+")))
-          sendcmdto_one(&me, CMD_CHATHISTORY, sptr, "E %s 0 U", reqid);
+       * way): the query is dropped.  It is never answered from here as if
+       * this server were the store, and nothing is sent back for it: the
+       * requester counts the store off when its departure gets there
+       * (chathistory_fed_store_gone), and would take an E under that
+       * store's id from nobody but that store (fed_reply_request; H6).
+       * A requester one release older does not count a store off: it
+       * waits out its deadline for this one, as it does whenever a store
+       * it asked leaves before answering. */
+      if (!dest)
         return 0;
-      }
       /* dest_numeric is us — fall through to local processing.
        * Don't propagate (query was targeted at us specifically). */
     }
