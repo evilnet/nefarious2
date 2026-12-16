@@ -244,8 +244,10 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * side an account is nominally on.  Self-gated on IsIRCv3Aware and
      * storage availability inside; the stock slot (legacy, no MD at
      * all) never gets this call to begin with here, same as
-     * presence_burst_sync just above. */
-    if (IsIRCv3Aware(sptr))
+     * presence_burst_sync just above.  Once per burst: a repeated EB
+     * ends none, and each sweep started sends a request at once and
+     * takes the place of one that waits for this link's answer. */
+    if (IsIRCv3Aware(sptr) && was_burst)
       mdsync_link_eob(sptr);
     /* Its burst is over: no channel row of it is a TS loser's now. */
     metadata_burst_mark(cptr, NULL, 0);

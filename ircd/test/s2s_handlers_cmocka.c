@@ -134,6 +134,7 @@ static struct Client *reflood_to;
  * cleared, as server_release_burst_gate() does). */
 static struct Client *gate_released_at_eb;
 static int nlegacy_notices;              /* mdsync_legacy_path_notice */
+static int nlink_eob;                    /* mdsync_link_eob */
 static struct Client *legacy_notice_for;
 
 static struct Client *fake_client(const char *name, int status)
@@ -414,6 +415,7 @@ static int world_setup(void **state)
   feat_excepts = 0;
   nsasl_linked = 0;
   nlegacy_notices = 0;
+  nlink_eob = 0;
   legacy_notice_for = NULL;
   sasl_linked_by = NULL;
   nreflood = 0;
@@ -1242,9 +1244,11 @@ void presence_burst_sync(struct Client *cptr)
   (void)cptr;
 }
 
+/** The metadata re-pull sweep of a link, started as its burst ends. */
 void mdsync_link_eob(struct Client *link)
 {
   (void)link;
+  nlink_eob++;
 }
 
 /** The M9 notice is asked at every end of burst that ends a burst,
@@ -2510,6 +2514,24 @@ static void test_end_of_burst_repeated_asks_the_stock_path_notice_once(void **st
   assert_int_equal(nviolations, 0);
 }
 
+/* A link's metadata sweep starts when its burst ends.  A repeated EB ends
+ * no burst and starts no second sweep: each sweep started sends a request
+ * at once, and takes the place of one that waits for the link's answer. */
+static void test_end_of_burst_repeated_starts_no_second_sweep(void **state)
+{
+  struct Client *ac;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  SetFlag(ac, FLAG_IRCV3AWARE);
+  SetBurst(ac);
+
+  deliver(ms_end_of_burst, ac, ac, "");
+  assert_int_equal(nlink_eob, 1);
+  deliver(ms_end_of_burst, ac, ac, "");         /* the same line again */
+  assert_int_equal(nlink_eob, 1);
+  assert_int_equal(nviolations, 0);
+}
+
 /* A link ends its burst: the storage ads known here go to it once, at its
  * EB when our burst to it is out (not gated), else at the gate's release
  * (server_release_burst_gate), after the relays the gate dropped. */
@@ -2656,6 +2678,7 @@ int main(void)
     T(test_end_of_burst_from_a_user),
     T(test_end_of_burst_relayed),
     T(test_end_of_burst_repeated_asks_the_stock_path_notice_once),
+    T(test_end_of_burst_repeated_starts_no_second_sweep),
     T(test_end_of_burst_refloods_the_storage_ads),
     T(test_end_of_burst_of_a_gated_link_leaves_the_ads_to_the_release),
     T(test_end_of_burst_that_releases_the_gate_leaves_the_ads_to_it),
