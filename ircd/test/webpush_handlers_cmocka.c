@@ -751,6 +751,46 @@ static void a_store_error_is_not_a_short_list(void **state)
   fake_db_fail_step_at(0);
 }
 
+/** UNREGISTER * tells the peers of a removal only once it is written
+ * here: a list it could not read removes and sends nothing, and a
+ * removal the store refuses stops it there -- what was removed before it
+ * has been sent, nothing else has, and the client is told it failed. */
+static void unregister_all_sends_only_what_it_removed(void **state)
+{
+  struct Client *a = user("a", "alice");
+  (void)state;
+
+  have("alice", EP1, NOW - 10);
+  have("alice", EP2, NOW - 10);
+
+  fake_db_fail_step_at(1);
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+  assert_true(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  fake_db_fail_next_commit(env);
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+  assert_true(holds("alice", EP1));
+  assert_true(holds("alice", EP2));
+  assert_int_equal(sent_count_to(peer1), 0);
+
+  fake_db_fail_commit_at(env, 2);
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_non_null(strstr(sent_to(a, 0), "FAIL WEBPUSH INTERNAL_ERROR UNREGISTER :"));
+  assert_int_equal(holds("alice", EP1) + holds("alice", EP2), 1);
+  assert_int_equal(sent_count_to(peer1), 1);
+  assert_non_null(strstr(sent_to(peer1, 0),
+                         holds("alice", EP1) ? "WP U alice " EP2 : "WP U alice " EP1));
+
+  webpush(a, "UNREGISTER", "*", NULL);
+  assert_string_equal(sent_to(a, 0), ":irc.test WEBPUSH UNREGISTER *");
+  assert_int_equal(webpush_store_count("alice"), 0);
+  assert_int_equal(sent_count_to(peer1), 1);
+}
+
 /* ====================================================================
  * WP from a fork server
  * ==================================================================== */
@@ -895,6 +935,7 @@ static void forgetting_an_account(void **state)
   assert_false(holds("alice", EP1));
   assert_false(holds("alice", EP2));
   assert_true(holds("bob", EP1));
+  assert_int_equal(webpush_store_count("alice"), 0);
   assert_int_equal(sent_count_to(peer1), 2);
   assert_int_equal(sent_count_to(legacy), 0);
 
@@ -912,6 +953,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(list_shows_the_callers_subscriptions, setup, teardown),
     cmocka_unit_test_setup_teardown(unregister_by_id_and_all, setup, teardown),
     cmocka_unit_test_setup_teardown(a_store_error_is_not_a_short_list, setup, teardown),
+    cmocka_unit_test_setup_teardown(unregister_all_sends_only_what_it_removed, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_registration_is_stored_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_record_with_a_separator_is_dropped, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),

@@ -427,8 +427,8 @@ static int webpush_cmd_unregister(struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
-  /* Every subscription: what an account's removal does (peers told
-   * endpoint by endpoint), echoed as one line. */
+  /* Every subscription: what an account's removal does (each endpoint
+   * removed here, then the peers told of it), echoed as one line. */
   if (0 == strcmp(arg, "*")) {
     if (webpush_forget_account(cli_user(sptr)->account) != 0)
       send_webpush_fail(sptr, "INTERNAL_ERROR", "UNREGISTER",
@@ -1419,32 +1419,78 @@ static void webpush_store_receive(const char *account, const char *endpoint,
   webpush_store_add(account, stored);
 }
 
-struct forget_ctx { const char *account; };
+/** The endpoints of one account's subscriptions, collected in one walk. */
+struct forget_ctx {
+  char **endpoints;
+  int n;
+  int cap;
+  int failed;     /**< out of memory: the list is not whole */
+};
 
 static int forget_iter_cb(const char *stored, void *data)
 {
   struct forget_ctx *ctx = data;
   char endpoint[WEBPUSH_MAX_ENDPOINT + 1];
+  char *copy;
+
   if (webpush_record_endpoint(stored, endpoint, sizeof(endpoint)) != 0)
     return 0;
-  sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
-                           ctx->account, endpoint);
+  if (ctx->n == ctx->cap) {
+    int cap = ctx->cap ? ctx->cap * 2 : 16;
+    char **grown = realloc(ctx->endpoints, (size_t)cap * sizeof(*grown));
+
+    if (!grown) {
+      ctx->failed = 1;
+      return 1;
+    }
+    ctx->endpoints = grown;
+    ctx->cap = cap;
+  }
+  copy = malloc(strlen(endpoint) + 1);
+  if (!copy) {
+    ctx->failed = 1;
+    return 1;
+  }
+  strcpy(copy, endpoint);
+  ctx->endpoints[ctx->n++] = copy;
   return 0;
 }
 
 int webpush_forget_account(const char *account)
 {
   struct forget_ctx ctx;
-  int rc;
+  int i, rc = 0;
+
   if (!account || !account[0] || !webpush_store_available())
     return -1;
-  /* Tell the peers first, endpoint by endpoint, then drop ours. */
-  ctx.account = account;
-  rc = webpush_store_foreach(account, forget_iter_cb, &ctx);
+
+  /* Read the list first; then each endpoint is removed here and the
+   * peers are told of it only once that is written.  A list that could
+   * not be read whole removes and sends nothing; a removal the store
+   * refuses stops there, so the peers have dropped exactly what this
+   * server dropped (told first, they dropped their copies while ours
+   * stayed and came back to them at the next burst). */
+  memset(&ctx, 0, sizeof(ctx));
+  if (webpush_store_foreach(account, forget_iter_cb, &ctx) < 0 || ctx.failed)
+    rc = -1;
   webpush_subs_cache_invalidate(account);
-  if (webpush_store_clear(account) < 0 || rc < 0)
-    return -1;
-  return 0;
+  for (i = 0; i < ctx.n && rc == 0; i++) {
+    if (webpush_store_remove(account, ctx.endpoints[i]) != 0) {
+      rc = -1;
+      break;
+    }
+    sendcmdto_serv_butone_v3(&me, CMD_WEBPUSH, NULL, "U %s %s",
+                             account, ctx.endpoints[i]);
+  }
+  for (i = 0; i < ctx.n; i++)
+    free(ctx.endpoints[i]);
+  free(ctx.endpoints);
+
+  /* What is left has no endpoint to name to a peer (a record that does
+   * not parse): it goes too. */
+  if (rc == 0 && webpush_store_clear(account) < 0)
+    rc = -1;
+  return rc;
 }
 
 /** The highlight gate for one member: the account to push to, or NULL
