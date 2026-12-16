@@ -3412,7 +3412,12 @@ This server uses it for:
    are marked partial (it may hold messages this server lacks).  Once it
    has been away longer than this it is forgotten and those answers are
    no longer partial on its account; the same goes, after a restart, for
-   this server's record that it had such a peer linked.
+   this server's record that it had such a peer linked.  The record of
+   which storage servers are away, and when each was, is kept across
+   this server's own restarts.  A storage server with no record is
+   taken as never having been away: upgrade a server from a build that
+   did not keep the record only while every storage server is linked,
+   or one split away at that restart is not remembered as away.
 
 Every server of a network should use the same value: a server that
 forgets sooner than its peers can answer a returning server with less

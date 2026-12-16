@@ -1545,7 +1545,11 @@ struct StorageAbsence {
  * them back (chathistory_boot_absences): the open ones, the closed ones
  * still young enough to make pages fan out, and, for a store linked when
  * this server went down, an open one from the last time this server was
- * up.  A store never recorded brings none. */
+ * up.  A store never recorded brings none: it is taken as never away.  So
+ * the first start of a build that keeps these rows has an absence for no
+ * store, and a store split away at that restart is not remembered as away
+ * (H1's failure, once): upgrade a server to it while every store is
+ * linked (doc/readme.features, STALE_AFTER). */
 struct StoreAbsences {
   struct StoreAbsences *next;
   char name[HOSTLEN + 1];
