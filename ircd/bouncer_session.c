@@ -1494,15 +1494,33 @@ static struct Client *bounce_peer_session_primary(struct Client *cptr,
  *
  * A grant that names the id taken stays: a new copy of a session hears
  * BS O before BX U kcid= (the burst's order), and that is no adoption.
+ *
+ * The drop has to hold against the grant coming back.  A server that was
+ * split away while the session took its id still holds the grant and no
+ * id, and states it again at the relink; an /OPER on the session's own
+ * server can cross the adoption.  Either line names no user, and "a
+ * missing id never vetoes" would record it again, as made for the id.
+ * So the record remembers the taking (hs_oper_idless_after: now, or the
+ * dropped grant's own time when a faster clock made that later), and a
+ * grant that names nobody and is not newer than that is not recorded
+ * (bounce_apply_remote_oper_grant()).  Where nothing was there to drop
+ * the time is kept all the same: the crossing /OPER finds it.
+ *
  * A fork server one release older sends its grants without the id, so a
  * copy of ITS opered session here loses the stored grant when it hears
- * that session's id; it comes back with the next BS O that names it.
+ * that session's id, and gets one back only from a grant made after
+ * that (a new /OPER there): the cost of one release of skew.
  *
  * @return 1 if a stored grant was dropped (and the record written). */
 static int bounce_session_id_taken(struct BouncerSession *session)
 {
-  if (!session->hs_oper_name[0]
-      || 0 == strcmp(session->hs_oper_kc_id, session->hs_kc_id))
+  int drop = session->hs_oper_name[0]
+             && 0 != strcmp(session->hs_oper_kc_id, session->hs_kc_id);
+
+  session->hs_oper_idless_after = CurrentTime;
+  if (drop && session->hs_oper_granted_at > session->hs_oper_idless_after)
+    session->hs_oper_idless_after = session->hs_oper_granted_at;
+  if (!drop)
     return 0;
   log_write(LS_USER, L_INFO, 0, "Bouncer: session %s of %s takes Keycloak id "
             "%s: the stored oper grant %s, made for %s, is dropped (no "
@@ -5054,12 +5072,38 @@ static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
     }
   }
 
+  /* The Keycloak id (v12+).  The field is the primary's: a restored ghost
+   * is introduced to the network with the id its user had, and through
+   * it the session still refuses another user's revive.  So it is the
+   * session's own id when it has one, else the id a member carries
+   * (bounce_session_kc_id()) -- and then it is marked as a member's
+   * alone (bsr_kc_id_member), so that a restore does not make it the
+   * record's own: a session that adopted nothing (a login Keycloak did
+   * not confirm, a resume by command) has no id of its own after a
+   * restart either. */
+  if (account_id_valid(bounce_session_kc_id(session))) {
+    ircd_strncpy(rec.bsr_kc_id, bounce_session_kc_id(session), sizeof(rec.bsr_kc_id));
+    rec.bsr_kc_id_member = session->hs_kc_id[0] ? 0 : 1;
+  }
+
   /* Oper grant (v9+).  Empty hs_oper_name means not opered — the
    * record fields stay zero by default; on revive bounce_apply_oper_grant
-   * is a no-op when bsr_oper_name is empty. */
-  ircd_strncpy(rec.bsr_oper_name, session->hs_oper_name,
-               sizeof(rec.bsr_oper_name));
-  rec.bsr_oper_granted_at = (int64_t)session->hs_oper_granted_at;
+   * is a no-op when bsr_oper_name is empty.
+   *
+   * The row keeps a grant only beside the id it was made for
+   * (hs_oper_kc_id against the id written above, both empty included):
+   * a restore reads the grant as made for the row's id, so a grant of
+   * before any id must not sit in a row that names one -- the id of a
+   * login Keycloak did not confirm, which adopted nothing and so dropped
+   * nothing, would otherwise turn it into its own at a restart.  Left
+   * out, it fails closed at the restart; in memory, and for the
+   * connections that are there, nothing changes. */
+  if (session->hs_oper_name[0]
+      && 0 == strcmp(session->hs_oper_kc_id, rec.bsr_kc_id)) {
+    ircd_strncpy(rec.bsr_oper_name, session->hs_oper_name,
+                 sizeof(rec.bsr_oper_name));
+    rec.bsr_oper_granted_at = (int64_t)session->hs_oper_granted_at;
+  }
 
   /* Server notice mask (v11+): the live one while a socket holds the
    * session, otherwise the one bounce_hold_client() kept (the held
@@ -5071,10 +5115,6 @@ static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
     rec.bsr_snomask = session->hs_snomask;
     rec.bsr_snomask_known = session->hs_snomask_known ? 1 : 0;
   }
-
-  /* The Keycloak user the session belongs to (v12+). */
-  if (account_id_valid(bounce_session_kc_id(session)))
-    ircd_strncpy(rec.bsr_kc_id, bounce_session_kc_id(session), sizeof(rec.bsr_kc_id));
 
   /* Write through the abstraction */
   wb = db_writebatch_new(env);
@@ -5965,6 +6005,42 @@ static int bounce_restore_prepare(struct db_env *env, struct db_cf *cf,
   return skipped;
 }
 
+/** What a restore reads from its row about whose the session is: the
+ * session's Keycloak id and its oper grant.  (The ghost takes the row's
+ * id whoever it belonged to: bounce_create_ghost().) */
+static void bounce_restore_identity(struct BouncerSession *session,
+                                    const struct BounceSessionRecord *rec)
+{
+  int has_id = account_id_valid(rec->bsr_kc_id);
+
+  /* The session's own id -- not one the row carries as a member's alone
+   * (bsr_kc_id_member): the session had adopted none, and a restart is
+   * no adoption.  A row of a build before that byte reads as the
+   * session's own, as that build read it. */
+  if (has_id && !rec->bsr_kc_id_member) {
+    ircd_strncpy(session->hs_kc_id, rec->bsr_kc_id, sizeof(session->hs_kc_id));
+    /* The time the id was taken is not stored.  The restart stands in
+     * for it: a grant that names no user and is older than this start
+     * is not recorded (hs_oper_idless_after), so the grant this record
+     * dropped before the restart does not come back with a relink. */
+    session->hs_oper_idless_after = CurrentTime;
+  }
+
+  /* Restore the session-anchored oper grant (v9+).  bsr_oper_name is
+   * empty for v8-and-earlier records (migration leaves it zero) and
+   * for sessions that weren't opered when persisted — in both cases
+   * bounce_apply_oper_grant in the caller short-circuits cleanly. */
+  ircd_strncpy(session->hs_oper_name, rec->bsr_oper_name,
+               sizeof(session->hs_oper_name));
+  session->hs_oper_granted_at = (time_t)rec->bsr_oper_granted_at;
+  /* The grant's user is the id in its row: bounce_db_write() keeps a
+   * grant only beside the id it was made for (a row of a build before
+   * that rule may hold an older grant beside a later id; it is read as
+   * that build read it). */
+  ircd_strncpy(session->hs_oper_kc_id, has_id ? rec->bsr_kc_id : "",
+               sizeof(session->hs_oper_kc_id));
+}
+
 /** Restore bouncer sessions from MDBX after restart.
  * Creates ghost clients, joins them to channels, registers sessions
  * in hash tables. Runs before listeners open, so no collision possible.
@@ -6202,21 +6278,7 @@ int bounce_db_restore(void)
     session->hs_attach_count = rec->bsr_attach_count;
     session->hs_connect_count = rec->bsr_connect_count;
     session->hs_total_active = (time_t)rec->bsr_total_active;
-    if (account_id_valid(rec->bsr_kc_id))
-      ircd_strncpy(session->hs_kc_id, rec->bsr_kc_id, sizeof(session->hs_kc_id));
-
-    /* Restore the session-anchored oper grant (v9+).  bsr_oper_name is
-     * empty for v8-and-earlier records (migration leaves it zero) and
-     * for sessions that weren't opered when persisted — in both cases
-     * bounce_apply_oper_grant below short-circuits cleanly. */
-    ircd_strncpy(session->hs_oper_name, rec->bsr_oper_name,
-                 sizeof(session->hs_oper_name));
-    session->hs_oper_granted_at = (time_t)rec->bsr_oper_granted_at;
-    /* The record's own user, if it names one: a grant made before the id
-     * was known does not outlive the record's taking one
-     * (bounce_session_id_taken()). */
-    ircd_strncpy(session->hs_oper_kc_id, session->hs_kc_id,
-                 sizeof(session->hs_oper_kc_id));
+    bounce_restore_identity(session, rec);
     /* The session's own server notice mask (v11+), which the grant below
      * restores in place of the O:line default. */
     session->hs_snomask = rec->bsr_snomask;
@@ -6754,7 +6816,10 @@ static void bounce_announce_session_to(struct BouncerSession *s,
    * the session if it later took over as primary or restarted.
    * Empty grant: nothing to send (default state). */
   if (s->hs_oper_name[0]) {
-    const char *kc = bounce_session_kc_id(s);
+    /* With the user the grant was made for (hs_oper_kc_id), not whoever
+     * the session answers for now: the receiver must not take a grant
+     * of before the id as made for it. */
+    const char *kc = s->hs_oper_kc_id;
 
     sendcmdto_one(&me, CMD_BOUNCER_SESSION,
                   link,
@@ -6958,8 +7023,11 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
              * session record so server-restart restores it. */
     if (extra && *extra) {
       /* The grant names the Keycloak user it is for (#309): a server whose
-       * record under this id belongs to another user leaves it alone. */
-      const char *kc = bounce_session_kc_id(session);
+       * record under this id belongs to another user leaves it alone.
+       * That is the user the grant was made for (hs_oper_kc_id, which
+       * every writer of the grant sets), not whoever the session answers
+       * for now. */
+      const char *kc = session->hs_oper_kc_id;
 
       sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_SESSION,
                             NULL,
@@ -13505,8 +13573,18 @@ static void bounce_apply_oper_grant(struct Client *cptr,
 
 /** Record on @a sess the oper grant another server announced (BS O):
  * @a opername NULL or empty clears it.  @a kc is the Keycloak user the
- * grant's line named ("" for none: the record's own then, as a missing id
- * never vetoes), kept with the grant (hs_oper_kc_id).
+ * grant's line named, kept with the grant (hs_oper_kc_id); "" for none,
+ * and then the grant is taken as made for this record's OWN id, if it
+ * has one (a missing id never vetoes) -- never for an id only a member
+ * carries, which no line of this session has stated.
+ *
+ * One grant that names nobody is not recorded: one that is not newer
+ * than this record's taking its id (hs_oper_idless_after).  It was made
+ * before the session's user was known, and the stored grant of before
+ * was dropped then, on every server by itself
+ * (bounce_session_id_taken()); recorded again it would come back from a
+ * restart as made for the id.  The caller has passed the line on: the
+ * other servers decide for their own copies.
  *
  * A grant is the record only: it opers nobody.  A clear also de-opers our
  * own user if it is still an oper (below).  The record is what a restart
@@ -13538,11 +13616,21 @@ static void bounce_apply_remote_oper_grant(struct Client *cptr,
     return;
 
   if (opername && *opername) {
+    if (!granted_at)
+      granted_at = CurrentTime;
+    if (!(kc && kc[0]) && sess->hs_oper_idless_after
+        && granted_at <= sess->hs_oper_idless_after) {
+      log_write(LS_USER, L_INFO, 0, "BS O: oper grant %s on session %s of "
+                "%s names no Keycloak user and is not newer than the "
+                "session's taking id %s: made before its user was known, "
+                "not recorded", opername, sess->hs_sessid, sess->hs_account,
+                sess->hs_kc_id);
+      return;
+    }
     changed = 0 != strcmp(sess->hs_oper_name, opername);
     ircd_strncpy(sess->hs_oper_name, opername, sizeof(sess->hs_oper_name));
-    sess->hs_oper_granted_at = granted_at ? granted_at : CurrentTime;
-    ircd_strncpy(sess->hs_oper_kc_id,
-                 kc && kc[0] ? kc : bounce_session_kc_id(sess),
+    sess->hs_oper_granted_at = granted_at;
+    ircd_strncpy(sess->hs_oper_kc_id, kc && kc[0] ? kc : sess->hs_kc_id,
                  sizeof(sess->hs_oper_kc_id));
   } else {
     changed = sess->hs_oper_name[0] != '\0';

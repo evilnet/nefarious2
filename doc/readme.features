@@ -959,8 +959,41 @@ first login that joins it and that Keycloak itself confirmed in that very
 login: a password or token grant, a user lookup, an introspection.  A
 password answered from the cache, a token checked locally, a login relayed
 through services and BOUNCER RESUME give a session no id: it stays without
-one of its own until a confirmed login joins it.  A login under another
-id than the session's does not join it.
+one of its own until a confirmed login joins it, also across a restart.
+A login under another id than the session's does not join it.
+
+A session remembers that its user is an IRC operator (the Operator
+block's name and the time of the OPER), on every server, and the server
+that holds the session stores it: a restart of that server gives the held
+session its operator status back.  The remembered grant names the
+Keycloak user it was made for.  When a session takes an id, every server
+forgets, by itself, a remembered grant that was made before the id was
+known: a restart no longer makes that session an operator, and its user
+has to OPER again.  A connection that is an operator at that moment stays
+one, on every server; nothing is taken from it.  A grant another server
+states afterwards without naming a user is recorded only when it was made
+after the session took its id, so the forgotten grant does not come back
+with a relink.  (The time of the taking is not stored.  For a session a
+server restored with an id, its own start stands in: an unnamed grant
+older than the start is not recorded.)
+
+Two limits.  First, the grant is forgotten only when a login Keycloak
+confirmed joins.  When an account was deleted and made again, and its new
+owner joins the previous owner's session that has no id by a login that
+proves none (a services login, a cached password, a locally checked
+token), the session takes no id, nothing tells the two users apart, and
+every server keeps the remembered grant, as before: a restart of the
+server holding the session can still make it an operator.  (It does not
+where such a login became the session's primary carrying an id of its
+own, which BOUNCER RESUME and a login that reclaims a session left
+without a primary do: the stored copy then leaves the grant out.  A login
+that revives a held session, or joins one as a further device, brings no
+id to it.)  The protection needs a confirmed Keycloak id on both sides.
+Second, a server one release older announces a session's id without that
+confirmation.  This server takes it as the session's id all the same and
+forgets its remembered grant of before: the operator stays one, and has
+to OPER again after a restart of the server holding the session.  That is
+the cost of one release of skew.
 
 IPCHECK_CLONE_LIMIT
  * Type: integer

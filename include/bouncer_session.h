@@ -237,8 +237,17 @@ struct BounceSessionRecord {
   uint32_t bsr_snomask_known;
   /* The primary's Keycloak id, compact (v12+); "" = none known.  Without
    * it a restored ghost carried no id until it revived, and its restore
-   * burst introduced it without one. */
+   * burst introduced it without one.  It is the session's own id
+   * (hs_kc_id) when the session has one, else the id a member carries
+   * (bounce_session_kc_id()): the ghost needs it either way. */
   char     bsr_kc_id[ACCOUNT_ID_LEN + 1];
+  /* 1: bsr_kc_id is a member's alone -- the session had no id of its own
+   * when the row was written, and a restore gives it none (the id goes to
+   * the ghost only).  0: it is the session's own, which is also how every
+   * row written before this byte reads: it sits in what was the struct's
+   * zero pad byte, so the size and BOUNCER_DB_VERSION are unchanged, and
+   * a build before it reads the id as the session's, as it always did. */
+  uint8_t  bsr_kc_id_member;
 };
 
 /** Frozen v11 layout for migration reads.  Do not modify — must mirror
@@ -693,15 +702,29 @@ struct BouncerSession {
   char hs_oper_name[NICKLEN + 1];
   time_t hs_oper_granted_at;
   /** The Keycloak user the stored grant was made for, compact: the
-   * session's when an /OPER here recorded it, the "kcid=" word of the
-   * BS O that brought it (else this record's own then), the record's at
-   * a restore; "" when the session's user was not known.  Read only
-   * while hs_oper_name is set, and written by every writer of it.  When
-   * the record takes a Keycloak id, a stored grant that does not name
-   * that id is dropped (bounce_session_id_taken(), #309).  In memory
-   * only: a record on disk with both a grant and an id was written with
-   * a grant made for that id. */
+   * session's when an /OPER here recorded it (bounce_session_kc_id():
+   * the user who is there), the "kcid=" word of the BS O that brought it
+   * (else this record's OWN id then, hs_kc_id -- never a member's), the
+   * id in the row at a restore; "" when the session's user was not
+   * known.  Read only while hs_oper_name is set, and written by every
+   * writer of it.  It is set where the grant is made and travels with
+   * it: a BS O sent from here names it, not whoever the session answers
+   * for now.  When the record takes a Keycloak id, a stored grant that
+   * does not name that id is dropped (bounce_session_id_taken(), #309).
+   * In memory only; the row keeps a grant only beside the id it was made
+   * for (bounce_db_write()), so a restore can read it back from there. */
   char hs_oper_kc_id[ACCOUNT_ID_LEN + 1];
+  /** A grant that names no Keycloak user (a BS O with no "kcid=" word)
+   * is recorded only when it is newer than this.  Set when the record
+   * takes its id -- that moment, or the dropped grant's own time when a
+   * faster clock made that later -- and when a restore reads a record
+   * with an id of its own (the restart's time: the earlier value is not
+   * stored).  A grant that names nobody and is not newer was made before
+   * this record's user was known: the one dropped here, stated again by
+   * a server that was split away or by an /OPER that crossed the
+   * adoption.  0: the record has no id of its own, or was made with one
+   * (every grant is then recorded, as before).  In memory only. */
+  time_t hs_oper_idless_after;
   /* The session's server notice mask.  close_connection() zeroes a
    * held socket's mask but leaves its modes, +s included, so
    * bounce_hold_client() keeps it here for the revive to give back;

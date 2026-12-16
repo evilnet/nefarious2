@@ -15,7 +15,10 @@
  *
  * A session without a Keycloak id takes the id of a login that joins it
  * only when Keycloak itself confirmed that id at the login; a resume by
- * command (BOUNCER RESUME <token>) is no login and gives it none.
+ * command (BOUNCER RESUME <token>) is no login and gives it none.  The
+ * stored row carries the primary's id for the restored ghost: an id the
+ * session did not take is marked there as a member's alone, and a restart
+ * does not make it the session's.
  *
  * An oper grant (BS O) names the Keycloak user of the session it was made
  * on, and a record of another user's session does not take it; a clear
@@ -23,6 +26,10 @@
  * that takes a Keycloak id drops the STORED grant that does not name that
  * id, on every server by itself, and nothing else: no connection loses +o
  * because a session took an id, and no line that would take it is sent.
+ * The drop holds against the grant coming back: a grant that names nobody
+ * and is not newer than the session's taking its id is not recorded, a
+ * grant is sent with the user it was made for, and the row keeps a grant
+ * only beside the id it was made for.
  *
  * This includes the REAL bouncer_session.c, compiled with
  * -ffunction-sections and linked with --gc-sections, so the program keeps
@@ -1190,8 +1197,10 @@ static struct BouncerSession *unnamed_record(void)
  * token checked locally, attaches and adopts nothing -- the record keeps
  * no id of its own and the network is not told one.  (The attaching
  * client is the session's primary from then on, and its own id still
- * answers for the session on this server, bounce_session_kc_id(): the
- * gate withholds the record's id and the announcement, no more.) */
+ * answers for the session on this server while it is there,
+ * bounce_session_kc_id(): the gate withholds the record's id and the
+ * announcement, and a restart does not turn the one into the other --
+ * an_unconfirmed_primarys_id_is_not_the_records_after_a_restart.) */
 static void an_attach_adopts_only_a_confirmed_id(void **state)
 {
   struct Client *dave = local_user("dave", 4, "xavier");
@@ -1335,6 +1344,319 @@ static void a_resume_by_command_adopts_nothing(void **state)
   assert_int_equal(lines_with("kcid="), 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* The dropped grant stays dropped                                     */
+/* ------------------------------------------------------------------ */
+
+/** A new process reads @a s from its stored row: everything the record
+ * knew in memory about whose the session is, is forgotten first. */
+static void restarted(struct BouncerSession *s)
+{
+  struct stored_row *row = row_of(s->hs_sessid);
+
+  assert_non_null(row);
+  s->hs_kc_id[0] = '\0';
+  s->hs_oper_name[0] = '\0';
+  s->hs_oper_granted_at = 0;
+  s->hs_oper_kc_id[0] = '\0';
+  s->hs_oper_idless_after = 0;
+  bounce_restore_identity(s, &row->rec);
+}
+
+/** A session of ours whose user became an oper before any Keycloak id was
+ * known, and which then took one: the stored grant is gone. */
+static struct BouncerSession *adopted_after_an_oper(struct Client **dave)
+{
+  struct BouncerSession *s;
+
+  *dave = local_user("dave", 4, "xavier");
+  s = session_of(*dave);
+  opered_here(s, *dave, "Admin");
+  bounce_session_adopt_kc_id(s, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+  nlines = nlogged = 0;
+  return s;
+}
+
+/** A server that was split away while the session took its id still has
+ * the grant, and no id for the session: at the relink its burst states
+ * the grant again, naming no user.  That is the grant this record
+ * dropped (it is not newer than the taking): it is passed on and not
+ * recorded again, here or in the store. */
+static void a_grant_that_names_nobody_does_not_undo_the_drop(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = adopted_after_an_oper(&dave);
+  struct stored_row *row = row_of(s->hs_sessid);
+  char line[LINELEN];
+
+  deliver_bs(far, "O xavier %s %lu Admin", s->hs_sessid,
+             (unsigned long)CurrentTime);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_int_equal(s->hs_oper_granted_at, 0);
+  snprintf(line, sizeof(line), "v3 BS O xavier %s %lu Admin", s->hs_sessid,
+           (unsigned long)CurrentTime);
+  assert_int_equal(line_count(line), 1);                /* passed on */
+  assert_true(was_logged("not recorded"));
+
+  deliver_bs(far, "O xavier %s %lu Admin", s->hs_sessid,
+             (unsigned long)CurrentTime - 3600);        /* older still */
+  assert_string_equal(s->hs_oper_name, "");
+
+  bounce_session_persist_now(s, 0);
+  assert_string_equal(row->rec.bsr_oper_name, "");
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);
+  assert_true(IsOper(dave));                            /* and still one */
+  assert_int_equal(mode_changes, 0);
+}
+
+/** A grant that names nobody and IS newer than the taking is a new /OPER
+ * on a server that sends no id (one release older): a missing id never
+ * vetoes, so it is recorded, for the user the record has. */
+static void a_newer_grant_that_names_nobody_is_taken(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = adopted_after_an_oper(&dave);
+  struct stored_row *row = row_of(s->hs_sessid);
+
+  CurrentTime += 90;
+  deliver_bs(far, "O xavier %s %lu Admin", s->hs_sessid,
+             (unsigned long)CurrentTime - 30);
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, KC_X);
+  bounce_session_persist_now(s, 0);
+  assert_string_equal(row->rec.bsr_oper_name, "Admin");
+}
+
+/** The same where nothing was there to drop: an /OPER on the session's
+ * own server crosses the adoption made here.  Its line left without an
+ * id (that server had none yet) and that server drops its grant when it
+ * hears the id; this one does not record it either. */
+static void a_grant_that_crossed_the_adoption_is_not_recorded(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("dave", 5, "xavier");
+
+  make_device(s, phone, dave);
+  bounce_session_adopt_kc_id(s, KC_X);
+  assert_string_equal(s->hs_kc_id, KC_X);
+
+  deliver_bs(far, "O xavier " SID " %lu Admin", (unsigned long)CurrentTime);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_true(was_logged("not recorded"));
+}
+
+/** The time of the taking is not stored.  A restart reads a record that
+ * has an id of its own and no grant, and takes the restart as that time:
+ * the old grant, stated again without a user, is still not recorded. */
+static void a_restart_does_not_let_the_dropped_grant_back(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = adopted_after_an_oper(&dave);
+  time_t granted = CurrentTime;
+
+  CurrentTime += 3600;
+  restarted(s);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "");
+
+  deliver_bs(far, "O xavier %s %lu Admin", s->hs_sessid,
+             (unsigned long)granted);
+  assert_string_equal(s->hs_oper_name, "");
+  assert_true(was_logged("not recorded"));
+}
+
+/** A record with an id of its own and a grant made for that user comes
+ * back from a restart with both, the grant still naming its user. */
+static void a_restart_keeps_a_grant_made_for_the_records_user(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s;
+  struct stored_row *row;
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  s = session_of(dave);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  opered_here(s, dave, "Admin");
+  row = row_of(s->hs_sessid);
+  assert_string_equal(row->rec.bsr_oper_name, "Admin");
+  assert_int_equal(row->rec.bsr_kc_id_member, 0);
+
+  restarted(s);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, KC_X);
+}
+
+/* ------------------------------------------------------------------ */
+/* The store: a member's id is not the record's, nor a grant's label   */
+/* ------------------------------------------------------------------ */
+
+/** A record of dave's session with no primary, no id, and the oper
+ * grant its previous user left in it (a record that names no primary is
+ * written again once it has one). */
+static struct BouncerSession *unnamed_oper_record(void)
+{
+  struct BouncerSession *s = unnamed_record();
+
+  ircd_strncpy(s->hs_oper_name, "Admin", sizeof(s->hs_oper_name));
+  s->hs_oper_granted_at = CurrentTime - 600;
+  return s;
+}
+
+/** A login Keycloak did not confirm becomes the primary of a session
+ * that has no id (the registration's reclaim of a record with no
+ * primary).  The session adopts nothing.  The row still names the
+ * primary's id -- a restored ghost is introduced with the id its user
+ * had -- but as the primary's alone: after a restart the record has no
+ * id of its own, as before it.  And the grant, made for a user nobody
+ * named, is not in a row that names one: the restart does not give +o
+ * to a login that proved less than one whose adoption would have
+ * dropped it.  Nothing changes for the connections that are there. */
+static void an_unconfirmed_primarys_id_is_not_the_records_after_a_restart(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_oper_record();
+  struct stored_row *row;
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 0;                   /* the cache answered */
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_string_equal(s->hs_kc_id, "");
+  bounce_session_persist_now(s, 0);
+  row = row_of(SID);
+  assert_non_null(row);
+
+  assert_string_equal(s->hs_oper_name, "Admin");        /* in memory: as it was */
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);        /* the ghost's id */
+  assert_int_equal(row->rec.bsr_kc_id_member, 1);
+  assert_string_equal(row->rec.bsr_oper_name, "");
+  assert_int_equal(row->rec.bsr_oper_granted_at, 0);
+
+  restarted(s);
+  assert_string_equal(s->hs_kc_id, "");
+  assert_string_equal(s->hs_oper_name, "");
+}
+
+/** A session with no id of its own whose primary has one (a resume by
+ * command) and whose user becomes an oper: the grant is made for that
+ * user, the row keeps it beside the primary's id, and a restart brings
+ * both back as they were -- the record still without an id of its own,
+ * the grant still naming its user, so a later adoption of that id keeps
+ * it. */
+static void a_restart_keeps_a_members_id_a_members(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_record();
+  struct stored_row *row;
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 1;
+  assert_int_equal(bounce_attach(s, dave, 1), 0);
+  assert_string_equal(s->hs_kc_id, "");
+  opered_here(s, dave, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, KC_X);
+  row = row_of(SID);
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);
+  assert_int_equal(row->rec.bsr_kc_id_member, 1);
+  assert_string_equal(row->rec.bsr_oper_name, "Admin");
+
+  restarted(s);
+  assert_string_equal(s->hs_kc_id, "");
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, KC_X);
+
+  bounce_session_adopt_kc_id(s, KC_X);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+}
+
+/** A row an earlier build wrote says nothing about whose its id is: it
+ * is read as the record's own, as that build read it. */
+static void a_row_of_an_earlier_build_is_read_as_before(void **state)
+{
+  struct BouncerSession *s = unnamed_record();
+  struct BounceSessionRecord rec;
+
+  memset(&rec, 0, sizeof(rec));
+  ircd_strncpy(rec.bsr_kc_id, KC_X, sizeof(rec.bsr_kc_id));
+  ircd_strncpy(rec.bsr_oper_name, "Admin", sizeof(rec.bsr_oper_name));
+  rec.bsr_oper_granted_at = CurrentTime - 600;
+  bounce_restore_identity(s, &rec);
+  assert_string_equal(s->hs_kc_id, KC_X);
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, KC_X);
+}
+
+/** A grant travels with the user it was made for, not with whoever the
+ * session answers for now.  The grant a previous user left (made for
+ * nobody named) is stated without an id although the session's primary
+ * has one: the receiver must not read it as made for that id. */
+static void a_grant_is_sent_with_its_own_user(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_oper_record();
+  char line[LINELEN];
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 0;
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_string_equal(bounce_session_kc_id(s), KC_X);   /* the primary's */
+  nlines = 0;
+
+  bounce_broadcast(s, 'O', "Admin");
+  snprintf(line, sizeof(line), "v3 BS O xavier " SID " %lu Admin",
+           (unsigned long)s->hs_oper_granted_at);
+  assert_int_equal(line_count(line), 1);
+  assert_int_equal(lines_with("kcid="), 0);
+
+  /* The same in the burst to a server that links. */
+  nlines = 0;
+  bounce_announce_session_to(s, far, 1);
+  assert_int_equal(lines_with(" Admin"), 1);
+  assert_int_equal(lines_with("kcid="), 0);
+
+  /* One made for a named user says so, both ways. */
+  ircd_strncpy(s->hs_oper_kc_id, KC_X, sizeof(s->hs_oper_kc_id));
+  nlines = 0;
+  bounce_broadcast(s, 'O', "Admin");
+  assert_int_equal(lines_with("Admin kcid=" KC_X), 1);
+  nlines = 0;
+  bounce_announce_session_to(s, far, 1);
+  assert_int_equal(lines_with("Admin kcid=" KC_X), 1);
+}
+
+/** The receiving side of the same, on the session's holder: a peer
+ * states the previous user's grant again, naming nobody.  It is recorded
+ * (a missing id never vetoes) as made for nobody named -- not for the id
+ * the session's primary happens to carry, which no line of this session
+ * has stated.  So the row, which names that id for the ghost, still does
+ * not keep the grant. */
+static void a_grant_that_names_nobody_is_not_labelled_by_a_members_id(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = unnamed_oper_record();
+  struct stored_row *row;
+
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  cli_saslkcidlive(dave) = 0;
+  assert_int_equal(bounce_attach(s, dave, 0), 0);
+  assert_string_equal(bounce_session_kc_id(s), KC_X);   /* the primary's */
+
+  deliver_bs(far, "O xavier " SID " %lu Admin",
+             (unsigned long)CurrentTime - 600);
+  assert_string_equal(s->hs_oper_name, "Admin");
+  assert_string_equal(s->hs_oper_kc_id, "");
+
+  bounce_session_persist_now(s, 0);
+  row = row_of(SID);
+  assert_non_null(row);
+  assert_string_equal(row->rec.bsr_kc_id, KC_X);
+  assert_int_equal(row->rec.bsr_kc_id_member, 1);
+  assert_string_equal(row->rec.bsr_oper_name, "");
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -1362,6 +1684,16 @@ int main(void)
     T(a_revive_adopts_only_a_confirmed_id),
     T(a_revive_adopts_a_confirmed_id),
     T(a_resume_by_command_adopts_nothing),
+    T(a_grant_that_names_nobody_does_not_undo_the_drop),
+    T(a_newer_grant_that_names_nobody_is_taken),
+    T(a_grant_that_crossed_the_adoption_is_not_recorded),
+    T(a_restart_does_not_let_the_dropped_grant_back),
+    T(a_restart_keeps_a_grant_made_for_the_records_user),
+    T(an_unconfirmed_primarys_id_is_not_the_records_after_a_restart),
+    T(a_restart_keeps_a_members_id_a_members),
+    T(a_row_of_an_earlier_build_is_read_as_before),
+    T(a_grant_is_sent_with_its_own_user),
+    T(a_grant_that_names_nobody_is_not_labelled_by_a_members_id),
   };
 #undef T
 
