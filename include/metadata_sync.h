@@ -254,9 +254,15 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
 /** Answer a hop-local "MD ?" pull request from @a link: for each of the
  * @a n account names in @a accounts, send every stored version (live row
  * or tombstone, up to 128) via metadata_emit_versioned(&me, link, NULL,
- * ...); when @a scope is 'A', also send up to 256 of that account's
- * newest-by-timestamp read markers as "MR account target ts" (the
- * channel's canonical spelling when the target names a live channel).
+ * ...); when @a scope is 'A', also send that account's read markers as
+ * "MR account target ts" (the channel's canonical spelling when the
+ * target names a live channel), oldest first: at most 256, the newest by
+ * timestamp among the first 8192 rows of a walk in target-name order.
+ * So a marker on a target that sorts after those rows is not sent,
+ * however new it is, and of more than 256 read the older are not sent.
+ * @a link is not told of either: the answer ends the same, and this
+ * server's log says what was left out (at most one line of each kind
+ * per link per 600 s).
  * Finishes with "MD . seq" regardless of scope or whether anything else
  * was sent. A no-op when @a link is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
@@ -355,13 +361,13 @@ extern void mdsync_limit_notice(struct Client *link, const char *target,
  * on the far side reaches the account's own server.  Skips a
  * remote @a cptr still mid-burst from this server's point of view
  * (Task 10's EOB queue re-pulls it once the burst ends instead).
- * Otherwise sends "MD ? 0 <scope> <account>" (seq 0: unqueued, Task 10's
+ * Otherwise sends "MD ? 0 A <account>" (seq 0: unqueued, Task 10's
  * EOB queue numbers its own requests) to every directly-connected
  * IRCv3-aware server link not itself mid-burst, except a link that
- * account was already pulled from within MDSYNC_PULL_INTERVAL at a scope
- * that covers this one.  The window is per link: one split off at the
- * last pull is asked again once it is back.  Replies come back through the
- * existing "=account" row receiver and ms_markread.
+ * account was already pulled from within MDSYNC_PULL_INTERVAL (every
+ * pull the window records asked 'A').  The window is per link: one split
+ * off at the last pull is asked again once it is back.  Replies come back
+ * through the existing "=account" row receiver and ms_markread.
  * @param[in] cptr The client that just attached @a account.
  * @param[in] account Account name.
  */
