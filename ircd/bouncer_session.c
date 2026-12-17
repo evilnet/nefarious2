@@ -15147,9 +15147,9 @@ static struct Client *bx_find_user_strict(const char *numeric)
  * here (a SQUIT from our side of the rebinding server) while the line
  * was on its way.  The client it names is gone here and on every server
  * behind us, so stopping the line loses nothing a pass-on would have
- * kept -- but our copy of the ghost stays under the numeric the
- * rebinding server gave up, and nothing ends it before that server
- * reuses the numeric or leaves.  A known gap: the reason logged says so.
+ * kept -- and @a left is set: our copy of the ghost, under the numeric
+ * the rebinding server gave up, is nobody's, and the caller ends it
+ * (nothing else would, before that server reuses the numeric or leaves).
  *
  * What only our own copy lacks -- the line may be true, and goes on: we
  * have no such client; ours is a device, never a ghost; the new numeric
@@ -15157,25 +15157,31 @@ static struct Client *bx_find_user_strict(const char *numeric)
  * @param[out] old        The ghost's copy here.
  * @param[out] new_server The server of the new numeric.
  * @param[out] n          The N, read.
- * @param[out] stop       Set when the line is not to be passed on. */
+ * @param[out] stop       Set when the line is not to be passed on.
+ * @param[out] left       Set when it stops because the new numeric's
+ *                        server is not known here. */
 static const char *rebind_told_refused(struct Client *cptr,
                                        struct Client *sptr,
                                        const struct bounce_bxb *b,
                                        struct Client **old,
                                        struct Client **new_server,
-                                       struct rebind_n *n, int *stop)
+                                       struct rebind_n *n, int *stop,
+                                       int *left)
 {
   *old = bx_find_user_strict(b->old_numeric);
   *new_server = FindNServer(b->new_numeric);
 
   *stop = 1;
+  *left = 0;
   if (!IsServer(sptr))
     return "not said by a server";
   if (FindNServer(b->old_numeric) != sptr)
     return "not a client of the server that says so";
-  if (!*new_server)
-    return "its new server is not known here (if a SQUIT of it crossed the "
-           "line, our copy of the old numeric stays)";
+  if (!*new_server) {
+    *left = 1;
+    return "its new server is not known here (a SQUIT of it crossed the "
+           "line)";
+  }
   if (cli_from(*new_server) != cptr)   /* so never us */
     return "its new server is not behind the link the line came over";
   if (*new_server == sptr)
@@ -15254,6 +15260,66 @@ static struct BouncerSession *rebind_told_record(struct Client *old,
   return record;
 }
 
+/** Our records let go of @a old, a copy about to leave because the
+ * server of the client it became left us: what the departure of a
+ * primary's own server does to them (bounce_prepare_squit_promotions()),
+ * but for the promotion.
+ *
+ * A device of ours on a record that names @a old as its primary is not
+ * promoted in its place.  A promotion renumbers the old primary where it
+ * stands (BX P), and the side the line came from gave that numeric up:
+ * it could never be told the new face, and the device would be a user
+ * part of the network does not have.  (Left to the copy's exit, the
+ * device was promoted after the copy's QUIT had gone out, so the legacy
+ * links had lost the user as well.)  It leaves, as a device whose session
+ * has no primary does, and before the copy does.
+ *
+ * The record then goes, a replica nothing of ours holds, and nobody is
+ * told: the session did not end -- its primary is on the far side of a
+ * split, and its server announces it again on a relink -- and a BS X
+ * from here would end the copies of servers that can still reach it.
+ *
+ * Another server's device on the record is that server's: it hears the
+ * copy's exit.
+ */
+static void rebind_told_copy_lets_go(struct Client *old)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s, *next;
+  int i;
+
+  if (!IsAccount(old))
+    return;
+  as = bounce_find_by_account(cli_account(old));
+  for (s = as ? as->as_sessions : NULL; s; s = next) {
+    next = s->hs_anext;
+    if (s->hs_client != old)
+      continue;
+    for (i = s->hs_alias_count - 1; i >= 0; i--) {
+      struct Client *device;
+
+      if (i >= s->hs_alias_count)   /* an exit took more than its own entry */
+        continue;
+      device = findNUser(s->hs_aliases[i].ba_numeric);
+      if (device && device != old && MyConnect(device)
+          && IsBouncerAlias(device) && !HasFlag(device, FLAG_CLOSING)) {
+        log_write(LS_USER, L_INFO, 0, "BX B: device %s%s (%s) of session "
+                  "%s leaves with our copy of its primary: no server the "
+                  "line came from could be told of a promotion",
+                  cli_yxx(&me), cli_yxx(device), cli_name(device),
+                  s->hs_sessid);
+        exit_client(device, device, &me, "Bouncer session ended");
+      }
+    }
+    log_write(LS_USER, L_INFO, 0, "BX B: our record of session %s of %s "
+              "goes with our copy of its primary (dropped here, nobody "
+              "told: its primary is on a server that left us)",
+              s->hs_sessid, s->hs_account);
+    s->hs_client = NULL;
+    bounce_destroy(s);
+  }
+}
+
 /** Handle BX B: a server that held a session's ghost reused it for the
  * client another server introduced in that session (a rebind), and says
  * so, since the N that caused it is relayed to nobody.
@@ -15284,6 +15350,22 @@ static struct BouncerSession *rebind_told_record(struct Client *old,
  *
  * Nothing is decided here: only the server that held the ghost says it
  * was rebound, and the Keycloak check is that server's.
+ *
+ * One line ends our copy instead of renumbering it: the new client's
+ * server is not known here.  It left (a SQUIT from our side of the
+ * rebinding server) while the line was on its way, and the client the
+ * ghost became left with it; the rebinding server gave the old numeric
+ * up and hears of that SQUIT from us, so nothing it sends will ever end
+ * our copy.  A user under the old numeric (never a device: a device is
+ * no ghost) leaves as a user of a split server does: a plain exit, never
+ * a KILL -- a KILL of a session's member ends the session everywhere --
+ * and in the name of the server that said so, so that its QUIT does not
+ * go back over the line's link (that server may have reused the
+ * numeric).  Our other links hear the QUIT, as one event (one msgid and
+ * time, minted for it: the line carries none), and our users see it.
+ * Our records let go of the copy first (rebind_told_copy_lets_go()), so
+ * that its exit promotes nobody and ends no session.  The line itself
+ * goes no further.
  */
 static int bounce_rebind_told(struct Client *cptr, struct Client *sptr,
                               int parc, char *parv[])
@@ -15294,7 +15376,7 @@ static int bounce_rebind_told(struct Client *cptr, struct Client *sptr,
   struct Client *old, *new_server, *was_server;
   struct BouncerSession *record = NULL;
   const char *why;
-  int stop;
+  int stop, left;
 
   if (!bounce_bxb_read(&b, parc, parv)) {
     /* The bare letter a server without this handler passes on, or a line
@@ -15304,10 +15386,30 @@ static int bounce_rebind_told(struct Client *cptr, struct Client *sptr,
     return 0;
   }
 
-  why = rebind_told_refused(cptr, sptr, &b, &old, &new_server, &n, &stop);
+  why = rebind_told_refused(cptr, sptr, &b, &old, &new_server, &n, &stop,
+                            &left);
+  if (why && stop && left && old && IsUser(old) && cli_user(old)
+      && !IsBouncerAlias(old) && !MyConnect(old)) {
+    /* Its new client's server left here meanwhile: the copy is nobody's. */
+    log_write(LS_USER, L_WARNING, 0, "BX B: %s, over the link to %s, says %s "
+              "became %s (session %s): %s; our copy of %s leaves as a split "
+              "server's user does, and the line goes no further",
+              cli_name(sptr), cli_name(cptr), b.old_numeric, b.new_numeric,
+              b.sessid, why, b.old_numeric);
+    rebind_told_copy_lets_go(old);
+    /* One QUIT, one event: the line carries no msgid, so one is minted
+     * into its link's stash -- what the QUIT toward each of our links
+     * reads while this line is handled -- and armed for our users and
+     * the history rows, as a relayed QUIT's is (ms_quit()). */
+    if (feature_bool(FEAT_P10_MESSAGE_TAGS) && !cli_s2s_msgid(cptr)[0])
+      s2s_mint_link_event(cptr);
+    exit_arm_s2s_event(cli_s2s_msgid(cptr), cli_s2s_time_ms(cptr));
+    exit_client(cptr, old, sptr, "*.net *.split");
+    exit_arm_s2s_event(NULL, 0);
+    return 0;
+  }
   if (why && stop) {
-    /* Not what the server that rebound it says, or its new client's
-     * server left here meanwhile: not passed on. */
+    /* Not what the server that rebound it says: not passed on. */
     log_write(LS_USER, L_WARNING, 0, "BX B: %s, over the link to %s, says %s "
               "became %s (session %s): %s; nothing changed here and the line "
               "goes no further", cli_name(sptr), cli_name(cptr),

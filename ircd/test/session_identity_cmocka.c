@@ -84,10 +84,24 @@ static struct Client *line_but[MAXLINES];
 static struct Client *line_from[MAXLINES];
 static int nlines;
 
-/** Every exit_client(): whom, and with what comment. */
+/** Every exit_client(): whom, with what comment, over which link the
+ * cause came, in whose name, and whether the client carried a KILL. */
 static struct Client *exited[MAXOBJ];
 static char exit_comment[MAXOBJ][128];
+static struct Client *exit_via[MAXOBJ], *exit_by[MAXOBJ];
+static int exit_killed[MAXOBJ];
+/** The event (msgid) armed for the exit when it was asked for. */
+static char exit_event[MAXOBJ][S2S_MSGID_BUFSIZE];
 static int nexits;
+
+/** P10_MESSAGE_TAGS: off, unless a case about an event's msgid turns it
+ * on. */
+static int p10_tags_on;
+/** The event armed for the next exit (exit_arm_s2s_event()), the link an
+ * event was last minted for, and how many were minted. */
+static char armed_event[S2S_MSGID_BUFSIZE];
+static struct Client *minted_for;
+static int nminted;
 
 /** Every log line at INFO or above, formatted. */
 static char logged[MAXLINES][LINELEN];
@@ -302,8 +316,26 @@ int exit_client(struct Client *cptr, struct Client *victim,
   exited[nexits] = victim;
   ircd_strncpy(exit_comment[nexits], comment ? comment : "",
                sizeof(exit_comment[0]));
+  exit_via[nexits] = cptr;
+  exit_by[nexits] = killer;
+  exit_killed[nexits] = victim && HasFlag(victim, FLAG_KILLED);
+  ircd_strncpy(exit_event[nexits], armed_event, sizeof(exit_event[0]));
   nexits++;
   return 0;
+}
+
+/** The link's stash takes a fresh event, as send.c gives it one. */
+void s2s_mint_link_event(struct Client *link)
+{
+  minted_for = link;
+  snprintf(cli_s2s_msgid(link), S2S_MSGID_BUFSIZE, "MINTED%d", ++nminted);
+  cli_s2s_time_ms(link) = 1794500000000ULL + nminted;
+}
+
+void exit_arm_s2s_event(const char *msgid, uint64_t ms)
+{
+  (void)ms;
+  ircd_strncpy(armed_event, msgid ? msgid : "", sizeof(armed_event));
 }
 
 /** A device of a primary of ours takes the session's notice mask (the
@@ -358,6 +390,8 @@ int feature_bool(enum Feature feat)
 {
   if (feat == FEAT_CAP_chghost)
     return chghost_on;
+  if (feat == FEAT_P10_MESSAGE_TAGS)
+    return p10_tags_on;
   return feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_PERSIST
          || feat == FEAT_EXTENDED_ACCOUNTS;
 }
@@ -799,6 +833,9 @@ extern int stub_channels_given;
 static int world_setup(void **state)
 {
   nmade = nlines = nexits = nlogged = mode_changes = 0;
+  p10_tags_on = nminted = 0;
+  minted_for = NULL;
+  armed_event[0] = '\0';
   session_stubs_allow = 0;
   nrows = store_dels = 0;
   random_state = 0;
@@ -4508,9 +4545,8 @@ static void a_rebind_told_onto_a_numeric_in_use_changes_nothing(void **state)
  * over, so that server is behind the line's link wherever it is still
  * known; a line that says otherwise goes no further (a server on the far
  * side of the one named would see it behind the line's link, and act).
- * A server not known here is the one way a true line fails: it left
- * here (a SQUIT) while the line was on its way, and the warning says
- * what that leaves. */
+ * (A server not known here is the one way a true line fails, and has
+ * cases of its own below.) */
 static void a_rebind_told_onto_a_server_not_behind_the_link_stops_here(void **state)
 {
   struct told_rebind w;
@@ -4519,10 +4555,6 @@ static void a_rebind_told_onto_a_server_not_behind_the_link_stops_here(void **st
   legacy_link("stock.test", "AS]]]");
   server_link("third.test", "AE]]]");
 
-  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
-                 "new.real.test AKHQAB AZAAC :Dave",
-                 "its new server is not known here (if a SQUIT of it "
-                 "crossed the line, our copy of the old numeric stays)");
   expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
                  "new.real.test AKHQAB AEAAC :Dave",
                  "its new server is not behind the link the line came over");
@@ -4533,6 +4565,276 @@ static void a_rebind_told_onto_a_server_not_behind_the_link_stops_here(void **st
   expect_stopped(&w, far, "B ACAAZ " SID " L :dave 2 1794500123 ~phone "
                  "new.real.test AKHQAB AEAAC :Dave",
                  "its new server is not behind the link the line came over");
+}
+
+/** The N of a rebind onto a server nobody here knows ("AZ"). */
+#define GONE_N "dave 2 1794500123 ~phone new.real.test AKHQAB AZAAC :Dave"
+
+/** The one true line that names a server we do not know: that server
+ * left here (a SQUIT from our side of the rebinding server) while the
+ * line was on its way.  The rebinding server gave the old numeric up, and
+ * the client it became left with its server: our copy is nobody's, and
+ * nothing else would ever end it.  It leaves as a user of a split server
+ * does -- a plain exit, never a KILL (a KILL of a session's member ends
+ * the session everywhere), and in the name of the server that said so,
+ * so that nothing goes back over the link the line came over (that
+ * server may have reused the numeric by then).  The line still goes no
+ * further: the servers behind us hear the exit. */
+static void a_rebind_told_onto_a_server_that_left_ends_our_copy(void **state)
+{
+  struct told_rebind w;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+  nlines = nlogged = 0;
+  snprintf(line, sizeof(line), "B ACAAB " SID " L :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], w.dave);
+  assert_string_equal(exit_comment[0], "*.net *.split");
+  assert_ptr_equal(exit_via[0], far);
+  assert_ptr_equal(exit_by[0], far);
+  assert_false(exit_killed[0]);
+  /* Nothing of its own goes out: not the line, no renumbering of a
+   * legacy face, no line to a user here.  The exit says what there is to
+   * say. */
+  assert_int_equal(nlines, 0);
+  /* The copy was not renumbered on its way out. */
+  assert_ptr_equal(findNUser("ACAAB"), w.dave);
+  assert_ptr_equal(cli_user(w.dave)->server, far);
+  assert_string_equal(cli_user(w.dave)->realhost, "old.real.test");
+  /* Said once, and once what became of our record of its session. */
+  assert_int_equal(nlogged, 2);
+  assert_int_equal(logged_count_at(L_WARNING, "BX B", "its new server is not "
+                                   "known here (a SQUIT of it crossed the "
+                                   "line)"), 1);
+  assert_int_equal(logged_count_at(L_WARNING, "BX B", "our copy of ACAAB "
+                                   "leaves as a split server's user does, "
+                                   "and the line goes no further"), 1);
+  assert_int_equal(logged_count_at(L_INFO, "BX B", "our record of session "
+                                   SID " of xavier goes with our copy of its "
+                                   "primary"), 1);
+  assert_int_equal(sessions_under("xavier"), 0);
+}
+
+/** Held or live on the server that left makes no difference: it left. */
+static void a_rebind_told_held_onto_a_server_that_left_ends_our_copy(void **state)
+{
+  struct told_rebind w;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  snprintf(line, sizeof(line), "B ACAAB " SID " H :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], w.dave);
+  assert_false(exit_killed[0]);
+  assert_int_equal(line_starts("v3 BX B "), 0);
+}
+
+/** The rebinding server is behind the link, not on it: the exit is in
+ * its name, and the link it is behind is the one nothing goes back
+ * over. */
+static void a_rebind_told_onto_a_server_that_left_by_a_server_behind_the_link(void **state)
+{
+  struct Client *deep = server_behind(far, "deep.test", "AF]]]");
+  struct Client *dave = remote_user("dave", deep, "AFAAB", "xavier");
+  char line[LINELEN];
+
+  replica_of(dave, SID);
+  session_stubs_allow = 1;
+  nlines = 0;
+  snprintf(line, sizeof(line), "B AFAAB " SID " L :" GONE_N);
+
+  deliver_bx_from(far, deep, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], dave);
+  assert_ptr_equal(exit_via[0], far);
+  assert_ptr_equal(exit_by[0], deep);
+  assert_int_equal(line_starts("v3 BX B "), 0);
+}
+
+/** A copy no record names leaves the same way: it is the client that is
+ * nobody's, whatever the records say. */
+static void a_rebind_told_onto_a_server_that_left_ends_a_copy_no_record_names(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  char line[LINELEN];
+
+  SetIRCv3Aware(far);
+  session_stubs_allow = 1;
+  nlines = 0;
+  snprintf(line, sizeof(line), "B ACAAB " SID " L :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], dave);
+}
+
+/** Our record of its session is settled before the copy leaves, as when
+ * a primary's server leaves us (bounce_prepare_squit_promotions()): a
+ * replica nothing of ours holds is dropped, and nobody is told -- the
+ * session did not end, its primary is on the far side of a split, and a
+ * BS X from here would end the copies of servers that can still reach
+ * it.  Left to the exit, the record named the copy and the exit ended
+ * the session everywhere it could reach. */
+static void a_copy_that_leaves_for_a_server_that_left_takes_our_replica(void **state)
+{
+  struct told_rebind w;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  server_link("third.test", "AE]]]");
+  w.record->hs_state = BOUNCE_HOLDING;
+  nlines = 0;
+  snprintf(line, sizeof(line), "B ACAAB " SID " H :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], w.dave);
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(line_starts("v3 BS X "), 0);
+  assert_int_equal(nlines, 0);
+}
+
+/** A device of ours on that record is not promoted in the copy's place.
+ * A promotion renumbers the old primary where it stands (BX P), and the
+ * side the line came from gave that numeric up: it could never be told
+ * the new face, and the device would be a user half the network cannot
+ * see.  (The exit used to promote it, after the copy's QUIT had gone
+ * out: the legacy links had lost the user by then.)  The device leaves,
+ * as a device whose session has no primary does, before the copy: its
+ * own exit is silent to every user, and its next login starts or joins a
+ * session every server knows. */
+static void a_copy_that_leaves_for_a_server_that_left_ends_our_devices(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  server_link("third.test", "AE]]]");
+  legacy_link("stock.test", "AS]]]");
+  w.record->hs_state = BOUNCE_HOLDING;
+  phone = our_device(w.record, 5, w.dave);
+  nlines = 0;
+  snprintf(line, sizeof(line), "B ACAAB " SID " H :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 2);
+  assert_ptr_equal(exited[0], phone);
+  assert_string_equal(exit_comment[0], "Bouncer session ended");
+  assert_ptr_equal(exit_by[0], &me);
+  assert_false(exit_killed[0]);
+  assert_ptr_equal(exited[1], w.dave);
+  assert_string_equal(exit_comment[1], "*.net *.split");
+  assert_false(exit_killed[1]);
+  /* Nobody was promoted, and the session was not ended for anyone else. */
+  assert_int_equal(line_starts("v3 BX P "), 0);
+  assert_int_equal(line_starts("BX P "), 0);
+  assert_int_equal(line_starts("v3 BS T "), 0);
+  assert_int_equal(line_starts("v3 BS X "), 0);
+  assert_int_equal(sessions_under("xavier"), 0);
+}
+
+/** Only our own devices: one another server hosts is that server's, and
+ * hears the copy's exit. */
+static void a_copy_that_leaves_for_a_server_that_left_ends_no_device_of_another_server(void **state)
+{
+  struct told_rebind w;
+  struct Client *third, *tablet;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  third = server_link("third.test", "AE]]]");
+  SetIRCv3Aware(third);
+  w.record->hs_state = BOUNCE_HOLDING;
+  tablet = remote_user("dave", third, "AEAAC", "xavier");
+  make_device(w.record, tablet, w.dave);
+  nlines = 0;
+  snprintf(line, sizeof(line), "B ACAAB " SID " H :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], w.dave);
+}
+
+/** The copy's QUIT is one event: one msgid and time for every link and
+ * for the users here, minted once into the stash of the link the line
+ * came over (the line itself carries none) and armed for the exit, as a
+ * relayed QUIT is. */
+static void a_copy_that_leaves_for_a_server_that_left_leaves_as_one_event(void **state)
+{
+  struct told_rebind w;
+  char line[LINELEN];
+
+  a_rebind_elsewhere(&w);
+  server_link("third.test", "AE]]]");
+  p10_tags_on = 1;
+  cli_s2s_msgid(far)[0] = '\0';
+  snprintf(line, sizeof(line), "B ACAAB " SID " L :" GONE_N);
+
+  deliver_bx_from(far, far, line);
+
+  assert_int_equal(nexits, 1);
+  assert_int_equal(nminted, 1);
+  assert_ptr_equal(minted_for, far);
+  assert_string_equal(exit_event[0], "MINTED1");
+  assert_string_equal(cli_s2s_msgid(far), "MINTED1");
+  /* Armed for this exit alone. */
+  assert_string_equal(armed_event, "");
+}
+
+/** What a server that left does not change: only a user under the old
+ * numeric leaves.  A device is never a ghost, and a client we do not
+ * have cannot leave; the line stops all the same, and says that nothing
+ * changed. */
+static void a_rebind_told_onto_a_server_that_left_ends_no_device(void **state)
+{
+  struct told_rebind w;
+  struct Client *primary;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  primary = remote_user("dave", far, "ACAAD", "xavier");
+  SetBouncerAlias(w.dave);
+  cli_user(w.dave)->alias_primary = primary;
+
+  expect_stopped(&w, far, "B ACAAB " SID " L :" GONE_N,
+                 "its new server is not known here (a SQUIT of it crossed "
+                 "the line)");
+  expect_stopped(&w, far, "B ACAAZ " SID " L :" GONE_N,
+                 "its new server is not known here (a SQUIT of it crossed "
+                 "the line)");
+}
+
+/** Only the ghost's own server can say its new client's server left: a
+ * line from a user, or one that names a numeric that is not its
+ * source's, stops for that reason first and ends nothing. */
+static void only_the_ghosts_own_server_ends_our_copy(void **state)
+{
+  struct told_rebind w;
+  struct Client *erin;
+
+  a_rebind_elsewhere(&w);
+  server_link("third.test", "AE]]]");
+  erin = remote_user("erin", far, "ACAAD", "erin");
+
+  expect_stopped(&w, erin, "B ACAAB " SID " L :" GONE_N,
+                 "not said by a server");
+  expect_stopped(&w, w.edge, "B ACAAB " SID " L :" GONE_N,
+                 "not a client of the server that says so");
 }
 
 /** An IP that does not decode is refused, as an N's is: the server that
@@ -5245,6 +5547,16 @@ int main(void)
     T(a_rebind_told_of_a_device_changes_nothing),
     T(a_rebind_told_onto_a_numeric_in_use_changes_nothing),
     T(a_rebind_told_onto_a_server_not_behind_the_link_stops_here),
+    T(a_rebind_told_onto_a_server_that_left_ends_our_copy),
+    T(a_rebind_told_held_onto_a_server_that_left_ends_our_copy),
+    T(a_rebind_told_onto_a_server_that_left_by_a_server_behind_the_link),
+    T(a_rebind_told_onto_a_server_that_left_ends_a_copy_no_record_names),
+    T(a_copy_that_leaves_for_a_server_that_left_takes_our_replica),
+    T(a_copy_that_leaves_for_a_server_that_left_ends_our_devices),
+    T(a_copy_that_leaves_for_a_server_that_left_ends_no_device_of_another_server),
+    T(a_copy_that_leaves_for_a_server_that_left_leaves_as_one_event),
+    T(a_rebind_told_onto_a_server_that_left_ends_no_device),
+    T(only_the_ghosts_own_server_ends_our_copy),
     T(a_rebind_told_with_a_broken_ip_stops_here),
     T(a_rebind_told_without_its_parameters_is_dropped),
     T(the_rebinding_server_and_a_server_told_end_with_the_same_client),
