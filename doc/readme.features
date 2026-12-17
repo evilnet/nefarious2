@@ -942,7 +942,11 @@ older than the primary's server's.  In a session with devices, ordinary
 activity is sent at most once per quiet period (300 seconds or less):
 another server's copy is at most one quiet period behind, and a message
 inside that period after the last value sent is not sent by itself (a
-later message, or a promotion, carries it).  With IDLE_FROM_MSG "FALSE"
+later message, or a promotion, carries it).  A device's attach states
+its time but does not start a quiet period: the device's first message
+after it attached is sent at once, so a promotion decided on another
+server follows who spoke last and not who attached last.  With
+IDLE_FROM_MSG "FALSE"
 any command after registration counts, which undoes all of this.
 
 The automatic backlog replay for a client without draft/chathistory

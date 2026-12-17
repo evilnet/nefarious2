@@ -1817,6 +1817,37 @@ static void a_device_attach_counts_toward_the_hold(void **state)
   assert_int_equal(s->hs_dirty, 1);             /* the record follows */
 }
 
+/** A device's attach states its clock (la=), and that is not its activity
+ * being told: its first message, however soon after, is told to the other
+ * servers once -- a promotion decided elsewhere ranks devices by who
+ * spoke last, not by who attached last.  From then on the quiet period
+ * holds further messages back, as for any connection. */
+static void a_devices_first_message_after_its_attach_is_told(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("phone", 5, "xavier");
+  char la[96];
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+  CurrentTime += 10;                            /* well inside the quiet period */
+  ircd_snprintf(0, la, sizeof(la), "v3 BX U %s :la=%lu", numeric_of(phone),
+                (unsigned long)CurrentTime);
+  nlines = 0;
+
+  bounce_record_activity(phone);
+
+  assert_int_equal(line_count(la), 1);
+  assert_int_equal(nlines, 1);
+
+  CurrentTime += 10;                            /* told 10 s ago: quiet */
+  nlines = 0;
+
+  bounce_record_activity(phone);
+
+  assert_int_equal(nlines, 0);
+}
+
 /** The same where the session's primary is another server's user: the
  * device's own server counts the connection on its copy and says so, and
  * it says so before the BX C -- the primary's server may hand the device
@@ -3132,6 +3163,7 @@ int main(void)
     T(a_grant_left_out_of_the_row_is_said_once),
     T(a_dropped_grant_dated_after_the_taking_stays_dropped),
     T(a_device_attach_counts_toward_the_hold),
+    T(a_devices_first_message_after_its_attach_is_told),
     T(a_device_attach_elsewhere_counts_and_tells_the_holder),
     T(the_connection_count_only_grows),
     T(a_fresh_copy_counts_the_connection_that_made_the_session),

@@ -15574,14 +15574,15 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
      * connect, the kept time for a declared-away one.  The other servers
      * filed it at the session's last activity (the BX C receiver), and the
      * primary's server may have promoted it inside that BX C already; the
-     * merge by max makes the order irrelevant.  Only an ordinary connect
-     * counts as sent (its emit mark): a withheld one's comeback must still
-     * go out at once (away_apply()). */
-    if (cli_user(sptr)) {
-      if (ba && active)
-        ba->ba_last_active_emitted = CurrentTime;
+     * merge by max makes the order irrelevant.  The attach states the
+     * device's clock; it is not the device's activity being told, so the
+     * emit mark stays clear: the first real message, however soon, goes
+     * out (a promotion decided on another server ranks devices by who
+     * spoke last, not by who attached last), and so does a withheld
+     * connect's comeback (away_apply()).  From that message on the quiet
+     * period applies. */
+    if (cli_user(sptr))
       bounce_emit_last_active(alias_full, cli_user(sptr)->last);
-    }
   } /* end YYXXX numeric scope */
 
   /* A session without a Keycloak id adopts the one this login proved, as a
