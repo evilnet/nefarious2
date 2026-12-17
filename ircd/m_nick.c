@@ -656,6 +656,10 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   char incoming_acct_buf[ACCOUNTLEN + 1];
   time_t incoming_acc_ts = 0;
   char incoming_kc_id[ACCOUNT_ID_LEN + 1] = "";
+  /* What the incoming N's modes say of the host its client shows (+x,
+   * its sethost, fake host and cloak): a rebound ghost takes it. */
+  struct bounce_n_hiding incoming_hiding;
+  bounce_n_hiding_read(&incoming_hiding, parc, parv);
   if (IsServer(sptr) && parc > 7 && parv[6] && *parv[6] == '+') {
     /* Walk parv[6] flag string, counting arg-taking flags before 'r'.
      * Argument order in N matches umode_str() output order: r, h, f, C, c.
@@ -730,7 +734,8 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     rebind_rc = bounce_rebind_ghost_to_remote_primary(acptr, sptr,
                                                       parv[parc - 2],
                                                       lastnick, parv[4],
-                                                      parv[5], &ip,
+                                                      parv[5],
+                                                      &incoming_hiding, &ip,
                                                       parv[parc - 1],
                                                       incoming_acc_ts,
                                                       incoming_kc_id);
@@ -903,7 +908,8 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
         struct irc_in_addr ip;
         base64toip(parv[parc - 3], &ip);
         if (0 == bounce_drop_held_ghost(bsess, acptr, sptr, parv[parc - 2],
-                                        lastnick, parv[4], parv[5], &ip,
+                                        lastnick, parv[4], parv[5],
+                                        &incoming_hiding, &ip,
                                         parv[parc - 1], incoming_kc_id,
                                         action == BNA_REBIND_HELD))
           return 0;

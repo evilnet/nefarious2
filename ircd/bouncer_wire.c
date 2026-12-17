@@ -1338,3 +1338,35 @@ int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits)
 {
   return ctags_len > 0 && ctags_len <= BX_M_BODY_CTAGS_MAX && line_fits;
 }
+
+void bounce_n_hiding_read(struct bounce_n_hiding *out, int parc,
+                          char *const parv[])
+{
+  const char *m;
+  int argi = 7;
+
+  memset(out, 0, sizeof(*out));
+  if (parc <= 7 || !parv[6] || parv[6][0] != '+')
+    return;
+  /* The arguments are parv[7 .. parc-4]; the IP, the numeric and the
+   * realname follow them. */
+  for (m = parv[6] + 1; *m; m++) {
+    const char *arg = NULL;
+
+    if (*m == 'x') {
+      out->hidden = 1;
+      continue;
+    }
+    if (*m != 'r' && *m != 'h' && *m != 'f' && *m != 'C' && *m != 'c')
+      continue;
+    if (argi < parc - 3)
+      arg = parv[argi++];
+    switch (*m) {
+    case 'h': out->sethost = arg; break;
+    case 'f': out->fakehost = arg; break;
+    case 'C': out->cloakhost = arg; break;
+    case 'c': out->cloakip = arg; break;
+    default: break;                     /* r: the account, not read here */
+    }
+  }
+}

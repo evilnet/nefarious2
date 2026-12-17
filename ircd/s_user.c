@@ -2545,21 +2545,25 @@ static void send_chghost(struct Client *cptr, const char *user,
     sendcmdto_one_event(cptr, CMD_CHGHOST, cptr, 0, "%s %s", user, host);
 }
 
-/** Set \a flag on \a cptr and possibly hide the client's hostmask.
- * @param[in,out] cptr User who is getting a new flag.
- * @param[in] flag Some flag that affects host-hiding (FLAG_HIDDENHOST, FLAG_ACCOUNT).
- * @return Zero.
+/** The host the host-hiding rules give \a cptr as it is now: its sethost,
+ * its fake host, its account's hidden host, its cloaked host, or, under a
+ * style that names none of them, its real host.  Reads the client's
+ * flags, account, sethost, fake host and real host, and computes its
+ * cloak when a rule needs one that is not there yet (user_setcloaked()).
+ * Tells nobody and stores nothing else: hide_hostmask() does that.
+ * @param[in,out] cptr The user.
+ * @param[out] newhost The host the rules give, HOSTLEN + 1 bytes.
+ * @param[out] newuser The user a sethost of the form user\@host names,
+ *   USERLEN + 1 bytes; empty when the rules name none.
+ * @return 1 when a rule applies; 0 when the client is not hidden (+x) or
+ *   no rule applies to it (a style that hides nothing: its host is what
+ *   it was), with nothing written to \a newhost.
  */
 int
-hide_hostmask(struct Client *cptr)
+hidden_host_now(struct Client *cptr, char *newhost, char *newuser)
 {
-  char newhost[HOSTLEN+1];
-  char newuser[USERLEN+1];
-  char oldhost[HOSTLEN+1];
-  char olduser[USERLEN+1];
   char* sethostat = NULL;
   char* userat = NULL;
-  struct Membership *chan;
 
   newuser[0] = '\0';
 
@@ -2602,6 +2606,26 @@ hide_hostmask(struct Client *cptr)
   } else {
     ircd_strncpy(newhost, cli_user(cptr)->realhost, HOSTLEN + 1);
   }
+  return 1;
+}
+
+/** Set \a flag on \a cptr and possibly hide the client's hostmask.
+ * @param[in,out] cptr User who is getting a new flag.
+ * @param[in] flag Some flag that affects host-hiding (FLAG_HIDDENHOST, FLAG_ACCOUNT).
+ * @return Zero.
+ */
+int
+hide_hostmask(struct Client *cptr)
+{
+  char newhost[HOSTLEN+1];
+  char newuser[USERLEN+1];
+  char oldhost[HOSTLEN+1];
+  char olduser[USERLEN+1];
+  struct Membership *chan;
+
+  /* Select the new host to change to. */
+  if (!hidden_host_now(cptr, newhost, newuser))
+    return 0;
 
   /* If the new host is the same as the current host return silently. */
   if (!ircd_strncmp(cli_user(cptr)->host, newhost, HOSTLEN))

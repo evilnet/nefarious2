@@ -3555,6 +3555,107 @@ static void device_starts_at_the_sessions_time(void **s)
   assert_int_equal(bounce_device_first_active(0, -1, 5000), 5000);
 }
 
+/** Split @a line (the parameters of an N, as they follow the token) as
+ * the parser does and read its host-hiding modes. */
+static void n_hiding_of(struct bounce_n_hiding *out, char *line)
+{
+  char *parv[32];
+  int parc = 1;
+
+  parv[0] = "AC";
+  while (*line && parc < 31) {
+    while (*line == ' ')
+      line++;
+    if (!*line)
+      break;
+    if (*line == ':') {
+      parv[parc++] = line + 1;
+      break;
+    }
+    parv[parc++] = line;
+    while (*line && *line != ' ')
+      line++;
+    if (*line)
+      *line++ = '\0';
+  }
+  parv[parc] = NULL;
+  bounce_n_hiding_read(out, parc, parv);
+}
+
+/* bounce_n_hiding_read(): what an N's mode string says of the host its
+ * client shows.  An N with no mode string names nothing: its sixth
+ * parameter is the IP then, never read as modes. */
+static void n_hiding_of_an_n_without_modes_is_nothing(void **s)
+{
+  struct bounce_n_hiding h;
+  char line[] = "dave 1 1794500000 ~dave real.test AKHQAB ACAAB :Dave";
+
+  (void)s;
+  n_hiding_of(&h, line);
+  assert_int_equal(h.hidden, 0);
+  assert_null(h.sethost);
+  assert_null(h.fakehost);
+  assert_null(h.cloakhost);
+  assert_null(h.cloakip);
+}
+
+/* +x is the hidden mark; the account's argument (+r) is skipped, not taken
+ * for a host. */
+static void n_hiding_reads_plus_x(void **s)
+{
+  struct bounce_n_hiding h;
+  char hidden[] = "dave 1 1794500000 ~dave real.test +irx xavier:1794000000 AKHQAB ACAAB :Dave";
+  char shown[] = "dave 1 1794500000 ~dave real.test +ir xavier:1794000000 AKHQAB ACAAB :Dave";
+
+  (void)s;
+  n_hiding_of(&h, hidden);
+  assert_int_equal(h.hidden, 1);
+  assert_null(h.sethost);
+  assert_null(h.cloakhost);
+  n_hiding_of(&h, shown);
+  assert_int_equal(h.hidden, 0);
+}
+
+/* Each of h, f, C and c takes the next argument, in the order the letters
+ * stand in the string, whatever that order is. */
+static void n_hiding_reads_each_argument_in_the_strings_order(void **s)
+{
+  struct bounce_n_hiding h;
+  char line[] = "dave 1 1794500000 ~dave real.test +rxhfCc xavier:1794000000"
+                " staff@afternet.test fake.test cloak-1A2B.real.test"
+                " 1A.2B.3C.IP AKHQAB ACAAB :Dave";
+  char other[] = "dave 1 1794500000 ~dave real.test +cixC 1A.2B.3C.IP"
+                 " cloak-1A2B.real.test AKHQAB ACAAB :Dave";
+
+  (void)s;
+  n_hiding_of(&h, line);
+  assert_int_equal(h.hidden, 1);
+  assert_string_equal(h.sethost, "staff@afternet.test");
+  assert_string_equal(h.fakehost, "fake.test");
+  assert_string_equal(h.cloakhost, "cloak-1A2B.real.test");
+  assert_string_equal(h.cloakip, "1A.2B.3C.IP");
+  n_hiding_of(&h, other);
+  assert_int_equal(h.hidden, 1);
+  assert_null(h.sethost);
+  assert_null(h.fakehost);
+  assert_string_equal(h.cloakhost, "cloak-1A2B.real.test");
+  assert_string_equal(h.cloakip, "1A.2B.3C.IP");
+}
+
+/* A letter whose argument is missing names nothing: the IP, the numeric
+ * and the realname are never an argument. */
+static void n_hiding_never_takes_the_ip_for_an_argument(void **s)
+{
+  struct bounce_n_hiding h;
+  char line[] = "dave 1 1794500000 ~dave real.test +rCc xavier:1794000000"
+                " AKHQAB ACAAB :Dave";
+
+  (void)s;
+  n_hiding_of(&h, line);
+  assert_null(h.cloakhost);
+  assert_null(h.cloakip);
+}
+
 /* bounce_activity_emit_due(forced, readers, now, emitted, quiet): is a
  * connection's activity sent (BX U la=)?  Forced: always (a promotion's
  * restatement, a device's attach, a withheld connect's comeback).  Else
@@ -4421,6 +4522,10 @@ int main(void)
     cmocka_unit_test(ta_value_is_a_total_and_an_optional_start),
     cmocka_unit_test(open_stretch_shown_is_ours_or_the_one_stated),
     cmocka_unit_test(activity_emit_due_rule),
+    cmocka_unit_test(n_hiding_of_an_n_without_modes_is_nothing),
+    cmocka_unit_test(n_hiding_reads_plus_x),
+    cmocka_unit_test(n_hiding_reads_each_argument_in_the_strings_order),
+    cmocka_unit_test(n_hiding_never_takes_the_ip_for_an_argument),
     cmocka_unit_test(install_never_invents_now_on_a_replica),
     cmocka_unit_test(peer_device_starts_unknown_when_the_session_is),
     cmocka_unit_test(attach_restates_our_primary_live_or_held),

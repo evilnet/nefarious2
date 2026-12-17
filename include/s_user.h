@@ -151,6 +151,8 @@ extern int whisper(struct Client* source, const char* nick,
 extern void send_user_info(struct Client* to, char* names, int rpl,
                            InfoFormatter fmt);
 
+extern int hidden_host_now(struct Client *cptr, char *newhost,
+                           char *newuser);
 extern int hide_hostmask(struct Client *cptr);
 extern int unhide_hostmask(struct Client *cptr);
 extern int set_user_mode(struct Client *cptr, struct Client *sptr,

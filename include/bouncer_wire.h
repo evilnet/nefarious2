@@ -2308,4 +2308,27 @@ extern const char *bounce_bxm_start_ctags(const struct bounce_bx_event *ev,
  * @param[in] line_fits  The untagged start line with the parameter fits. */
 extern int bounce_bxm_body_ctags_sendable(size_t ctags_len, int line_fits);
 
+/** What the mode string of an N says of the host its client shows: the
+ * modes the host-hiding rules read.  The pointers are into the N's own
+ * parameters. */
+struct bounce_n_hiding {
+  int hidden;             /**< +x: the client is hidden on its own server. */
+  const char *sethost;    /**< +h's argument; NULL when the N names none. */
+  const char *fakehost;   /**< +f's argument; NULL when the N names none. */
+  const char *cloakhost;  /**< +C's argument; NULL when the N names none. */
+  const char *cloakip;    /**< +c's argument; NULL when the N names none. */
+};
+
+/** Read those modes from an N as the parser split it:
+ * "N <nick> <hops> <ts> <user> <host> [+<modes> [<args>]] <ip> <numeric>
+ * :<realname>".  The mode string is parv[6] when it begins with '+'; r, h,
+ * f, C and c each take the next argument, in the order they stand in the
+ * string, and the last three parameters are never an argument.  An N with
+ * no mode string, or a letter whose argument is missing, names nothing.
+ * @param[out] out  Filled; all zero when the N has no mode string.
+ * @param[in]  parc Parameter count, the source at parv[0].
+ * @param[in]  parv The parameters. */
+extern void bounce_n_hiding_read(struct bounce_n_hiding *out, int parc,
+                                 char *const parv[]);
+
 #endif /* INCLUDED_bouncer_wire_h */

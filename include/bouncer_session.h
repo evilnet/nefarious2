@@ -2061,7 +2061,9 @@ extern void bounce_free_temp_client(struct Client *temp);
  * @param[in] new_numeric YXXXX numeric assigned by introducing server.
  * @param[in] new_lastnick Timestamp from N parv[3].
  * @param[in] username Username from N parv[4].
- * @param[in] host     Host from N parv[5].
+ * @param[in] host     Host from N parv[5]: the client's real host.
+ * @param[in] hiding   What the N's modes say of the host the client
+ *                     shows (bounce_n_hiding_read()).
  * @param[in] new_ip   IP from N parv[parc-3] (NULL = keep ghost's).
  * @param[in] info     Realname from N parv[parc-1].
  * @return 0 on success, -1 on failure (caller should fall through to
@@ -2073,6 +2075,7 @@ extern int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
                                                  time_t new_lastnick,
                                                  const char *username,
                                                  const char *host,
+                                                 const struct bounce_n_hiding *hiding,
                                                  const struct irc_in_addr *new_ip,
                                                  const char *info,
                                                  time_t incoming_acc_ts,
@@ -2089,6 +2092,9 @@ extern int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
  * @param[in] ghost          Our held ghost (MyConnect).
  * @param[in] server         The introducing server.
  * @param[in] new_numeric    The introduced client's full YYXXX.
+ * @param[in] host           The N's host: the client's real host.
+ * @param[in] hiding         What the N's modes say of the host the client
+ *                           shows (bounce_n_hiding_read()).
  * @param[in] incoming_kc_id The Keycloak id the N carries ("" if none).
  * @param[in] incoming_held  1: the introduced client is the session's
  *                           held ghost there; our record becomes a held
@@ -2101,6 +2107,7 @@ extern int bounce_drop_held_ghost(struct BouncerSession *session,
                                   struct Client *ghost, struct Client *server,
                                   const char *new_numeric, time_t new_lastnick,
                                   const char *username, const char *host,
+                                  const struct bounce_n_hiding *hiding,
                                   const struct irc_in_addr *new_ip,
                                   const char *info, const char *incoming_kc_id,
                                   int incoming_held);

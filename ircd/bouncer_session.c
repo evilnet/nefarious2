@@ -11377,6 +11377,110 @@ void bounce_free_temp_client(struct Client *temp)
   remove_client_from_list(temp);
 }
 
+/** The user\@host a rebound ghost shows from here on, and the word of it
+ * to the users of this server who see it.
+ *
+ * An N carries the REAL host of the client it introduces; the host
+ * everyone is shown is derived from the client's modes.  A rebind does
+ * not apply the N's mode string to the ghost, so the shown host is
+ * derived here, by the rules every hidden client's is
+ * (hidden_host_now()), from what the N's modes say of it (\a hiding: +x,
+ * the sethost, the fake host, the cloak) laid over what the ghost
+ * carries: the N adds to what hides the client here, or replaces it, and
+ * never takes it away.  So this server shows no more of a user than the
+ * user's own server does, and no more than it showed before.  Stored as
+ * the shown host too, the N's host was shown by this server to every
+ * user of it, while every other server showed the hidden one.
+ *
+ * The cloak is taken from the N and never computed here: the rules
+ * compute a missing one from the client's own connection
+ * (user_setcloaked()), and the rebound client's is its server's link by
+ * now.  A ghost restored from the store has none of its own.
+ *
+ * The users here who share a channel with it and negotiated chghost get
+ * one CHGHOST when the user\@host they know changes, under the one they
+ * know (as hide_hostmask() tells it); none when it does not, and nobody
+ * gets a QUIT and a JOIN (HIDDEN_HOST_QUIT belongs to a user's own mode
+ * change: nobody left and nobody joined here).  The cached ban and
+ * exception verdicts of its memberships go either way: a ban is matched
+ * against the real host and the IP too, and both are new.
+ *
+ * Not taken from the N (registered): every other mode.  And a missing
+ * cloak is still computed from the link's connection when neither the N
+ * nor the ghost has one under a style that cloaks -- as for any client a
+ * server without cloaks introduces to one with them.
+ *
+ * @param[in,out] ghost    The ghost: its real host and IP already the
+ *                         N's, its shown user\@host still the one the
+ *                         users here know.
+ * @param[in] username     The N's user name.
+ * @param[in] hiding       What the N's modes say of the host it shows.
+ */
+static void rebound_face(struct Client *ghost, const char *username,
+                         const struct bounce_n_hiding *hiding)
+{
+  struct User *user = cli_user(ghost);
+  struct Membership *member;
+  char newhost[HOSTLEN + 1];
+  char newuser[USERLEN + 1];
+  char ruleuser[USERLEN + 1];
+
+  /* As set_user_mode() stores them for a client the N introduces. */
+  if (hiding->hidden)
+    SetHiddenHost(ghost);
+  if (hiding->sethost) {
+    ircd_strncpy(user->sethost, hiding->sethost, HOSTLEN + 1);
+    SetSetHost(ghost);
+  }
+  if (hiding->fakehost) {
+    ircd_strncpy(user->fakehost, hiding->fakehost, HOSTLEN + 1);
+    SetFakeHost(ghost);
+  }
+  if (hiding->cloakhost) {
+    ircd_strncpy(user->cloakhost, hiding->cloakhost, HOSTLEN + 1);
+    SetCloakHost(ghost);
+  }
+  if (hiding->cloakip) {
+    ircd_strncpy(user->cloakip, hiding->cloakip, HOSTLEN + 1);
+    SetCloakIP(ghost);
+  }
+  ircd_strncpy(newuser, username, USERLEN + 1);
+  if (!hidden_host_now(ghost, newhost, ruleuser))
+    ircd_strncpy(newhost, user->realhost, HOSTLEN + 1);
+  else if (ruleuser[0])
+    ircd_strncpy(newuser, ruleuser, USERLEN + 1);  /* a sethost's user@ */
+
+  for (member = user->channel; member; member = member->next_channel) {
+    ClearBanValid(member);
+    ClearBanValidNick(member);
+    ClearBanValidQuiet(member);
+    ClearExceptValid(member);
+    ClearExceptValidNick(member);
+    ClearExceptValidQuiet(member);
+  }
+
+  if (feature_bool(FEAT_CAP_chghost)
+      && (0 != strcmp(user->username, newuser)
+          || 0 != strcmp(user->host, newhost))) {
+    char msgid[64] = "";
+
+    if (feature_bool(FEAT_MSGID)) {
+      generate_msgid(msgid, sizeof(msgid));
+      /* its own time, the msgid's mint time */
+      sendcmdto_set_client_event(msgid, history_event_time_ms(NULL));
+    }
+    sendcmdto_common_channels_capab_butone(ghost, CMD_CHGHOST, ghost,
+                                           CAP_CHGHOST, CAP_NONE, "%s %s",
+                                           newuser, newhost);
+    if (msgid[0])
+      sendcmdto_set_client_msgid(NULL);
+  }
+
+  ircd_strncpy(cli_username(ghost), username, USERLEN + 1);
+  ircd_strncpy(user->username, newuser, USERLEN + 1);
+  ircd_strncpy(user->host, newhost, HOSTLEN + 1);
+}
+
 /** Reuse a held local ghost's Client for a client another server
  * introduced in our ghost's session: re-key its hash entry, switch its
  * server, numeric and Connection to that server's, and clear the hold
@@ -11386,6 +11490,12 @@ void bounce_free_temp_client(struct Client *temp)
  * BX P each (bounce_legacy_face_change).  The counters move from the
  * local domain to the introducing server's, once.
  *
+ * The identity is the N's -- user name, real host, IP, realname -- but
+ * the host everyone is shown is derived here (rebound_face()): the N's
+ * host is the real one.
+ *
+ * @param[in] host        The N's host: the client's real host.
+ * @param[in] hiding      What the N's modes say of the host it shows.
  * @param[in] keep_held 0: the introduced client is the session's live
  *                      primary; the session goes active.  1: it is the
  *                      session's held ghost on that server; our record
@@ -11394,7 +11504,9 @@ void bounce_free_temp_client(struct Client *temp)
 static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
                          struct Client *server, const char *new_numeric,
                          time_t new_lastnick, const char *username,
-                         const char *host, const struct irc_in_addr *new_ip,
+                         const char *host,
+                         const struct bounce_n_hiding *hiding,
+                         const struct irc_in_addr *new_ip,
                          const char *info, int keep_held)
 {
   struct Membership *member;
@@ -11472,13 +11584,14 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
   ClearNoLcDecrement(ghost);
   bounce_count_converted(ghost, &was, &me, "rebind");
 
-  ircd_strncpy(cli_username(ghost), username, USERLEN + 1);
-  ircd_strncpy(cli_user(ghost)->username, username, USERLEN + 1);
-  ircd_strncpy(cli_user(ghost)->host, host, HOSTLEN + 1);
+  /* The N's host is the client's real host and its IP the real IP: taken
+   * first, the hiding rules read them.  Never the shown host as it
+   * stands: rebound_face() derives that. */
   ircd_strncpy(cli_user(ghost)->realhost, host, HOSTLEN + 1);
-  ircd_strncpy(cli_info(ghost), info, REALLEN + 1);
   if (new_ip)
     memcpy(&cli_ip(ghost), new_ip, sizeof(cli_ip(ghost)));
+  rebound_face(ghost, username, hiding);
+  ircd_strncpy(cli_info(ghost), info, REALLEN + 1);
   cli_lastnick(ghost) = new_lastnick;
 
   /* Register hub-assigned numeric in the introducing server's client_list. */
@@ -11573,6 +11686,7 @@ int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
                                           time_t new_lastnick,
                                           const char *username,
                                           const char *host,
+                                          const struct bounce_n_hiding *hiding,
                                           const struct irc_in_addr *new_ip,
                                           const char *info,
                                           time_t incoming_acc_ts,
@@ -11675,7 +11789,7 @@ int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
          cli_name(server)));
 
   rebind_ghost(session, ghost, server, new_numeric, new_lastnick, username,
-               host, new_ip, info, 0);
+               host, hiding, new_ip, info, 0);
 
   log_write(LS_USER, L_TRACE, 0,
             "Bouncer rebind: ghost %s rebound to remote primary %s on %s "
@@ -11690,7 +11804,9 @@ int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
 int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
                            struct Client *server, const char *new_numeric,
                            time_t new_lastnick, const char *username,
-                           const char *host, const struct irc_in_addr *new_ip,
+                           const char *host,
+                           const struct bounce_n_hiding *hiding,
+                           const struct irc_in_addr *new_ip,
                            const char *info, const char *incoming_kc_id,
                            int incoming_held)
 {
@@ -11707,7 +11823,7 @@ int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
     return -1;
 
   rebind_ghost(session, ghost, server, new_numeric, new_lastnick, username,
-               host, new_ip, info, incoming_held);
+               host, hiding, new_ip, info, incoming_held);
   /* Settled: a restored session waiting on this meeting no longer holds
    * a burst gate up.  The release runs after this line. */
   session->hs_restore_pending = 0;

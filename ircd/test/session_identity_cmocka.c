@@ -202,6 +202,54 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   va_end(vl);
 }
 
+/** What the local members of @a from's channels are sent, recorded under
+ * the nick!user\@host @a from has at this moment: the real one builds its
+ * prefix from the same fields at the same moment. */
+void sendcmdto_common_channels_capab_butone(struct Client *from,
+                                            const char *cmd, const char *tok,
+                                            struct Client *one, int withcap,
+                                            int skipcap, const char *pattern,
+                                            ...)
+{
+  char how[3 * HOSTLEN + 32];
+  va_list vl;
+
+  assert_ptr_equal(one, from);          /* never a copy to the user itself */
+  assert_int_equal(withcap, CAP_CHGHOST);
+  snprintf(how, sizeof(how), "mates:%s!%s@%s", cli_name(from),
+           cli_user(from)->username, cli_user(from)->host);
+  va_start(vl, pattern);
+  record_line(how, tok, pattern, vl);
+  va_end(vl);
+}
+
+/** s_user.c's host-hiding rules, as a case scripts them: the host they
+ * give a hidden client (NULL: no rule applies, as under a style that
+ * hides nothing), and the user a sethost of the form user\@host names. */
+static const char *hidden_rule_host;
+static const char *hidden_rule_user;
+/** The sethost, fake host, cloaked host and cloaked IP the client carried
+ * (flag and string) when the rules were last asked; "" for one it did not
+ * carry. */
+static char rule_saw[4][HOSTLEN + USERLEN + 2];
+
+int hidden_host_now(struct Client *cptr, char *newhost, char *newuser)
+{
+  struct User *u = cli_user(cptr);
+
+  snprintf(rule_saw[0], sizeof(rule_saw[0]), "%s", IsSetHost(cptr) ? u->sethost : "");
+  snprintf(rule_saw[1], sizeof(rule_saw[1]), "%s", IsFakeHost(cptr) ? u->fakehost : "");
+  snprintf(rule_saw[2], sizeof(rule_saw[2]), "%s", IsCloakHost(cptr) ? u->cloakhost : "");
+  snprintf(rule_saw[3], sizeof(rule_saw[3]), "%s", IsCloakIP(cptr) ? u->cloakip : "");
+  newuser[0] = '\0';
+  if (!IsHiddenHost(cptr) || !hidden_rule_host)
+    return 0;
+  snprintf(newhost, HOSTLEN + 1, "%s", hidden_rule_host);
+  if (hidden_rule_user)
+    snprintf(newuser, USERLEN + 1, "%s", hidden_rule_user);
+  return 1;
+}
+
 static struct Client *inbound;
 struct Client *sendcmdto_inbound_link(void) { return inbound; }
 
@@ -259,8 +307,14 @@ void sendto_opmask_butone(struct Client *one, unsigned int mask,
  * about the earned hold raises it. */
 static int max_hold;
 
+/** The chghost capability: off, unless a case about a changed face turns
+ * it on. */
+static int chghost_on;
+
 int feature_bool(enum Feature feat)
 {
+  if (feat == FEAT_CAP_chghost)
+    return chghost_on;
   return feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_PERSIST
          || feat == FEAT_EXTENDED_ACCOUNTS;
 }
@@ -692,6 +746,9 @@ static int world_setup(void **state)
   his = me;
   CurrentTime = 1794500000;
   max_hold = 3600;
+  chghost_on = 0;
+  hidden_rule_host = hidden_rule_user = NULL;
+  memset(rule_saw, 0, sizeof(rule_saw));
 
   far = server_link("leaf.test", "AC]]]");
 
@@ -2624,6 +2681,9 @@ static void merged_records_keep_the_larger_figures(void **state)
   assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
 }
 
+/** An N whose modes say nothing of the host its client shows. */
+static const struct bounce_n_hiding no_hiding;
+
 /** Our held ghost becomes the client another server introduced in its
  * session (the same session under the same nick: a rebind).  Our copy
  * follows that server's primary from here on, as after a yield, so this
@@ -2646,8 +2706,8 @@ static void a_rebound_ghost_states_its_own_figures(void **state)
   nlines = 0;
 
   assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
-                                          "dave", "host.test", &ip, "Dave",
-                                          "", 0), 0);
+                                          "dave", "host.test", &no_hiding, &ip,
+                                          "Dave", "", 0), 0);
 
   assert_ptr_equal(s->hs_client, ghost);
   assert_int_equal(s->hs_state, BOUNCE_ACTIVE);
@@ -2678,14 +2738,316 @@ static void a_ghost_rebound_to_a_held_one_states_its_figures_too(void **state)
   nlines = 0;
 
   assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
-                                          "dave", "host.test", &ip, "Dave",
-                                          "", 1), 0);
+                                          "dave", "host.test", &no_hiding, &ip,
+                                          "Dave", "", 1), 0);
 
   assert_ptr_equal(s->hs_client, ghost);
   assert_int_equal(s->hs_state, BOUNCE_HOLDING);
   bounce_say_owed_hold_inputs();
   assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
   assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+}
+
+/** A held ghost of ours in #room, showing @a user\@@a shown, its real
+ * host @a real, about to meet the client another server introduced in its
+ * session.  The room's ban and exception verdicts for it are cached. */
+static struct Client *ghost_with_face(const char *user, const char *shown,
+                                      const char *real)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+
+  ircd_strncpy(cli_username(ghost), user, USERLEN + 1);
+  ircd_strncpy(cli_user(ghost)->username, user, USERLEN + 1);
+  ircd_strncpy(cli_user(ghost)->host, shown, HOSTLEN + 1);
+  ircd_strncpy(cli_user(ghost)->realhost, real, HOSTLEN + 1);
+  join_room(ghost);
+  SetBanValid(&chan_member);
+  SetBanValidNick(&chan_member);
+  SetBanValidQuiet(&chan_member);
+  SetExceptValid(&chan_member);
+  SetExceptValidNick(&chan_member);
+  SetExceptValidQuiet(&chan_member);
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  session_stubs_allow = 1;
+  chghost_on = 1;
+  nlines = 0;
+  return ghost;
+}
+
+/** The rebind: our ghost becomes the client an N of @a user\@@a host
+ * introduced in its session, the N's modes saying @a hiding of the host
+ * it shows. */
+static void rebind_with(struct Client *ghost, const char *user,
+                        const char *host,
+                        const struct bounce_n_hiding *hiding)
+{
+  struct irc_in_addr ip;
+
+  memset(&ip, 0, sizeof ip);
+  assert_int_equal(bounce_drop_held_ghost(session_of(ghost), ghost, far,
+                                          "ACAAB", CurrentTime, user, host,
+                                          hiding, &ip, "Dave", "", 0), 0);
+}
+
+/** The same, the N's modes naming +x when @a hidden and nothing else. */
+static void rebind_to(struct Client *ghost, const char *user,
+                      const char *host, int hidden)
+{
+  struct bounce_n_hiding hiding = { 0 };
+
+  hiding.hidden = hidden;
+  rebind_with(ghost, user, host, &hiding);
+}
+
+/** An N carries the real host of the client it introduces; the host
+ * everyone is shown is derived from the client's modes.  A rebound ghost
+ * that is hidden keeps the host the hiding rules give it and takes the
+ * N's host as its real host only: stored as the shown host too, every
+ * user of this server saw the real host of a user every other server
+ * hides.  Nobody is told anything: nothing they see changed.  The cached
+ * ban verdicts go, since a ban is matched against the real host and the
+ * IP too, and both are new. */
+static void a_rebound_ghost_keeps_its_hidden_host(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "xavier.users.test",
+                                         "old.real.test");
+
+  SetHiddenHost(ghost);
+  hidden_rule_host = "xavier.users.test";
+
+  rebind_to(ghost, "~dave", "new.real.test", 1);
+
+  assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_true(IsHiddenHost(ghost));
+  assert_int_equal(line_starts("mates:"), 0);
+  assert_int_equal(lines_with("new.real.test"), 0);
+  assert_false(IsBanValid(&chan_member));
+  assert_false(IsBanValidNick(&chan_member));
+  assert_false(IsBanValidQuiet(&chan_member));
+  assert_false(IsExceptValid(&chan_member));
+  assert_false(IsExceptValidNick(&chan_member));
+  assert_false(IsExceptValidQuiet(&chan_member));
+}
+
+/** A ghost that showed its real host shows the real host of the client it
+ * became, and the users here who see it are told, once, under the
+ * user\@host they knew: before, their copy of it stayed stale until
+ * their next WHO. */
+static void a_rebound_ghost_that_hid_nothing_shows_its_new_host_and_says_so(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "old.real.test",
+                                         "old.real.test");
+
+  rebind_to(ghost, "~dave", "new.real.test", 0);
+
+  assert_string_equal(cli_user(ghost)->host, "new.real.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_false(IsHiddenHost(ghost));
+  assert_int_equal(line_starts("mates:"), 1);
+  assert_int_equal(line_count("mates:dave!~dave@old.real.test CHGH "
+                              "~dave new.real.test"), 1);
+  assert_false(IsBanValid(&chan_member));
+}
+
+/** The client the ghost becomes is hidden on its own server (+x in its
+ * N) and the ghost was not: the user hid on the other side while the two
+ * were apart.  The ghost is hidden with it, and the one line the users
+ * here get goes from the host they knew to the hidden one: the new real
+ * host is in no line. */
+static void a_hidden_incoming_client_hides_the_rebound_ghost(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "old.real.test",
+                                         "old.real.test");
+
+  hidden_rule_host = "xavier.users.test";
+
+  rebind_to(ghost, "~dave", "new.real.test", 1);
+
+  assert_true(IsHiddenHost(ghost));
+  assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_int_equal(line_starts("mates:"), 1);
+  assert_int_equal(line_count("mates:dave!~dave@old.real.test CHGH "
+                              "~dave xavier.users.test"), 1);
+  assert_int_equal(lines_with("new.real.test"), 0);
+}
+
+/** A hidden ghost stays hidden when the N names no +x: this server never
+ * shows more of a user than it showed before the rebind. */
+static void a_hidden_ghost_stays_hidden_when_the_n_is_not(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "xavier.users.test",
+                                         "old.real.test");
+
+  SetHiddenHost(ghost);
+  hidden_rule_host = "xavier.users.test";
+
+  rebind_to(ghost, "~dave", "new.real.test", 0);
+
+  assert_true(IsHiddenHost(ghost));
+  assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_int_equal(lines_with("new.real.test"), 0);
+}
+
+/** The client the ghost becomes has another ident: the users here are
+ * told of the new user\@host, under the old one. */
+static void a_rebound_ghosts_new_ident_is_told_under_the_old_one(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "xavier.users.test",
+                                         "old.real.test");
+
+  SetHiddenHost(ghost);
+  hidden_rule_host = "xavier.users.test";
+
+  rebind_to(ghost, "~phone", "new.real.test", 1);
+
+  assert_string_equal(cli_username(ghost), "~phone");
+  assert_string_equal(cli_user(ghost)->username, "~phone");
+  assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
+  assert_int_equal(line_starts("mates:"), 1);
+  assert_int_equal(line_count("mates:dave!~dave@xavier.users.test CHGH "
+                              "~phone xavier.users.test"), 1);
+}
+
+/** A sethost of the form user\@host names the user everyone is shown: the
+ * ghost keeps it, whatever ident the N names, and nothing changed for
+ * anyone. */
+static void a_rebound_ghost_keeps_the_user_its_sethost_names(void **state)
+{
+  struct Client *ghost = ghost_with_face("staff", "afternet.test",
+                                         "old.real.test");
+
+  SetHiddenHost(ghost);
+  hidden_rule_host = "afternet.test";
+  hidden_rule_user = "staff";
+
+  rebind_to(ghost, "~phone", "new.real.test", 1);
+
+  assert_string_equal(cli_user(ghost)->username, "staff");
+  assert_string_equal(cli_user(ghost)->host, "afternet.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_int_equal(line_starts("mates:"), 0);
+}
+
+/** A hidden ghost no rule gives a host (a style that hides nothing) shows
+ * its real host, as it did: the new one after the rebind. */
+static void a_hidden_ghost_no_rule_hides_shows_its_real_host(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "old.real.test",
+                                         "old.real.test");
+
+  SetHiddenHost(ghost);
+
+  rebind_to(ghost, "~dave", "new.real.test", 1);
+
+  assert_string_equal(cli_user(ghost)->host, "new.real.test");
+  assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
+  assert_int_equal(line_count("mates:dave!~dave@old.real.test CHGH "
+                              "~dave new.real.test"), 1);
+}
+
+/** The N names its client's cloak (+C, +c): the ghost takes it before the
+ * rules are asked, as a client the N introduced afresh would have it.  A
+ * ghost restored from the store has no cloak of its own, and the rules
+ * would compute one from the connection of a client that has none of its
+ * own any more: its server's link. */
+static void a_rebound_ghost_takes_the_cloak_the_n_names(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "xavier.users.test",
+                                         "old.real.test");
+  struct bounce_n_hiding n = { 0 };
+
+  SetHiddenHost(ghost);
+  hidden_rule_host = "xavier.users.test";
+  n.hidden = 1;
+  n.cloakhost = "cloak-1A2B.real.test";
+  n.cloakip = "1A.2B.3C.IP";
+
+  rebind_with(ghost, "~dave", "new.real.test", &n);
+
+  assert_true(IsCloakHost(ghost));
+  assert_true(IsCloakIP(ghost));
+  assert_string_equal(cli_user(ghost)->cloakhost, "cloak-1A2B.real.test");
+  assert_string_equal(cli_user(ghost)->cloakip, "1A.2B.3C.IP");
+  assert_string_equal(rule_saw[2], "cloak-1A2B.real.test");
+  assert_string_equal(rule_saw[3], "1A.2B.3C.IP");
+}
+
+/** The same for the sethost and the fake host the N names: where the
+ * hiding rules name no other host, they are what hides the client. */
+static void a_rebound_ghost_takes_the_sethost_and_fake_host_the_n_names(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "old.real.test",
+                                         "old.real.test");
+  struct bounce_n_hiding n = { 0 };
+
+  hidden_rule_host = "afternet.test";
+  hidden_rule_user = "staff";
+  n.hidden = 1;
+  n.sethost = "staff@afternet.test";
+  n.fakehost = "fake.test";
+
+  rebind_with(ghost, "~dave", "new.real.test", &n);
+
+  assert_true(IsSetHost(ghost));
+  assert_true(IsFakeHost(ghost));
+  assert_string_equal(cli_user(ghost)->sethost, "staff@afternet.test");
+  assert_string_equal(cli_user(ghost)->fakehost, "fake.test");
+  assert_string_equal(rule_saw[0], "staff@afternet.test");
+  assert_string_equal(rule_saw[1], "fake.test");
+  assert_string_equal(cli_user(ghost)->host, "afternet.test");
+  assert_int_equal(lines_with("new.real.test"), 0);
+}
+
+/** What the N does not name stays as the ghost had it: an N adds to what
+ * hides a client here, or replaces it, and never takes it away. */
+static void a_rebound_ghost_keeps_what_the_n_does_not_name(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "vhost.test",
+                                         "old.real.test");
+  struct User *u = cli_user(ghost);
+
+  SetHiddenHost(ghost);
+  ircd_strncpy(u->sethost, "vhost.test", HOSTLEN + 1);
+  SetSetHost(ghost);
+  ircd_strncpy(u->fakehost, "fake.test", HOSTLEN + 1);
+  SetFakeHost(ghost);
+  ircd_strncpy(u->cloakhost, "cloak-9F.old.test", HOSTLEN + 1);
+  SetCloakHost(ghost);
+  ircd_strncpy(u->cloakip, "9F.8E.7D.IP", HOSTLEN + 1);
+  SetCloakIP(ghost);
+  hidden_rule_host = "vhost.test";
+
+  rebind_to(ghost, "~dave", "new.real.test", 0);
+
+  assert_true(IsHiddenHost(ghost));
+  assert_string_equal(rule_saw[0], "vhost.test");
+  assert_string_equal(rule_saw[1], "fake.test");
+  assert_string_equal(rule_saw[2], "cloak-9F.old.test");
+  assert_string_equal(rule_saw[3], "9F.8E.7D.IP");
+  assert_string_equal(u->host, "vhost.test");
+}
+
+/** With the chghost capability off no line is sent; the face is stored
+ * all the same. */
+static void without_chghost_a_rebound_ghosts_new_face_is_not_told(void **state)
+{
+  struct Client *ghost = ghost_with_face("~dave", "old.real.test",
+                                         "old.real.test");
+
+  chghost_on = 0;
+
+  rebind_to(ghost, "~phone", "new.real.test", 0);
+
+  assert_string_equal(cli_user(ghost)->username, "~phone");
+  assert_string_equal(cli_user(ghost)->host, "new.real.test");
+  assert_int_equal(line_starts("mates:"), 0);
+  assert_false(IsBanValid(&chan_member));
 }
 
 /** A larger attached time heard from another server is part of the
@@ -3193,6 +3555,17 @@ int main(void)
     T(merged_records_keep_the_larger_figures),
     T(a_rebound_ghost_states_its_own_figures),
     T(a_ghost_rebound_to_a_held_one_states_its_figures_too),
+    T(a_rebound_ghost_keeps_its_hidden_host),
+    T(a_rebound_ghost_that_hid_nothing_shows_its_new_host_and_says_so),
+    T(a_hidden_incoming_client_hides_the_rebound_ghost),
+    T(a_hidden_ghost_stays_hidden_when_the_n_is_not),
+    T(a_rebound_ghosts_new_ident_is_told_under_the_old_one),
+    T(a_rebound_ghost_keeps_the_user_its_sethost_names),
+    T(a_hidden_ghost_no_rule_hides_shows_its_real_host),
+    T(a_rebound_ghost_takes_the_cloak_the_n_names),
+    T(a_rebound_ghost_takes_the_sethost_and_fake_host_the_n_names),
+    T(a_rebound_ghost_keeps_what_the_n_does_not_name),
+    T(without_chghost_a_rebound_ghosts_new_face_is_not_told),
     T(a_larger_total_heard_is_saved),
     T(a_merged_records_larger_total_is_saved),
     T(an_upstream_merge_is_met_as_a_successor),
