@@ -132,6 +132,21 @@ A DM one device of a session sends is copied to the session's devices on other s
 - **Middle fork hop**: re-sends BX E and a BX M start line (with or without the body parameter) through `sendcmdto_one_ctags`, keeping the region under the same guard; an older middle hop strips the region (the far receiver then decodes the time, no tags) and drops a start line that has the body parameter.
 - **Skew**: new→new tags + exact time; old sender or old middle → exact time from the msgid, no tags; old receiver → as before.  A copy that arrives without a region (an older sender or middle hop, tags off on a link) takes the msgid's time unchecked: with the origin's clock too far ahead it shows that clock's time while every other line of the message shows ours.  `*` lines (per-line `BX E` fallback lines after the first) have neither msgid nor time.
 
+## Bouncer rebind told: `BX B`
+
+A server that holds a session's ghost reuses it for the client another server's N introduces in that session (a rebind), and relays that N to nobody.  It tells the other fork servers:
+
+```
+<R> BX B <old YYXXX> <sessid> <L|H> :<nick> <hops> <ts> <user> <host> [+<modes> [<args>]] <ip> <new YYXXX> :<realname>
+```
+
+- `<R>` is the rebinding server and `<old>` its ghost's numeric; `L`: the client is live on its server, `H`: held there.
+- **The N is ONE trailing parameter**: the N as it arrived, from its nick on, split by the receiver as the parser splits a line.  `parse.c` gives a server line `MAXPARA` (15) parameters and an N has up to 14, so the four in front would cut it.  The text from the subcommand letter on is at most `BX_B_TEXT_MAX` (504) bytes: a longer one gives up bytes of the realname, never of another parameter and never part of a character (the sender moves the cut back to a UTF-8 boundary), and an N that does not fit with an empty realname is not told (the rebind happens all the same; WARNING).
+- **Sent** by `rebind_announce()` in `rebind_ghost()`: to every IRCv3-aware link but the one the N came over (that side never had the ghost) and but a burst-gated one (`sendcmdto_serv_butone_v3()` skips it: it has no N of `<R>`'s to renumber and gets the client under `<new>` in the held burst), while the ghost still carries its old numeric and before any other line names the new one.  Legacy links get `BX P <old> <new>`, as before.
+- **Receiver** (`bounce_rebind_told()`): its legacy links get `BX P <old> <new>`; its copy is renumbered in place and takes what the N says (`rebound_identity()`, the function `<R>` applied, from the one reader `rebind_n_read()`); the record whose primary the copy is goes live (`L`) or held by the new server (`H`) -- a record that disagrees with the line (another session id, another primary, none) is logged and not repaired; the line goes on to its other fork links as it came, under `<R>`; its own devices that follow the client are announced again (BX C, caps).
+- **Refusals** (`rebind_told_refused()`): a line that fails a check changes nothing on the receiver.  It **stops there** (WARNING, not forwarded) when it is not what `<R>` says: the source is not a server; `<old>` is not a numeric of the source's own (`FindNServer(<old>)`, whether or not the receiver has a client under it); `<new>`'s server is unknown, is the receiver, is not behind the link the line came over, or is the source itself; the N's IP does not decode.  One true line stops as well: `<new>`'s server left the receiver (a SQUIT from its side of `<R>`) while the line was on its way -- the client is gone there and behind it either way, but the receiver's copy stays under `<old>` until `<R>` reuses the numeric or leaves (open).  It is **passed on** (INFO) when only the receiver's copy lacks something: no such client there, a device, `<new>` in use there.  A line that is not whole (the bare letter, a missing parameter, a state other than `L`/`H`, numerics that are not full or are equal, an N of fewer than 8 or more than 15 parameters) is dropped, with nothing above a debug line.
+- **Skew**: a fork server without the handler changes nothing and forwards the bare letter (an unknown BX subcommand is cut to it), which the next server drops: it and the servers behind it keep the ghost under its old numeric, as before this line existed.  No flag and no deployment order.
+
 ## SASL P10 Protocol
 
 ### Message Format

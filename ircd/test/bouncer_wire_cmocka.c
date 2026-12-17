@@ -2,6 +2,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <stdio.h>
 #include <string.h>
 #include <cmocka.h>
 
@@ -3555,15 +3556,14 @@ static void device_starts_at_the_sessions_time(void **s)
   assert_int_equal(bounce_device_first_active(0, -1, 5000), 5000);
 }
 
-/** Split @a line (the parameters of an N, as they follow the token) as
- * the parser does and read its host-hiding modes. */
-static void n_hiding_of(struct bounce_n_hiding *out, char *line)
+/** Split @a line (what follows a token) into @a parv as the parser
+ * does, the source at parv[0].  @return parc. */
+static int split_line(char *line, char *parv[], int max)
 {
-  char *parv[32];
   int parc = 1;
 
   parv[0] = "AC";
-  while (*line && parc < 31) {
+  while (*line && parc < max - 1) {
     while (*line == ' ')
       line++;
     if (!*line)
@@ -3579,6 +3579,16 @@ static void n_hiding_of(struct bounce_n_hiding *out, char *line)
       *line++ = '\0';
   }
   parv[parc] = NULL;
+  return parc;
+}
+
+/** Split @a line (the parameters of an N, as they follow the token) as
+ * the parser does and read its host-hiding modes. */
+static void n_hiding_of(struct bounce_n_hiding *out, char *line)
+{
+  char *parv[32];
+  int parc = split_line(line, parv, 32);
+
   bounce_n_hiding_read(out, parc, parv);
 }
 
@@ -4494,6 +4504,472 @@ static void bxm_body_ctags_only_whole(void **s)
   assert_false(bounce_bxm_body_ctags_sendable(10, 0));
 }
 
+/* ------------------------------------------------------------------ */
+/* BX B: a ghost rebind told to the fork servers                       */
+/* ------------------------------------------------------------------ */
+
+#define SESS "AaKC8lbtcGO0jaFTqYG55w"
+
+/** Split @a s (what follows a token) as parse_server() does, the source
+ * at parv[0]: at most fifteen parameters, the fifteenth taking the rest
+ * of the line whatever it holds.  @return parc. */
+static int split_as_the_parser(char *s, char *parv[])
+{
+  int i = 0;
+
+  parv[0] = "AB";
+  for (;;) {
+    while (*s == ' ')
+      *s++ = '\0';
+    if (*s == '\0')
+      break;
+    if (*s == ':') {
+      parv[++i] = s + 1;
+      break;
+    }
+    parv[++i] = s;
+    if (i >= 15)
+      break;
+    for (; *s != ' ' && *s; s++)
+      ;
+  }
+  parv[++i] = NULL;
+  return i;
+}
+
+/** The text of a BX B line for the N in @a n (as it follows the token),
+ * for a ghost ABAAC of session SESS.  @return its length. */
+static size_t bxb_text_of(char *buf, size_t len, int held, char *n, int *cut)
+{
+  char *parv[32];
+  int parc = split_as_the_parser(n, parv);
+
+  return bounce_bxb_text(buf, len, "ABAAC", SESS, held, parc, parv, cut);
+}
+
+/** Read @a line (a BX line as it follows the token) as a receiver does:
+ * split by the parser, then read. */
+static int bxb_read_of(struct bounce_bxb *out, char *line, char *parv[])
+{
+  return bounce_bxb_read(out, split_as_the_parser(line, parv), parv);
+}
+
+/* The line is the subcommand, the ghost's old numeric, the session, L or
+ * H, and then the N as it arrived, as ONE trailing parameter: an N with
+ * its mode arguments has up to fourteen parameters and the parser splits
+ * a line into fifteen, so the four in front leave no room for them. */
+static void bxb_text_is_the_rebind_and_the_n_as_it_arrived(void **s)
+{
+  char n[] = "dave 2 1794500000 ~dave real.test +irx xavier:1794000000 "
+             "AKHQAB ACAAh :Dave of Test";
+  char buf[512];
+  int cut = -1;
+  size_t len;
+
+  (void)s;
+  len = bxb_text_of(buf, sizeof(buf), 0, n, &cut);
+  assert_int_equal(len, strlen(buf));
+  assert_string_equal(buf, "B ABAAC " SESS " L :dave 2 1794500000 ~dave "
+                      "real.test +irx xavier:1794000000 AKHQAB ACAAh "
+                      ":Dave of Test");
+  assert_int_equal(cut, 0);
+}
+
+static void bxb_text_says_h_for_a_client_held_on_its_server(void **s)
+{
+  char n[] = "dave 2 1794500000 ~dave real.test AKHQAB ACAAh :Dave";
+  char buf[512];
+
+  (void)s;
+  assert_true(bxb_text_of(buf, sizeof(buf), 1, n, NULL) > 0);
+  assert_string_equal(buf, "B ABAAC " SESS " H :dave 2 1794500000 ~dave "
+                      "real.test AKHQAB ACAAh :Dave");
+}
+
+/* The line must survive the 510-byte cut whole up to its numeric: a text
+ * that would pass BX_B_TEXT_MAX gives up bytes of the realname, the one
+ * parameter a cut cannot turn into another, and says so. */
+static void bxb_text_cuts_only_the_realname_to_fit(void **s)
+{
+  char n[700];
+  char buf[700];
+  char *parv[32];
+  struct bounce_bxb b;
+  int cut = 0;
+  size_t len;
+  char realname[200];
+  char host[76];
+
+  (void)s;
+  memset(realname, 'r', sizeof(realname) - 1);
+  realname[sizeof(realname) - 1] = '\0';
+  memset(host, 'h', sizeof(host) - 1);
+  host[sizeof(host) - 1] = '\0';
+  snprintf(n, sizeof(n), "dave 2 1794500000 ~dave %s +irxhfCc "
+           "xavier:1794000000 u@%s %s %s %s AKHQAB ACAAh :%s",
+           host, host, host, host, host, realname);
+  len = bxb_text_of(buf, sizeof(buf), 0, n, &cut);
+  assert_int_equal(len, BX_B_TEXT_MAX);
+  assert_int_equal(len, strlen(buf));
+  assert_true(cut > 0);
+  /* Whole up to the numeric, then what is left of the realname. */
+  assert_int_equal(bxb_read_of(&b, buf, parv), 1);
+  assert_string_equal(b.n_parv[b.n_parc - 2], "ACAAh");
+  assert_string_equal(b.n_parv[b.n_parc - 3], "AKHQAB");
+  assert_int_equal(strlen(b.n_parv[b.n_parc - 1]),
+                   strlen(realname) - (size_t)cut);
+}
+
+/* An N that leaves no room even for an empty realname is not told at
+ * all: a line cut inside its numeric names another client. */
+static void bxb_text_is_not_made_when_the_n_cannot_fit(void **s)
+{
+  char n[900];
+  char buf[900];
+  char arg[120];
+  int cut = 0;
+
+  (void)s;
+  memset(arg, 'h', sizeof(arg) - 1);
+  arg[sizeof(arg) - 1] = '\0';
+  snprintf(n, sizeof(n), "dave 2 1794500000 ~dave %s +irxhfCc "
+           "xavier:1794000000 u@%s %s %s %s AKHQAB ACAAh :D",
+           arg, arg, arg, arg, arg);
+  buf[0] = 'x';
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, n, &cut), 0);
+  assert_string_equal(buf, "");
+}
+
+/* Nor from an N that lacks its fixed parameters, a ghost numeric or a
+ * new numeric that is not a full YYXXX, a rebind onto the same numeric,
+ * a missing session id, or a buffer too small for the cut.  Nor from
+ * what a reader could not split back into the same N: more parameters
+ * than an N has, or a blank inside one that is not the realname. */
+static void bxb_text_is_not_made_from_a_broken_rebind(void **s)
+{
+  char whole[] = "dave 2 1794500000 ~dave real.test AKHQAB ACAAh :Dave";
+  char shortn[] = "dave 2 1794500000 ~dave real.test ACAAh :Dave";
+  char badnew[] = "dave 2 1794500000 ~dave real.test AKHQAB ACA_h :Dave";
+  char same[] = "dave 2 1794500000 ~dave real.test AKHQAB ABAAC :Dave";
+  char *parv[32];
+  char buf[512];
+  int parc;
+
+  (void)s;
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, shortn, NULL), 0);
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, badnew, NULL), 0);
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, same, NULL), 0);
+  parc = split_as_the_parser(whole, parv);
+  assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "AB_AC", SESS, 0,
+                                   parc, parv, NULL), 0);
+  assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", "", 0,
+                                   parc, parv, NULL), 0);
+  assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", NULL, 0,
+                                   parc, parv, NULL), 0);
+  assert_int_equal(bounce_bxb_text(buf, BX_B_TEXT_MAX, "ABAAC", SESS, 0,
+                                   parc, parv, NULL), 0);
+  assert_true(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                              parc, parv, NULL) > 0);
+  {
+    char *many[] = { "AC", "dave", "2", "1794500000", "~dave", "real.test",
+                     "+irxhfCc", "a", "b", "c", "d", "e", "f", "g", "AKHQAB",
+                     "ACAAh", "Dave", NULL };
+    char *blank[] = { "AC", "dave", "2", "1794500000", "~dave", "real.test",
+                      "+r", "xavier 1794000000", "AKHQAB", "ACAAh", "Dave",
+                      NULL };
+
+    assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                     17, many, NULL), 0);
+    assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                     11, blank, NULL), 0);
+    /* An empty parameter that is not the realname would be read as none:
+     * every one behind it would be taken for the one before. */
+    {
+      char *empty[] = { "AC", "dave", "2", "1794500000", "", "real.test",
+                        "AKHQAB", "ACAAh", "Dave", NULL };
+      char *none[] = { "AC", "dave", "2", "1794500000", NULL, "real.test",
+                       "AKHQAB", "ACAAh", "Dave", NULL };
+
+      assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                       9, empty, NULL), 0);
+      assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                       9, none, NULL), 0);
+      /* An empty realname is told. */
+      empty[4] = "~dave";
+      empty[8] = "";
+      assert_true(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                  9, empty, NULL) > 0);
+    }
+    /* Fourteen parameters, the most an N has, are told. */
+    many[14] = "ACAAh";
+    many[15] = "Dave";
+    many[13] = "AKHQAB";
+    assert_true(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                                16, many, NULL) > 0);
+  }
+}
+
+/* What a receiver reads back: the two numerics, the session, the state,
+ * and the N shaped as a handler of N gets it (the nick first, the
+ * realname last), so the functions that read an N read this one.  The
+ * N's text is kept as it came, for passing the line on. */
+static void bxb_read_gives_back_what_the_sender_wrote(void **s)
+{
+  char n[] = "dave 2 1794500000 ~dave real.test +irxf xavier:1794000000 "
+             "vanity.example AKHQAB ACAAh :Dave of Test";
+  char buf[512];
+  char *parv[32];
+  struct bounce_bxb b;
+  struct bounce_n_hiding h;
+
+  (void)s;
+  assert_true(bxb_text_of(buf, sizeof(buf), 1, n, NULL) > 0);
+  assert_int_equal(bxb_read_of(&b, buf, parv), 1);
+  assert_string_equal(b.old_numeric, "ABAAC");
+  assert_string_equal(b.new_numeric, "ACAAh");
+  assert_string_equal(b.sessid, SESS);
+  assert_int_equal(b.held, 1);
+  assert_int_equal(b.n_parc, 12);   /* eleven parameters and slot 0 */
+  assert_string_equal(b.n_parv[1], "dave");
+  assert_string_equal(b.n_parv[3], "1794500000");
+  assert_string_equal(b.n_parv[4], "~dave");
+  assert_string_equal(b.n_parv[5], "real.test");
+  assert_string_equal(b.n_parv[b.n_parc - 3], "AKHQAB");
+  assert_string_equal(b.n_parv[b.n_parc - 1], "Dave of Test");
+  assert_null(b.n_parv[b.n_parc]);
+  bounce_n_hiding_read(&h, b.n_parc, b.n_parv);
+  assert_int_equal(h.hidden, 1);
+  assert_string_equal(h.fakehost, "vanity.example");
+  assert_string_equal(b.n_text, "dave 2 1794500000 ~dave real.test +irxf "
+                      "xavier:1794000000 vanity.example AKHQAB ACAAh "
+                      ":Dave of Test");
+}
+
+/* The N of a hidden, logged-in user under a cloaking style names its
+ * account, its cloaked host and its cloaked IP, and one with a sethost
+ * and a fake host two more: fourteen parameters.  Split by the parser
+ * behind the four of the rebind it would be cut at the fifteenth; as one
+ * parameter it is read whole. */
+static void bxb_read_takes_an_n_with_every_mode_argument(void **s)
+{
+  char n[] = "dave 2 1794500000 ~dave real.test +irxhfCc "
+             "xavier:1794000000:kc0001 u@set.example vanity.example "
+             "AB12.CD34.IP 9F.3E.IP AKHQAB ACAAh :Dave of Test";
+  char buf[512];
+  char *parv[32];
+  struct bounce_bxb b;
+  struct bounce_n_hiding h;
+
+  (void)s;
+  assert_true(bxb_text_of(buf, sizeof(buf), 0, n, NULL) > 0);
+  assert_int_equal(bxb_read_of(&b, buf, parv), 1);
+  assert_int_equal(b.n_parc, 15);   /* fourteen parameters and slot 0 */
+  assert_string_equal(b.new_numeric, "ACAAh");
+  assert_string_equal(b.n_parv[b.n_parc - 3], "AKHQAB");
+  assert_string_equal(b.n_parv[b.n_parc - 1], "Dave of Test");
+  bounce_n_hiding_read(&h, b.n_parc, b.n_parv);
+  assert_int_equal(h.hidden, 1);
+  assert_string_equal(h.fakehost, "vanity.example");
+  assert_string_equal(h.cloakip, "9F.3E.IP");
+}
+
+static void bxb_read_takes_l_for_a_live_client(void **s)
+{
+  char line[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                "AKHQAB ACAAh :Dave";
+  char *parv[32];
+  struct bounce_bxb b;
+
+  (void)s;
+  assert_int_equal(bxb_read_of(&b, line, parv), 1);
+  assert_int_equal(b.held, 0);
+  assert_int_equal(b.n_parc, 9);
+}
+
+/* A line that is not whole changes nothing: the bare letter a server
+ * without the handler passes on, a line cut short, an N that is not one
+ * parameter, numerics that are not full YYXXX ones or name one client, a
+ * state that is neither L nor H, an N of more parameters than an N has. */
+static void bxb_read_refuses_a_line_that_is_not_whole(void **s)
+{
+  char bare[] = "B";
+  char no_n[] = "B ABAAC " SESS " L";
+  char cut_short[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                     "ACAAh :Dave";
+  char split[] = "B ABAAC " SESS " L dave 2 1794500000 ~dave real.test "
+                 "AKHQAB ACAAh :Dave";
+  char bad_old[] = "B AB_AC " SESS " L :dave 2 1794500000 ~dave real.test "
+                   "AKHQAB ACAAh :Dave";
+  char bad_new[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                   "AKHQAB ACA :Dave";
+  char same[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                "AKHQAB ABAAC :Dave";
+  char state[] = "B ABAAC " SESS " X :dave 2 1794500000 ~dave real.test "
+                 "AKHQAB ACAAh :Dave";
+  char state2[] = "B ABAAC " SESS " LH :dave 2 1794500000 ~dave real.test "
+                  "AKHQAB ACAAh :Dave";
+  char too_many[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                    "+irxhfCc a b c d e f g AKHQAB ACAAh :Dave";
+  char *parv[32];
+  struct bounce_bxb b;
+
+  (void)s;
+  assert_int_equal(bxb_read_of(&b, bare, parv), 0);
+  assert_int_equal(bxb_read_of(&b, no_n, parv), 0);
+  assert_int_equal(bxb_read_of(&b, cut_short, parv), 0);
+  assert_int_equal(bxb_read_of(&b, split, parv), 0);
+  assert_int_equal(bxb_read_of(&b, bad_old, parv), 0);
+  assert_int_equal(bxb_read_of(&b, bad_new, parv), 0);
+  assert_int_equal(bxb_read_of(&b, same, parv), 0);
+  assert_int_equal(bxb_read_of(&b, state, parv), 0);
+  assert_int_equal(bxb_read_of(&b, state2, parv), 0);
+  assert_int_equal(bxb_read_of(&b, too_many, parv), 0);
+  {
+    /* An N longer than a line can carry, handed in whole. */
+    char longn[BX_B_TEXT_MAX + 80];
+    char *lp[] = { "AB", "B", "ABAAC", SESS, "L", longn, NULL };
+    int n = snprintf(longn, sizeof(longn),
+                     "dave 2 1794500000 ~dave real.test AKHQAB ACAAh :");
+
+    memset(longn + n, 'r', sizeof(longn) - 1 - (size_t)n);
+    longn[sizeof(longn) - 1] = '\0';
+    assert_int_equal(bounce_bxb_read(&b, 6, lp), 0);
+    /* One that just fits is read. */
+    longn[BX_B_TEXT_MAX] = '\0';
+    assert_int_equal(bounce_bxb_read(&b, 6, lp), 1);
+  }
+}
+
+/* A realname is the N's last parameter whatever it holds: nothing, a
+ * colon first, blanks before, inside and after.  It comes back as it
+ * went. */
+static void bxb_read_gives_back_any_realname(void **s)
+{
+  static const char *const names[] = { "", ":) smile", "  two  blanks ", ":" };
+  size_t i;
+
+  (void)s;
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    char n[128], buf[512];
+    char *parv[32];
+    struct bounce_bxb b;
+    int cut = -1;
+
+    snprintf(n, sizeof(n), "dave 2 1794500000 ~dave real.test AKHQAB ACAAh "
+             ":%s", names[i]);
+    assert_true(bxb_text_of(buf, sizeof(buf), 0, n, &cut) > 0);
+    assert_int_equal(cut, 0);
+    assert_int_equal(bxb_read_of(&b, buf, parv), 1);
+    assert_int_equal(b.n_parc, 9);
+    assert_string_equal(b.n_parv[b.n_parc - 1], names[i]);
+    assert_string_equal(b.new_numeric, "ACAAh");
+  }
+}
+
+/* Blanks in front of the N and between its parameters part nothing new:
+ * it is read as the parser reads a line, and its text is kept as it
+ * came, for passing the line on. */
+static void bxb_read_skips_blanks_as_the_parser_does(void **s)
+{
+  char line[] = "B ABAAC " SESS " L :  dave 2  1794500000 ~dave real.test "
+                "AKHQAB  ACAAh :Dave";
+  char *parv[32];
+  struct bounce_bxb b;
+
+  (void)s;
+  assert_int_equal(bxb_read_of(&b, line, parv), 1);
+  assert_int_equal(b.n_parc, 9);
+  assert_string_equal(b.n_parv[1], "dave");
+  assert_string_equal(b.n_parv[3], "1794500000");
+  assert_string_equal(b.new_numeric, "ACAAh");
+  assert_string_equal(b.n_text, "  dave 2  1794500000 ~dave real.test "
+                      "AKHQAB  ACAAh :Dave");
+}
+
+/* Fifteen parameters, the most the parser hands the handler of an N,
+ * are read. */
+static void bxb_read_takes_fifteen_parameters(void **s)
+{
+  char line[] = "B ABAAC " SESS " L :dave 2 1794500000 ~dave real.test "
+                "+irxhfCc a b c d e f AKHQAB ACAAh :Dave";
+  char *parv[32];
+  struct bounce_bxb b;
+
+  (void)s;
+  assert_int_equal(bxb_read_of(&b, line, parv), 1);
+  assert_int_equal(b.n_parc, 16);
+  assert_string_equal(b.new_numeric, "ACAAh");
+  assert_string_equal(b.n_parv[15], "Dave");
+  assert_null(b.n_parv[16]);
+}
+
+/* The room is counted to the byte: an N that leaves room for the " :"
+ * of its realname and nothing more is told with an empty one; one byte
+ * longer and it is not told. */
+static void bxb_text_fits_to_the_last_byte(void **s)
+{
+  char n[700], buf[700], host[500];
+  char *parv[32];
+  struct bounce_bxb b;
+  size_t fill = BX_B_TEXT_MAX
+                - strlen("B ABAAC " SESS " L :dave 2 1794500000 ~dave  "
+                         "AKHQAB ACAAh :");
+  int cut = 0;
+
+  (void)s;
+  assert_true(fill + 2 < sizeof(host));
+  memset(host, 'h', fill);
+  host[fill] = '\0';
+  snprintf(n, sizeof(n), "dave 2 1794500000 ~dave %s AKHQAB ACAAh :Dave",
+           host);
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, n, &cut),
+                   BX_B_TEXT_MAX);
+  assert_int_equal(cut, 4);
+  assert_int_equal(bxb_read_of(&b, buf, parv), 1);
+  assert_string_equal(b.n_parv[b.n_parc - 1], "");
+  assert_string_equal(b.new_numeric, "ACAAh");
+
+  host[fill] = 'h';
+  host[fill + 1] = '\0';
+  snprintf(n, sizeof(n), "dave 2 1794500000 ~dave %s AKHQAB ACAAh :Dave",
+           host);
+  cut = 7;
+  assert_int_equal(bxb_text_of(buf, sizeof(buf), 0, n, &cut), 0);
+  assert_string_equal(buf, "");
+  assert_int_equal(cut, 0);
+}
+
+/* Nor is a text made into no buffer, or under a session id a reader
+ * could not take for one parameter: a blank in it, or one longer than a
+ * line. */
+static void bxb_text_is_not_made_into_nothing_or_under_a_broken_id(void **s)
+{
+  char whole[] = "dave 2 1794500000 ~dave real.test AKHQAB ACAAh :Dave";
+  char longid[560];
+  char *parv[32];
+  char buf[700];
+  int parc = split_as_the_parser(whole, parv);
+
+  (void)s;
+  assert_int_equal(bounce_bxb_text(NULL, sizeof(buf), "ABAAC", SESS, 0,
+                                   parc, parv, NULL), 0);
+  buf[0] = 'x';
+  assert_int_equal(bounce_bxb_text(buf, 0, "ABAAC", SESS, 0,
+                                   parc, parv, NULL), 0);
+  assert_int_equal(buf[0], 'x');
+  assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", "AaKC 8lbt", 0,
+                                   parc, parv, NULL), 0);
+  assert_string_equal(buf, "");
+  memset(longid, 'i', sizeof(longid) - 1);
+  longid[sizeof(longid) - 1] = '\0';
+  buf[0] = 'x';
+  assert_int_equal(bounce_bxb_text(buf, sizeof(buf), "ABAAC", longid, 0,
+                                   parc, parv, NULL), 0);
+  assert_string_equal(buf, "");
+  assert_true(bounce_bxb_text(buf, sizeof(buf), "ABAAC", SESS, 0,
+                              parc, parv, NULL) > 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -4526,6 +5002,20 @@ int main(void)
     cmocka_unit_test(n_hiding_reads_plus_x),
     cmocka_unit_test(n_hiding_reads_each_argument_in_the_strings_order),
     cmocka_unit_test(n_hiding_never_takes_the_ip_for_an_argument),
+    cmocka_unit_test(bxb_text_is_the_rebind_and_the_n_as_it_arrived),
+    cmocka_unit_test(bxb_text_says_h_for_a_client_held_on_its_server),
+    cmocka_unit_test(bxb_text_cuts_only_the_realname_to_fit),
+    cmocka_unit_test(bxb_text_is_not_made_when_the_n_cannot_fit),
+    cmocka_unit_test(bxb_text_fits_to_the_last_byte),
+    cmocka_unit_test(bxb_text_is_not_made_into_nothing_or_under_a_broken_id),
+    cmocka_unit_test(bxb_read_gives_back_any_realname),
+    cmocka_unit_test(bxb_read_skips_blanks_as_the_parser_does),
+    cmocka_unit_test(bxb_read_takes_fifteen_parameters),
+    cmocka_unit_test(bxb_text_is_not_made_from_a_broken_rebind),
+    cmocka_unit_test(bxb_read_gives_back_what_the_sender_wrote),
+    cmocka_unit_test(bxb_read_takes_an_n_with_every_mode_argument),
+    cmocka_unit_test(bxb_read_takes_l_for_a_live_client),
+    cmocka_unit_test(bxb_read_refuses_a_line_that_is_not_whole),
     cmocka_unit_test(install_never_invents_now_on_a_replica),
     cmocka_unit_test(peer_device_starts_unknown_when_the_session_is),
     cmocka_unit_test(attach_restates_our_primary_live_or_held),

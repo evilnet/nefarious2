@@ -74,10 +74,14 @@ static int nmade;
 /* --- what the code under test did --- */
 
 #define MAXLINES 32
-#define LINELEN 512
+#define LINELEN 640   /* a recorded line holds a whole 512-byte one */
 /** Every server-to-server line, as "<how> <token> <text>": how is "v3"
  * (every IRCv3-aware link), "all" (every link) or "one:<name>". */
 static char lines[MAXLINES][LINELEN];
+/** The link each line was kept from (the "one" of a butone send), and
+ * the source it was sent under. */
+static struct Client *line_but[MAXLINES];
+static struct Client *line_from[MAXLINES];
 static int nlines;
 
 /** Every exit_client(): whom, and with what comment. */
@@ -87,6 +91,7 @@ static int nexits;
 
 /** Every log line at INFO or above, formatted. */
 static char logged[MAXLINES][LINELEN];
+static int logged_level[MAXLINES];
 static int nlogged;
 
 /** Every set_user_mode(): the numeric it named and the modes. */
@@ -99,6 +104,7 @@ static void record_line(const char *how, const char *tok, const char *pattern,
   char text[LINELEN - HOSTLEN - 16];
 
   assert_true(nlines < MAXLINES);
+  line_but[nlines] = line_from[nlines] = NULL;
   ircd_vsnprintf(0, text, sizeof(text), pattern, vl);
   snprintf(lines[nlines++], LINELEN, "%.*s %.4s %s", HOSTLEN + 4, how, tok,
            text);
@@ -166,6 +172,18 @@ static int logged_count(const char *part, const char *also)
   return n;
 }
 
+/** How many lines logged at @a level contain both @a part and @a also. */
+static int logged_count_at(int level, const char *part, const char *also)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlogged; i++)
+    if (logged_level[i] == level && strstr(logged[i], part)
+        && strstr(logged[i], also))
+      n++;
+  return n;
+}
+
 /* --- the send layer --- */
 
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
@@ -177,6 +195,8 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
   va_start(vl, pattern);
   record_line("v3", tok, pattern, vl);
   va_end(vl);
+  line_but[nlines - 1] = one;
+  line_from[nlines - 1] = from;
 }
 
 void sendcmdto_serv_butone(struct Client *from, const char *cmd,
@@ -188,6 +208,7 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
   va_start(vl, pattern);
   record_line("all", tok, pattern, vl);
   va_end(vl);
+  line_but[nlines - 1] = one;
 }
 
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
@@ -312,6 +333,7 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 
   if (severity > L_INFO || nlogged >= MAXLINES)
     return;
+  logged_level[nlogged] = severity;
   va_start(vl, fmt);
   ircd_vsnprintf(0, logged[nlogged++], LINELEN, fmt, vl);
   va_end(vl);
@@ -471,7 +493,7 @@ int db_writebatch_commit(struct db_writebatch *wb, int sync_durably)
 struct Timer *timer_init(struct Timer *timer) { return timer; }
 void timer_add(struct Timer *timer, EventCallBack call, void *data,
                enum TimerType type, time_t value) {}
-void timer_del(struct Timer *timer) {}
+void timer_del(struct Timer *timer) { timer->t_header.gh_flags &= ~GEN_ACTIVE; }
 void timer_chg(struct Timer *timer, enum TimerType type, time_t value) {}
 
 /* --- a client's own state --- */
@@ -2744,6 +2766,41 @@ static void merged_records_keep_the_larger_figures(void **state)
 /** An N whose modes say nothing of the host its client shows. */
 static const struct bounce_n_hiding no_hiding;
 
+/** The N a rebind is caused by, as its handler gets it: n_parv[1] the
+ * nick .. n_parv[n_parc - 1] the realname. */
+static char n_text[LINELEN];
+static char *n_parv[MAXPARA + 2];
+static int n_parc;
+
+/** Make that N from what follows its token. */
+static void an_n(const char *fmt, ...)
+{
+  char *line = n_text;
+  va_list vl;
+
+  va_start(vl, fmt);
+  vsnprintf(n_text, sizeof(n_text), fmt, vl);
+  va_end(vl);
+  n_parc = 1;
+  n_parv[0] = "AC";
+  while (*line && n_parc <= MAXPARA) {
+    while (*line == ' ')
+      line++;
+    if (!*line)
+      break;
+    if (*line == ':') {
+      n_parv[n_parc++] = line + 1;
+      break;
+    }
+    n_parv[n_parc++] = line;
+    while (*line && *line != ' ')
+      line++;
+    if (*line)
+      *line++ = '\0';
+  }
+  n_parv[n_parc] = NULL;
+}
+
 /** Our held ghost becomes the client another server introduced in its
  * session (the same session under the same nick: a rebind).  Our copy
  * follows that server's primary from here on, as after a yield, so this
@@ -2765,9 +2822,9 @@ static void a_rebound_ghost_states_its_own_figures(void **state)
   session_stubs_allow = 1;
   nlines = 0;
 
-  assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
-                                          "dave", "host.test", &no_hiding, &ip,
-                                          "Dave", "", 0), 0);
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
 
   assert_ptr_equal(s->hs_client, ghost);
   assert_int_equal(s->hs_state, BOUNCE_ACTIVE);
@@ -2797,15 +2854,29 @@ static void a_ghost_rebound_to_a_held_one_states_its_figures_too(void **state)
   session_stubs_allow = 1;
   nlines = 0;
 
-  assert_int_equal(bounce_drop_held_ghost(s, ghost, far, "ACAAB", CurrentTime,
-                                          "dave", "host.test", &no_hiding, &ip,
-                                          "Dave", "", 1), 0);
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 1, n_parc, n_parv), 0);
 
   assert_ptr_equal(s->hs_client, ghost);
   assert_int_equal(s->hs_state, BOUNCE_HOLDING);
   bounce_say_owed_hold_inputs();
   assert_int_equal(line_count("v3 BX U ACAAB :cc=9"), 1);
   assert_int_equal(line_count("v3 BX U ACAAB :ta=259200"), 1);
+}
+
+/** The lines that name @a part, the rebind's own line to the fork
+ * servers set aside: that one carries the N as it arrived, real host and
+ * all, as an N between servers does, and no user is sent it. */
+static int shown_to_users(const char *part)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (strstr(lines[i], part)
+        && 0 != strncmp(lines[i], "v3 BX B ", strlen("v3 BX B ")))
+      n++;
+  return n;
 }
 
 /** A held ghost of ours in #room, showing @a user\@@a shown, its real
@@ -2846,10 +2917,41 @@ static void rebind_with(struct Client *ghost, const char *user,
 {
   struct irc_in_addr ip;
 
-  memset(&ip, 0, sizeof ip);
+  char modes[8] = "+", args[4 * (HOSTLEN + 2)] = "";
+  size_t m = 1;
+
+  /* The N's mode string and its arguments, as the client's server would
+   * have written them for what @a hiding says. */
+  if (hiding->hidden)
+    modes[m++] = 'x';
+  if (hiding->sethost) {
+    modes[m++] = 'h';
+    snprintf(args + strlen(args), sizeof(args) - strlen(args), " %s",
+             hiding->sethost);
+  }
+  if (hiding->fakehost) {
+    modes[m++] = 'f';
+    snprintf(args + strlen(args), sizeof(args) - strlen(args), " %s",
+             hiding->fakehost);
+  }
+  if (hiding->cloakhost) {
+    modes[m++] = 'C';
+    snprintf(args + strlen(args), sizeof(args) - strlen(args), " %s",
+             hiding->cloakhost);
+  }
+  if (hiding->cloakip) {
+    modes[m++] = 'c';
+    snprintf(args + strlen(args), sizeof(args) - strlen(args), " %s",
+             hiding->cloakip);
+  }
+  modes[m] = '\0';
+  if (m > 1)
+    an_n("dave 1 1794500000 %s %s %s%s AAAAAA ACAAB :Dave", user, host,
+         modes, args);
+  else
+    an_n("dave 1 1794500000 %s %s AAAAAA ACAAB :Dave", user, host);
   assert_int_equal(bounce_drop_held_ghost(session_of(ghost), ghost, far,
-                                          "ACAAB", CurrentTime, user, host,
-                                          hiding, &ip, "Dave", "", 0), 0);
+                                          "", 0, n_parc, n_parv), 0);
 }
 
 /** The same, the N's modes naming +x when @a hidden and nothing else. */
@@ -2884,7 +2986,7 @@ static void a_rebound_ghost_keeps_its_hidden_host(void **state)
   assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
   assert_true(IsHiddenHost(ghost));
   assert_int_equal(line_starts("mates:"), 0);
-  assert_int_equal(lines_with("new.real.test"), 0);
+  assert_int_equal(shown_to_users("new.real.test"), 0);
   assert_false(IsBanValid(&chan_member));
   assert_false(IsBanValidNick(&chan_member));
   assert_false(IsBanValidQuiet(&chan_member));
@@ -2933,7 +3035,7 @@ static void a_hidden_incoming_client_hides_the_rebound_ghost(void **state)
   assert_int_equal(line_starts("mates:"), 1);
   assert_int_equal(line_count("mates:dave!~dave@old.real.test CHGH "
                               "~dave xavier.users.test"), 1);
-  assert_int_equal(lines_with("new.real.test"), 0);
+  assert_int_equal(shown_to_users("new.real.test"), 0);
 }
 
 /** A hidden ghost stays hidden when the N names no +x: this server never
@@ -2951,7 +3053,7 @@ static void a_hidden_ghost_stays_hidden_when_the_n_is_not(void **state)
   assert_true(IsHiddenHost(ghost));
   assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
   assert_string_equal(cli_user(ghost)->realhost, "new.real.test");
-  assert_int_equal(lines_with("new.real.test"), 0);
+  assert_int_equal(shown_to_users("new.real.test"), 0);
 }
 
 /** The client the ghost becomes has another ident: the users here are
@@ -3061,7 +3163,7 @@ static void a_rebound_ghost_takes_the_sethost_and_fake_host_the_n_names(void **s
   assert_string_equal(rule_saw[0], "staff@afternet.test");
   assert_string_equal(rule_saw[1], "fake.test");
   assert_string_equal(cli_user(ghost)->host, "afternet.test");
-  assert_int_equal(lines_with("new.real.test"), 0);
+  assert_int_equal(shown_to_users("new.real.test"), 0);
 }
 
 /** What the N does not name stays as the ghost had it: an N adds to what
@@ -3324,6 +3426,1148 @@ static void a_record_keeps_what_a_user_shows_under_the_hidden_flag(void **state)
   (void)state;
   assert_string_equal(rec->bsr_host, "other.isp.test");
   assert_int_equal(bounce_record_shown_host_kept(rec), 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* A rebind is told to the other fork servers (BX B)                   */
+/* ------------------------------------------------------------------ */
+
+static struct Client *server_behind(struct Client *link, const char *name,
+                                    const char *yxx);
+static struct Client *legacy_link(const char *name, const char *yxx);
+static struct Client *our_device(struct BouncerSession *s, int fd,
+                                 struct Client *primary);
+
+/** The one record of ghost_to_rebind()'s ghost: held here, as the hold
+ * left it.  (session_of() makes a record each time it is called: a case
+ * that asked it again got a second, live one, which no server has.) */
+static struct BouncerSession *ghosts_record;
+
+/** A held ghost of ours, about to meet the client another server
+ * introduced in its session.  @a old gets its full numeric. */
+static struct Client *ghost_to_rebind(char old[8])
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = ghosts_record = session_of(ghost);
+
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  session_stubs_allow = 1;
+  ircd_snprintf(0, old, 8, "%s%s", cli_yxx(&me), cli_yxx(ghost));
+  nlines = nlogged = 0;
+  return ghost;
+}
+
+/** The N that caused a rebind is relayed to nobody, so no other fork
+ * server on our side hears of the client's new numeric: it keeps our
+ * ghost's old one as the user and drops every line that names the new.
+ * The rebinding server says it, once: the ghost's old numeric, the
+ * session, L for a client that is live on its server, and the N as it
+ * arrived -- to every fork link but the one the N came from, which never
+ * had our ghost, and before any other line names the new numeric. */
+static void a_rebind_is_told_to_the_other_fork_servers(void **state)
+{
+  char old[8], want[LINELEN];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+  int at, i;
+
+  an_n("dave 1 1794500000 ~dave real.test +rx xavier:1794000000 AKHQAB "
+       "ACAAB :Dave of Test");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
+
+  ircd_snprintf(0, want, sizeof(want),
+                "v3 BX B %s %s L :dave 1 1794500000 ~dave real.test +rx "
+                "xavier:1794000000 AKHQAB ACAAB :Dave of Test",
+                old, s->hs_sessid);
+  assert_int_equal(line_count(want), 1);
+  assert_int_equal(line_starts("v3 BX B "), 1);
+  at = line_at("v3 BX B ");
+  assert_ptr_equal(line_but[at], far);
+  /* Nothing named the new numeric before it. */
+  bounce_say_owed_hold_inputs();
+  for (i = 0; i < at; i++)
+    assert_null(strstr(lines[i], "ACAAB"));
+}
+
+/** The N of a server behind the link is kept from that link, not from
+ * the server: the link is where it came from. */
+static void a_rebind_is_kept_from_the_link_its_n_came_over(void **state)
+{
+  char old[8];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+  struct Client *behind = fake_client("deep.test", STAT_SERVER, far);
+  struct irc_in_addr ip;
+
+  cli_serv(behind) = calloc(1, sizeof(struct Server));
+  assert_non_null(cli_serv(behind));
+  SetServerYXX(far, behind, "AD]]]");
+  cli_serv(behind)->up = far;
+  memset(&ip, 0, sizeof ip);
+  an_n("dave 2 1794500000 dave host.test AAAAAA ADAAB :Dave");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, behind,
+                                          "", 0, n_parc, n_parv), 0);
+
+  assert_int_equal(line_starts("v3 BX B "), 1);
+  assert_ptr_equal(line_but[line_at("v3 BX B ")], far);
+}
+
+/** When the client the N introduced is itself held on its server, the
+ * line says H: the receiver's record stays a held one, held there. */
+static void a_rebind_to_a_held_client_is_told_as_held(void **state)
+{
+  char old[8], want[LINELEN];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 1, n_parc, n_parv), 0);
+
+  ircd_snprintf(0, want, sizeof(want),
+                "v3 BX B %s %s H :dave 1 1794500000 dave host.test AAAAAA "
+                "ACAAB :Dave", old, s->hs_sessid);
+  assert_int_equal(line_count(want), 1);
+}
+
+/** The rebind taken when the incoming client's state is not known (a
+ * server on the way does not vouch for hold marks) treats it as live,
+ * and says L. */
+static void a_rebind_of_unknown_state_is_told_as_live(void **state)
+{
+  char old[8], want[LINELEN];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+
+  ircd_strncpy(cli_s2s_sessid(far), s->hs_sessid,
+               sizeof(cli_s2s_sessid(far)));
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+
+  assert_int_equal(bounce_rebind_ghost_to_remote_primary(
+                     ghost, far, 0, "", n_parc, n_parv), 0);
+
+  ircd_snprintf(0, want, sizeof(want),
+                "v3 BX B %s %s L :dave 1 1794500000 dave host.test AAAAAA "
+                "ACAAB :Dave", old, s->hs_sessid);
+  assert_int_equal(line_count(want), 1);
+  assert_ptr_equal(line_but[line_at("v3 BX B ")], far);
+}
+
+/** A legacy link of the rebinding server got no N either: it is told to
+ * renumber the face in place (BX P) while the ghost still carries the
+ * numeric that link knows, so before the fork links are told. */
+static void a_rebind_renumbers_our_legacy_links_first(void **state)
+{
+  char old[8], want[LINELEN];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+  int legacy, fork;
+
+  legacy_link("stock.test", "AS]]]");
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
+
+  ircd_snprintf(0, want, sizeof(want), "one:stock.test BX P %s ACAAB %s dave",
+                old, s->hs_sessid);
+  assert_int_equal(line_count(want), 1);
+  legacy = line_at("one:stock.test BX P ");
+  fork = line_at("v3 BX B ");
+  assert_true(legacy >= 0);
+  assert_true(fork > legacy);
+}
+
+/** A device of ours in the ghost's session was announced under the
+ * ghost's old numeric, which the client's own side never had: it is
+ * announced again under the new one, behind the line, as a server told
+ * of the rebind announces its own. */
+static void a_rebind_announces_our_devices_again(void **state)
+{
+  char old[8], want[64];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+  struct Client *phone = our_device(s, 5, ghost);
+  int told, device;
+
+  nlines = 0;
+  an_n("dave 1 1794500000 ~dave real.test +rx xavier:1794000000 AKHQAB "
+       "ACAAB :Dave of Test");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
+
+  assert_ptr_equal(cli_user(phone)->alias_primary, ghost);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX C ACAAB %s%s xavier %s",
+                cli_yxx(&me), cli_yxx(phone), s->hs_sessid);
+  told = line_at("v3 BX B ");
+  device = line_at(want);
+  assert_true(told >= 0);
+  assert_true(device > told);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX U %s%s :caps=",
+                cli_yxx(&me), cli_yxx(phone));
+  assert_true(line_at(want) > device);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX C %s ", old);
+  assert_int_equal(line_starts(want), 0);
+}
+
+/** A rebind that is refused tells nothing. */
+static void a_refused_rebind_tells_nothing(void **state)
+{
+  char old[8];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+
+  ircd_strncpy(cli_user(ghost)->kc_id, "kc0001", ACCOUNT_ID_LEN + 1);
+  an_n("dave 1 1794500000 dave host.test AAAAAA ACAAB :Dave");
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "kc0002", 0, n_parc, n_parv), -1);
+
+  assert_int_equal(line_starts("v3 BX B "), 0);
+}
+
+/** An N short of its fixed parameters is no N: its last words are not
+ * read as an IP, a numeric and a realname.  Here every word a reader
+ * counting from the end would take does decode. */
+static void a_rebind_with_a_short_n_changes_nothing(void **state)
+{
+  char old[8];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+
+  an_n("dave 1 1794500000 dave AAAAAA ACAAB :Dave");
+  assert_int_equal(n_parc, 8);
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), -1);
+  assert_int_equal(bounce_rebind_ghost_to_remote_primary(ghost, far, 0, "",
+                                                         n_parc, n_parv), -1);
+
+  assert_true(IsBouncerHold(ghost));
+  assert_ptr_equal(cli_user(ghost)->server, &me);
+  assert_int_equal(line_starts("v3 BX B "), 0);
+}
+
+/** An N too long to be told with even an empty realname is not told (a
+ * line cut inside its numeric would name another client): the rebind
+ * happens all the same, the other fork servers stay as they were before
+ * this line existed, and the log says so. */
+static void a_rebind_whose_n_cannot_be_told_is_logged(void **state)
+{
+  char old[8], arg[100];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+
+  memset(arg, 'h', sizeof(arg) - 1);
+  arg[sizeof(arg) - 1] = '\0';
+  an_n("dave 1 1794500000 dave host.test +rhfCc xavier:1794000000 u@%s %s "
+       "%s %s AAAAAA ACAAB :D", arg, arg, arg, arg);
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
+
+  assert_int_equal(line_starts("v3 BX B "), 0);
+  assert_int_equal(s->hs_state, BOUNCE_ACTIVE);
+  assert_int_equal(logged_count("not told", old), 1);
+}
+
+/** The realname the line that told a rebind carried: what follows the
+ * " :" inside its N. */
+static const char *told_realname(void)
+{
+  int at = line_at("v3 BX B ");
+  const char *n, *name;
+
+  assert_true(at >= 0);
+  n = strstr(lines[at], " :");
+  assert_non_null(n);
+  name = strstr(n + 2, " :");
+  assert_non_null(name);
+  return name + 2;
+}
+
+/** Rebind our ghost by an N that fits one line only with part of its
+ * realname, @a lead and then two-byte characters, and give what was
+ * told of it.  The log says how much was left out. */
+static const char *a_rebind_told_with_a_cut_realname(const char *lead)
+{
+  static char realname[160];
+  char old[8], arg[100], left[64];
+  struct Client *ghost = ghost_to_rebind(old);
+  struct BouncerSession *s = ghosts_record;
+  const char *told;
+  size_t at;
+
+  memset(arg, 'h', sizeof(arg) - 1);
+  arg[sizeof(arg) - 1] = '\0';
+  at = (size_t)snprintf(realname, sizeof(realname), "%s", lead);
+  while (at + 2 < 120) {
+    realname[at++] = (char)0xC3;      /* e acute, two bytes */
+    realname[at++] = (char)0xA9;
+  }
+  realname[at] = '\0';
+  an_n("dave 1 1794500000 dave host.test +rhfC xavier:1794000000 u@%s %s "
+       "%s AAAAAA ACAAB :%s", arg, arg, arg, realname);
+  assert_string_equal(n_parv[n_parc - 1], realname);
+
+  assert_int_equal(bounce_drop_held_ghost(s, ghost, far,
+                                          "", 0, n_parc, n_parv), 0);
+
+  told = told_realname();
+  assert_true(strlen(told) > 0 && strlen(told) < strlen(realname));
+  assert_memory_equal(told, realname, strlen(told));
+  snprintf(left, sizeof(left), "with %d bytes of the realname left out",
+           (int)(strlen(realname) - strlen(told)));
+  assert_int_equal(logged_count("told", left), 1);
+  /* The rebinding server itself keeps the N's realname as it reads any
+   * N's. */
+  assert_memory_equal(cli_info(ghost), realname, REALLEN);
+  return told;
+}
+
+/** A realname that has to be cut is cut between characters, never inside
+ * one: a server told of the rebind would show a broken last character.
+ * Whichever byte the line's room ends on -- here an even count of
+ * two-byte characters is whole ... */
+static void a_rebind_cuts_a_long_realname_between_characters(void **state)
+{
+  const char *told = a_rebind_told_with_a_cut_realname("");
+
+  assert_int_equal(strlen(told) % 2, 0);
+}
+
+/** ... and behind one ASCII letter an odd count is. */
+static void a_rebind_cuts_a_long_realname_between_characters_too(void **state)
+{
+  const char *told = a_rebind_told_with_a_cut_realname("x");
+
+  assert_int_equal(strlen(told) % 2, 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* A rebind on another server, heard here (BX B)                       */
+/* ------------------------------------------------------------------ */
+
+/** What this server knows when `far` held dave's session and rebinds its
+ * ghost: dave (ACAAB) is `far`'s user here, in #room, hidden, the primary
+ * of our copy of the session; edge.test, behind `far`, hosts the client
+ * the ghost is rebound to. */
+struct told_rebind {
+  struct Client *edge, *dave;
+  struct BouncerSession *record;
+};
+
+/** The N `far` rebound its ghost by: the client's on edge.test. */
+#define TOLD_N "dave 2 1794500123 ~phone new.real.test +rx " \
+               "xavier:1794000000 AKHQAB ADAAC :Dave of Test"
+
+static void a_rebind_elsewhere(struct told_rebind *w)
+{
+  memset(w, 0, sizeof(*w));
+  w->record = copy_of_daves_session(&w->dave, KC_X);
+  SetIRCv3Aware(far);
+  w->edge = server_behind(far, "edge.test", "AD]]]");
+  SetIRCv3Aware(w->edge);
+  ircd_strncpy(cli_username(w->dave), "~dave", USERLEN + 1);
+  ircd_strncpy(cli_user(w->dave)->username, "~dave", USERLEN + 1);
+  ircd_strncpy(cli_user(w->dave)->host, "xavier.users.test", HOSTLEN + 1);
+  ircd_strncpy(cli_user(w->dave)->realhost, "old.real.test", HOSTLEN + 1);
+  SetHiddenHost(w->dave);
+  hidden_rule_host = "xavier.users.test";
+  join_room(w->dave);
+  cli_serv(far)->clients = 1;
+  cli_serv(w->edge)->clients = 0;
+  session_stubs_allow = 1;
+  chghost_on = 1;
+  nlines = nlogged = 0;
+}
+
+/** Deliver a BX line that @a source, a server behind @a link, sent. */
+static int deliver_bx_from(struct Client *link, struct Client *source,
+                           char *line)
+{
+  char *parv[MAXPARA + 2];
+  int parc = 1;
+
+  parv[0] = cli_name(source);
+  while (*line && parc <= MAXPARA) {
+    while (*line == ' ')
+      line++;
+    if (!*line)
+      break;
+    if (*line == ':') {
+      parv[parc++] = line + 1;
+      break;
+    }
+    parv[parc++] = line;
+    while (*line && *line != ' ')
+      line++;
+    if (*line)
+      *line++ = '\0';
+  }
+  parv[parc] = NULL;
+  inbound = link;
+  return bounce_handle_bt(link, source, parc, parv);
+}
+
+/** A server that hosts neither client keeps the ghost's numeric as the
+ * user unless it is told: the line renumbers its copy in place.  The same
+ * Client, under the new server and numeric, with what the N says of it;
+ * its memberships untouched, the host it shows derived as the rebinding
+ * server derives it (hidden stays hidden: the N's host is the real one),
+ * the per-server counts moved.  The users here see what the rebinding
+ * server's see: one CHGHOST when the user\@host they know changes, and
+ * nothing else. */
+static void a_rebind_told_renumbers_our_copy_in_place(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_null(findNUser("ACAAB"));
+  assert_ptr_equal(cli_user(w.dave)->server, w.edge);
+  assert_string_equal(cli_yxx(w.dave), "AAC");
+  assert_ptr_equal(cli_user(w.dave)->channel, &chan_member);
+  assert_string_equal(cli_user(w.dave)->username, "~phone");
+  assert_string_equal(cli_user(w.dave)->realhost, "new.real.test");
+  assert_string_equal(cli_user(w.dave)->host, "xavier.users.test");
+  assert_string_equal(cli_info(w.dave), "Dave of Test");
+  assert_int_equal(cli_lastnick(w.dave), 1794500123);
+  assert_int_equal(cli_serv(far)->clients, 0);
+  assert_int_equal(cli_serv(w.edge)->clients, 1);
+  assert_int_equal(shown_to_users("new.real.test"), 0);
+  assert_int_equal(line_count("mates:dave!~dave@xavier.users.test CHGH "
+                              "~phone xavier.users.test"), 1);
+  assert_int_equal(line_starts("mates:"), 1);
+  assert_int_equal(nexits, 0);
+}
+
+/** L: the client is live on its server.  Our copy of the session, whose
+ * primary the renumbered client is, is live and held nowhere, under the
+ * new server and numeric -- the pair a member's end resolves the primary
+ * from -- as the install of any other server's primary leaves it. */
+static void a_rebind_told_live_makes_our_record_live(void **state)
+{
+  static char fishing[] = "gone fishing";
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  w.record->hs_state = BOUNCE_HOLDING;
+  w.record->hs_disconnect_time = CurrentTime - 5;
+  ircd_strncpy(w.record->hs_ghost_numeric, "AAB",
+               sizeof(w.record->hs_ghost_numeric));
+  ircd_strncpy(w.record->hs_peer_holding, "AC",
+               sizeof(w.record->hs_peer_holding));
+  /* A timer that was running here, a hand-off noted, a clock ahead of
+   * ours, and an away the face shows that the record does not know. */
+  w.record->hs_hold_timer.t_header.gh_flags |= GEN_ACTIVE;
+  ircd_strncpy(w.record->hs_handoff, "ABAAZ", sizeof(w.record->hs_handoff));
+  w.record->hs_last_active = CurrentTime + 500;
+  cli_user(w.dave)->away = fishing;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(w.record->hs_client, w.dave);
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_int_equal(w.record->hs_disconnect_time, 0);
+  assert_string_equal(w.record->hs_origin, "AD");
+  assert_string_equal(w.record->hs_ghost_numeric, "AAC");
+  assert_string_equal(w.record->hs_peer_holding, "");
+  assert_false(t_active(&w.record->hs_hold_timer));
+  assert_string_equal(w.record->hs_handoff, "");
+  /* A rebind is no activity: the clock is never raised, only kept
+   * inside our own. */
+  assert_int_equal(w.record->hs_last_active, CurrentTime);
+  assert_int_equal(w.record->hs_effective_away, BOUNCE_AWAY_AWAY);
+  assert_string_equal(w.record->hs_effective_away_msg, "gone fishing");
+  assert_string_equal(cli_user(w.dave)->away, "gone fishing");
+  cli_user(w.dave)->away = NULL;   /* not the teardown's to free */
+}
+
+/** H: the client is held on its server too.  Our copy stays a held one,
+ * held there now: the new server and numeric, and the note that that
+ * server holds it over this link -- no BS C of that server says so here,
+ * since the rebinding server passes none on. */
+static void a_rebind_told_held_keeps_our_record_held_there(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  w.record->hs_state = BOUNCE_ACTIVE;
+  cli_serv(far)->link_serial = 7;
+  w.record->hs_hold_timer.t_header.gh_flags |= GEN_ACTIVE;
+  ircd_strncpy(w.record->hs_handoff, "ABAAZ", sizeof(w.record->hs_handoff));
+  w.record->hs_last_active = CurrentTime - 900;
+
+  deliver_bx(far, "B ACAAB " SID " H :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_ptr_equal(w.record->hs_client, w.dave);
+  assert_int_equal(w.record->hs_state, BOUNCE_HOLDING);
+  assert_string_equal(w.record->hs_origin, "AD");
+  assert_string_equal(w.record->hs_ghost_numeric, "AAC");
+  assert_string_equal(w.record->hs_peer_holding, "AD");
+  assert_int_equal(w.record->hs_peer_holding_serial, 7);
+  assert_false(t_active(&w.record->hs_hold_timer));
+  assert_string_equal(w.record->hs_handoff, "");
+  assert_int_equal(w.record->hs_last_active, CurrentTime - 900);
+}
+
+/** The line goes on to our other fork links as it came, under the server
+ * that sent it: a receiver further on checks the ghost against that
+ * server. */
+static void a_rebind_told_is_passed_on_as_it_came(void **state)
+{
+  struct told_rebind w;
+  int at;
+
+  a_rebind_elsewhere(&w);
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_int_equal(line_count("v3 BX B ACAAB " SID " L :" TOLD_N), 1);
+  assert_int_equal(line_starts("v3 BX B "), 1);
+  at = line_at("v3 BX B ");
+  assert_ptr_equal(line_but[at], far);
+  assert_ptr_equal(line_from[at], far);
+}
+
+/** The rebinding server can be behind the link: the line is kept from
+ * the link, and still goes on under the server that sent it. */
+static void a_rebind_told_by_a_server_behind_the_link(void **state)
+{
+  struct Client *deep = server_behind(far, "deep.test", "AF]]]");
+  struct Client *edge = server_behind(far, "edge.test", "AD]]]");
+  struct Client *dave = remote_user("dave", deep, "AFAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  char line[LINELEN];
+  int at;
+
+  session_stubs_allow = 1;
+  nlines = 0;
+  snprintf(line, sizeof(line), "B AFAAB " SID " L :" TOLD_N);
+
+  deliver_bx_from(far, deep, line);
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_ptr_equal(cli_user(dave)->server, edge);
+  assert_ptr_equal(s->hs_client, dave);
+  at = line_at("v3 BX B ");
+  assert_true(at >= 0);
+  assert_ptr_equal(line_but[at], far);
+  assert_ptr_equal(line_from[at], deep);
+}
+
+/** Our legacy links knew the ghost by its old numeric and get no N for
+ * the new one: each is told to renumber it in place (BX P), while our
+ * copy still carries the numeric they know. */
+static void a_rebind_told_renumbers_our_legacy_links(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_int_equal(line_count("one:stock.test BX P ACAAB ADAAC " SID " dave"),
+                   1);
+}
+
+/** A device of ours in the session was announced under the ghost's old
+ * numeric, which the client's own server never had: it is announced
+ * again under the new one, behind the line. */
+static void a_rebind_told_announces_our_devices_again(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone;
+  char want[64];
+  int told, device;
+
+  a_rebind_elsewhere(&w);
+  phone = our_device(w.record, 5, w.dave);
+  nlines = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(cli_user(phone)->alias_primary, w.dave);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX C ADAAC %s%s xavier " SID,
+                cli_yxx(&me), cli_yxx(phone));
+  told = line_at("v3 BX B ");
+  device = line_at(want);
+  assert_true(told >= 0);
+  assert_true(device > told);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX U %s%s :caps=",
+                cli_yxx(&me), cli_yxx(phone));
+  assert_true(line_at(want) > device);
+  assert_int_equal(line_starts("v3 BX C ACAAB "), 0);
+}
+
+/** Only our own: a device another server hosts is that server's to
+ * announce, under its own numeric. */
+static void a_rebind_told_announces_no_device_of_another_server(void **state)
+{
+  struct told_rebind w;
+  struct Client *tablet;
+
+  a_rebind_elsewhere(&w);
+  tablet = remote_user("dave", far, "ACAAC", "xavier");
+  make_device(w.record, tablet, w.dave);
+  cli_next(tablet) = GlobalClientList;
+  GlobalClientList = tablet;
+  nlines = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_string_equal(numeric_of(w.dave), "ADAAC");
+  assert_ptr_equal(cli_user(tablet)->alias_primary, w.dave);
+  assert_int_equal(line_starts("v3 BX C "), 0);
+  assert_int_equal(line_starts("v3 BX U "), 0);
+}
+
+/** Held there or live, the client's numeric changed: behind an H line
+ * too our devices are announced again, and the line goes on as it came,
+ * H. */
+static void a_rebind_told_held_goes_on_and_announces_our_devices(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone;
+  char want[64];
+  int told;
+
+  a_rebind_elsewhere(&w);
+  phone = our_device(w.record, 5, w.dave);
+  nlines = 0;
+
+  deliver_bx(far, "B ACAAB " SID " H :" TOLD_N);
+
+  assert_int_equal(line_count("v3 BX B ACAAB " SID " H :" TOLD_N), 1);
+  told = line_at("v3 BX B ");
+  assert_ptr_equal(line_but[told], far);
+  ircd_snprintf(0, want, sizeof(want), "v3 BX C ADAAC %s%s xavier " SID,
+                cli_yxx(&me), cli_yxx(phone));
+  assert_true(line_at(want) > told);
+}
+
+/** Our legacy links hold the face whatever our records say: with no
+ * record of ours they are told to renumber it under no session. */
+static void a_rebind_told_renumbers_legacy_links_without_a_record(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+
+  SetIRCv3Aware(far);
+  server_behind(far, "edge.test", "AD]]]");
+  legacy_link("stock.test", "AS]]]");
+  session_stubs_allow = 1;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_int_equal(line_count("one:stock.test BX P ACAAB ADAAC * dave"), 1);
+  assert_int_equal(line_starts("one:"), 1);
+}
+
+/** A copy that is logged in to nothing here is in no record of ours: it
+ * is renumbered all the same, and that no record follows it is said. */
+static void a_rebind_told_of_a_copy_not_logged_in_renumbers_it(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *edge = server_behind(far, "edge.test", "AD]]]");
+  struct BouncerSession *other = replica_of(
+    remote_user("xena", far, "ACAAD", "xavier"), SID);
+
+  /* The flag says it; a name left behind in the field says nothing. */
+  ClearAccount(dave);
+  session_stubs_allow = 1;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+             "new.real.test AKHQAB ADAAC :Dave of Test");
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_ptr_equal(cli_user(dave)->server, edge);
+  assert_string_equal(other->hs_origin, "AC");
+  assert_false(was_logged("left as it is"));
+  assert_int_equal(logged_count("BX B: no single record here has ACAAB "
+                                "as its primary", "0 of our devices"), 1);
+}
+
+/** The copy is renumbered whether or not a record of ours names it: the
+ * rebinding server gave the old numeric up, and a copy left under it
+ * would be nobody's.  With no record there is nothing else to set, and
+ * that is said. */
+static void a_rebind_told_renumbers_a_copy_no_record_names(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *edge = server_behind(far, "edge.test", "AD]]]");
+
+  session_stubs_allow = 1;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_ptr_equal(cli_user(dave)->server, edge);
+  assert_int_equal(line_starts("v3 BX B "), 1);
+  assert_int_equal(logged_count("BX B: no single record here has ACAAB "
+                                "as its primary", "0 of our devices"), 1);
+}
+
+/** Our copy is the primary of a record under another id than the line's
+ * (the two servers disagree on the session's id): that record is the one
+ * set, it keeps its own id, and the difference is said. */
+static void a_rebind_told_sets_the_record_its_copy_is_primary_of(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  w.record->hs_state = BOUNCE_HOLDING;
+  nlogged = 0;
+
+  deliver_bx(far, "B ACAAB 0193a5b7c2d17e4f8a6bff L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_string_equal(w.record->hs_origin, "AD");
+  assert_string_equal(w.record->hs_sessid, SID);
+  assert_int_equal(logged_count("BX B: ACAAB is the primary of session " SID
+                                " here", "0193a5b7c2d17e4f8a6bff"), 1);
+  assert_false(was_logged("BX B: no single record here"));
+}
+
+/** The record of the line's id, in the ordinary case, says nothing about
+ * itself: no line of these. */
+static void a_rebind_told_of_the_record_it_names_says_nothing_more(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  w.record->hs_state = BOUNCE_HOLDING;
+  nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_false(was_logged("BX B: no single record here"));
+  assert_false(was_logged("is the primary of session"));
+  assert_false(was_logged("left as it is"));
+}
+
+/** A record of the line's id that names another client as its primary is
+ * not our copy's: it is left as it is, and that is said. */
+static void a_rebind_told_leaves_a_record_of_its_id_with_another_primary(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *other = remote_user("davina", far, "ACAAD", "xavier");
+  struct Client *edge = server_behind(far, "edge.test", "AD]]]");
+  struct BouncerSession *record = replica_of(other, SID);
+
+  record->hs_state = BOUNCE_HOLDING;
+  session_stubs_allow = 1;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_ptr_equal(cli_user(dave)->server, edge);
+  assert_ptr_equal(record->hs_client, other);
+  assert_int_equal(record->hs_state, BOUNCE_HOLDING);
+  assert_string_equal(record->hs_origin, "AC");
+  assert_int_equal(logged_count("BX B: the record of session " SID
+                                " here names ACAAD", "left as it is"), 1);
+  assert_int_equal(logged_count("BX B: no single record here has ACAAB "
+                                "as its primary", "0 of our devices"), 1);
+}
+
+/** A record that only lists our copy among its devices (an entry left
+ * behind: the copy is no device) is not the record it is the primary of,
+ * and is left as it is. */
+static void a_rebind_told_leaves_a_record_that_only_lists_its_copy(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *other = remote_user("davina", far, "ACAAD", "xavier");
+  struct BouncerSession *record = replica_of(other, "0193a5b7c2d17e4f8a6bee");
+
+  server_behind(far, "edge.test", "AD]]]");
+  make_device(record, dave, other);
+  ClearBouncerAlias(dave);
+  cli_user(dave)->alias_primary = NULL;
+  record->hs_state = BOUNCE_HOLDING;
+  session_stubs_allow = 1;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), dave);
+  assert_ptr_equal(record->hs_client, other);
+  assert_int_equal(record->hs_state, BOUNCE_HOLDING);
+  assert_string_equal(record->hs_origin, "AC");
+  assert_int_equal(logged_count("BX B: no single record here has ACAAB "
+                                "as its primary", "0 of our devices"), 1);
+}
+
+/** A record of the line's id that names nobody is not set either.  A
+ * device of ours that follows the copy is then not announced again under
+ * the new numeric, and that is said as what it is (another server's
+ * device is that server's to announce: not counted). */
+static void a_rebind_told_leaves_a_record_of_its_id_with_no_primary(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone, *tablet;
+
+  a_rebind_elsewhere(&w);
+  phone = our_device(w.record, 5, w.dave);
+  tablet = remote_user("dave", far, "ACAAC", "xavier");
+  make_device(w.record, tablet, w.dave);
+  cli_next(tablet) = GlobalClientList;
+  GlobalClientList = tablet;
+  w.record->hs_client = NULL;
+  w.record->hs_state = BOUNCE_HOLDING;
+  nlines = nlogged = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_null(w.record->hs_client);
+  assert_int_equal(w.record->hs_state, BOUNCE_HOLDING);
+  assert_ptr_equal(cli_user(phone)->alias_primary, w.dave);
+  assert_int_equal(line_starts("v3 BX B "), 1);
+  assert_int_equal(line_starts("v3 BX C "), 0);
+  assert_int_equal(logged_count("BX B: the record of session " SID
+                                " here names nobody", "left as it is"), 1);
+  assert_int_equal(logged_count("BX B: no single record here has ACAAB "
+                                "as its primary", "1 of our devices"), 1);
+}
+
+/** What a rebound client is, as its users and its server see it. */
+struct rebound {
+  char username[USERLEN + 1], ident[USERLEN + 1];
+  char host[HOSTLEN + 1], realhost[HOSTLEN + 1];
+  char sethost[HOSTLEN + 1], fakehost[HOSTLEN + 1];
+  char cloakhost[HOSTLEN + 1], cloakip[HOSTLEN + 1];
+  char info[REALLEN + 1], yxx[8], server[HOSTLEN + 1];
+  struct irc_in_addr ip;
+  time_t lastnick;
+  int hidden, set, fake, cloak_host, cloak_ip;
+};
+
+static void rebound_read(struct rebound *out, struct Client *c)
+{
+  memset(out, 0, sizeof(*out));
+  ircd_strncpy(out->username, cli_user(c)->username, USERLEN + 1);
+  ircd_strncpy(out->ident, cli_username(c), USERLEN + 1);
+  ircd_strncpy(out->host, cli_user(c)->host, HOSTLEN + 1);
+  ircd_strncpy(out->realhost, cli_user(c)->realhost, HOSTLEN + 1);
+  ircd_strncpy(out->sethost, cli_user(c)->sethost, HOSTLEN + 1);
+  ircd_strncpy(out->fakehost, cli_user(c)->fakehost, HOSTLEN + 1);
+  ircd_strncpy(out->cloakhost, cli_user(c)->cloakhost, HOSTLEN + 1);
+  ircd_strncpy(out->cloakip, cli_user(c)->cloakip, HOSTLEN + 1);
+  ircd_strncpy(out->info, cli_info(c), REALLEN + 1);
+  ircd_strncpy(out->yxx, cli_yxx(c), sizeof(out->yxx));
+  ircd_strncpy(out->server, cli_name(cli_user(c)->server), HOSTLEN + 1);
+  out->ip = cli_ip(c);
+  out->lastnick = cli_lastnick(c);
+  out->hidden = IsHiddenHost(c) ? 1 : 0;
+  out->set = IsSetHost(c) ? 1 : 0;
+  out->fake = IsFakeHost(c) ? 1 : 0;
+  out->cloak_host = IsCloakHost(c) ? 1 : 0;
+  out->cloak_ip = IsCloakIP(c) ? 1 : 0;
+}
+
+/** The server that rebinds its ghost and a server told of it end with
+ * the same client: one N, the one the line carries as it arrived, read
+ * by one reader and applied by one function.  A sethost, a fake host and
+ * a cloak included, which decide the host the client shows: a line with
+ * hand-picked fields would have left the two showing different hosts. */
+static void the_rebinding_server_and_a_server_told_end_with_the_same_client(void **state)
+{
+  static const char n[] = "dave 3 1794500777 ~phone new.real.test +rxhfCc "
+                          "xavier:1794000000 u@set.example fake.example "
+                          "AB12.CD34.IP 9F.3E.IP AKHQAB ADAAC :Dave of Test";
+  struct rebound there, here;
+  struct told_rebind w;
+  struct Client *ghost, *edge;
+  struct irc_in_addr named;
+  char line[LINELEN];
+
+  /* The rebinding server: its held ghost meets the N. */
+  ghost = ghost_with_face("~dave", "xavier.users.test", "old.real.test");
+  SetHiddenHost(ghost);
+  hidden_rule_host = "rule.users.test";
+  edge = server_behind(far, "edge.test", "AD]]]");
+  an_n("%s", n);
+  assert_int_equal(bounce_drop_held_ghost(session_of(ghost), ghost,
+                                          edge, "", 0, n_parc, n_parv), 0);
+  rebound_read(&there, ghost);
+
+  /* Another server, told by the line that server sent. */
+  world_teardown(NULL);
+  world_setup(NULL);
+  a_rebind_elsewhere(&w);
+  hidden_rule_host = "rule.users.test";
+  snprintf(line, sizeof(line), "B ACAAB " SID " L :%s", n);
+  deliver_bx_from(far, far, line);
+  rebound_read(&here, w.dave);
+
+  assert_string_equal(here.server, "edge.test");
+  assert_string_equal(here.yxx, "AAC");
+  assert_string_equal(here.realhost, "new.real.test");
+  assert_string_equal(here.host, "rule.users.test");
+  assert_string_equal(here.fakehost, "fake.example");
+  assert_string_equal(here.cloakip, "9F.3E.IP");
+  assert_int_equal(base64toip("AKHQAB", &named), 0);
+  assert_true(irc_in_addr_valid(&named));
+  assert_memory_equal(&here.ip, &named, sizeof(named));
+  assert_memory_equal(&here, &there, sizeof(here));
+}
+
+/** A line from @a from that a told rebind refuses changes nothing here
+ * and says so in the log; it is passed on @a passed_on times. */
+static void expect_refused(struct told_rebind *w, struct Client *from,
+                           const char *line, int passed_on)
+{
+  char buf[LINELEN];
+
+  nlines = nlogged = 0;
+  snprintf(buf, sizeof(buf), "%s", line);
+  deliver_bx_from(far, from, buf);
+
+  assert_ptr_equal(findNUser("ACAAB"), w->dave);
+  assert_ptr_equal(cli_user(w->dave)->server, far);
+  assert_string_equal(cli_user(w->dave)->realhost, "old.real.test");
+  assert_ptr_equal(w->record->hs_client, w->dave);
+  assert_string_equal(w->record->hs_origin, "AC");
+  assert_int_equal(line_starts("one:"), 0);
+  assert_int_equal(line_starts("mates:"), 0);
+  assert_int_equal(nexits, 0);
+  assert_int_equal(line_starts("v3 BX B "), passed_on);
+  /* One line says so: a warning for a line that stops, a note for one
+   * that goes on. */
+  assert_int_equal(nlogged, 1);
+  if (passed_on) {
+    assert_int_equal(logged_count_at(L_INFO, "BX B", "nothing changed here"),
+                     1);
+    assert_false(was_logged("goes no further"));
+  } else {
+    assert_int_equal(logged_count_at(L_WARNING, "BX B", "nothing changed here "
+                                     "and the line goes no further"), 1);
+  }
+}
+
+/** What our own copy lacks: the line is whole and may be true -- another
+ * server may know more -- so it goes on. */
+static void expect_untold(struct told_rebind *w, const char *line)
+{
+  expect_refused(w, far, line, 1);
+}
+
+/** What the server that rebound a ghost does not say: a ghost under
+ * another server's numeric, a new client on a server the line did not
+ * come from or on the rebinding server itself, an N nobody can read.  It
+ * stops here -- passed on, a server that knows less would act on it --
+ * and the warning gives @a why.  (One true line stops too: its new
+ * client's server left here while the line was on its way.  That client
+ * is gone here and behind us either way.) */
+static void expect_stopped(struct told_rebind *w, struct Client *from,
+                           const char *line, const char *why)
+{
+  expect_refused(w, from, line, 0);
+  assert_int_equal(logged_count_at(L_WARNING, "BX B", why), 1);
+}
+
+static void a_rebind_told_of_a_client_we_do_not_have_changes_nothing(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+
+  expect_untold(&w, "B ACAAZ " SID " L :" TOLD_N);
+}
+
+/** The ghost must be a user of the server that says it rebound it: only
+ * that server can say so.  Such a line goes no further. */
+static void a_rebind_told_by_another_server_than_the_ghosts_stops_here(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+
+  expect_stopped(&w, w.edge, "B ACAAB " SID " L :" TOLD_N,
+                 "not a client of the server that says so");
+}
+
+/** ... whether or not we have a client under that numeric: the ghost's
+ * numeric is the rebinding server's own, so a line that names another
+ * server's, or one of a server nobody knows, is not that server's line
+ * anywhere.  (Passed on by a server that has no such client, it stopped
+ * only where one happened to be.) */
+static void a_rebind_told_of_a_numeric_not_the_tellers_stops_here(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+
+  /* edge.test's numeric, said by far.test; nobody has ADAAZ. */
+  expect_stopped(&w, far, "B ADAAZ " SID " L :" TOLD_N,
+                 "not a client of the server that says so");
+  /* A server nobody knows. */
+  expect_stopped(&w, far, "B AZAAB " SID " L :" TOLD_N,
+                 "not a client of the server that says so");
+  /* far.test's numeric, said by edge.test; nobody has ACAAZ. */
+  expect_stopped(&w, w.edge, "B ACAAZ " SID " L :" TOLD_N,
+                 "not a client of the server that says so");
+}
+
+/** The client a ghost is rebound to is another server's, never the
+ * rebinding server's own: its N came over a link.  A line that renumbers
+ * a client inside the server that says so is no rebind. */
+static void a_rebind_told_onto_the_tellers_own_numeric_stops_here(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+
+  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB ACAAZ :Dave",
+                 "its new numeric is its own server's");
+  /* Whether or not we have the client it names. */
+  expect_stopped(&w, far, "B ACAAY " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB ACAAZ :Dave",
+                 "its new numeric is its own server's");
+}
+
+/** And a server says it, never a user. */
+static void a_rebind_told_by_a_user_stops_here(void **state)
+{
+  struct told_rebind w;
+  struct Client *erin;
+
+  a_rebind_elsewhere(&w);
+  server_link("third.test", "AE]]]");
+  erin = remote_user("erin", far, "ACAAD", "erin");
+
+  expect_stopped(&w, erin, "B ACAAB " SID " L :" TOLD_N,
+                 "not said by a server");
+  /* Whether or not we have the client it names. */
+  expect_stopped(&w, erin, "B ACAAZ " SID " L :" TOLD_N,
+                 "not said by a server");
+}
+
+/** A device is never a ghost: the line names a primary. */
+static void a_rebind_told_of_a_device_changes_nothing(void **state)
+{
+  struct told_rebind w;
+  struct Client *primary;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  primary = remote_user("dave", far, "ACAAD", "xavier");
+  SetBouncerAlias(w.dave);
+  cli_user(w.dave)->alias_primary = primary;
+
+  expect_untold(&w, "B ACAAB " SID " L :" TOLD_N);
+}
+
+/** The new numeric must be free: filing ours over it would exit the
+ * client that has it. */
+static void a_rebind_told_onto_a_numeric_in_use_changes_nothing(void **state)
+{
+  struct told_rebind w;
+  struct Client *erin;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  erin = remote_user("erin", w.edge, "ADAAC", "erin");
+
+  expect_untold(&w, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), erin);
+}
+
+/** The new numeric's server must be one we know behind the link the line
+ * came over: not unknown, not behind another link, never this server.
+ * The rebinding server tells every link but the one its client's N came
+ * over, so that server is behind the line's link wherever it is still
+ * known; a line that says otherwise goes no further (a server on the far
+ * side of the one named would see it behind the line's link, and act).
+ * A server not known here is the one way a true line fails: it left
+ * here (a SQUIT) while the line was on its way, and the warning says
+ * what that leaves. */
+static void a_rebind_told_onto_a_server_not_behind_the_link_stops_here(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+
+  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB AZAAC :Dave",
+                 "its new server is not known here (if a SQUIT of it "
+                 "crossed the line, our copy of the old numeric stays)");
+  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB AEAAC :Dave",
+                 "its new server is not behind the link the line came over");
+  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB ABAAC :Dave",
+                 "its new server is not behind the link the line came over");
+  /* Whether or not we have the client it names. */
+  expect_stopped(&w, far, "B ACAAZ " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test AKHQAB AEAAC :Dave",
+                 "its new server is not behind the link the line came over");
+}
+
+/** An IP that does not decode is refused, as an N's is: the server that
+ * rebound read the same N, so it sent no such line, and nobody behind us
+ * could read this one either. */
+static void a_rebind_told_with_a_broken_ip_stops_here(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+  legacy_link("stock.test", "AS]]]");
+  server_link("third.test", "AE]]]");
+
+  expect_stopped(&w, far, "B ACAAB " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test A!!!!B ADAAC :Dave", "its IP does not decode");
+  /* Whether or not we have the client it names. */
+  expect_stopped(&w, far, "B ACAAZ " SID " L :dave 2 1794500123 ~phone "
+                 "new.real.test A!!!!B ADAAC :Dave", "its IP does not decode");
+}
+
+/** A line that is not whole -- the bare letter a server without the
+ * handler passes on -- names nothing to change, to pass on or to warn
+ * of: it is dropped. */
+static void a_rebind_told_without_its_parameters_is_dropped(void **state)
+{
+  struct told_rebind w;
+
+  a_rebind_elsewhere(&w);
+
+  deliver_bx(far, "B");
+  deliver_bx(far, "B ACAAB " SID " L");
+
+  assert_ptr_equal(findNUser("ACAAB"), w.dave);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nlogged, 0);
 }
 
 /** A larger attached time heard from another server is part of the
@@ -3965,6 +5209,45 @@ int main(void)
     T(every_record_of_a_primary_that_shows_another_host_is_written_again),
     T(a_record_that_lists_the_primary_as_a_device_does_not_hide_its_own),
     T(a_device_that_shows_another_host_writes_nothing),
+    T(a_rebind_is_told_to_the_other_fork_servers),
+    T(a_rebind_is_kept_from_the_link_its_n_came_over),
+    T(a_rebind_to_a_held_client_is_told_as_held),
+    T(a_rebind_of_unknown_state_is_told_as_live),
+    T(a_rebind_renumbers_our_legacy_links_first),
+    T(a_rebind_announces_our_devices_again),
+    T(a_refused_rebind_tells_nothing),
+    T(a_rebind_with_a_short_n_changes_nothing),
+    T(a_rebind_whose_n_cannot_be_told_is_logged),
+    T(a_rebind_cuts_a_long_realname_between_characters),
+    T(a_rebind_cuts_a_long_realname_between_characters_too),
+    T(a_rebind_told_renumbers_our_copy_in_place),
+    T(a_rebind_told_live_makes_our_record_live),
+    T(a_rebind_told_held_keeps_our_record_held_there),
+    T(a_rebind_told_is_passed_on_as_it_came),
+    T(a_rebind_told_by_a_server_behind_the_link),
+    T(a_rebind_told_renumbers_our_legacy_links),
+    T(a_rebind_told_announces_our_devices_again),
+    T(a_rebind_told_announces_no_device_of_another_server),
+    T(a_rebind_told_held_goes_on_and_announces_our_devices),
+    T(a_rebind_told_renumbers_legacy_links_without_a_record),
+    T(a_rebind_told_of_a_copy_not_logged_in_renumbers_it),
+    T(a_rebind_told_renumbers_a_copy_no_record_names),
+    T(a_rebind_told_sets_the_record_its_copy_is_primary_of),
+    T(a_rebind_told_of_the_record_it_names_says_nothing_more),
+    T(a_rebind_told_leaves_a_record_of_its_id_with_another_primary),
+    T(a_rebind_told_leaves_a_record_that_only_lists_its_copy),
+    T(a_rebind_told_leaves_a_record_of_its_id_with_no_primary),
+    T(a_rebind_told_of_a_client_we_do_not_have_changes_nothing),
+    T(a_rebind_told_by_another_server_than_the_ghosts_stops_here),
+    T(a_rebind_told_of_a_numeric_not_the_tellers_stops_here),
+    T(a_rebind_told_onto_the_tellers_own_numeric_stops_here),
+    T(a_rebind_told_by_a_user_stops_here),
+    T(a_rebind_told_of_a_device_changes_nothing),
+    T(a_rebind_told_onto_a_numeric_in_use_changes_nothing),
+    T(a_rebind_told_onto_a_server_not_behind_the_link_stops_here),
+    T(a_rebind_told_with_a_broken_ip_stops_here),
+    T(a_rebind_told_without_its_parameters_is_dropped),
+    T(the_rebinding_server_and_a_server_told_end_with_the_same_client),
     T(a_larger_total_heard_is_saved),
     T(a_merged_records_larger_total_is_saved),
     T(an_upstream_merge_is_met_as_a_successor),

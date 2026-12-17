@@ -1370,3 +1370,127 @@ void bounce_n_hiding_read(struct bounce_n_hiding *out, int parc,
     }
   }
 }
+
+/** The fixed parameters of an N: nick, hops, nick time, user, host, IP,
+ * numeric, realname. */
+#define N_FIXED_PARAMS 8
+
+size_t bounce_bxb_text(char *buf, size_t len, const char *old_numeric,
+                       const char *sessid, int held, int parc,
+                       char *const parv[], int *cut)
+{
+  size_t at = 0, room, name_len;
+  int i, n;
+
+  if (cut)
+    *cut = 0;
+  if (!buf || len == 0)
+    return 0;
+  buf[0] = '\0';
+  if (len <= BX_B_TEXT_MAX || parc < 1 + N_FIXED_PARAMS
+      || !sessid || !sessid[0] || strchr(sessid, ' ')
+      || !bounce_bx_numeric_ok(old_numeric)
+      || !bounce_bx_numeric_ok(parv[parc - 2])
+      || 0 == strcmp(old_numeric, parv[parc - 2]))
+    return 0;
+
+  if (parc > 1 + BX_B_N_PARAMS)
+    return 0;
+
+  /* The N follows as one parameter: " :" and then its own. */
+  n = snprintf(buf, len, "B %s %s %c :", old_numeric, sessid,
+               held ? 'H' : 'L');
+  if (n < 0 || (size_t)n >= BX_B_TEXT_MAX)
+    goto none;
+  at = (size_t)n;
+  /* Every parameter but the realname, whole. */
+  for (i = 1; i < parc - 1; i++) {
+    size_t plen = parv[i] ? strlen(parv[i]) : 0;
+
+    if (plen == 0 || strchr(parv[i], ' ')
+        || at + (i > 1) + plen > BX_B_TEXT_MAX)
+      goto none;
+    if (i > 1)
+      buf[at++] = ' ';
+    memcpy(buf + at, parv[i], plen);
+    at += plen;
+  }
+  /* " :" and as much of the realname as fits. */
+  if (at + 2 > BX_B_TEXT_MAX)
+    goto none;
+  buf[at++] = ' ';
+  buf[at++] = ':';
+  room = BX_B_TEXT_MAX - at;
+  name_len = parv[parc - 1] ? strlen(parv[parc - 1]) : 0;
+  if (name_len > room) {
+    if (cut)
+      *cut = (int)(name_len - room);
+    name_len = room;
+  }
+  memcpy(buf + at, parv[parc - 1], name_len);
+  at += name_len;
+  buf[at] = '\0';
+  return at;
+
+none:
+  buf[0] = '\0';
+  return 0;
+}
+
+int bounce_bxb_read(struct bounce_bxb *out, int parc, char *const parv[])
+{
+  size_t len;
+  char *s;
+  int held, i;
+
+  /* parv[1] "B", [2] old, [3] session, [4] state, [5] the N. */
+  if (parc < 6 || !parv[2] || !parv[3] || !parv[4] || !parv[5])
+    return 0;
+  if (!bounce_bx_numeric_ok(parv[2]) || !parv[3][0])
+    return 0;
+  if (parv[4][0] == 'H' && parv[4][1] == '\0')
+    held = 1;
+  else if (parv[4][0] == 'L' && parv[4][1] == '\0')
+    held = 0;
+  else
+    return 0;
+
+  /* The N, split as the parser splits a line: blanks part parameters, a
+   * parameter that begins with ':' is the rest. */
+  len = strlen(parv[5]);
+  if (len >= sizeof(out->n_buf))
+    return 0;
+  memcpy(out->n_buf, parv[5], len + 1);
+  out->n_parv[0] = NULL;
+  i = 0;
+  s = out->n_buf;
+  for (;;) {
+    while (*s == ' ')
+      *s++ = '\0';
+    if (*s == '\0')
+      break;
+    if (i >= BX_B_N_PARAMS)
+      return 0;
+    if (*s == ':') {
+      out->n_parv[++i] = s + 1;
+      break;
+    }
+    out->n_parv[++i] = s;
+    for (; *s != ' ' && *s; s++)
+      ;
+  }
+  out->n_parv[i + 1] = NULL;
+  out->n_parc = i + 1;
+  if (out->n_parc < 1 + N_FIXED_PARAMS)
+    return 0;
+  if (!bounce_bx_numeric_ok(out->n_parv[out->n_parc - 2])
+      || 0 == strcmp(parv[2], out->n_parv[out->n_parc - 2]))
+    return 0;
+
+  out->old_numeric = parv[2];
+  out->new_numeric = out->n_parv[out->n_parc - 2];
+  out->sessid = parv[3];
+  out->held = held;
+  out->n_text = parv[5];
+  return 1;
+}

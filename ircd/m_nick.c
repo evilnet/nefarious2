@@ -656,10 +656,6 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   char incoming_acct_buf[ACCOUNTLEN + 1];
   time_t incoming_acc_ts = 0;
   char incoming_kc_id[ACCOUNT_ID_LEN + 1] = "";
-  /* What the incoming N's modes say of the host its client shows (+x,
-   * its sethost, fake host and cloak): a rebound ghost takes it. */
-  struct bounce_n_hiding incoming_hiding;
-  bounce_n_hiding_read(&incoming_hiding, parc, parv);
   if (IsServer(sptr) && parc > 7 && parv[6] && *parv[6] == '+') {
     /* Walk parv[6] flag string, counting arg-taking flags before 'r'.
      * Argument order in N matches umode_str() output order: r, h, f, C, c.
@@ -728,17 +724,13 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       && cli_user(acptr) && cli_user(acptr)->account[0]
       && incoming_acct && !theirs.state_known
       && 0 == ircd_strcmp(incoming_acct, cli_user(acptr)->account)) {
-    struct irc_in_addr ip;
     int rebind_rc;
-    base64toip(parv[parc - 3], &ip);
+    /* The N itself: the rebind reads what it takes from it, and tells it
+     * to the other fork servers as it is. */
     rebind_rc = bounce_rebind_ghost_to_remote_primary(acptr, sptr,
-                                                      parv[parc - 2],
-                                                      lastnick, parv[4],
-                                                      parv[5],
-                                                      &incoming_hiding, &ip,
-                                                      parv[parc - 1],
                                                       incoming_acc_ts,
-                                                      incoming_kc_id);
+                                                      incoming_kc_id,
+                                                      parc, parv);
     if (rebind_rc == 0) {
       sendto_opmask_butone(0, SNO_OLDSNO,
                            "Bouncer rebind: %C ghost rebound to %s on %C "
@@ -905,13 +897,9 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 
       case BNA_REBIND_LIVE:
       case BNA_REBIND_HELD: {
-        struct irc_in_addr ip;
-        base64toip(parv[parc - 3], &ip);
-        if (0 == bounce_drop_held_ghost(bsess, acptr, sptr, parv[parc - 2],
-                                        lastnick, parv[4], parv[5],
-                                        &incoming_hiding, &ip,
-                                        parv[parc - 1], incoming_kc_id,
-                                        action == BNA_REBIND_HELD))
+        if (0 == bounce_drop_held_ghost(bsess, acptr, sptr, incoming_kc_id,
+                                        action == BNA_REBIND_HELD,
+                                        parc, parv))
           return 0;
         /* The facts did not hold after all: the classic rules decide. */
         break;

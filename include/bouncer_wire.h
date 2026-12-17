@@ -2331,4 +2331,82 @@ struct bounce_n_hiding {
 extern void bounce_n_hiding_read(struct bounce_n_hiding *out, int parc,
                                  char *const parv[]);
 
+/** The most parameters the N inside a BX B line may have: what the parser
+ * gives a handler of N at most. */
+#define BX_B_N_PARAMS 15
+
+/** The most bytes a BX B line's text may take, from its subcommand letter
+ * on: the 510-byte cut of a line less the "<YY> BX " before it. */
+#define BX_B_TEXT_MAX 504
+
+/** A ghost rebind told to the fork servers (BX B).  A server that held a
+ * session's ghost and reused its Client for the client another server
+ * introduced in that session (the rebind) says so to every other fork
+ * link, which never sees the N that caused it:
+ *
+ *   <server> BX B <old> <sessid> <L|H> :<nick> <hops> <ts> <user> <host>
+ *                 [+<modes> [<args>]] <ip> <new> :<realname>
+ *
+ * <old> is the ghost's numeric on the rebinding server, and the last
+ * parameter is the N as it arrived, <new> being its own numeric: the
+ * rebinding server and every receiver apply the same parameters, so they
+ * end with the same client (its shown host too, which the modes decide).
+ * L: the client is live on its server; H: it is that server's held ghost.
+ *
+ * The N is ONE parameter, split again by the reader: with its mode
+ * arguments an N has up to fourteen parameters, the parser splits a line
+ * into fifteen, and the fifteenth takes the rest of the line. */
+struct bounce_bxb {
+  const char *old_numeric;  /**< The ghost's numeric on the rebinding server. */
+  const char *new_numeric;  /**< The N's numeric: the client's from now on. */
+  const char *sessid;       /**< The session both were of. */
+  int held;                 /**< H: held on its server; 0 (L): live there. */
+  const char *n_text;       /**< The N as the line carried it: for passing
+                             *   the line on. */
+  int n_parc;               /**< The N, shaped as a handler of N gets it: */
+  char *n_parv[BX_B_N_PARAMS + 2];
+                            /**< n_parv[1] the nick .. n_parv[n_parc - 1]
+                             *   the realname, then NULL (n_parv[0] is not
+                             *   a source). */
+  char n_buf[BX_B_TEXT_MAX + 1];  /**< What n_parv points into. */
+};
+
+/** Write a BX B line's text, from its subcommand letter on, for the N in
+ * @a parc / @a parv (as a handler of N gets it: the source at parv[0]).
+ * A text longer than BX_B_TEXT_MAX gives up bytes of the realname, the
+ * one parameter a cut cannot turn into another.  The cut is by bytes
+ * (this file knows no encoding): a caller that wants it between two
+ * characters shortens the text further itself, by @a cut
+ * (rebind_announce()).
+ * @param[out] buf         The text; empty when it is not made.
+ * @param[in]  len         Its size: more than BX_B_TEXT_MAX.
+ * @param[in]  old_numeric The ghost's numeric, a full YYXXX.
+ * @param[in]  sessid      The session's id.
+ * @param[in]  held        The N's client is held on its server.
+ * @param[out] cut         Bytes of the realname left out (NULL: not wanted).
+ * @return The text's length; 0 when it is not made: an N short of its
+ *   eight fixed parameters, a numeric that is not a full YYXXX or both
+ *   the same, no session id or one with a blank in it, no buffer or one
+ *   too small, more parameters than BX_B_N_PARAMS, a parameter other
+ *   than the realname that is empty or has a blank in it (the reader
+ *   would split the text differently), or an N that does not fit even
+ *   with an empty realname. */
+extern size_t bounce_bxb_text(char *buf, size_t len, const char *old_numeric,
+                              const char *sessid, int held, int parc,
+                              char *const parv[], int *cut);
+
+/** Read a BX B line as the parser split it (parv[1] the subcommand,
+ * parv[5] the N), and split the N as the parser would have.
+ * @param[out] out  Whole when 1 is returned; to be ignored otherwise.  It
+ *   points into @a parv and into itself: it lives as long as both.
+ * @param[in]  parc Parameter count, the source at parv[0].
+ * @param[in]  parv The parameters; none is changed.
+ * @return 1 when the line is whole: both numerics full YYXXX ones and not
+ *   the same, a session id, a state of exactly "L" or "H", and an N of
+ *   its eight fixed parameters at least and BX_B_N_PARAMS at most.  0
+ *   otherwise -- the bare letter a server without the handler passes on,
+ *   a line cut short, an N that is not one parameter. */
+extern int bounce_bxb_read(struct bounce_bxb *out, int parc,
+                           char *const parv[]);
+
 #endif /* INCLUDED_bouncer_wire_h */

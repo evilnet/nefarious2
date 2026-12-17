@@ -11565,6 +11565,138 @@ static void rebound_face(struct Client *ghost, const char *username,
   ircd_strncpy(user->host, newhost, HOSTLEN + 1);
 }
 
+/** What an N says of the client it introduces, as a rebind uses it. */
+struct rebind_n {
+  const char *numeric;            /**< Its numeric, parv[parc - 2]. */
+  time_t lastnick;                /**< Its nick's time, parv[3]. */
+  const char *username;           /**< Its user name, parv[4]. */
+  const char *host;               /**< Its REAL host, parv[5]. */
+  struct bounce_n_hiding hiding;  /**< What its modes say of the host it
+                                   *   shows (bounce_n_hiding_read()). */
+  struct irc_in_addr ip;          /**< Its IP, parv[parc - 3]. */
+  const char *info;               /**< Its realname, parv[parc - 1]. */
+};
+
+/** Read an N as its handler gets it (the nick at parv[1], the realname at
+ * parv[parc - 1]) for a rebind.  The ONE reader: the rebinding server
+ * reads the N that arrived, every server told of the rebind (BX B) the N
+ * that line carries, and both hand the result to rebound_identity(), so
+ * all of them end with the same client.
+ * @return 0 when read; -1 for an N short of its eight fixed parameters or
+ *   whose IP does not decode (nothing is to be done with it). */
+static int rebind_n_read(struct rebind_n *out, int parc, char *const parv[])
+{
+  memset(out, 0, sizeof(*out));
+  if (!parv || parc < 9)
+    return -1;
+  out->numeric = parv[parc - 2];
+  out->lastnick = atoi(parv[3]);
+  out->username = parv[4];
+  out->host = parv[5];
+  bounce_n_hiding_read(&out->hiding, parc, (char **)parv);
+  out->info = parv[parc - 1];
+  return base64toip(parv[parc - 3], &out->ip) ? -1 : 0;
+}
+
+/** Give a rebound client what the N says of the client it now is: the
+ * real host and IP, the face (rebound_face(): the user name, and the host
+ * it shows by the hiding rules), the realname and the nick's time.  The
+ * rebinding server applies it to its ghost and every server told of the
+ * rebind (BX B) to its copy: the same N through the same reader and this
+ * function, so all of them show the same client.
+ * @param[in,out] c The ghost, or the copy of it.
+ * @param[in] n     The N (rebind_n_read()). */
+static void rebound_identity(struct Client *c, const struct rebind_n *n)
+{
+  /* The N's host is the client's real host and its IP the real IP: taken
+   * first, the hiding rules read them.  Never the shown host as it
+   * stands: rebound_face() derives that. */
+  ircd_strncpy(cli_user(c)->realhost, n->host, HOSTLEN + 1);
+  memcpy(&cli_ip(c), &n->ip, sizeof(cli_ip(c)));
+  rebound_face(c, n->username, &n->hiding);
+  ircd_strncpy(cli_info(c), n->info, REALLEN + 1);
+  cli_lastnick(c) = n->lastnick;
+}
+
+/** Tell the other fork servers that our ghost is being rebound (BX B,
+ * include/bouncer_wire.h): the N that causes a rebind is relayed to
+ * nobody, so a fork server on our side would keep the ghost's old numeric
+ * as the user and drop every line that names the new one.  Sent while
+ * the ghost still carries its old numeric, to every fork link but the
+ * one the N came over -- that side never had our ghost -- and but one
+ * whose burst we still hold back, which has no N of ours to renumber and
+ * learns the client under its new numeric from that burst; and before
+ * anything else names the new numeric.  A legacy link is told by BX P
+ * (bounce_legacy_face_change()).
+ *
+ * @param[in] server     The server that introduced the client.
+ * @param[in] held       The client is held on its server.
+ * @param[in] n_parc     The N as its handler got it,
+ * @param[in] n_parv     n_parv[n_parc - 2] its numeric.
+ */
+static void rebind_announce(struct BouncerSession *session,
+                            struct Client *ghost, struct Client *server,
+                            int held, int n_parc, char *const n_parv[])
+{
+  char old[NUMNICKLEN + 3];
+  char text[BX_B_TEXT_MAX + 8];
+  size_t len;
+  int cut = 0;
+
+  ircd_snprintf(0, old, sizeof(old), "%s%s", cli_yxx(&me), cli_yxx(ghost));
+  len = bounce_bxb_text(text, sizeof(text), old, session->hs_sessid, held,
+                        n_parc, n_parv, &cut);
+  if (!len) {
+    /* Not told: the other fork servers keep the old numeric, as they
+     * did before this line existed. */
+    log_write(LS_USER, L_WARNING, 0,
+              "Bouncer rebind of %s (session %s) not told to the other "
+              "servers: no line can carry its N (too long for one line "
+              "even without its realname, or not a whole N)", old,
+              session->hs_sessid);
+    return;
+  }
+  if (cut) {
+    /* The wire function cuts by bytes; a cut inside a character is moved
+     * back to the character's start (ircd_utf8_cut_len(), the one UTF-8
+     * cut), so a server told of the rebind shows no broken last one. */
+    const char *name = n_parv[n_parc - 1];
+    size_t kept = strlen(name) - (size_t)cut;
+    size_t whole = ircd_utf8_cut_len(name, strlen(name), kept);
+
+    if (whole < kept) {
+      text[len - (kept - whole)] = '\0';
+      cut += (int)(kept - whole);
+    }
+    log_write(LS_USER, L_INFO, 0,
+              "Bouncer rebind of %s (session %s) told with %d bytes of the "
+              "realname left out", old, session->hs_sessid, cut);
+  }
+  sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER,
+                           cli_from(server) ? cli_from(server) : server,
+                           "%s", text);
+}
+
+/** Our own devices that follow @a client were announced under the
+ * numeric it had before a rebind, which the client's own server never
+ * had: each is announced again under the numeric it carries now, with
+ * its caps.  The rebinding server and every server told of the rebind
+ * do this, behind the line that tells it.
+ * @param[in] record Session the devices are in.
+ * @param[in] client The rebound client, under its new numeric. */
+static void rebind_tell_our_devices(struct BouncerSession *record,
+                                    struct Client *client)
+{
+  struct Client *c;
+
+  for (c = GlobalClientList; c; c = cli_next(c))
+    if (MyConnect(c) && IsUser(c) && cli_user(c) && IsBouncerAlias(c)
+        && cli_user(c)->alias_primary == client) {
+      bounce_announce_alias(record, c, client);
+      bounce_emit_alias_caps(c);
+    }
+}
+
 /** Reuse a held local ghost's Client for a client another server
  * introduced in our ghost's session: re-key its hash entry, switch its
  * server, numeric and Connection to that server's, and clear the hold
@@ -11578,21 +11710,20 @@ static void rebound_face(struct Client *ghost, const char *username,
  * the host everyone is shown is derived here (rebound_face()): the N's
  * host is the real one.
  *
- * @param[in] host        The N's host: the client's real host.
- * @param[in] hiding      What the N's modes say of the host it shows.
+ * @param[in] n           The N that introduced it, read
+ *                        (rebind_n_read()).
  * @param[in] keep_held 0: the introduced client is the session's live
  *                      primary; the session goes active.  1: it is the
  *                      session's held ghost on that server; our record
  *                      becomes a held replica of it.
+ * @param[in] n_parc    The N that introduced it, as its handler got it:
+ * @param[in] n_parv    told to the other fork servers (rebind_announce()).
  */
 static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
-                         struct Client *server, const char *new_numeric,
-                         time_t new_lastnick, const char *username,
-                         const char *host,
-                         const struct bounce_n_hiding *hiding,
-                         const struct irc_in_addr *new_ip,
-                         const char *info, int keep_held)
+                         struct Client *server, const struct rebind_n *n,
+                         int keep_held, int n_parc, char *const n_parv[])
 {
+  const char *new_numeric = n->numeric;
   struct Membership *member;
   struct Connection *old_con;
   struct bounce_counts was;
@@ -11606,13 +11737,15 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
    * it swapped to new_numeric, while ghost still carries the numeric
    * they know (the helper reads cli_user(ghost)->server/cli_yxx(ghost)
    * to build it) and before hRemClient/RemoveYXXClient below release
-   * it.  This is the only thing the rebind sends: no QUIT, no JOIN,
-   * nothing else goes out anywhere — one BX P per legacy link that
-   * may know the face (none when there is no such link), and nothing
-   * toward an IRCv3-aware peer.  A legacy link (L) and X3 behind it
-   * swap the numeric in place; no collision, no KILL on the user's
+   * it.  No QUIT and no JOIN goes out anywhere: one BX P per legacy
+   * link that may know the face (none when there is no such link); the
+   * fork links are told by BX B, next.  A legacy link (L) and X3 behind
+   * it swap the numeric in place; no collision, no KILL on the user's
    * next line. */
   bounce_legacy_face_change(ghost, session, NULL, new_numeric, NULL);
+
+  /* And every other fork link, which has no N to learn it from. */
+  rebind_announce(session, ghost, server, keep_held, n_parc, n_parv);
 
   /* Cancel the hold timer: the session goes active, or the introducing
    * server holds it now and runs its own. */
@@ -11668,15 +11801,7 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
   ClearNoLcDecrement(ghost);
   bounce_count_converted(ghost, &was, &me, "rebind");
 
-  /* The N's host is the client's real host and its IP the real IP: taken
-   * first, the hiding rules read them.  Never the shown host as it
-   * stands: rebound_face() derives that. */
-  ircd_strncpy(cli_user(ghost)->realhost, host, HOSTLEN + 1);
-  if (new_ip)
-    memcpy(&cli_ip(ghost), new_ip, sizeof(cli_ip(ghost)));
-  rebound_face(ghost, username, hiding);
-  ircd_strncpy(cli_info(ghost), info, REALLEN + 1);
-  cli_lastnick(ghost) = new_lastnick;
+  rebound_identity(ghost, n);
 
   /* Register hub-assigned numeric in the introducing server's client_list. */
   SetRemoteNumNick(ghost, new_numeric);
@@ -11735,6 +11860,9 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
       alias_set_primary(alias, ghost);
     }
   }
+  /* And our own devices of it, announced under the ghost's numeric: the
+   * client's side never had that one. */
+  rebind_tell_our_devices(session, ghost);
 
   /* Persisted record represented a HOLDING ghost held here; it is
    * active now, or held by the introducing server. */
@@ -11766,20 +11894,19 @@ static void rebind_ghost(struct BouncerSession *session, struct Client *ghost,
  */
 int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
                                           struct Client *server,
-                                          const char *new_numeric,
-                                          time_t new_lastnick,
-                                          const char *username,
-                                          const char *host,
-                                          const struct bounce_n_hiding *hiding,
-                                          const struct irc_in_addr *new_ip,
-                                          const char *info,
                                           time_t incoming_acc_ts,
-                                          const char *incoming_kc_id)
+                                          const char *incoming_kc_id,
+                                          int n_parc, char *const n_parv[])
 {
   struct BouncerSession *session;
   enum BounceRebindAuth rebind_auth = BRA_NONE;
+  struct rebind_n n;
+  const char *new_numeric;
 
-  if (!ghost || !server || !new_numeric || !*new_numeric)
+  if (!ghost || !server || rebind_n_read(&n, n_parc, n_parv))
+    return -1;
+  new_numeric = n.numeric;
+  if (!new_numeric || !*new_numeric)
     return -1;
   if (!IsBouncerHold(ghost) || !MyConnect(ghost))
     return -1;
@@ -11872,8 +11999,7 @@ int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
          cli_name(ghost), cli_user(ghost)->account, new_numeric,
          cli_name(server)));
 
-  rebind_ghost(session, ghost, server, new_numeric, new_lastnick, username,
-               host, hiding, new_ip, info, 0);
+  rebind_ghost(session, ghost, server, &n, 0, n_parc, n_parv);
 
   log_write(LS_USER, L_TRACE, 0,
             "Bouncer rebind: ghost %s rebound to remote primary %s on %s "
@@ -11886,16 +12012,17 @@ int bounce_rebind_ghost_to_remote_primary(struct Client *ghost,
 
 /** See include/bouncer_session.h. */
 int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
-                           struct Client *server, const char *new_numeric,
-                           time_t new_lastnick, const char *username,
-                           const char *host,
-                           const struct bounce_n_hiding *hiding,
-                           const struct irc_in_addr *new_ip,
-                           const char *info, const char *incoming_kc_id,
-                           int incoming_held)
+                           struct Client *server, const char *incoming_kc_id,
+                           int incoming_held, int n_parc,
+                           char *const n_parv[])
 {
-  if (!session || !ghost || !server || !new_numeric
-      || strlen(new_numeric) != 5)
+  struct rebind_n n;
+  const char *new_numeric;
+
+  if (!session || !ghost || !server || rebind_n_read(&n, n_parc, n_parv))
+    return -1;
+  new_numeric = n.numeric;
+  if (!new_numeric || strlen(new_numeric) != 5)
     return -1;
   /* The caller decided on this session: our ghost holds its primary
    * slot.  Never a rebind without the session. */
@@ -11906,8 +12033,7 @@ int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
   if (bounce_rebind_kc_conflict(cli_user(ghost)->kc_id, incoming_kc_id))
     return -1;
 
-  rebind_ghost(session, ghost, server, new_numeric, new_lastnick, username,
-               host, hiding, new_ip, info, incoming_held);
+  rebind_ghost(session, ghost, server, &n, incoming_held, n_parc, n_parv);
   /* Settled: a restored session waiting on this meeting no longer holds
    * a burst gate up.  The release runs after this line. */
   session->hs_restore_pending = 0;
@@ -14876,6 +15002,7 @@ static int bounce_alias_multiline_echo(struct Client *cptr, struct Client *sptr,
 static int bounce_alias_snomask(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 static int bounce_alias_visibility(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 static int bounce_nick_request(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
+static int bounce_rebind_told(struct Client *cptr, struct Client *sptr, int parc, char *parv[]);
 /* BX R / BX F / BX J retired in Phase 5 (cluster-B coordination protocol
  * removed per redesign D.3 — deterministic convergence supersedes it).
  * Receivers drop silently; we no longer emit them. */
@@ -14968,6 +15095,8 @@ int bounce_handle_bt(struct Client *cptr, struct Client *sptr,
     return bounce_alias_visibility(cptr, sptr, parc, parv);
   case 'W':
     return bounce_nick_request(cptr, sptr, parc, parv);
+  case 'B':
+    return bounce_rebind_told(cptr, sptr, parc, parv);
   case 'R': /* retired Phase 5 — silent drop */
   case 'J': /* retired Phase 5 — silent drop */
   case 'F': /* retired Phase 5 — silent drop */
@@ -14993,6 +15122,265 @@ static struct Client *bx_find_user_strict(const char *numeric)
   if (!bounce_bx_numeric_ok(numeric))
     return NULL;
   return findNUser(numeric);
+}
+
+/* ---------------------------------------------------------------- */
+/* BX B: a ghost rebind on another server                            */
+/* ---------------------------------------------------------------- */
+
+/** Why a BX B line that is whole changes nothing here; NULL when it is
+ * to be applied.
+ *
+ * What the server that rebound a ghost does not say -- @a stop is set,
+ * and the line goes no further: it comes from a server, never a user;
+ * the ghost's numeric is that server's own, whether or not we have a
+ * client under it (its ghost was its own connection); the numeric the
+ * ghost is rebound to (a full YYXXX: the reader takes no other) is one
+ * of a server we know behind the link the line came over, never ours
+ * (that server told every link but the one its client's N came over)
+ * and never the rebinding server's own (the N came to it over a link);
+ * and the N's IP decodes, as it did there.  A line that fails one of
+ * these is not passed on to a server that knows less and would act on
+ * it.
+ *
+ * One true line fails them all the same: the new client's server left
+ * here (a SQUIT from our side of the rebinding server) while the line
+ * was on its way.  The client it names is gone here and on every server
+ * behind us, so stopping the line loses nothing a pass-on would have
+ * kept -- but our copy of the ghost stays under the numeric the
+ * rebinding server gave up, and nothing ends it before that server
+ * reuses the numeric or leaves.  A known gap: the reason logged says so.
+ *
+ * What only our own copy lacks -- the line may be true, and goes on: we
+ * have no such client; ours is a device, never a ghost; the new numeric
+ * is in use here.
+ * @param[out] old        The ghost's copy here.
+ * @param[out] new_server The server of the new numeric.
+ * @param[out] n          The N, read.
+ * @param[out] stop       Set when the line is not to be passed on. */
+static const char *rebind_told_refused(struct Client *cptr,
+                                       struct Client *sptr,
+                                       const struct bounce_bxb *b,
+                                       struct Client **old,
+                                       struct Client **new_server,
+                                       struct rebind_n *n, int *stop)
+{
+  *old = bx_find_user_strict(b->old_numeric);
+  *new_server = FindNServer(b->new_numeric);
+
+  *stop = 1;
+  if (!IsServer(sptr))
+    return "not said by a server";
+  if (FindNServer(b->old_numeric) != sptr)
+    return "not a client of the server that says so";
+  if (!*new_server)
+    return "its new server is not known here (if a SQUIT of it crossed the "
+           "line, our copy of the old numeric stays)";
+  if (cli_from(*new_server) != cptr)   /* so never us */
+    return "its new server is not behind the link the line came over";
+  if (*new_server == sptr)
+    return "its new numeric is its own server's";
+  if (rebind_n_read(n, b->n_parc, b->n_parv))
+    return "its IP does not decode";
+
+  *stop = 0;
+  if (!*old || !IsUser(*old) || !cli_user(*old))
+    return "no such client here";
+  if (IsBouncerAlias(*old))
+    return "a device, never a ghost";
+  if (findNUser(b->new_numeric))
+    return "its new numeric is in use";
+  return NULL;
+}
+
+/** How many of our own devices follow @a client. */
+static int our_devices_of(const struct Client *client)
+{
+  struct Client *c;
+  int n = 0;
+
+  for (c = GlobalClientList; c; c = cli_next(c))
+    if (MyConnect(c) && IsUser(c) && cli_user(c) && IsBouncerAlias(c)
+        && cli_user(c)->alias_primary == client)
+      n++;
+  return n;
+}
+
+/** The record of ours a rebind told of sets: the one whose primary our
+ * copy @a old of the ghost is.  Of the line's session id; else the one
+ * @a old is the primary of under another id, which keeps that id (the
+ * two servers disagree on the session's id, and whose id it takes is its
+ * holder's to say, not this line's).  A record of the line's id that
+ * names another primary, or nobody, is not this client's and is left as
+ * it is.  Whatever is not the ordinary case is logged, with what it
+ * leaves undone.
+ * @param[in] old_numeric The ghost's numeric, as the line names it.
+ * @param[in] sessid      The line's session id.
+ * @return The record, or NULL when no single record here has @a old as
+ *         its primary (none, or more than one): only the client changes
+ *         then. */
+static struct BouncerSession *rebind_told_record(struct Client *old,
+                                                 const char *old_numeric,
+                                                 const char *sessid)
+{
+  struct BouncerSession *named, *record;
+
+  named = bounce_find_by_token_sessid(IsAccount(old) ? cli_account(old) : "",
+                                      sessid);
+  if (named && named->hs_client == old)
+    return named;
+  if (named) {
+    char who[NUMNICKLEN + 3] = "nobody";
+
+    if (named->hs_client && cli_user(named->hs_client))
+      ircd_snprintf(0, who, sizeof(who), "%s%s", NumNick(named->hs_client));
+    log_write(LS_USER, L_INFO, 0, "BX B: the record of session %s here "
+              "names %s as its primary, not %s: left as it is", sessid, who,
+              old_numeric);
+  }
+
+  record = bounce_session_of_primary(old);
+  if (record && record->hs_client != old)
+    record = NULL;
+  if (record)
+    log_write(LS_USER, L_INFO, 0, "BX B: %s is the primary of session %s "
+              "here, not of the line's session %s: that record is set and "
+              "keeps its id", old_numeric, record->hs_sessid, sessid);
+  else
+    log_write(LS_USER, L_INFO, 0, "BX B: no single record here has %s as "
+              "its primary: only the client changes (%d of our devices "
+              "follow it and are not announced again)", old_numeric,
+              our_devices_of(old));
+  return record;
+}
+
+/** Handle BX B: a server that held a session's ghost reused it for the
+ * client another server introduced in that session (a rebind), and says
+ * so, since the N that caused it is relayed to nobody.
+ *
+ * Wire format (include/bouncer_wire.h):
+ *   <server> BX B <old> <sessid> <L|H> :<the N as it arrived>
+ *
+ * Our copy of the ghost becomes that client in place, as the rebinding
+ * server's ghost did: the new server and numeric, and what the N says of
+ * it (rebound_identity(), the function that server applied).  Its
+ * memberships are untouched and nobody is sent a QUIT or a JOIN.  Always,
+ * whatever our records say: the rebinding server gave the old numeric up,
+ * and a copy left under it would be nobody's.
+ *
+ * The record whose primary our copy is (rebind_told_record()) is set as
+ * the install of another server's primary sets it: L, live and held
+ * nowhere; H, held, by the new server now (no BS C of that server says
+ * so here: the rebinding server passes none on).  Either way under the
+ * new server and numeric, and no hold timer here.  No such record: only
+ * the client changes, and our devices that follow it are not announced
+ * again (they have no record to be announced in).
+ *
+ * Our legacy links, which got no N either, are told to renumber the face
+ * in place (BX P) while our copy still carries the numeric they know.
+ * The line goes on to our other fork links as it came, under the server
+ * that sent it; then our own devices of the session, announced under the
+ * old numeric, are announced again under the new one.
+ *
+ * Nothing is decided here: only the server that held the ghost says it
+ * was rebound, and the Keycloak check is that server's.
+ */
+static int bounce_rebind_told(struct Client *cptr, struct Client *sptr,
+                              int parc, char *parv[])
+{
+  struct bounce_bxb b;
+  struct rebind_n n;
+  struct bounce_counts was;
+  struct Client *old, *new_server, *was_server;
+  struct BouncerSession *record = NULL;
+  const char *why;
+  int stop;
+
+  if (!bounce_bxb_read(&b, parc, parv)) {
+    /* The bare letter a server without this handler passes on, or a line
+     * cut short: it names nothing to change or to pass on. */
+    Debug((DEBUG_INFO, "BX B: a line from %C that is not whole: dropped",
+           sptr));
+    return 0;
+  }
+
+  why = rebind_told_refused(cptr, sptr, &b, &old, &new_server, &n, &stop);
+  if (why && stop) {
+    /* Not what the server that rebound it says, or its new client's
+     * server left here meanwhile: not passed on. */
+    log_write(LS_USER, L_WARNING, 0, "BX B: %s, over the link to %s, says %s "
+              "became %s (session %s): %s; nothing changed here and the line "
+              "goes no further", cli_name(sptr), cli_name(cptr),
+              b.old_numeric, b.new_numeric, b.sessid, why);
+    return 0;
+  }
+  if (why) {
+    log_write(LS_USER, L_INFO, 0, "BX B: %s says %s became %s (session %s): "
+              "%s; nothing changed here", cli_name(sptr), b.old_numeric,
+              b.new_numeric, b.sessid, why);
+  } else {
+    record = rebind_told_record(old, b.old_numeric, b.sessid);
+
+    /* Our legacy links renumber the face, while our copy still carries
+     * the numeric they know (the helper builds it from the client). */
+    bounce_legacy_face_change(old, record, NULL, b.new_numeric, NULL);
+
+    /* The copy becomes the new server's client, in that server's count. */
+    count_held(old, &was);
+    was_server = cli_user(old)->server;
+    RemoveYXXClient(was_server, cli_yxx(old));
+    cli_user(old)->server = new_server;
+    cli_connect(old) = cli_connect(new_server);
+    bounce_count_converted(old, &was, was_server, "rebind told");
+
+    rebound_identity(old, &n);
+    SetRemoteNumNick(old, b.new_numeric);
+
+    if (record) {
+      if (t_active(&record->hs_hold_timer))
+        timer_del(&record->hs_hold_timer);
+      handoff_set(record, NULL);   /* every install drops the hand-off */
+      ircd_strncpy(record->hs_origin, cli_yxx(new_server),
+                   sizeof(record->hs_origin));
+      ircd_strncpy(record->hs_ghost_numeric, cli_yxx(old),
+                   sizeof(record->hs_ghost_numeric));
+      if (b.held) {
+        /* Held there now, as that server's BS C "holding" would have
+         * said over this link. */
+        record->hs_state = BOUNCE_HOLDING;
+        bounce_peer_holding_note(record, new_server, cptr);
+      } else {
+        record->hs_state = BOUNCE_ACTIVE;
+        record->hs_disconnect_time = 0;
+        /* A merge is never activity: our copy's clock stays, never past
+         * our own. */
+        record->hs_last_active =
+          (time_t)bounce_la_clamp((long)record->hs_last_active,
+                                  (long)CurrentTime);
+        bounce_peer_holding_clear(record, was_server);
+        bounce_peer_holding_clear(record, new_server);
+      }
+      /* The same face, showing the away it showed. */
+      face_keeps_shown_away(record, old, old);
+    }
+
+    log_write(LS_USER, L_INFO, 0, "BX B: %s on %s became %s on %s, %s there "
+              "(session %s)", b.old_numeric, cli_name(sptr), b.new_numeric,
+              cli_name(new_server), b.held ? "held" : "live", b.sessid);
+  }
+
+  /* On to our other fork links as it came, whole. */
+  sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr, "B %s %s %c :%s",
+                           b.old_numeric, b.sessid, b.held ? 'H' : 'L',
+                           b.n_text);
+
+  /* Our own devices that follow the renumbered client were announced
+   * under its old numeric, which its own server never had: again, under
+   * the new one, behind the line. */
+  if (!why && record)
+    rebind_tell_our_devices(record, old);
+
+  return 0;
 }
 
 /* ---------------------------------------------------------------- */
