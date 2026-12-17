@@ -36,7 +36,6 @@ int RAND_bytes(unsigned char *buf, int num)
 #define NEVER(name) \
   int name(void) { fail_msg(#name " called"); return 0; }
 NEVER(add_client_to_list)
-NEVER(add_user_to_channel)
 NEVER(away_notify_common)
 NEVER(away_send_to_servers)
 NEVER(batch_ref_make)
@@ -45,7 +44,6 @@ NEVER(channel_recv_member_changed)
 NEVER(check_status_watch)
 NEVER(del_list_watch)
 NEVER(do_nick_name)
-NEVER(find_member_link)
 NEVER(format_batch_open_tags_delivered)
 NEVER(free_link)
 NEVER(generate_msgid)
@@ -61,7 +59,6 @@ NEVER(metadata_account_write)
 NEVER(metadata_clear_client_memory)
 NEVER(nick_device_request)
 NEVER(protocol_violation)
-NEVER(remove_client_from_list)
 NEVER(remove_user_from_channel)
 NEVER(send_multiline_fallback)
 NEVER(sendcmdto_common_channels_but_session)
@@ -75,8 +72,6 @@ NEVER(sendcmdto_set_s2s_tags)
 NEVER(sendcmdto_stash_is_current)
 NEVER(sendcmdto_want_s2s_tags)
 NEVER(server_release_burst_gate)
-NEVER(user_apply_umode_str)
-NEVER(userstats_count_clear)
 NEVER(webpush_b64url_encode)
 NEVER(webpush_forget_account)
 NEVER(websocket_set_close)
@@ -124,6 +119,19 @@ int session_stubs_allow;
     return 0; \
   }
 ALLOWED(close_connection)
+
+/* The channels a same-link successor is handed: no case reads a channel,
+ * so nobody is found in one (find_member_link) and each membership given
+ * is counted (stub_channels_given). */
+ALLOWED(find_member_link)
+int stub_channels_given;
+int add_user_to_channel(void)
+{
+  if (!session_stubs_allow)
+    fail_msg("add_user_to_channel called");
+  stub_channels_given++;
+  return 0;
+}
 ALLOWED(save_tunefile)
 ALLOWED(user_set_away)
 ALLOWED(hAddClient)
@@ -133,6 +141,9 @@ ALLOWED(send_umode)
 ALLOWED(remove_user_from_all_channels)
 ALLOWED(member_ban_cache_clear)
 ALLOWED(free_connection)
+ALLOWED(remove_client_from_list)
+ALLOWED(userstats_count_clear)
+ALLOWED(user_apply_umode_str)
 
 /* What an attach and a revive call that no case here reads: each does
  * nothing and answers 0. */

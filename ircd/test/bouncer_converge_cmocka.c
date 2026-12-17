@@ -1858,6 +1858,66 @@ static void test_yield_id_rules(void **state)
   assert_int_equal(bounce_yield_id(0, 0, 0, 1), BOUNCE_YIELD_TAKE_ID);
 }
 
+/* The same-link successor rule (bounce_same_link_successor) */
+
+/** What a third server knows in the case the rule is for: a server
+ * behind the link met another server's live primary of its own
+ * primary's session, merged the two and relayed the N. */
+static struct bounce_successor_facts upstream_merge(void)
+{
+  struct bounce_successor_facts f;
+
+  memset(&f, 0, sizeof f);
+  f.from_server = 1;
+  f.aware = 1;
+  f.sessid_current = 1;
+  f.existing_remote_user = 1;
+  f.same_account = 1;
+  f.same_link = 1;
+  f.same_sessid = 1;
+  f.record_names_existing = 1;
+  f.kc_conflict = 0;
+  f.incoming_live_primary = 1;
+  return f;
+}
+
+static void test_successor_of_an_upstream_merge(void **state)
+{
+  struct bounce_successor_facts f = upstream_merge();
+
+  (void)state;
+  assert_int_equal(bounce_same_link_successor(&f), 1);
+  assert_int_equal(bounce_same_link_successor(NULL), 0);
+}
+
+/** Each fact alone missing leaves the meeting to the classic rules. */
+static void test_successor_needs_every_fact(void **state)
+{
+  struct bounce_successor_facts f;
+
+  (void)state;
+  f = upstream_merge(); f.from_server = 0;          /* a nick change */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.aware = 0;                /* a legacy server's user */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.sessid_current = 0;       /* no ,S on the line */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.existing_remote_user = 0; /* ours, an alias, no account */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.same_account = 0;         /* two users, one nick */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.same_link = 0;            /* we stand between them */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.same_sessid = 0;          /* two sessions of the account */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.record_names_existing = 0; /* another primary on record */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.kc_conflict = 1;          /* two Keycloak users */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f = upstream_merge(); f.incoming_live_primary = 0; /* held, outside, unknown */
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1916,6 +1976,8 @@ int main(void)
     cmocka_unit_test(test_bsc_fresh_apart_only_outside_a_burst_both_live),
     cmocka_unit_test(test_bsx_reannounce_needs_every_fact),
     cmocka_unit_test(test_yield_id_rules),
+    cmocka_unit_test(test_successor_of_an_upstream_merge),
+    cmocka_unit_test(test_successor_needs_every_fact),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

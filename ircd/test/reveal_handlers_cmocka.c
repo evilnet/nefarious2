@@ -2840,6 +2840,150 @@ static void a_login_beside_a_session_asking_for_its_nick_gets_433(void **state)
   assert_int_equal(nlines, 0);               /* nobody else heard a thing */
 }
 
+/* ------------------------------------------------------------------ */
+/* A KICK that names a same-link successor                             */
+/* ------------------------------------------------------------------ */
+
+/* The pair the bouncer noted (bounce_successor_predecessor()): the
+ * successor and the client it stands beside. */
+static struct Client *succ_of, *succ_beside;
+struct Client *bounce_successor_predecessor(struct Client *who)
+{
+  return who && who == succ_of ? succ_beside : NULL;
+}
+
+/* AD, behind the link; AE, another link of ours. */
+static struct Client edge, other;
+static struct Connection other_con;
+static struct Server edge_serv, other_serv;
+static struct DLink other_link;
+
+/** A server on AC (the link) merged two primaries of one session: its
+ * own dave (ACAAB, `prim`), voiced in #k here, and AD's dave (ADAAB,
+ * `actor`), whose N it relayed; AD's is in no channel here yet.  With
+ * @a noted the bouncer noted the pair.  Then the merging server's Net
+ * Rider KICK arrives: from AD, naming AD's dave. */
+static struct Channel *kick_of_a_successor(int noted, int successor_in,
+                                           int from_the_other_link)
+{
+  struct Channel *k = chan_new("#k", 0, 0);
+  char chname[] = "#k", numeric[] = "ADAAB", why[] = "Net Rider";
+  char *parv[] = { "ad.test", chname, numeric, why, NULL };
+  char spam[] = "spam";
+  char *parv_op[] = { "olga", chname, numeric, spam, NULL };
+
+  memset(&edge, 0, sizeof(edge));
+  memset(&edge_serv, 0, sizeof(edge_serv));
+  cli_connect(&edge) = cli_connect(&peer);
+  cli_serv(&edge) = &edge_serv;
+  cli_status(&edge) = STAT_SERVER;
+  strcpy(cli_name(&edge), "ad.test");
+  strcpy(cli_yxx(&edge), "AD");
+  SetIRCv3Aware(&edge);
+  edge_serv.up = &peer;
+  server_init(&other, &other_con, &other_serv, "ae.test", "AE");
+  cli_status(&other) = STAT_SERVER;
+  SetIRCv3Aware(&other);
+  other_serv.up = &me;
+  memset(&other_link, 0, sizeof(other_link));
+  other_link.value.cptr = &other;
+  peer_link.next = &other_link;
+
+  join(k, &watcher, 0);
+  user_init(&prim, &peer, "dave", "AAB");
+  user_init(&actor, &edge, "dave", "AAB");
+  /* ms_kick finds its victim by numeric */
+  SetServerYXX(&peer, &peer, "AC]]]");
+  SetServerYXX(&peer, &edge, "AD]]]");
+  SetRemoteNumNick(&prim.cli, "ACAAB");
+  SetRemoteNumNick(&actor.cli, "ADAAB");
+  join(k, &prim, CHFL_VOICE);
+  if (successor_in)
+    join(k, &actor, 0);
+  succ_of = noted ? &actor.cli : NULL;
+  succ_beside = &prim.cli;
+
+  if (from_the_other_link) {
+    /* olga, a channel operator on AE (a legacy server holds the
+     * successor's face in the other's channels since its BX P). */
+    user_init(&hid1, &other, "olga", "AAC");
+    SetServerYXX(&other, &other, "AE]]]");
+    SetRemoteNumNick(&hid1.cli, "AEAAC");
+    join(k, &hid1, CHFL_CHANOP);
+    ms_kick(&other, &hid1.cli, 4, parv_op);
+  } else
+    ms_kick(&peer, &edge, 4, parv);
+  sendcmdto_reset_s2s_overrides();
+  succ_of = succ_beside = NULL;
+  return k;
+}
+
+static struct Channel *net_rider_kick_of_a_successor(int noted, int successor_in)
+{
+  return kick_of_a_successor(noted, successor_in, 0);
+}
+
+/** The KICK is about the membership the client beside the successor
+ * holds here: that client is out of the channel, as on the server that
+ * sent the KICK; the channel sees the nick kicked, once; and the KICK
+ * goes on naming the client it named. */
+static void a_kick_naming_a_successor_takes_the_one_beside_it_out(void **state)
+{
+  struct Channel *k = net_rider_kick_of_a_successor(1, 0);
+
+  assert_null(find_member_link(k, &prim.cli));
+  assert_null(find_member_link(k, &actor.cli));
+  assert_non_null(find_member_link(k, &watcher.cli));
+  assert_non_null(any_line(":ab.test KICK #k dave :Net Rider"));
+  assert_non_null(any_line("AD K #k ADAAB :Net Rider"));
+  assert_null(any_line("ACAAB"));
+}
+
+/** With no pair noted the KICK is one of a client that is not in the
+ * channel, as before: passed on, and nothing here changes. */
+static void a_kick_of_a_client_not_in_the_channel_is_passed_on(void **state)
+{
+  struct Channel *k = net_rider_kick_of_a_successor(0, 0);
+  struct Membership *m = find_member_link(k, &prim.cli);
+
+  assert_non_null(m);
+  assert_false(IsZombie(m));
+  assert_null(any_line(" KICK #k "));
+  assert_non_null(any_line("AD K #k ADAAB :Net Rider"));
+}
+
+/** A successor that is in the channel itself is the one kicked: the
+ * client beside it keeps its membership. */
+static void a_kick_of_a_successor_in_the_channel_is_its_own(void **state)
+{
+  struct Channel *k = net_rider_kick_of_a_successor(1, 1);
+
+  assert_null(find_member_link(k, &actor.cli));
+  assert_non_null(find_member_link(k, &prim.cli));
+  assert_non_null(any_line(":ab.test KICK #k dave :Net Rider"));
+  assert_non_null(any_line("AD K #k ADAAB :Net Rider"));
+}
+
+/** A KICK that names the successor over another link than the pair's --
+ * a legacy server renumbered the face it held to the successor, in the
+ * other's channels, and one of its operators kicks the nick -- is about
+ * the same membership: the channel sees the nick kicked, the client
+ * beside the successor is out of the channel for everyone here (a
+ * zombie until its side's own word, as any member kicked from the far
+ * side), and the KICK goes on as it came. */
+static void a_kick_of_a_successor_over_another_link_is_the_same(void **state)
+{
+  struct Channel *k = kick_of_a_successor(1, 0, 1);
+  struct Membership *m = find_member_link(k, &prim.cli);
+
+  assert_non_null(m);
+  assert_true(IsZombie(m));
+  assert_null(find_member_link(k, &actor.cli));
+  assert_non_null(any_line("KICK #k dave :spam"));
+  assert_non_null(any_line("AEAAC K #k ADAAB :spam"));
+  assert_null(any_line("ACAAB"));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2909,6 +3053,10 @@ int main(void)
     cmocka_unit_test_setup(clearmode_n_takes_n_and_leaves_q, setup),
     cmocka_unit_test_setup(clearmode_of_other_modes_returns_nobody, setup),
     cmocka_unit_test_setup(a_login_beside_a_session_asking_for_its_nick_gets_433, setup),
+    cmocka_unit_test_setup(a_kick_naming_a_successor_takes_the_one_beside_it_out, setup),
+    cmocka_unit_test_setup(a_kick_of_a_client_not_in_the_channel_is_passed_on, setup),
+    cmocka_unit_test_setup(a_kick_of_a_successor_in_the_channel_is_its_own, setup),
+    cmocka_unit_test_setup(a_kick_of_a_successor_over_another_link_is_the_same, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

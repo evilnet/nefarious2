@@ -114,6 +114,17 @@ static int line_count(const char *exact)
   return n;
 }
 
+/** The lines recorded that begin with @a prefix. */
+static int line_starts(const char *prefix)
+{
+  int i, n = 0;
+
+  for (i = 0; i < nlines; i++)
+    if (0 == strncmp(lines[i], prefix, strlen(prefix)))
+      n++;
+  return n;
+}
+
 static int was_exited(struct Client *c)
 {
   int i, n = 0;
@@ -653,6 +664,7 @@ static struct Client *far;        /* the other fork server, "AC" */
 /** Set by a case that drives a hold, a promotion or a yield: what those
  * call beyond an attach does nothing then (session_identity_stubs.c). */
 extern int session_stubs_allow;
+extern int stub_channels_given;
 
 static int world_setup(void **state)
 {
@@ -2699,6 +2711,387 @@ static void a_merged_records_larger_total_is_saved(void **state)
   assert_int_equal(other->hs_dirty, 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* The same-link successor: a server that hosts neither client         */
+/* ------------------------------------------------------------------ */
+
+/** A server behind @a link. */
+static struct Client *server_behind(struct Client *link, const char *name,
+                                    const char *yxx)
+{
+  struct Client *c = fake_client(name, STAT_SERVER, link);
+
+  cli_serv(c) = calloc(1, sizeof(struct Server));
+  assert_non_null(cli_serv(c));
+  SetServerYXX(link, c, yxx);
+  cli_serv(c)->up = link;
+  return c;
+}
+
+/** A legacy server linked to this one, on the list of our links. */
+static struct DLink stock_dl;
+static struct Client *legacy_link(const char *name, const char *yxx)
+{
+  struct Client *c = server_link(name, yxx);
+
+  memset(&stock_dl, 0, sizeof(stock_dl));
+  stock_dl.value.cptr = c;
+  cli_serv(&me)->down = &stock_dl;
+  return c;
+}
+
+/** A device of ours on @a fd that follows @a primary in @a s, on the
+ * list of clients a re-point walks. */
+static struct Client *our_device(struct BouncerSession *s, int fd,
+                                 struct Client *primary)
+{
+  struct Client *c = local_user(cli_name(primary), fd, s->hs_account);
+
+  make_device(s, c, primary);
+  cli_next(c) = GlobalClientList;
+  GlobalClientList = c;
+  return c;
+}
+
+/** What this server knows when a server behind `far` has merged two
+ * primaries of one session: `far` hosts dave (ACAAB), the primary on our
+ * record; edge.test, behind `far`, hosts the session's other primary
+ * (ADAAB), whose N `far` relays with the session's id and the mark of a
+ * live primary. */
+struct upstream_merge {
+  struct Client *edge, *old;
+  struct BouncerSession *record;
+  struct bounce_nick_side theirs;
+};
+
+static void an_upstream_merge(struct upstream_merge *w, const char *kc)
+{
+  memset(w, 0, sizeof(*w));
+  w->record = copy_of_daves_session(&w->old, kc);
+  SetIRCv3Aware(far);
+  w->edge = server_behind(far, "edge.test", "AD]]]");
+  SetIRCv3Aware(w->edge);
+  w->theirs.state_known = 1;
+  w->theirs.sessid = SID;
+  w->theirs.numeric = "ADAAB";
+}
+
+/** The client the N introduced, as set_nick_name() leaves it. */
+static struct Client *the_successor(struct upstream_merge *w)
+{
+  struct Client *c = remote_user("dave", w->edge, "ADAAB", "xavier");
+
+  client_set_session_id(c, SID);
+  return c;
+}
+
+/** The N of a live primary of the session on record, from the link its
+ * recorded primary is behind, under that primary's nick: a server on
+ * that link merged the two.  With any fact missing it is a collision as
+ * before. */
+static void an_upstream_merge_is_met_as_a_successor(void **state)
+{
+  struct upstream_merge w;
+  struct Client *third = server_link("third.test", "AE]]]");
+  struct Client *plain = server_behind(far, "plain.test", "AF]]]");
+  struct Client *mine;
+
+  an_upstream_merge(&w, KC_X);
+
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 1);
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", ""), 1);
+  /* Nothing changed: the record, the client. */
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_null(w.record->hs_succ_old);
+  assert_null(w.record->hs_succ_new);
+  assert_int_equal(nlines, 0);
+
+  /* over another link than the one its holder is behind */
+  assert_int_equal(bounce_successor_meets(third, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  /* from a server that does not run the merge */
+  assert_int_equal(bounce_successor_meets(far, plain, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  /* another account, or none */
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "yolanda", KC_X), 0);
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          NULL, ""), 0);
+  /* another Keycloak user under the name */
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_Y), 0);
+  /* no session id on the line, or another session's */
+  w.theirs.sessid = NULL;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.sessid = "0193a5b7c2d17e4f8a6b3d";
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.sessid = SID;
+  /* a held ghost, a login in no session, a state nobody vouches for */
+  w.theirs.held = 1;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.held = 0;
+  w.theirs.non_member = 1;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.non_member = 0;
+  w.theirs.state_known = 0;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.state_known = 1;
+  /* the record names another primary, or none */
+  w.record->hs_client = NULL;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.record->hs_client = w.old;
+  /* the holder is a device, not a primary */
+  SetBouncerAlias(w.old);
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  ClearBouncerAlias(w.old);
+  /* the holder is ours: this server decides that meeting itself */
+  mine = local_user("dave", 4, "xavier");
+  client_set_session_id(mine, SID);
+  w.record->hs_client = mine;
+  assert_int_equal(bounce_successor_meets(far, w.edge, mine, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.record->hs_client = w.old;
+
+  /* and with every fact back, it is one again */
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 1);
+}
+
+/** The N is installed beside the client that held the nick: the pair is
+ * noted for the lines from that link, the legacy links renumber the face
+ * they hold, and nothing else is said or changed -- the client that held
+ * the nick is another server's, and stays the record's primary until its
+ * server's line. */
+static void a_successor_stands_beside_the_client_it_follows(void **state)
+{
+  struct upstream_merge w;
+  struct Client *stock = legacy_link("stock.test", "AG]]]");
+  struct Client *succ;
+
+  an_upstream_merge(&w, "");
+  succ = the_successor(&w);
+  assert_null(bounce_successor_predecessor(succ));
+
+  bounce_successor_installed(far, w.old, succ);
+
+  /* Whatever link a line about the successor comes over: a legacy link
+   * holds the successor's face in the other's channels since its BX P. */
+  assert_ptr_equal(bounce_successor_predecessor(succ), w.old);
+  assert_null(bounce_successor_predecessor(w.old));
+  assert_null(bounce_successor_predecessor(NULL));
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_false(IsBouncerAlias(w.old));
+  assert_int_equal(nexits, 0);
+  assert_int_equal(line_count("one:stock.test BX P ACAAB ADAAB " SID " dave"), 1);
+  assert_int_equal(nlines, 1);
+  (void)stock;
+}
+
+/** The pair is two clients: when either goes -- a KILL, a split, the
+ * line that settles them -- there is none. */
+static void a_successor_pair_ends_with_either_client(void **state)
+{
+  struct upstream_merge w;
+  struct Client *succ;
+
+  an_upstream_merge(&w, "");
+  succ = the_successor(&w);
+
+  bounce_successor_installed(far, w.old, succ);
+  bounce_null_hs_client_pointing_at(succ);          /* the successor goes */
+  assert_null(w.record->hs_succ_old);
+  assert_null(w.record->hs_succ_new);
+  assert_ptr_equal(w.record->hs_client, w.old);
+
+  bounce_successor_installed(far, w.old, succ);
+  assert_ptr_equal(bounce_successor_predecessor(succ), w.old);
+  bounce_null_hs_client_pointing_at(w.old);         /* the one it follows goes */
+  assert_null(w.record->hs_succ_old);
+  assert_null(w.record->hs_succ_new);
+  assert_null(bounce_successor_predecessor(succ));
+}
+
+/** What every install of a primary on a copy leaves (the BX P receiver's,
+ * the yield's): the session live, held where the successor is and known
+ * by its numeric, and the successor showing the away the face showed --
+ * the legacy links renumbered that face in place and kept it. */
+static void assert_installed_whole(struct upstream_merge *w,
+                                   struct Client *succ)
+{
+  assert_ptr_equal(w->record->hs_client, succ);
+  assert_null(w->record->hs_succ_old);
+  assert_null(w->record->hs_succ_new);
+  assert_int_equal(w->record->hs_state, BOUNCE_ACTIVE);
+  assert_int_equal(w->record->hs_disconnect_time, 0);
+  assert_string_equal(w->record->hs_origin, "AD");
+  assert_string_equal(w->record->hs_ghost_numeric, "AAB");
+  assert_int_equal(w->record->hs_effective_away, BOUNCE_AWAY_AWAY);
+  assert_string_equal(w->record->hs_effective_away_msg, "lunch");
+}
+
+/** The face the successor stands beside shows an away. */
+static void the_face_is_at_lunch(struct upstream_merge *w)
+{
+  static char lunch[] = "lunch";
+
+  cli_user(w->old)->away = lunch;
+}
+
+/** A BX C that names the client the successor stands beside as its
+ * alias settles the pair: the record's primary is the successor --
+ * installed whole -- our device of the session follows it and is
+ * announced under it, and the legacy links, which hold the successor's
+ * face since the N, hear no QUIT. */
+static void the_merging_servers_bx_c_settles_the_pair(void **state)
+{
+  struct upstream_merge w;
+  struct Client *stock = legacy_link("stock.test", "AG]]]");
+  struct Client *succ, *phone;
+  char bxc[128];
+
+  an_upstream_merge(&w, "");
+  the_face_is_at_lunch(&w);
+  phone = our_device(w.record, 4, w.old);
+  succ = the_successor(&w);
+  bounce_successor_installed(far, w.old, succ);
+  nlines = 0;
+  session_stubs_allow = 1;
+
+  deliver_bx(far, "C ADAAB ACAAB xavier " SID " + :");
+
+  assert_true(IsBouncerAlias(w.old));
+  assert_ptr_equal(cli_user(w.old)->alias_primary, succ);
+  assert_installed_whole(&w, succ);
+  assert_ptr_equal(cli_user(phone)->alias_primary, succ);
+  ircd_snprintf(0, bxc, sizeof(bxc), "v3 BX C ADAAB %s xavier " SID,
+                numeric_of(phone));
+  assert_int_equal(line_starts(bxc), 1);
+  assert_int_equal(line_starts("one:stock.test"), 0);
+  assert_int_equal(nexits, 0);
+  (void)stock;
+}
+
+/** The same BX C for a client no successor stands beside is as before,
+ * under one nick too: the legacy links hear the demoted face quit.  The
+ * pair decides, never the nick. */
+static void a_bx_c_convert_with_no_pair_retracts_the_face(void **state)
+{
+  struct upstream_merge w;
+  struct Client *stock = legacy_link("stock.test", "AG]]]");
+  struct Client *other;
+
+  an_upstream_merge(&w, "");
+  other = remote_user("dave", w.edge, "ADAAB", "xavier");
+  client_set_session_id(other, SID);
+  nlines = 0;
+  session_stubs_allow = 1;
+
+  deliver_bx(far, "C ADAAB ACAAB xavier " SID " + :");
+
+  assert_true(IsBouncerAlias(w.old));
+  assert_ptr_equal(cli_user(w.old)->alias_primary, other);
+  assert_int_equal(line_count("one:stock.test Q :Promoted to alias of dave"), 1);
+  (void)stock;
+}
+
+/** A BX X of the client the successor stands beside (a held ghost that
+ * yielded) settles the pair too: our device follows the successor before
+ * the ghost goes, the record's primary is the successor -- installed
+ * whole: the session was held and is live again -- and the legacy links
+ * hear no QUIT of a face they no longer hold.  The ghost's channels are
+ * not handed over: it left with them where it yielded. */
+static void the_yielding_servers_bx_x_settles_the_pair(void **state)
+{
+  struct upstream_merge w;
+  struct Client *stock = legacy_link("stock.test", "AG]]]");
+  struct Client *succ, *phone;
+  char bxc[128];
+
+  an_upstream_merge(&w, "");
+  the_face_is_at_lunch(&w);
+  w.record->hs_state = BOUNCE_HOLDING;
+  w.record->hs_disconnect_time = CurrentTime - 30;
+  join_room(w.old);
+  phone = our_device(w.record, 4, w.old);
+  succ = the_successor(&w);
+  bounce_successor_installed(far, w.old, succ);
+  nlines = 0;
+  session_stubs_allow = 1;
+  stub_channels_given = 0;
+
+  deliver_bx(far, "X ACAAB");
+
+  assert_installed_whole(&w, succ);
+  assert_int_equal(stub_channels_given, 0);
+  assert_ptr_equal(cli_user(phone)->alias_primary, succ);
+  ircd_snprintf(0, bxc, sizeof(bxc), "v3 BX C ADAAB %s xavier " SID,
+                numeric_of(phone));
+  assert_int_equal(line_starts(bxc), 1);
+  assert_int_equal(line_starts("one:stock.test"), 0);
+  (void)stock;
+}
+
+/** A BX X of a client that was no ghost: its server made it the
+ * successor's alias, gave the successor its channels, and could not
+ * finish (the demoted connection was already going), so the alias's exit
+ * is the only line.  The successor takes the channels here too, before
+ * the other goes: it holds them there. */
+static void a_bx_x_of_a_live_client_hands_its_channels_over(void **state)
+{
+  struct upstream_merge w;
+  struct Client *succ;
+
+  an_upstream_merge(&w, "");
+  join_room(w.old);
+  succ = the_successor(&w);
+  bounce_successor_installed(far, w.old, succ);
+  session_stubs_allow = 1;
+  stub_channels_given = 0;
+
+  deliver_bx(far, "X ACAAB");
+
+  assert_ptr_equal(w.record->hs_client, succ);
+  assert_int_equal(stub_channels_given, 1);
+}
+
+/** The merging server states the session's figures under the successor
+ * right behind its N, before the line that settles the pair: they are
+ * this record's, which notes the successor, though its primary is still
+ * the other client. */
+static void figures_named_by_a_successor_are_its_records(void **state)
+{
+  struct upstream_merge w;
+  struct Client *succ;
+
+  an_upstream_merge(&w, "");
+  w.record->hs_connect_count = 3;
+  w.record->hs_total_active = 100;
+  succ = the_successor(&w);
+
+  /* No pair: a client the record does not name counts for nothing. */
+  deliver_bx(far, "U ADAAB :cc=5");
+  deliver_bx(far, "U ADAAB :ta=500");
+  assert_int_equal(w.record->hs_connect_count, 3);
+  assert_int_equal(w.record->hs_total_active, 100);
+
+  bounce_successor_installed(far, w.old, succ);
+  deliver_bx(far, "U ADAAB :cc=5");
+  deliver_bx(far, "U ADAAB :ta=500");
+  assert_int_equal(w.record->hs_connect_count, 5);
+  assert_int_equal(w.record->hs_total_active, 500);
+  /* The start of an open stretch is its own server's to say. */
+  assert_int_equal(w.record->hs_stated_attach_time, 0);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -2770,6 +3163,14 @@ int main(void)
     T(a_ghost_rebound_to_a_held_one_states_its_figures_too),
     T(a_larger_total_heard_is_saved),
     T(a_merged_records_larger_total_is_saved),
+    T(an_upstream_merge_is_met_as_a_successor),
+    T(a_successor_stands_beside_the_client_it_follows),
+    T(a_successor_pair_ends_with_either_client),
+    T(a_bx_x_of_a_live_client_hands_its_channels_over),
+    T(figures_named_by_a_successor_are_its_records),
+    T(the_merging_servers_bx_c_settles_the_pair),
+    T(a_bx_c_convert_with_no_pair_retracts_the_face),
+    T(the_yielding_servers_bx_x_settles_the_pair),
   };
 #undef T
 

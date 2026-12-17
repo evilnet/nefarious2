@@ -985,6 +985,49 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * wins (the same-account override), and an equal nick TS loses
      * both. */
   }
+  /* The same-link successor rule (bounce_same_link_successor(),
+   * bouncer_converge.h): the nick is held by a client of another server,
+   * behind the link this N came over, and the N introduces a live
+   * primary of the very session that client is the primary of on our
+   * record.  A server on that link met the two first and merged them
+   * itself -- the block above, run there -- and relayed the N without
+   * ending either; the line that settles the two (BX C naming the client
+   * we have as the incoming one's device, or BX X of it) is behind this
+   * N on the same link.  We host neither and decide nothing: no
+   * collision and no KILL -- either KILL would end the session on every
+   * server, the deciding one included.  The N is installed beside the
+   * client we have, for the IRCv3-aware links only, as the deciding
+   * server installed it; the legacy links, to which two users under one
+   * nick are a collision, renumber the face they hold instead (BX P,
+   * inside bounce_successor_installed()).  Equal session ids only: two
+   * logins of one account that raced on two servers carry different ids
+   * and meet here as before. */
+  if (bounce_successor_meets(cptr, sptr, acptr, &theirs, incoming_acct,
+                             incoming_kc_id)) {
+    struct Client *new_primary;
+    char old_full[6];
+    int rc;
+
+    ircd_snprintf(0, old_full, sizeof(old_full), "%s%s",
+                  cli_yxx(cli_user(acptr)->server), cli_yxx(acptr));
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "Bouncer same-link successor: %s follows %s (%s) "
+                         "from %C, account %s: merged upstream, no collision",
+                         parv[parc - 2], old_full, cli_name(acptr), cptr,
+                         incoming_acct);
+    log_write(LS_USER, L_INFO, 0,
+              "Bouncer same-link successor: %s follows %s (%s) from %s, "
+              "account %s, session %s: merged upstream, no collision",
+              parv[parc - 2], old_full, cli_name(acptr), cli_name(cptr),
+              incoming_acct, cli_session_id(acptr));
+    set_nick_relay_withhold_legacy();
+    rc = set_nick_name(cptr, sptr, nick, parc, parv, 0);
+    clear_nick_relay_withhold_legacy();
+    new_primary = findNUser(parv[parc - 2]);
+    if (new_primary)
+      bounce_successor_installed(cptr, acptr, new_primary);
+    return rc;
+  }
   /*
    * If the older one is "non-person", the new entry is just
    * allowed to overwrite it. Just silently drop non-person,

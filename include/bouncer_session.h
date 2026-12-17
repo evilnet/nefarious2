@@ -822,6 +822,15 @@ struct BouncerSession {
    * older build) lets the record end here after ORPHAN_WAIT_MAX. */
   time_t hs_crossed_at;
 
+  /** Memory only, on a server that hosts neither client: the same-link
+   * successor pair (bounce_successor_installed()).  hs_succ_new is the
+   * client an N introduced under the nick of hs_succ_old, this record's
+   * primary, both behind one link; the line that settles the two is
+   * behind that N.  Both NULL when there is no pair; both cleared when
+   * either client goes or the pair is settled. */
+  struct Client *hs_succ_old;
+  struct Client *hs_succ_new;
+
   int hs_dirty;                       /**< Session state changed, needs periodic persist */
   time_t hs_restore_deadline;         /**< Restore-pending expiry: a HOLDING ghost
                                            nothing claims must stop gating bursts. */
@@ -2481,6 +2490,54 @@ extern void bounce_legacy_face_change(struct Client *face,
                                       struct Client *except_link,
                                       const char *new_numeric,
                                       const char *reason);
+
+/** The same-link successor rule, read from the clients (the rule itself
+ * is bounce_same_link_successor(), bouncer_converge.h): does the N being
+ * handled introduce the successor of @a acptr, the client we have under
+ * its nick?  For a server that hosts neither: @a acptr is another
+ * server's user behind the link the N came over, the primary on our
+ * record of the session whose id the N carries, and the N's hold mark
+ * says a live primary.  A server behind that link then merged the two
+ * and the line that settles them follows the N.
+ *
+ * Nothing is changed.  On 1 the caller installs the N (set_nick_name(),
+ * withheld from the legacy links) and calls bounce_successor_installed().
+ * @param[in] cptr   The link the N came over.
+ * @param[in] sptr   The server the N introduces a user of.
+ * @param[in] acptr  The client that holds the nick here.
+ * @param[in] theirs The incoming side: its hold mark's state and its
+ *                   session id (NULL when the line carried none).
+ * @param[in] incoming_acct  The account the N carries; NULL if none.
+ * @param[in] incoming_kc_id The Keycloak id the N carries; "" if none.
+ */
+struct bounce_nick_side;
+extern int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
+                                  struct Client *acptr,
+                                  const struct bounce_nick_side *theirs,
+                                  const char *incoming_acct,
+                                  const char *incoming_kc_id);
+
+/** The successor's N is installed: @a new_primary stands beside @a old
+ * under one nick until the line that settles them.  The pair is noted on
+ * the record that names @a old (hs_succ_old, hs_succ_new), and our legacy
+ * links, which were not sent the N, renumber the face they hold to
+ * @a new_primary in place (BX P; same nick, same channels).  Nothing else:
+ * @a old is another server's client and is neither demoted nor announced
+ * here.
+ * @param[in] cptr        The link both are behind.
+ * @param[in] old         The client that held the nick.
+ * @param[in] new_primary The client the N introduced.
+ */
+extern void bounce_successor_installed(struct Client *cptr, struct Client *old,
+                                       struct Client *new_primary);
+
+/** The client @a who is the noted successor of; NULL if none.  A KICK
+ * that names @a who before the pair is settled is about the membership
+ * the other still holds here, whatever link it comes over: the deciding
+ * server's Net Rider KICK, from the pair's own link, or a KICK from a
+ * legacy link, which holds the successor's face in the other's channels
+ * since its BX P. */
+extern struct Client *bounce_successor_predecessor(struct Client *who);
 
 /** Null any session's hs_client that points at this dying client, across
  * the full tokenHash.  exit_one_client's primary BOUNCER_ACTIVE / HOLDING

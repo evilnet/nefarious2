@@ -327,3 +327,23 @@ enum bounce_yield_id bounce_yield_id(int same_id, int in_burst,
     return other_kc_conflict ? BOUNCE_YIELD_KEEP_ID : BOUNCE_YIELD_MERGE;
   return in_burst ? BOUNCE_YIELD_KEEP_ID : BOUNCE_YIELD_TAKE_ID;
 }
+
+int bounce_same_link_successor(const struct bounce_successor_facts *f)
+{
+  if (!f)
+    return 0;
+  /* An introduction, by a server that runs the merge, under a session
+   * id the line itself carried. */
+  if (!f->from_server || !f->aware || !f->sessid_current)
+    return 0;
+  /* The client we have is another server's user of the same account,
+   * behind the same link: a server on that link met the two first. */
+  if (!f->existing_remote_user || !f->same_account || !f->same_link)
+    return 0;
+  /* One session, one user: the id the client we have carries, on the
+   * record that names it as its primary. */
+  if (!f->same_sessid || !f->record_names_existing || f->kc_conflict)
+    return 0;
+  /* What a merge relays: a live primary. */
+  return f->incoming_live_primary != 0;
+}

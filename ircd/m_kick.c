@@ -392,6 +392,7 @@ int m_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   struct Client *who;
+  struct Client *victim;
   struct Channel *chptr;
   struct Membership *member = 0, *sptr_link = 0;
   char *name, *comment;
@@ -433,6 +434,30 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
     /* Otherwise, we treat zombies like they are not channel members. */
     member = 0;
+  }
+
+  /* The client whose membership the KICK is about: the one it names --
+   * except a same-link successor that is not in the channel while the
+   * client it stands beside is (bounce_successor_predecessor()).  Every
+   * server that names the successor in a channel holds the two as one
+   * user: the server that merged them, which kept the successor out of
+   * the channel (Net Rider) and names the only one of the two it still
+   * has as a user, and a legacy server, which renumbered the face it
+   * held (BX P) and whose operator kicks the nick.  What leaves the
+   * channel here is the membership the other still holds; from another
+   * link than its own it is a zombie until its side's word, as any
+   * member kicked from the far side, and the line that settles the pair
+   * does not hand a zombie's channel over.  The KICK is passed on, and
+   * judged for the HACK notices, as it came: naming the successor. */
+  victim = who;
+  if (!member) {
+    struct Client *beside = bounce_successor_predecessor(who);
+    struct Membership *bm = beside ? find_member_link(chptr, beside) : 0;
+
+    if (bm && !IsZombie(bm) && !IsMemberAlias(bm)) {
+      member = bm;
+      victim = beside;
+    }
   }
 
   /* Send HACK notice, but not for servers in BURST */
@@ -506,11 +531,12 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
          * the user if it is ours, its session's devices whether it is or
          * not (H9 fix round: a device here of a remote member kept the
          * channel). */
-        channel_kick_hidden(chptr, IsServer(sptr) ? &his : sptr, who, comment);
+        channel_kick_hidden(chptr, IsServer(sptr) ? &his : sptr, victim,
+                            comment);
       } else {
         sendcmdto_channel_butserv_butone(IsServer(sptr) ? &his : sptr, CMD_KICK,
-                                         chptr, NULL, 0, "%H %C :%s", chptr, who,
-                                         comment);
+                                         chptr, NULL, 0, "%H %C :%s", chptr,
+                                         victim, comment);
       }
 
       sendcmdto_set_client_msgid(NULL);
@@ -523,12 +549,13 @@ int ms_kick(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * channel -- here, before make_zombie() below, so a local victim
        * still counts (W5 Task 13). */
       if (!IsDelayedJoin(member))
-        channel_store_kick(IsServer(sptr) ? &his : sptr, chptr, cli_name(who),
-                           comment, kick_msgid[0] ? kick_msgid : NULL,
+        channel_store_kick(IsServer(sptr) ? &his : sptr, chptr,
+                           cli_name(victim), comment,
+                           kick_msgid[0] ? kick_msgid : NULL,
                            kick_time_ms, channel_store_wanted(chptr, 0));
 #endif
       presence_set_event_time(kick_msgid[0] ? presence_event_time(kick_msgid, kick_time_ms) : 0);
-      make_zombie(member, who, cptr, sptr, chptr);
+      make_zombie(member, victim, cptr, sptr, chptr);
       presence_set_event_time(0);
     }
   }

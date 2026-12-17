@@ -4830,6 +4830,229 @@ void bounce_legacy_face_change(struct Client *face, struct BouncerSession *sess,
 }
 
 /* ---------------------------------------------------------------- */
+/* The same-link successor: a server that hosts neither client       */
+/* ---------------------------------------------------------------- */
+
+/* An N can name the nick of a client this server already has when both
+ * are behind one link and both are of one bouncer session: a server on
+ * that link hosts the one we have, met the other first and merged the
+ * two itself (a swap of two live primaries, or a held ghost's yield),
+ * and relayed the N without ending either.  This server decides nothing
+ * about them.  It installs the N beside the client it has (the pair,
+ * noted on the session's record) and follows the line the merging server
+ * sends behind the N:
+ *  - BX C <new> <old> (a swap): <new> takes <old>'s channels here, as it
+ *    took them there, before <old> becomes its device;
+ *  - BX X <old>: a held ghost that yielded leaves silently, as there;
+ *    a live client whose demote could not finish there hands its
+ *    channels to <new> first, as there;
+ * either way <new> is installed as the record's primary (the session
+ * live, held where <new> is, showing the away <old> showed), our own
+ * devices of the session follow it, and the legacy links, renumbered to
+ * <new> at the N, are told nothing more.  Until then the session's
+ * figures stated under <new> (BX U cc=, ta=) are this record's, and a
+ * KICK that names <new> for a channel only <old> is in here is about
+ * <old>'s membership -- the merging server's Net Rider KICK, or one from
+ * a legacy link (ms_kick(), bounce_successor_predecessor()).
+ * The classic rules ended both clients here -- by KILL, which ended the
+ * session on every server. */
+
+/** The record under @a sessid, of @a existing's account, that names
+ * @a existing as its primary; NULL if none. */
+static struct BouncerSession *successor_record_naming(struct Client *existing,
+                                                      const char *sessid)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  if (!existing || !cli_user(existing) || !IsAccount(existing)
+      || !sessid || !*sessid)
+    return NULL;
+  as = bounce_find_by_account(cli_account(existing));
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_client == existing && 0 == strcmp(s->hs_sessid, sessid))
+      return s;
+  return NULL;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
+                           struct Client *acptr,
+                           const struct bounce_nick_side *theirs,
+                           const char *incoming_acct,
+                           const char *incoming_kc_id)
+{
+  struct bounce_successor_facts f;
+  struct BouncerSession *record;
+
+  if (!cptr || !sptr || !acptr || !theirs)
+    return 0;
+  memset(&f, 0, sizeof f);
+  f.from_server = IsServer(sptr) ? 1 : 0;
+  f.aware = IsIRCv3Aware(sptr) ? 1 : 0;
+  f.sessid_current = theirs->sessid && theirs->sessid[0];
+  f.existing_remote_user = !MyConnect(acptr) && IsUser(acptr)
+                           && cli_user(acptr) && !IsBouncerAlias(acptr)
+                           && IsAccount(acptr);
+  /* Nothing below can be read without both. */
+  if (!f.existing_remote_user || !f.sessid_current)
+    return 0;
+  f.same_account = incoming_acct
+                   && 0 == ircd_strcmp(incoming_acct, cli_account(acptr));
+  f.same_link = cli_from(acptr) == cptr;
+  f.same_sessid = 0 == strcmp(theirs->sessid, cli_session_id(acptr));
+  record = successor_record_naming(acptr, theirs->sessid);
+  f.record_names_existing = record != NULL;
+  f.kc_conflict =
+    bounce_side_kc_conflict(record ? bounce_session_kc_id(record) : NULL,
+                            cli_user(acptr)->kc_id, incoming_kc_id);
+  f.incoming_live_primary = theirs->state_known && !theirs->held
+                            && !theirs->non_member;
+  return bounce_same_link_successor(&f);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_successor_installed(struct Client *cptr, struct Client *old,
+                                struct Client *new_primary)
+{
+  struct BouncerSession *record;
+  char new_full[6];
+
+  if (!cptr || !old || !new_primary || old == new_primary
+      || !cli_user(new_primary) || !cli_user(new_primary)->server)
+    return;
+  record = successor_record_naming(old, cli_session_id(old));
+  if (!record)
+    return;
+  record->hs_succ_old = old;
+  record->hs_succ_new = new_primary;
+  /* While `old` is still the face the legacy links know: they were not
+   * sent the N (two users under one nick is a collision to them), and
+   * renumber that face in place. */
+  ircd_snprintf(0, new_full, sizeof(new_full), "%s%s",
+                cli_yxx(cli_user(new_primary)->server), cli_yxx(new_primary));
+  bounce_legacy_face_change(old, record, cptr, new_full, NULL);
+}
+
+/** See include/bouncer_session.h. */
+struct Client *bounce_successor_predecessor(struct Client *who)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  if (!who || !IsUser(who) || !cli_user(who) || !IsAccount(who))
+    return NULL;
+  as = bounce_find_by_account(cli_account(who));
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_succ_new == who && s->hs_succ_old)
+      return s->hs_succ_old;
+  return NULL;
+}
+
+/** Is @a who the client @a s's figures are stated under: its primary,
+ * or the successor noted beside its primary -- the merging server states
+ * the session's count and attached time under the successor right behind
+ * its N, before the line that moves the primary here. */
+static int session_figures_named_by(const struct BouncerSession *s,
+                                    const struct Client *who)
+{
+  return who && (s->hs_client == who
+                 || (s->hs_succ_new == who && s->hs_succ_old));
+}
+
+/** The record that notes @a old as the client a successor stands beside
+ * -- @a new_primary, or any when that is NULL; NULL if none. */
+static struct BouncerSession *successor_pair(struct Client *old,
+                                             struct Client *new_primary)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  if (!old || !cli_user(old) || !IsAccount(old))
+    return NULL;
+  as = bounce_find_by_account(cli_account(old));
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_succ_old == old && s->hs_succ_new
+        && (!new_primary || s->hs_succ_new == new_primary))
+      return s;
+  return NULL;
+}
+
+/** The successor takes the channels the client it stands beside holds
+ * here, as the merging server's swap gave them to it there
+ * (bounce_session_transition(), BOUNCE_SWAP_TAKE): every membership
+ * @a old holds as a user -- not as a device, not as a zombie -- in a
+ * channel @a new_primary is not in, with its op, halfop and voice, its
+ * op level, a JOIN nobody was shown yet (+D) and the JOIN's own msgid
+ * and time.  Nobody is told: the nick never left.  A channel the merging
+ * server kept the successor out of (Net Rider) is not among them: its
+ * KICK came first and took @a old out of it here (ms_kick()).  @a old's
+ * own memberships are left for the conversion that follows, which makes
+ * them a device's (bxc_apply_channel_list()).
+ * @return The memberships taken. */
+static int successor_take_channels(struct Client *old,
+                                   struct Client *new_primary)
+{
+  struct Membership *m;
+  int taken = 0;
+
+  if (!old || !new_primary || !cli_user(old))
+    return 0;
+  for (m = cli_user(old)->channel; m; m = m->next_channel) {
+    struct Channel *chptr = m->channel;
+    struct Membership *nm;
+
+    if (IsMemberAlias(m) || IsZombie(m) || IsLocalChannel(chptr->chname)
+        || find_member_link(chptr, new_primary))
+      continue;
+    add_user_to_channel(chptr, new_primary,
+                        m->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE
+                                     | CHFL_DELAYED),
+                        OpLevel(m));
+    nm = find_member_link(chptr, new_primary);
+    if (nm) {
+      memcpy(nm->join_msgid, m->join_msgid, sizeof(nm->join_msgid));
+      nm->join_tv = m->join_tv;
+    }
+    taken++;
+  }
+  return taken;
+}
+
+/** The line that settles the pair noted on @a record has come: the
+ * record's primary is the successor, installed as every primary of
+ * another server is installed on a copy (the BX P receiver's install,
+ * the merging server's own yield): the session is live -- the client the
+ * successor stood beside may have been a held ghost -- and held where
+ * the successor is, under the numeric it has there; the successor shows
+ * the away the other showed, as the legacy links, which renumbered that
+ * face in place at the N, keep it.  Then our own devices of the session
+ * follow it and are announced under it (BX C), as the merging server's
+ * own were -- no other server speaks for ours.  Before the client they
+ * followed is converted or removed.  The pair is over. */
+static void successor_settle(struct BouncerSession *record)
+{
+  struct Client *old = record->hs_succ_old;
+  struct Client *new_primary = record->hs_succ_new;
+
+  record->hs_succ_old = record->hs_succ_new = NULL;
+  if (record->hs_client == old
+      && bounce_hs_client_assign_checked(record, new_primary, "successor")) {
+    face_keeps_shown_away(record, old, new_primary);
+    if (t_active(&record->hs_hold_timer))
+      timer_del(&record->hs_hold_timer);
+    record->hs_state = BOUNCE_ACTIVE;
+    record->hs_disconnect_time = 0;
+    ircd_strncpy(record->hs_origin, cli_yxx(cli_user(new_primary)->server),
+                 sizeof(record->hs_origin));
+    ircd_strncpy(record->hs_ghost_numeric, cli_yxx(new_primary),
+                 sizeof(record->hs_ghost_numeric));
+    bounce_peer_holding_clear(record, cli_user(new_primary)->server);
+  }
+  bounce_repoint_aliases(old, new_primary, record, BOUNCE_REPOINT_ANNOUNCE);
+}
+
+/* ---------------------------------------------------------------- */
 /* Orphan sweep: an alias of ours left without a primary             */
 /* ---------------------------------------------------------------- */
 
@@ -5059,6 +5282,9 @@ void bounce_null_hs_client_pointing_at(struct Client *cli)
         bounce_retract_crossed_face(s, "Bouncer session ended");
         s->hs_client = NULL;
       }
+      /* A successor pair is two clients: with either gone there is none. */
+      if (s->hs_succ_old == cli || s->hs_succ_new == cli)
+        s->hs_succ_old = s->hs_succ_new = NULL;
       if (home && s->hs_peer_holding[0]
           && 0 == strcmp(s->hs_peer_holding, home)
           && bounce_in_session_by_id(s, cli))
@@ -16091,8 +16317,31 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
     }
     ircd_snprintf(0, convert_reason, sizeof(convert_reason),
                   "Promoted to alias of %s", cli_name(primary));
-    bounce_legacy_face_change(alias, bounce_find_by_token_sessid(account, sessid),
-                              cptr, NULL, convert_reason);
+    /* A successor pair (the same-link successor rule): the merging server
+     * says the client the successor stands beside is its device now.  As
+     * there, the successor takes that client's channels first, so the
+     * conversion below finds it in each and nobody here sees the nick
+     * leave or join; our own devices follow it; and the legacy links,
+     * which hold the successor's face since its N, are told nothing.
+     * Keyed on the pair, never on the nick: without one this is the
+     * reconcile's demote, as before. */
+    {
+      struct BouncerSession *pair = successor_pair(alias, primary);
+
+      if (pair) {
+        int taken = successor_take_channels(alias, primary);
+
+        log_write(LS_USER, L_INFO, 0, "Bouncer successor: %s settles %s "
+                  "(%s) as a device of %s, session %s of %s: %d channel(s) "
+                  "taken over here", cli_name(sptr), alias_numeric,
+                  cli_name(alias), primary_numeric, pair->hs_sessid,
+                  pair->hs_account, taken);
+        successor_settle(pair);
+      } else
+        bounce_legacy_face_change(alias,
+                                  bounce_find_by_token_sessid(account, sessid),
+                                  cptr, NULL, convert_reason);
+    }
     /* Client-visible cleanup: this client was N-introduced with its OWN
      * nick and is about to be relabeled to the primary's nick and absorbed
      * as a hidden alias.  Local clients sharing a channel with the old nick
@@ -16534,6 +16783,43 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
   }
 
   was_alias = IsBouncerAlias(target);
+
+  /* A successor pair (the same-link successor rule): the server that
+   * merged the two lets go of the client the successor stands beside,
+   * with no BX C.  Two ways there, told apart by what our record says of
+   * that client:
+   *  - a held ghost (the record is held: its server said BS D) yielded.
+   *    Nothing is handed over: the ghost leaves silently, with its
+   *    channels, as it did there;
+   *  - a live client was made the successor's alias there, its channels
+   *    given to the successor, and the demote could not finish (the
+   *    connection was already going), so the alias's exit is the only
+   *    line.  The successor takes the channels here as it took them
+   *    there.
+   * Either way the record's primary is the successor and our own devices
+   * follow it -- before the other goes, and before the decision below
+   * could read it as a primary leaving with nobody to take over.  The
+   * legacy links hold the successor's face since its N: no QUIT. */
+  if (!was_alias) {
+    struct BouncerSession *pair = successor_pair(target, NULL);
+
+    if (pair) {
+      int held = pair->hs_state == BOUNCE_HOLDING;
+
+      log_write(LS_USER, L_INFO, 0, "Bouncer successor: %s lets go of %s "
+                "(%s), %s %s%s, session %s of %s",
+                cli_name(sptr), target_numeric, cli_name(target),
+                held ? "a held ghost that yielded to"
+                     : "whose channels go to",
+                cli_yxx(cli_user(pair->hs_succ_new)->server),
+                cli_yxx(pair->hs_succ_new), pair->hs_sessid,
+                pair->hs_account);
+      if (!held)
+        successor_take_channels(target, pair->hs_succ_new);
+      successor_settle(pair);
+      target_promoted_from = 1;   /* the links' face is the successor's */
+    }
+  }
 
   /* A BX X removing the primary of one of our records, not an alias: the
    * device's own exit that crossed a promote making it the primary (its
@@ -17139,7 +17425,7 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
       struct BouncerSession *sess;
       int its_own = cli_user(who)->server == sptr && !MyConnect(who);
       for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext) {
-        if (sess->hs_client != who)
+        if (!session_figures_named_by(sess, who))
           continue;
         bounce_total_heard(sess, (time_t)total);
         if (its_own) {
@@ -17195,7 +17481,7 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
       struct BouncerSession *sess;
       int named = 0;
       for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext)
-        if (sess->hs_client == who) {
+        if (session_figures_named_by(sess, who)) {
           bounce_count_heard(sess, cc);
           named = 1;
         }

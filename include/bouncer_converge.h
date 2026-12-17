@@ -457,6 +457,51 @@ bounce_nick_action(enum bounce_nick_verdict verdict,
                    const struct bounce_nick_side *incoming,
                    const struct bounce_nick_now *now);
 
+/** What a server that hosts neither client knows when an N names the
+ * nick of a client it already has (bounce_same_link_successor()). */
+struct bounce_successor_facts {
+  int from_server;       /**< the N introduces a user (a server's line) */
+  int aware;             /**< that user's server is IRCv3-aware */
+  int sessid_current;    /**< the N carried a session id of its own (the
+                          *   link's ,S is this line's) */
+  int existing_remote_user; /**< the client we have: a registered user of
+                          *   another server with an account, not an alias */
+  int same_account;      /**< both under one account name */
+  int same_link;         /**< the client we have is behind the link the N
+                          *   came over */
+  int same_sessid;       /**< the N's session id is the one the client we
+                          *   have carries */
+  int record_names_existing; /**< our record of that session names the
+                          *   client we have as its primary */
+  int kc_conflict;       /**< the two carry different Keycloak ids */
+  int incoming_live_primary; /**< the N's hold mark, trusted, says a live
+                          *   primary of a session (not held, not a login
+                          *   in no session, not unknown) */
+};
+
+/** The same-link successor rule: does an incoming N introduce the
+ * successor of a client we already have under its nick?
+ *
+ * A server that hosts neither of two same-nick clients of one session
+ * is not the one that decides between them.  When both are behind one
+ * link, a server on that link already decided: it hosts the client we
+ * have, met the incoming one first, merged the two itself (a swap, or a
+ * held ghost's yield) and relayed the N without ending either -- no
+ * other path relays an N for a nick whose holder it leaves in place.
+ * The line that settles the pair (BX C naming the client we have as an
+ * alias of the incoming one, or BX X of the client we have) is behind
+ * the N on the same link.  So no collision: the N is installed beside
+ * the client we have, and the settling line is followed.
+ *
+ * Every fact must hold; with any missing the classic collision rules
+ * decide, as before.  Equal session ids only: two logins of one account
+ * racing on two servers carry different ids, and the deciding server
+ * takes the other id without a line a third server could follow.
+ * @param[in] f The facts; NULL gives 0.
+ * @return 1 when the N introduces the successor, else 0.
+ */
+extern int bounce_same_link_successor(const struct bounce_successor_facts *f);
+
 /** Short names for logs: "classic", "keep", ... */
 extern const char *bounce_nick_verdict_name(enum bounce_nick_verdict v);
 extern const char *bounce_nick_action_name(enum bounce_nick_action a);

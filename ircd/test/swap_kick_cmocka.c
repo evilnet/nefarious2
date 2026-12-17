@@ -280,12 +280,26 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
 }
 struct Client *findNUser(const char *yxx) { return bxv_device; }
 struct Channel *hSeekChannel(const char *name) { return chan; }
+/* A filing is counted; a case that reads the membership afterwards asks
+ * for it to be made too (filing_real). */
+static int filing_real, filed_oplevel;
+static struct Membership filed_member;
 void add_user_to_channel(struct Channel *chptr, struct Client *who,
                          unsigned int flags, int oplevel)
 {
   filed++;
   filed_who = who;
   filed_flags = flags;
+  filed_oplevel = oplevel;
+  if (filing_real) {
+    memset(&filed_member, 0, sizeof(filed_member));
+    filed_member.user = who;
+    filed_member.channel = chptr;
+    filed_member.status = flags;
+    SetOpLevel(&filed_member, oplevel);
+    filed_member.next_member = chptr->members;
+    chptr->members = &filed_member;
+  }
 }
 void sendcmdto_one_tags(struct Client *from, const char *cmd,
                         const char *tok, struct Client *to,
@@ -408,6 +422,7 @@ static void world(unsigned int face_status)
   bxv_lines = filed = shown = 0;
   filed_who = NULL;
   filed_flags = 0;
+  filing_real = filed_oplevel = 0;
   shown_cmd[0] = '\0';
 }
 
@@ -993,6 +1008,99 @@ static void the_setting_keeps_out_a_plaintext_login_in_no_session(void **state)
   assert_true(bounce_tls_kept_out(&erin.cli));    /* and erin still is */
 }
 
+/* ------------------------------------------------------------------ */
+/* The same-link successor takes over the channels                     */
+/* ------------------------------------------------------------------ */
+
+/** The face's one membership, as the list a user's channels are walked
+ * by. */
+static struct Membership *the_faces_membership(void)
+{
+  face.user.channel = &members[2];
+  members[2].next_channel = NULL;
+  return &members[2];
+}
+
+/** The successor of a client takes that client's channels here as the
+ * server that merged the two gave them to it: the status, the op level
+ * and the JOIN's own id and time.  The membership it is taken from is
+ * left as it is, for the conversion that follows. */
+static void a_successor_takes_the_channels_of_the_client_it_follows(void **state)
+{
+  struct Membership *m, *nm;
+
+  world(CHFL_CHANOP | CHFL_VOICE);
+  m = the_faces_membership();
+  SetOpLevel(m, 3);
+  strcpy(m->join_msgid, "ABAAAZp6]R57AB");
+  m->join_tv.tv_sec = 1794500000;
+  m->join_tv.tv_usec = 5;
+  filing_real = 1;
+
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 1);
+
+  assert_int_equal(filed, 1);
+  assert_ptr_equal(filed_who, &survivor.cli);
+  assert_int_equal(filed_flags, CHFL_CHANOP | CHFL_VOICE);
+  assert_int_equal(filed_oplevel, 3);
+  nm = find_member_link(chan, &survivor.cli);
+  assert_non_null(nm);
+  assert_string_equal(nm->join_msgid, "ABAAAZp6]R57AB");
+  assert_int_equal(nm->join_tv.tv_sec, 1794500000);
+  assert_int_equal(nm->join_tv.tv_usec, 5);
+  assert_int_equal(m->status, CHFL_CHANOP | CHFL_VOICE);
+  /* nobody is told: the nick never left */
+  assert_int_equal(chan_kicks + ntold + shown + serv_kicks + removed, 0);
+}
+
+/** A JOIN the channel was not shown yet (+D) is taken as one. */
+static void a_successor_takes_a_hidden_membership_hidden(void **state)
+{
+  world(CHFL_DELAYED);
+  the_faces_membership();
+
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 1);
+  assert_int_equal(filed_flags, CHFL_DELAYED);
+}
+
+/** Nothing is taken that is not a user's own membership in a channel the
+ * successor can be in and is not in: a channel it is in already, a
+ * membership held as a device, a zombie's, a local channel. */
+static void a_successor_takes_only_what_the_other_holds_as_a_user(void **state)
+{
+  static struct Membership theirs;
+
+  world(CHFL_CHANOP);                       /* the successor is in it */
+  the_faces_membership();
+  memset(&theirs, 0, sizeof(theirs));
+  theirs.user = &survivor.cli;
+  theirs.channel = chan;
+  theirs.next_member = chan->members;
+  chan->members = &theirs;
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 0);
+
+  world(CHFL_CHANOP | CHFL_ALIAS);          /* held as a device */
+  the_faces_membership();
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 0);
+
+  world(CHFL_CHANOP | CHFL_ZOMBIE);         /* kicked, not yet gone */
+  the_faces_membership();
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 0);
+
+  world(CHFL_CHANOP);                       /* a channel of one server */
+  the_faces_membership();
+  chan->chname[0] = '&';
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 0);
+
+  world(CHFL_CHANOP);                       /* in no channel at all */
+  face.user.channel = NULL;
+  assert_int_equal(successor_take_channels(&face.cli, &survivor.cli), 0);
+  assert_int_equal(successor_take_channels(NULL, &survivor.cli), 0);
+  assert_int_equal(successor_take_channels(&face.cli, NULL), 0);
+
+  assert_int_equal(filed, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1013,6 +1121,9 @@ int main(void)
     cmocka_unit_test(a_plaintext_registration_is_beside_a_session_passed_over),
     cmocka_unit_test(a_plaintext_registration_without_a_session_makes_none),
     cmocka_unit_test(the_setting_keeps_out_a_plaintext_login_in_no_session),
+    cmocka_unit_test(a_successor_takes_the_channels_of_the_client_it_follows),
+    cmocka_unit_test(a_successor_takes_a_hidden_membership_hidden),
+    cmocka_unit_test(a_successor_takes_only_what_the_other_holds_as_a_user),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
