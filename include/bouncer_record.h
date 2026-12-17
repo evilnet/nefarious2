@@ -134,6 +134,18 @@ extern int64_t bounce_record_shutdown_stamp(const struct bounce_stamp_facts *f,
  * record it did not just write: a session it no longer holds. */
 extern int bounce_record_marked(const struct BounceSessionRecord *rec);
 
+/** Whether a ghost restored from @a rec shows the host the record stored
+ * (bsr_host).  The record keeps the host its user showed at its last
+ * write, and nothing writes it when that host changes: a user who hid
+ * after the write left the real host there.  So only a host that hides is
+ * shown again -- one that is neither the record's real host, nor its last
+ * connection's address or resolved name, nor the address or name of an
+ * earlier connection in its history (compared without case, each field
+ * inside its own bounds).
+ * @return 1 to show the stored host; 0 when it is empty or a real one,
+ *   and the hiding rules must give the ghost its host instead. */
+extern int bounce_record_shown_host_kept(const struct BounceSessionRecord *rec);
+
 /** The adaptive hold's figures (testnet spec bouncer-adaptive-hold-spec):
  * BOUNCER_SESSION_HOLD, BOUNCER_MAX_HOLD, BOUNCER_HOLD_DECAY_PERCENT. */
 struct bounce_hold_rule {

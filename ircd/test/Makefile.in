@@ -131,6 +131,7 @@ CMOCKA_TESTPROGS = \
 	iauth_held_cmocka \
 	channel_speak_cmocka \
 	silence_device_cmocka \
+	shown_host_record_cmocka \
 	tagmsg_silence_cmocka \
 	relay_silenced_cmocka \
 	burst_modes_cmocka \
@@ -299,6 +300,7 @@ DEP_SRC = \
 	iauth_held_cmocka.c \
 	channel_speak_cmocka.c \
 	silence_device_cmocka.c \
+	shown_host_record_cmocka.c \
 	tagmsg_silence_cmocka.c \
 	relay_silenced_cmocka.c \
 	burst_modes_cmocka.c \
@@ -956,6 +958,14 @@ sd_s_user.o: ../s_user.c
 SILENCE_DEVICE_CMOCKA_OBJS = silence_device_cmocka.o sd_s_user.o
 silence_device_cmocka: $(SILENCE_DEVICE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SILENCE_DEVICE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# shown_host_record tests - a user whose shown host changes tells the
+# bouncer, so a session's stored record follows its primary's face: the
+# REAL hide_hostmask() and unhide_hostmask() (s_user.c as built for the
+# silence_device tests, the program linked with --gc-sections).
+SHOWN_HOST_RECORD_CMOCKA_OBJS = shown_host_record_cmocka.o sd_s_user.o ../ircd_string.o
+shown_host_record_cmocka: $(SHOWN_HOST_RECORD_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SHOWN_HOST_RECORD_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # tagmsg_silence tests - a TAGMSG to a user who silences the sender: the
 # REAL m_tagmsg() and ms_tagmsg() (m_tagmsg.c compiled here with

@@ -196,7 +196,7 @@ struct BounceSessionRecord {
   char     bsr_nick[NICKLEN + 1];
   char     bsr_username[USERLEN + 1];
   char     bsr_realhost[HOSTLEN + 1];
-  char     bsr_host[HOSTLEN + 1];          /**< Displayed/hidden host */
+  char     bsr_host[HOSTLEN + 1];          /**< Shown host while hidden (+x), else the real host */
   char     bsr_realname[REALLEN + 1];
   char     bsr_account_name[ACCOUNTLEN + 1];
   int64_t  bsr_acc_create;
@@ -2910,6 +2910,18 @@ extern void bounce_db_shutdown(void);
  * @param[in] cptr Client whose session to mark dirty.
  */
 extern void bounce_mark_dirty(struct Client *cptr);
+
+/** @a cptr shows another host than it did (hide_hostmask() and
+ * unhide_hostmask(), once the new host is the one shown): a session's
+ * stored record keeps the host its primary shows, so every record that
+ * names @a cptr as its primary, live or held, is written again at the
+ * next persist tick.  A restore after an unclean restart otherwise shows
+ * the host of the record's last write, whatever the user had changed
+ * since.  A device's face is not in the record: nothing is marked for
+ * it, nor for a user in no session.
+ * @param[in] cptr The user whose shown host changed.
+ */
+extern void bounce_shown_host_changed(struct Client *cptr);
 
 /** Mark @a session itself dirty (hs_dirty) and arm the persist timer,
  * whatever its state: the next tick writes the record

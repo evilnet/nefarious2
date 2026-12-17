@@ -395,6 +395,7 @@ void relocate_tombstone_marks_changed(struct Channel *chptr) {}
 int bounce_burst_gate_passes(const char *tok) { return 1; }
 int bounce_hold_mark_valid(char mark) { return 0; }
 void bounce_mark_dirty(struct Client *cptr) {}
+void bounce_shown_host_changed(struct Client *cptr) {}
 /* A member's status change is mirrored onto its session's devices:
  * counted, with the member it was for. */
 static int alias_syncs;

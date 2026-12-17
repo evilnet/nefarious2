@@ -232,6 +232,9 @@ static const char *hidden_rule_user;
  * (flag and string) when the rules were last asked; "" for one it did not
  * carry. */
 static char rule_saw[4][HOSTLEN + USERLEN + 2];
+/** The account the client was logged in to when the rules were last
+ * asked; "" when it was not logged in. */
+static char rule_saw_account[ACCOUNTLEN + 1];
 
 int hidden_host_now(struct Client *cptr, char *newhost, char *newuser)
 {
@@ -241,6 +244,8 @@ int hidden_host_now(struct Client *cptr, char *newhost, char *newuser)
   snprintf(rule_saw[1], sizeof(rule_saw[1]), "%s", IsFakeHost(cptr) ? u->fakehost : "");
   snprintf(rule_saw[2], sizeof(rule_saw[2]), "%s", IsCloakHost(cptr) ? u->cloakhost : "");
   snprintf(rule_saw[3], sizeof(rule_saw[3]), "%s", IsCloakIP(cptr) ? u->cloakip : "");
+  snprintf(rule_saw_account, sizeof(rule_saw_account), "%s",
+           IsAccount(cptr) ? u->account : "");
   newuser[0] = '\0';
   if (!IsHiddenHost(cptr) || !hidden_rule_host)
     return 0;
@@ -248,6 +253,22 @@ int hidden_host_now(struct Client *cptr, char *newhost, char *newuser)
   if (hidden_rule_user)
     snprintf(newuser, USERLEN + 1, "%s", hidden_rule_user);
   return 1;
+}
+
+/** s_user.c's cloak.  It is made from the host the client shows and its
+ * connection's own address, so it must be asked for while the client still
+ * shows its real host: what the client showed each time it was asked. */
+static int cloak_asked;
+static char cloak_saw_host[HOSTLEN + 1];
+static char cloak_saw_sock_ip[SOCKIPLEN + 1];
+static struct irc_in_addr cloak_saw_ip;
+
+void user_setcloaked(struct Client *cptr)
+{
+  cloak_asked++;
+  memcpy(&cloak_saw_ip, &cli_ip(cptr), sizeof(cloak_saw_ip));
+  snprintf(cloak_saw_host, sizeof(cloak_saw_host), "%s", cli_user(cptr)->host);
+  snprintf(cloak_saw_sock_ip, sizeof(cloak_saw_sock_ip), "%s", cli_sock_ip(cptr));
 }
 
 static struct Client *inbound;
@@ -516,6 +537,39 @@ static struct Client *fake_client(const char *name, int status,
   return c;
 }
 
+/** list.c and s_user.c, for the one path that makes a client of its own:
+ * the ghost a restore builds from a record.  Refused anywhere else. */
+static int ghosts_allowed;
+
+struct Client *make_client(struct Client *from, int status)
+{
+  if (!ghosts_allowed)
+    fail_msg("make_client called");
+  return fake_client("", status, from);
+}
+
+struct User *make_user(struct Client *cptr)
+{
+  if (!ghosts_allowed)
+    fail_msg("make_user called");
+  cli_user(cptr) = calloc(1, sizeof(struct User));
+  assert_non_null(cli_user(cptr));
+  return cli_user(cptr);
+}
+
+void add_client_to_list(struct Client *cptr)
+{
+  (void)cptr;
+  if (!ghosts_allowed)
+    fail_msg("add_client_to_list called");
+}
+
+void metadata_load_account(struct Client *cptr, const char *account)
+{
+  (void)cptr;
+  (void)account;
+}
+
 /** Another fork server, linked to this one. */
 static struct Client *server_link(const char *name, const char *yxx)
 {
@@ -748,6 +802,12 @@ static int world_setup(void **state)
   max_hold = 3600;
   chghost_on = 0;
   hidden_rule_host = hidden_rule_user = NULL;
+  cloak_asked = 0;
+  cloak_saw_host[0] = '\0';
+  cloak_saw_sock_ip[0] = '\0';
+  memset(&cloak_saw_ip, 0, sizeof(cloak_saw_ip));
+  rule_saw_account[0] = '\0';
+  ghosts_allowed = 0;
   memset(rule_saw, 0, sizeof(rule_saw));
 
   far = server_link("leaf.test", "AC]]]");
@@ -3050,6 +3110,222 @@ static void without_chghost_a_rebound_ghosts_new_face_is_not_told(void **state)
   assert_false(IsBanValid(&chan_member));
 }
 
+/** A ghost as bounce_create_ghost() has it when it gives it its face: the
+ * record's real host, hidden, with a record that kept @a shown as the
+ * host the user showed at its last write. */
+static struct BounceSessionRecord restored_rec;
+
+static struct Client *restored_ghost(const char *shown, const char *real)
+{
+  struct Client *ghost = ghost_with_face("dave", real, real);
+
+  memset(&restored_rec, 0, sizeof(restored_rec));
+  ircd_strncpy(restored_rec.bsr_host, shown, HOSTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_realhost, real, HOSTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_sock_ip, real, SOCKIPLEN + 1);
+  SetHiddenHost(ghost);
+  cloak_asked = 0;
+  nlines = 0;
+  return ghost;
+}
+
+/** The record keeps the host the user showed at its last write; a user
+ * who hid after that write left the real host there.  The restored ghost
+ * is hidden (+x) and shows what the hiding rules give it, never that
+ * host; nobody is told: it is a start. */
+static void a_restored_ghost_never_shows_the_real_host_its_record_kept(void **state)
+{
+  struct Client *ghost = restored_ghost("192.0.2.7", "192.0.2.7");
+
+  (void)state;
+  hidden_rule_host = "dave.users.example";
+  nlogged = 0;
+  restored_face(ghost, &restored_rec);
+  assert_string_equal(cli_user(ghost)->host, "dave.users.example");
+  assert_string_equal(cli_user(ghost)->realhost, "192.0.2.7");
+  assert_true(IsHiddenHost(ghost));
+  assert_int_equal(nlines, 0);
+  /* said once, and as what happened */
+  assert_int_equal(logged_count("kept no hidden host",
+                                "the host the hiding rules give it"), 1);
+  assert_false(was_logged("nothing hides a host here"));
+}
+
+/** A hidden host on record (an account's, a fake host, a sethost, a
+ * cloak) is what the user showed: the ghost shows it again, whatever the
+ * rules would give a client that carries none of those. */
+static void a_restored_ghost_shows_the_hidden_host_its_record_kept(void **state)
+{
+  struct Client *ghost = restored_ghost("vanity.example", "192.0.2.7");
+
+  (void)state;
+  hidden_rule_host = "dave.users.example";
+  nlogged = 0;
+  restored_face(ghost, &restored_rec);
+  assert_string_equal(cli_user(ghost)->host, "vanity.example");
+  assert_string_equal(cli_user(ghost)->realhost, "192.0.2.7");
+  assert_false(was_logged("kept no hidden host"));   /* nothing to say */
+}
+
+/** Under a style that hides nothing the ghost shows its real host, as
+ * every hidden user does there. */
+static void a_restored_ghost_no_rule_hides_shows_its_real_host(void **state)
+{
+  struct Client *ghost = restored_ghost("192.0.2.7", "192.0.2.7");
+
+  (void)state;
+  hidden_rule_host = NULL;
+  restored_face(ghost, &restored_rec);
+  assert_string_equal(cli_user(ghost)->host, "192.0.2.7");
+}
+
+/** The ghost's cloak is made as a registration makes it, from its real
+ * host and its own connection's address -- asked for once, before the
+ * ghost shows anything else: a cloak made later, from a hidden host,
+ * keeps part of an address the user's real host is. */
+static void a_restored_ghosts_cloak_is_made_from_its_real_host(void **state)
+{
+  struct Client *ghost = restored_ghost("vanity.example", "192.0.2.7");
+
+  (void)state;
+  hidden_rule_host = "dave.users.example";
+  restored_face(ghost, &restored_rec);
+  assert_int_equal(cloak_asked, 1);
+  assert_string_equal(cloak_saw_host, "192.0.2.7");
+}
+
+/** A style that hides nothing still answers for a hidden client: with
+ * its real host.  The ghost shows it, as every hidden user does there. */
+static void a_restored_ghost_under_a_style_that_hides_nothing_shows_its_real_host(void **state)
+{
+  struct Client *ghost = restored_ghost("192.0.2.7", "192.0.2.7");
+
+  (void)state;
+  hidden_rule_host = "192.0.2.7";
+  nlogged = 0;
+  restored_face(ghost, &restored_rec);
+  assert_string_equal(cli_user(ghost)->host, "192.0.2.7");
+  /* the log does not claim a hidden host the ghost was not given */
+  assert_int_equal(logged_count("kept no hidden host",
+                                "nothing hides a host here"), 1);
+  assert_false(was_logged("the host the hiding rules give it"));
+}
+
+/** The restore of one ghost, whole (bounce_create_ghost()): by the time
+ * the cloak is made and the hiding rules are asked, the ghost has its
+ * record's real host, last address and account and is hidden -- and what
+ * it shows when it is done is the rules' host, not the real one its
+ * record kept. */
+static void a_ghost_built_from_its_record_is_hidden_from_the_start(void **state)
+{
+  struct Client *ghost;
+
+  (void)state;
+  memset(&restored_rec, 0, sizeof(restored_rec));
+  restored_rec.bsr_version = BOUNCER_DB_VERSION;
+  ircd_strncpy(restored_rec.bsr_account, "xavier", ACCOUNTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_account_name, "xavier", ACCOUNTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_nick, "dave", NICKLEN + 1);
+  ircd_strncpy(restored_rec.bsr_username, "dave", USERLEN + 1);
+  ircd_strncpy(restored_rec.bsr_realhost, "host.isp.test", HOSTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_host, "host.isp.test", HOSTLEN + 1);
+  ircd_strncpy(restored_rec.bsr_sock_ip, "192.0.2.7", SOCKIPLEN + 1);
+  ircd_strncpy(restored_rec.bsr_sockhost, "host.isp.test", HOSTLEN + 1);
+  restored_rec.bsr_ip.in6_16[5] = 0xffff;      /* an address of its own */
+  restored_rec.bsr_ip.in6_16[6] = 0xc000;
+  restored_rec.bsr_ip.in6_16[7] = 0x0207;
+  restored_rec.bsr_created = CurrentTime - 600;
+  hidden_rule_host = "xavier.users.test";
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+
+  ghost = bounce_create_ghost(&restored_rec);
+
+  assert_non_null(ghost);
+  assert_string_equal(cli_name(ghost), "dave");
+  assert_true(IsHiddenHost(ghost));
+  assert_string_equal(cli_user(ghost)->realhost, "host.isp.test");
+  assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
+  assert_int_equal(cloak_asked, 1);
+  assert_string_equal(cloak_saw_host, "host.isp.test");
+  assert_string_equal(cloak_saw_sock_ip, "192.0.2.7");
+  assert_memory_equal(&cloak_saw_ip, &restored_rec.bsr_ip,
+                      sizeof(cloak_saw_ip));
+  assert_string_equal(rule_saw_account, "xavier");
+}
+
+/** What @a s's record keeps after a write now. */
+static const struct BounceSessionRecord *row_written(struct BouncerSession *s)
+{
+  struct stored_row *row;
+
+  assert_int_equal(bounce_session_persist_now(s, 0), 0);
+  row = row_of(s->hs_sessid);
+  assert_non_null(row);
+  return &row->rec;
+}
+
+/** A user of ours in a session, showing @a shown with the real host
+ * @a real, hidden (+x) or not. */
+static struct BouncerSession *session_showing(const char *shown,
+                                              const char *real, int hidden)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+
+  ircd_strncpy(cli_user(dave)->host, shown, HOSTLEN + 1);
+  ircd_strncpy(cli_user(dave)->realhost, real, HOSTLEN + 1);
+  if (hidden)
+    SetHiddenHost(dave);
+  return s;
+}
+
+/** The record keeps the host a hidden user shows: an account's host, a
+ * fake host, a sethost or a cloak, which a restore shows again. */
+static void a_record_keeps_the_host_a_hidden_user_shows(void **state)
+{
+  const struct BounceSessionRecord *rec =
+    row_written(session_showing("vanity.example", "host.isp.test", 1));
+
+  (void)state;
+  assert_string_equal(rec->bsr_host, "vanity.example");
+  assert_string_equal(rec->bsr_realhost, "host.isp.test");
+  assert_int_equal(bounce_record_shown_host_kept(rec), 1);
+}
+
+/** What a user shows unhidden is a real host by definition, and not
+ * always the record's own: a device promoted here shows the host of the
+ * connection it took its face from, on another server; a revive keeps
+ * the name the address had before.  No restore can tell such a host from
+ * a hidden one, so the write never keeps it: the record's shown host is
+ * then its real host, which no restore shows. */
+static void a_record_keeps_no_host_an_unhidden_user_shows(void **state)
+{
+  const struct BounceSessionRecord *rec =
+    row_written(session_showing("other.isp.test", "host.isp.test", 0));
+
+  (void)state;
+  assert_string_equal(rec->bsr_host, "host.isp.test");
+  assert_string_equal(rec->bsr_realhost, "host.isp.test");
+  assert_int_equal(bounce_record_shown_host_kept(rec), 0);
+}
+
+/** The limit of that rule: the write goes by the flag, not by the host.
+ * A device that kept +x over the real host its primary showed (the
+ * primary went -x while the device was attached; the flag does not follow
+ * the face) is written with that host once it is the primary here, and a
+ * restore shows it -- as the user showed it live.  What closes that is
+ * the flag following the face; the record only follows the user. */
+static void a_record_keeps_what_a_user_shows_under_the_hidden_flag(void **state)
+{
+  const struct BounceSessionRecord *rec =
+    row_written(session_showing("other.isp.test", "host.isp.test", 1));
+
+  (void)state;
+  assert_string_equal(rec->bsr_host, "other.isp.test");
+  assert_int_equal(bounce_record_shown_host_kept(rec), 1);
+}
+
 /** A larger attached time heard from another server is part of the
  * record that is saved: the server that holds the session would
  * otherwise come back from a crash with the smaller figure.  A figure
@@ -3144,6 +3420,115 @@ static struct Client *our_device(struct BouncerSession *s, int fd,
   cli_next(c) = GlobalClientList;
   GlobalClientList = c;
   return c;
+}
+
+/** The record keeps the host its primary shows, so a primary of ours
+ * that shows another one (a hide, an unhide, a fake host, a sethost) has
+ * its record written again.  Nothing else marks it: without this a crash
+ * before the next join or part restores the host shown at the last
+ * write, although the user had changed it since. */
+static void a_primary_that_shows_another_host_has_its_record_written_again(void **state)
+{
+  struct BouncerSession *s =
+    session_showing("xavier.users.test", "host.isp.test", 1);
+  struct Client *dave = s->hs_client;
+
+  (void)state;
+  assert_string_equal(row_written(s)->bsr_host, "xavier.users.test");
+  s->hs_dirty = 0;
+
+  ircd_strncpy(cli_user(dave)->host, "vanity.example", HOSTLEN + 1);
+  bounce_shown_host_changed(dave);
+
+  assert_int_equal(s->hs_dirty, 1);
+  assert_string_equal(row_written(s)->bsr_host, "vanity.example");
+}
+
+/** A held ghost's too: a fake host set while nobody is connected is what
+ * the next restore must show. */
+static void a_held_ghost_that_shows_another_host_has_its_record_written_again(void **state)
+{
+  struct BouncerSession *s =
+    session_showing("xavier.users.test", "host.isp.test", 1);
+  struct Client *ghost = s->hs_client;
+
+  (void)state;
+  SetBouncerHold(ghost);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime;
+  s->hs_dirty = 0;
+
+  ircd_strncpy(cli_user(ghost)->host, "vanity.example", HOSTLEN + 1);
+  bounce_shown_host_changed(ghost);
+
+  assert_int_equal(s->hs_dirty, 1);
+  /* written as the held session it is */
+  assert_string_equal(row_written(s)->bsr_host, "vanity.example");
+  assert_int_equal(row_written(s)->bsr_disconnect_time, CurrentTime);
+}
+
+/** Every record that names the client as its primary is written, not the
+ * one a lookup by client prefers: after a split two records of one
+ * account can name one primary, and either can be the one this server
+ * restores. */
+static void every_record_of_a_primary_that_shows_another_host_is_written_again(void **state)
+{
+  struct BouncerSession *s =
+    session_showing("xavier.users.test", "host.isp.test", 1);
+  struct Client *dave = s->hs_client;
+  struct BouncerSession *other = replica_of(dave, "the-other-record");
+
+  (void)state;
+  s->hs_dirty = other->hs_dirty = 0;
+
+  bounce_shown_host_changed(dave);
+
+  assert_int_equal(s->hs_dirty, 1);
+  assert_int_equal(other->hs_dirty, 1);
+}
+
+/** Nor is its own record missed because another record of the account
+ * lists the client as a device: a lookup by client answers with that
+ * one when it comes first. */
+static void a_record_that_lists_the_primary_as_a_device_does_not_hide_its_own(void **state)
+{
+  struct BouncerSession *s =
+    session_showing("xavier.users.test", "host.isp.test", 1);
+  struct Client *dave = s->hs_client;
+  struct Client *peer = remote_user("erin", far, "ACAAB", "xavier");
+  struct BouncerSession *other = replica_of(peer, "the-other-record");
+
+  (void)state;
+  /* replica_of() files the newer record first */
+  ircd_strncpy(other->hs_aliases[0].ba_numeric, numeric_of(dave),
+               sizeof(other->hs_aliases[0].ba_numeric));
+  other->hs_alias_count = 1;
+  client_set_session_id(dave, s->hs_sessid);
+  s->hs_dirty = other->hs_dirty = 0;
+
+  bounce_shown_host_changed(dave);
+
+  assert_int_equal(s->hs_dirty, 1);
+  assert_int_equal(other->hs_dirty, 0);
+}
+
+/** The record holds the primary's face alone: a device that shows another
+ * host, and a user in no session, write nothing. */
+static void a_device_that_shows_another_host_writes_nothing(void **state)
+{
+  struct BouncerSession *s =
+    session_showing("xavier.users.test", "host.isp.test", 1);
+  struct Client *phone = our_device(s, 5, s->hs_client);
+  struct Client *erin = local_user("erin", 6, "erin");
+
+  (void)state;
+  s->hs_dirty = 0;
+
+  ircd_strncpy(cli_user(phone)->host, "vanity.example", HOSTLEN + 1);
+  bounce_shown_host_changed(phone);
+  bounce_shown_host_changed(erin);
+
+  assert_int_equal(s->hs_dirty, 0);
 }
 
 /** What this server knows when a server behind `far` has merged two
@@ -3566,6 +3951,20 @@ int main(void)
     T(a_rebound_ghost_takes_the_sethost_and_fake_host_the_n_names),
     T(a_rebound_ghost_keeps_what_the_n_does_not_name),
     T(without_chghost_a_rebound_ghosts_new_face_is_not_told),
+    T(a_restored_ghost_never_shows_the_real_host_its_record_kept),
+    T(a_restored_ghost_shows_the_hidden_host_its_record_kept),
+    T(a_restored_ghost_no_rule_hides_shows_its_real_host),
+    T(a_restored_ghosts_cloak_is_made_from_its_real_host),
+    T(a_restored_ghost_under_a_style_that_hides_nothing_shows_its_real_host),
+    T(a_ghost_built_from_its_record_is_hidden_from_the_start),
+    T(a_record_keeps_the_host_a_hidden_user_shows),
+    T(a_record_keeps_no_host_an_unhidden_user_shows),
+    T(a_record_keeps_what_a_user_shows_under_the_hidden_flag),
+    T(a_primary_that_shows_another_host_has_its_record_written_again),
+    T(a_held_ghost_that_shows_another_host_has_its_record_written_again),
+    T(every_record_of_a_primary_that_shows_another_host_is_written_again),
+    T(a_record_that_lists_the_primary_as_a_device_does_not_hide_its_own),
+    T(a_device_that_shows_another_host_writes_nothing),
     T(a_larger_total_heard_is_saved),
     T(a_merged_records_larger_total_is_saved),
     T(an_upstream_merge_is_met_as_a_successor),

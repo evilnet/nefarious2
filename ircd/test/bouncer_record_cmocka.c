@@ -436,6 +436,103 @@ static int old_binary_expires(int64_t disconnect_time, int64_t now,
   return now - disconnect_time > max_hold;
 }
 
+/* A record whose user showed @a shown, with the real host @a real and a
+ * last connection from @a sock_ip resolved as @a sockhost. */
+static struct BounceSessionRecord *rec_with_hosts(const char *shown,
+                                                 const char *real,
+                                                 const char *sock_ip,
+                                                 const char *sockhost)
+{
+  struct BounceSessionRecord *r = rec_with(0, 0, 0, 0);
+
+  snprintf(r->bsr_host, sizeof(r->bsr_host), "%s", shown);
+  snprintf(r->bsr_realhost, sizeof(r->bsr_realhost), "%s", real);
+  snprintf(r->bsr_sock_ip, sizeof(r->bsr_sock_ip), "%s", sock_ip);
+  snprintf(r->bsr_sockhost, sizeof(r->bsr_sockhost), "%s", sockhost);
+  return r;
+}
+
+static int shown_host_kept(const char *shown, const char *real,
+                           const char *sock_ip, const char *sockhost)
+{
+  struct BounceSessionRecord *r = rec_with_hosts(shown, real, sock_ip, sockhost);
+  int kept = bounce_record_shown_host_kept(r);
+
+  free(r);
+  return kept;
+}
+
+/* The record keeps the host its user showed at its last write.  A restore
+ * shows that host again only when it is a hidden one: a user who hid
+ * after the write left the real host there. */
+static void test_stored_shown_host_is_kept_only_when_it_hides(void **state)
+{
+  (void)state;
+  /* A hidden form: an account's host, a fake host, a cloak. */
+  assert_int_equal(shown_host_kept("dave.users.example", "host.isp.example",
+                                   "192.0.2.7", "host.isp.example"), 1);
+  assert_int_equal(shown_host_kept("AN-1F2E.isp.example", "192.0.2.7",
+                                   "192.0.2.7", "192.0.2.7"), 1);
+  /* The real host, in any case of letters. */
+  assert_int_equal(shown_host_kept("host.isp.example", "host.isp.example",
+                                   "192.0.2.7", "host.isp.example"), 0);
+  assert_int_equal(shown_host_kept("HOST.ISP.Example", "host.isp.example",
+                                   "192.0.2.7", "host.isp.example"), 0);
+  /* The last connection's address or its resolved name, when the real
+   * host on record is another form of it. */
+  assert_int_equal(shown_host_kept("192.0.2.7", "host.isp.example",
+                                   "192.0.2.7", "host.isp.example"), 0);
+  assert_int_equal(shown_host_kept("host.isp.example", "192.0.2.7",
+                                   "192.0.2.7", "host.isp.example"), 0);
+  /* Nothing stored. */
+  assert_int_equal(shown_host_kept("", "host.isp.example",
+                                   "192.0.2.7", "host.isp.example"), 0);
+}
+
+/* The record lists the addresses the session's earlier connections came
+ * from.  A host the user showed unhidden on one of them is still a real
+ * one after a later connection gave the record another real host. */
+static void test_stored_shown_host_of_an_earlier_connection_is_not_kept(void **state)
+{
+  struct BounceSessionRecord *r =
+    rec_with_hosts("old.isp.example", "new.isp.example", "198.51.100.9",
+                   "new.isp.example");
+
+  (void)state;
+  assert_int_equal(bounce_record_shown_host_kept(r), 1);
+  r->bsr_histcount = 2;
+  snprintf(r->bsr_history[0].bch_ip, sizeof(r->bsr_history[0].bch_ip), "198.51.100.9");
+  snprintf(r->bsr_history[0].bch_host, sizeof(r->bsr_history[0].bch_host), "new.isp.example");
+  snprintf(r->bsr_history[1].bch_ip, sizeof(r->bsr_history[1].bch_ip), "192.0.2.7");
+  snprintf(r->bsr_history[1].bch_host, sizeof(r->bsr_history[1].bch_host), "Old.ISP.example");
+  assert_int_equal(bounce_record_shown_host_kept(r), 0);
+  snprintf(r->bsr_host, sizeof(r->bsr_host), "192.0.2.7");
+  assert_int_equal(bounce_record_shown_host_kept(r), 0);
+  /* Only the entries the count names are read, and never past the array. */
+  r->bsr_histcount = 1;
+  assert_int_equal(bounce_record_shown_host_kept(r), 1);
+  r->bsr_histcount = 60000;
+  assert_int_equal(bounce_record_shown_host_kept(r), 0);
+  free(r);
+}
+
+/* Fields an older or damaged row left without a terminator are compared
+ * inside their own bounds. */
+static void test_stored_shown_host_compare_stays_bounded(void **state)
+{
+  struct BounceSessionRecord *r = rec_with_hosts("", "", "", "");
+
+  (void)state;
+  memset(r->bsr_host, 'a', sizeof(r->bsr_host));
+  memset(r->bsr_realhost, 'a', sizeof(r->bsr_realhost));
+  memset(r->bsr_sock_ip, 'b', sizeof(r->bsr_sock_ip));
+  memset(r->bsr_sockhost, 'c', sizeof(r->bsr_sockhost));
+  assert_int_equal(bounce_record_shown_host_kept(r), 0);
+  r->bsr_realhost[3] = 'z';
+  assert_int_equal(bounce_record_shown_host_kept(r), 1);
+  free(r);
+}
+
 static void test_marker_value_is_pinned(void **state)
 {
   (void)state;
@@ -1038,6 +1135,9 @@ int main(void)
     cmocka_unit_test(test_boot_record_codec),
     cmocka_unit_test(test_alive_record_codec),
     cmocka_unit_test(test_restore_marker_against_an_older_builds_heartbeat),
+    cmocka_unit_test(test_stored_shown_host_is_kept_only_when_it_hides),
+    cmocka_unit_test(test_stored_shown_host_of_an_earlier_connection_is_not_kept),
+    cmocka_unit_test(test_stored_shown_host_compare_stays_bounded),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

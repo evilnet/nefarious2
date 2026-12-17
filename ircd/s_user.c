@@ -2672,6 +2672,8 @@ hide_hostmask(struct Client *cptr)
     ircd_strncpy(cli_user(cptr)->host, newhost, HOSTLEN + 1);
     if (newuser[0] != '\0')
       ircd_strncpy(cli_user(cptr)->username, newuser, USERLEN + 1);
+    /* A session's stored record keeps the host its primary shows. */
+    bounce_shown_host_changed(cptr);
 
     sendcmdto_set_client_msgid(NULL);
   }
@@ -2774,6 +2776,8 @@ unhide_hostmask(struct Client *cptr)
       send_chghost(cptr, cli_user(cptr)->username, cli_user(cptr)->realhost);
 
     ircd_strncpy(cli_user(cptr)->host, cli_user(cptr)->realhost, HOSTLEN + 1);
+    /* A session's stored record keeps the host its primary shows. */
+    bounce_shown_host_changed(cptr);
 
     sendcmdto_set_client_msgid(NULL);
   }

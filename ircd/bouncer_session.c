@@ -433,6 +433,29 @@ void bounce_mark_dirty(struct Client *cptr)
   bounce_session_mark_dirty(session);
 }
 
+/** See include/bouncer_session.h. */
+void bounce_shown_host_changed(struct Client *cptr)
+{
+  struct AccountSessions *as;
+  struct BouncerSession *s;
+
+  if (!cptr || !cli_user(cptr) || !IsAccount(cptr))
+    return;
+  as = bounce_find_by_account(cli_account(cptr));
+  if (!as)
+    return;
+
+  /* Every record that names it as its primary, never the one
+   * bounce_get_session() prefers: that answers with a record which only
+   * lists the client as a device when it comes first, and with one of
+   * two that name it.  Only a primary's own face is in a record.  A held
+   * session is marked too (bounce_mark_dirty() skips it): the tick
+   * writes a held one as it is. */
+  for (s = as->as_sessions; s; s = s->hs_anext)
+    if (s->hs_client == cptr)
+      bounce_session_mark_dirty(s);
+}
+
 /* ---------------------------------------------------------------- */
 /* Hash functions                                                    */
 /* ---------------------------------------------------------------- */
@@ -5494,7 +5517,17 @@ static int bounce_db_write(struct BouncerSession *session, int64_t stamp,
     if (cli_user(ghost)) {
       ircd_strncpy(rec.bsr_username, cli_user(ghost)->username, USERLEN + 1);
       ircd_strncpy(rec.bsr_realhost, cli_user(ghost)->realhost, HOSTLEN + 1);
-      ircd_strncpy(rec.bsr_host, cli_user(ghost)->host, HOSTLEN + 1);
+      /* The shown host is kept only while it hides.  What a user shows
+       * unhidden is a real host, and not always this record's own (a
+       * promoted device shows the host of the connection it took its
+       * face from; a revive keeps the name the address had before): no
+       * restore can tell such a host from a hidden one, and a restore
+       * builds the ghost +x.  The record's real host stands in, which no
+       * restore shows (bounce_record_shown_host_kept()). */
+      ircd_strncpy(rec.bsr_host,
+                   IsHiddenHost(ghost) ? cli_user(ghost)->host
+                                       : cli_user(ghost)->realhost,
+                   HOSTLEN + 1);
       ircd_strncpy(rec.bsr_realname, cli_info(ghost), REALLEN + 1);
     }
     if (IsAccount(ghost)) {
@@ -5907,6 +5940,55 @@ static void bounce_apply_remote_oper_grant(struct Client *cptr,
                                             time_t granted_at,
                                             const char *kc);
 
+/** Give a ghost restored from @a rec the host it shows.  The caller has
+ * set its real host, account, address and +x.
+ *
+ * The record keeps the host the user showed at its last write, and
+ * nothing writes it when that host changes: a user who hid after the
+ * write left a real host there, and the ghost, restored +x, showed it to
+ * every user of this server, held and after its revive.  A write keeps
+ * the shown host only of a hidden user (bounce_db_write()), and stores
+ * the real host in its place otherwise; the stored host is shown again
+ * only when it is not a real one (bounce_record_shown_host_kept(): then
+ * it is an account's host, a fake host, a sethost or a cloak).  Else the
+ * ghost shows what the hiding rules give it now -- its real host under a
+ * style that hides nothing.  Nobody is told: this is a start.
+ *
+ * A record an earlier build wrote can hold a real host that is not its
+ * own (see bounce_db_write()); the compare catches those it can (the
+ * record's last address and its connection history), not all of them.
+ *
+ * The cloak is made first, as a registration makes it (user_setcloaked()
+ * before the hide): from the real host and the ghost's own restored
+ * address.  The record keeps none, and one made later, while the ghost
+ * shows a hidden host, takes an address for a name and keeps part of it.
+ * The ghost has no connection class: the cloak keeps as many parts of a
+ * host name as HOST_HIDING_COMPONENTS says, whatever its class said. */
+static void restored_face(struct Client *ghost,
+                          const struct BounceSessionRecord *rec)
+{
+  struct User *user = cli_user(ghost);
+  char newhost[HOSTLEN + 1];
+  char newuser[USERLEN + 1];
+
+  ircd_strncpy(user->host, user->realhost, HOSTLEN + 1);
+  user_setcloaked(ghost);
+  if (bounce_record_shown_host_kept(rec)) {
+    ircd_strncpy(user->host, rec->bsr_host, HOSTLEN + 1);
+    return;
+  }
+  /* No sethost on a ghost: the rules name no user. */
+  if (hidden_host_now(ghost, newhost, newuser))
+    ircd_strncpy(user->host, newhost, HOSTLEN + 1);
+  log_write(LS_SYSTEM, L_INFO, 0,
+            "bouncer_persist: the record of %s (session %s) kept no "
+            "hidden host: %s",
+            cli_name(ghost), rec->bsr_sessid,
+            0 != ircd_strcmp(user->host, user->realhost)
+              ? "restored with the host the hiding rules give it"
+              : "nothing hides a host here, restored with its real host");
+}
+
 static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
 {
   struct Client *ghost;
@@ -5931,7 +6013,6 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   ircd_strncpy(cli_name(ghost), rec->bsr_nick, NICKLEN + 1);
   ircd_strncpy(user->username, rec->bsr_username, USERLEN + 1);
   ircd_strncpy(user->realhost, rec->bsr_realhost, HOSTLEN + 1);
-  ircd_strncpy(user->host, rec->bsr_host, HOSTLEN + 1);
   ircd_strncpy(cli_info(ghost), rec->bsr_realname, REALLEN + 1);
 
   /* Set account */
@@ -5975,6 +6056,7 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   if (user->account[0])
     metadata_load_account(ghost, user->account);
   SetHiddenHost(ghost);
+  restored_face(ghost, rec);
   SetBouncerHold(ghost);
   /* No socket: its local_clients count is settled (never taken).  Cleared
    * by bounce_revive when a socket attaches. */
@@ -6968,8 +7050,9 @@ int bounce_db_restore(void)
   /* If we migrated any records, persist them in the current form now (v7
    * under the new UUID keys, later versions over their old ones).
    * Otherwise the migrated state is in-memory only: a held session is
-   * never marked dirty, and the eviction pass above deletes every record
-   * that is not the current version whenever anything expired -- one
+   * marked dirty only by a change to it, and the eviction pass above
+   * deletes every record that is not the current version whenever
+   * anything expired -- one
    * more restart before a revive would then lose the session.  A
    * session the restart marker brought back (marked dirty above) is
    * written now too, as the held session it is, with its real time. */
@@ -11395,7 +11478,8 @@ void bounce_free_temp_client(struct Client *temp)
  * The cloak is taken from the N and never computed here: the rules
  * compute a missing one from the client's own connection
  * (user_setcloaked()), and the rebound client's is its server's link by
- * now.  A ghost restored from the store has none of its own.
+ * now.  (A ghost restored from the store carries the cloak its restore
+ * made from its last address; an N that names none leaves it.)
  *
  * The users here who share a channel with it and negotiated chghost get
  * one CHGHOST when the user\@host they know changes, under the one they

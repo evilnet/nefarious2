@@ -250,6 +250,55 @@ int bounce_record_marked(const struct BounceSessionRecord *rec)
   return rec->bsr_disconnect_time == BOUNCE_REC_HELD_AT_RESTART;
 }
 
+/* Whether two fixed-size fields hold the same non-empty string, ASCII
+ * letters compared without case; each is read inside its own bounds. */
+static int br_same(const char *a, size_t alen, const char *b, size_t blen)
+{
+  size_t la = 0, lb = 0, i;
+
+  while (la < alen && a[la])
+    la++;
+  while (lb < blen && b[lb])
+    lb++;
+  if (la == 0 || la != lb)
+    return 0;
+  for (i = 0; i < la; i++) {
+    unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
+
+    if (x >= 'A' && x <= 'Z')
+      x += 'a' - 'A';
+    if (y >= 'A' && y <= 'Z')
+      y += 'a' - 'A';
+    if (x != y)
+      return 0;
+  }
+  return 1;
+}
+#define BR_SAME(a, b) br_same((a), sizeof(a), (b), sizeof(b))
+
+int bounce_record_shown_host_kept(const struct BounceSessionRecord *rec)
+{
+  size_t i, n;
+
+  if (rec->bsr_host[0] == '\0')
+    return 0;
+  if (BR_SAME(rec->bsr_host, rec->bsr_realhost)
+      || BR_SAME(rec->bsr_host, rec->bsr_sock_ip)
+      || BR_SAME(rec->bsr_host, rec->bsr_sockhost))
+    return 0;
+  /* The addresses of the session's earlier connections: a host shown
+   * unhidden on one of them stays on record when a later connection gives
+   * the record another real host. */
+  n = rec->bsr_histcount;
+  if (n > BR_COUNT(BounceSessionRecord, bsr_history))
+    n = BR_COUNT(BounceSessionRecord, bsr_history);
+  for (i = 0; i < n; i++)
+    if (BR_SAME(rec->bsr_host, rec->bsr_history[i].bch_ip)
+        || BR_SAME(rec->bsr_host, rec->bsr_history[i].bch_host))
+      return 0;
+  return 1;
+}
+
 int64_t bounce_record_shutdown_stamp(const struct bounce_stamp_facts *f,
                                      int64_t disconnect_time, int64_t now)
 {
