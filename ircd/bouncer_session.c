@@ -20103,21 +20103,63 @@ void bounce_note_burst_stamp(struct Client *c, struct Client *link, char mark)
   con_burst_stamp(cli_connect(c)) = mark;
 }
 
+/** The mark a refusal pinned for our client @a c toward this
+ * establishment of @a link (bounce_pin_burst_stamp()), or 0. */
+static char burst_pin_for(struct Client *c, struct Client *link)
+{
+  struct Connection *con = cli_connect(c);
+
+  /* The link, and this establishment of it: a Client pointer is reused
+   * by a later link, a serial never. */
+  if (con_burst_pin_link(con) != link || !cli_serv(link)
+      || !con_burst_pin_serial(con)
+      || con_burst_pin_serial(con) != cli_serv(link)->link_serial)
+    return 0;
+  return con_burst_pin(con);
+}
+
+/** See include/bouncer_session.h. */
+void bounce_pin_burst_stamp(struct Client *c, struct Client *link, char mark)
+{
+  if (!c || !link || !MyConnect(c) || !cli_connect(c) || !cli_serv(link))
+    return;
+  /* Only a burst that is still to come can say otherwise. */
+  if (!IsBurstGated(link))
+    return;
+  /* Only a refusal decided as a live primary.  That one a hold undoes:
+   * stated as a ghost, our client loses to the other end's live one,
+   * which we refused.  A refusal decided as a held ghost was against
+   * another held ghost, and that one yields to our client revived as
+   * well: stated as it is, nothing is contradicted, while "held" would
+   * leave the other end holding a session whose user is back. */
+  if (mark != BOUNCE_HOLD_MARK_PRIMARY)
+    return;
+  /* The first refusal stands: the other end decides once. */
+  if (burst_pin_for(c, link))
+    return;
+  con_burst_pin_link(cli_connect(c)) = link;
+  con_burst_pin_serial(cli_connect(c)) = cli_serv(link)->link_serial;
+  con_burst_pin(cli_connect(c)) = mark;
+}
+
 /** See include/bouncer_session.h. */
 char bounce_burst_stamp_for(struct Client *c, struct Client *link)
 {
-  if (!c || !link || !MyConnect(c) || !cli_connect(c))
+  if (!c || !link || !MyConnect(c) || !cli_connect(c) || !cli_serv(link))
     return 0;
-  /* The link, and this establishment of it: a Client pointer is reused
-   * by a later link. */
-  if (cli_burst_stamp_link(c) != link || !cli_serv(link)
+  /* The link is still bursting to us: what its server reads about our
+   * client, for an N of that burst, is what our burst states.  After its
+   * burst it has had our later lines too. */
+  if (!IsBurst(link))
+    return 0;
+  /* Our burst to it is held back and has stated nothing yet: what it
+   * will state, if a refusal fixed that. */
+  if (IsBurstGated(link))
+    return burst_pin_for(c, link);
+  /* Our burst went out.  The link, and this establishment of it: a
+   * Client pointer is reused by a later link. */
+  if (cli_burst_stamp_link(c) != link
       || cli_burst_stamp_serial(c) != cli_serv(link)->link_serial)
-    return 0;
-  /* Our burst to the link went out (it is not gated: a gated link has had
-   * no N from us this time, and the record is an older link's), and the
-   * link is still bursting to us: what its server read about our client
-   * is what we stamped then. */
-  if (!IsBurst(link) || IsBurstGated(link))
     return 0;
   return cli_burst_stamp(c);
 }
@@ -20127,9 +20169,23 @@ char bounce_set_burst_n_hint(struct Client *acptr, struct Client *link)
 {
   char mark = bounce_set_n_sessid_hint(acptr);
 
-  if (!acptr || !link || !IsUser(acptr) || !cli_user(acptr)
-      || MyConnect(acptr))
-    return mark;      /* ours: stamped above, kept by the caller */
+  if (!acptr || !link || !IsUser(acptr) || !cli_user(acptr))
+    return mark;
+  if (MyConnect(acptr)) {
+    /* Ours: stamped above, kept by the caller.  We kept it, as a live
+     * primary, against an N of this link while this burst was held back:
+     * the burst states what that was decided from, not the ghost the
+     * client has become since (bounce_pin_burst_stamp()).  Only for a
+     * held ghost: a client that left its session's primary slot
+     * meanwhile is stated as it is. */
+    char pin = cli_connect(acptr) ? burst_pin_for(acptr, link) : 0;
+
+    if (pin && pin != mark && mark == BOUNCE_HOLD_MARK_HELD) {
+      sendcmdto_set_s2s_held(pin);
+      mark = pin;
+    }
+    return mark;
+  }
   /* Another server's: this establishment of the link meets it by our
    * burst.  A serial is never used twice. */
   cli_user(acptr)->burst_intro_serial =

@@ -877,7 +877,14 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       switch (action) {
       case BNA_REFUSE:
         /* We keep: refuse the incoming N.  The peer reaches the
-         * complementary verdict and yields on its side. */
+         * complementary verdict and yields on its side -- from the mark
+         * our burst states for our client.  A burst that is still held
+         * back has stated nothing: where we decided as a live primary it
+         * will say so, even if our client's socket drops before the gate
+         * opens (bounce_pin_burst_stamp(), which keeps no other mark). */
+        if (!snapshot && IsBurstGated(cptr))
+          bounce_pin_burst_stamp(acptr, cptr,
+                                 bounce_hold_stamp(ours.held, ours_primary));
         return 0;
 
       case BNA_RETIRE:

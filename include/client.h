@@ -625,6 +625,9 @@ struct Connection
   struct Client*      con_burst_stamp_link; /**< Local client: the server link our last burst N for it went to with a hold mark (compared only, never dereferenced) */
   char                con_burst_stamp; /**< Local client: the hold mark (BOUNCE_HOLD_MARK_*) that N carried, 0 when none */
   unsigned long       con_burst_stamp_serial; /**< Local client: that link's link_serial when the N went (struct Server) */
+  struct Client*      con_burst_pin_link; /**< Local client: the gated server link whose N for our nick we refused (compared only, never dereferenced) */
+  char                con_burst_pin; /**< Local client: BOUNCE_HOLD_MARK_PRIMARY when that refusal was decided as a live primary, which our burst to the link then states; 0 when none */
+  unsigned long       con_burst_pin_serial; /**< Local client: that link's link_serial at the refusal (struct Server) */
   char                con_s2s_batch_id[32]; /**< Active S2S batch ID from server */
   char                con_s2s_batch_type[16]; /**< Active S2S batch type (netjoin, netsplit) */
   unsigned char       con_pre_away;   /**< Pre-registration away state: 0=none, 1=away, 2=away-star */
@@ -1409,6 +1412,12 @@ struct Client {
 #define con_burst_stamp(con)     ((con)->con_burst_stamp)
 /** Get the link incarnation the burst stamp was recorded for. */
 #define con_burst_stamp_serial(con) ((con)->con_burst_stamp_serial)
+/** Get the gated link whose N for this local client's nick was refused. */
+#define con_burst_pin_link(con)  ((con)->con_burst_pin_link)
+/** Get the hold mark that refusal was decided from. */
+#define con_burst_pin(con)       ((con)->con_burst_pin)
+/** Get the link incarnation the refusal was pinned for. */
+#define con_burst_pin_serial(con) ((con)->con_burst_pin_serial)
 /** Get the S2S batch ID from server. */
 #define con_s2s_batch_id(con)	((con)->con_s2s_batch_id)
 /** Get the S2S batch type from server. */

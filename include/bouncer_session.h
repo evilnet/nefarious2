@@ -1699,17 +1699,51 @@ extern void bounce_note_burst_stamp(struct Client *c, struct Client *link,
                                     char mark);
 
 /** The hold mark our burst N for our client @a c carried to @a link,
- * while that link is still bursting to us and was not gated: the facts
- * its server reads about @a c for a same-nick verdict on the N it sends
- * us.  0 when not known (no such N, another link's, a gated link, the
- * link's burst over): the caller reads @a c as it is now. */
+ * while that link is still bursting to us: the facts its server reads
+ * about @a c for a same-nick verdict on the N it sends us.  While our
+ * burst to the link is still held back (gated) it has carried nothing
+ * yet: then this is the mark a refusal pinned
+ * (bounce_pin_burst_stamp()), which the burst will state.  0 when not
+ * known (no such N and nothing pinned, another link's, the link's burst
+ * over): the caller reads @a c as it is now. */
 extern char bounce_burst_stamp_for(struct Client *c, struct Client *link);
+
+/** We keep our client @a c against an N from @a link while our own burst
+ * to that link is still held back (gated), deciding from @a mark: pin
+ * it.
+ *
+ * The server behind the link will read @a c from the mark our burst
+ * states, when the gate opens, and decide the same meeting on its side.
+ * It yields only if it reads what we decided from.  Between the refusal
+ * and the burst @a c's socket can drop: stated as the held ghost it is
+ * by then, it loses to the other end's live client, which keeps too, and
+ * each side has a client the other does not.  So the burst states the
+ * pinned mark (bounce_set_burst_n_hint()), and until then any other N of
+ * that link is decided from it too (bounce_burst_stamp_for()).
+ *
+ * Kept only for a client of ours, a link that is gated, and a refusal
+ * decided as a live primary (BOUNCE_HOLD_MARK_PRIMARY); the first one of
+ * an establishment of the link stands.  A refusal decided as a held
+ * ghost is not kept: it was against another held ghost, which yields to
+ * our client revived as well, so the burst states that client as it is
+ * -- a mark that still said "held" would leave the other end holding a
+ * session whose user is back.
+ *
+ * @param[in] c    Our client, kept.
+ * @param[in] link The gated server link the refused N came over.
+ * @param[in] mark The hold mark (BOUNCE_HOLD_MARK_*) we decided from.
+ */
+extern void bounce_pin_burst_stamp(struct Client *c, struct Client *link,
+                                   char mark);
 
 /** Stage the session id (,S) and the hold mark (,H) for the N a link
  * burst to @a link sends for @a acptr: bounce_set_n_sessid_hint().
  *
  * A client of ours: the caller keeps the mark staged
- * (bounce_note_burst_stamp()).  A client of another server gets no mark
+ * (bounce_note_burst_stamp()); where we kept it as a live primary
+ * against an N of this link while this burst was held back, and it is a
+ * held ghost by now, the mark staged is the live one that was decided
+ * from (bounce_pin_burst_stamp()).  A client of another server gets no mark
  * -- only its own server knows its state, and what that server stamped
  * at its N is not known now -- and the server on @a link reads it as a
  * client nobody vouches for.  What is kept for it is that this

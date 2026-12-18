@@ -5590,6 +5590,185 @@ static void a_burst_states_the_session_id_and_no_mark_for_another_servers_client
   (void)state;
 }
 
+/** A link our burst to is held back (gated), marks trusted both ways,
+ * and frank: a live primary of ours with a session. */
+static struct Client *a_gated_link_and_frank(struct Client **frank,
+                                             struct BouncerSession **s)
+{
+  struct Client *link;
+
+  p10_tags_on = 1;
+  link = server_link("third.test", "AE]]]");
+  marks_trusted_on(link);
+  cli_serv(link)->link_serial = 7;
+  SetBurst(link);
+  SetBurstGated(link);
+  *frank = local_user("frank", 4, "frank");
+  *s = session_of(*frank);
+  staged_sessid[0] = '\0';
+  staged_held = 0;
+  return link;
+}
+
+/** The socket of @a c drops: its session holds it as a ghost. */
+static void its_socket_drops(struct Client *c, struct BouncerSession *s)
+{
+  LocalClientArray[4] = NULL;
+  cli_fd(c) = -1;
+  SetBouncerHold(c);
+  s->hs_state = BOUNCE_HOLDING;
+  s->hs_disconnect_time = CurrentTime - 60;
+}
+
+/** A server that keeps its client against an N while its own burst to
+ * that link is held back has decided from the client as it was then, and
+ * its burst has said nothing yet.  Where it decided as a live primary,
+ * that is what the burst states although the client's socket has dropped
+ * since: the other end reads that mark and decides the same meeting from
+ * the same state.  (Stated as it is by then -- a held ghost -- the other
+ * end's live client would keep too, and each side would have a client
+ * the other does not.) */
+static void a_refusal_behind_a_gate_is_what_the_burst_states(void **state)
+{
+  struct Client *frank, *link;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_PRIMARY);
+
+  its_socket_drops(frank, s);
+  ClearBurstGated(link);             /* the gate opens: our burst goes out */
+  assert_int_equal(bounce_set_burst_n_hint(frank, link),
+                   BOUNCE_HOLD_MARK_PRIMARY);
+  assert_int_equal(staged_held, BOUNCE_HOLD_MARK_PRIMARY);
+  assert_string_equal(staged_sessid, s->hs_sessid);
+}
+
+/** The other way round is not kept: refused as a held ghost, revived
+ * before the burst, the client is stated as the live primary it is.  A
+ * ghost keeps only against another held ghost, and that one yields to a
+ * live primary as well, so nothing is contradicted -- while a mark that
+ * still said "held" would leave the other server holding, as a held
+ * session, one whose user is back. */
+static void a_refusal_as_a_held_ghost_is_not_kept(void **state)
+{
+  struct Client *frank, *link;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+  its_socket_drops(frank, s);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_HELD);
+  assert_int_equal(bounce_burst_stamp_for(frank, link), 0);
+
+  ClearBouncerHold(frank);           /* the user is back */
+  s->hs_state = BOUNCE_ACTIVE;
+  ClearBurstGated(link);
+  assert_int_equal(bounce_set_burst_n_hint(frank, link),
+                   BOUNCE_HOLD_MARK_PRIMARY);
+  assert_int_equal(staged_held, BOUNCE_HOLD_MARK_PRIMARY);
+}
+
+/** With nothing refused the burst states the client as it is when the
+ * burst goes out, as before. */
+static void without_a_refusal_a_gated_burst_states_the_client_as_it_is(void **state)
+{
+  struct Client *frank, *link;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+  assert_int_equal(bounce_burst_stamp_for(frank, link), 0);
+  its_socket_drops(frank, s);
+  assert_int_equal(bounce_burst_stamp_for(frank, link), 0);
+  ClearBurstGated(link);
+  assert_int_equal(bounce_set_burst_n_hint(frank, link),
+                   BOUNCE_HOLD_MARK_HELD);
+  assert_int_equal(staged_held, BOUNCE_HOLD_MARK_HELD);
+}
+
+/** While the gate holds, the refusal is what this server decides from
+ * for any other N of that link too -- and the first refusal stands. */
+static void a_refusal_behind_a_gate_decides_the_gates_other_ns_too(void **state)
+{
+  struct Client *frank, *link;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_PRIMARY);
+  its_socket_drops(frank, s);
+  assert_int_equal(bounce_burst_stamp_for(frank, link),
+                   BOUNCE_HOLD_MARK_PRIMARY);
+
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_HELD);
+  assert_int_equal(bounce_burst_stamp_for(frank, link),
+                   BOUNCE_HOLD_MARK_PRIMARY);
+
+  /* once the burst went out it is the burst's own mark that is read,
+   * and that is the same one */
+  ClearBurstGated(link);
+  bounce_note_burst_stamp(frank, link, bounce_set_burst_n_hint(frank, link));
+  assert_int_equal(bounce_burst_stamp_for(frank, link),
+                   BOUNCE_HOLD_MARK_PRIMARY);
+}
+
+/** A refusal is one link's, and one establishment of it. */
+static void a_refusal_behind_a_gate_is_one_links_and_one_establishments(void **state)
+{
+  struct Client *frank, *link, *fourth;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_PRIMARY);
+  its_socket_drops(frank, s);
+
+  /* another link, gated too */
+  fourth = server_link("fourth.test", "AF]]]");
+  marks_trusted_on(fourth);
+  cli_serv(fourth)->link_serial = 9;
+  SetBurst(fourth);
+  SetBurstGated(fourth);
+  assert_int_equal(bounce_burst_stamp_for(frank, fourth), 0);
+  ClearBurstGated(fourth);
+  assert_int_equal(bounce_set_burst_n_hint(frank, fourth),
+                   BOUNCE_HOLD_MARK_HELD);
+
+  /* the same link, linked again */
+  cli_serv(link)->link_serial = 8;
+  assert_int_equal(bounce_burst_stamp_for(frank, link), 0);
+  ClearBurstGated(link);
+  assert_int_equal(bounce_set_burst_n_hint(frank, link),
+                   BOUNCE_HOLD_MARK_HELD);
+}
+
+/** Only a refusal behind a gate, of a client of ours, decided as a live
+ * primary, is kept: nothing else has a burst still to come that could
+ * contradict it. */
+static void only_a_gated_refusal_of_our_own_member_is_kept(void **state)
+{
+  struct Client *frank, *link, *theirs;
+  struct BouncerSession *s;
+
+  link = a_gated_link_and_frank(&frank, &s);
+
+  /* no mark, a mark that is none, a login in no session, a held ghost */
+  bounce_pin_burst_stamp(frank, link, 0);
+  bounce_pin_burst_stamp(frank, link, 'x');
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_OUTSIDER);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_HELD);
+  assert_int_equal(bounce_burst_stamp_for(frank, link), 0);
+
+  /* a client of another server: its own server's to state */
+  theirs = remote_user("gina", far, "ACAAC", "gina");
+  bounce_pin_burst_stamp(theirs, link, BOUNCE_HOLD_MARK_PRIMARY);
+  assert_int_equal(bounce_burst_stamp_for(theirs, link), 0);
+
+  /* a link that is not gated has had our burst: nothing to pin */
+  ClearBurstGated(link);
+  bounce_pin_burst_stamp(frank, link, BOUNCE_HOLD_MARK_PRIMARY);
+  its_socket_drops(frank, s);
+  assert_int_equal(bounce_set_burst_n_hint(frank, link),
+                   BOUNCE_HOLD_MARK_HELD);
+}
+
 /** The decline is only for a client our burst to that link introduced:
  * then the link's server met it during its own burst, and decided from
  * the hold mark its burst stated for its client -- the mark we read on
@@ -6147,6 +6326,12 @@ int main(void)
     T(a_merged_records_larger_total_is_saved),
     T(an_upstream_merge_is_met_as_a_successor),
     T(an_unmarked_merge_at_equal_nick_times_is_met_as_a_successor),
+    T(a_refusal_behind_a_gate_is_what_the_burst_states),
+    T(a_refusal_as_a_held_ghost_is_not_kept),
+    T(without_a_refusal_a_gated_burst_states_the_client_as_it_is),
+    T(a_refusal_behind_a_gate_decides_the_gates_other_ns_too),
+    T(a_refusal_behind_a_gate_is_one_links_and_one_establishments),
+    T(only_a_gated_refusal_of_our_own_member_is_kept),
     T(the_server_between_declines_the_n_its_client_keeps_against),
     T(the_server_between_leaves_a_relayed_n_to_the_classic_rules),
     T(the_server_between_declines_only_at_one_nick_time),
