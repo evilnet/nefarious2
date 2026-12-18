@@ -805,6 +805,13 @@ struct BouncerSession {
   int hs_end_noted;
   enum bounce_member_end hs_end_note_how;
   char hs_end_note_reason[TOPICLEN + 1];
+  /** Memory only: the numeric (full YYXXX) this record's primary had
+   * before the handover that made the client in the slot its primary --
+   * a promotion made here, or a BX P applied; "" when the primary came
+   * any other way.  A device's server that had not read the handover
+   * yet still names that numeric in its BX C: bxc_renumbered_primary()
+   * reads such a line as naming the primary the session has now. */
+  char hs_renumbered_from[6];
   /** Memory only, on the device's server: a BX P named as the session's
    * new face a device that had already left here (its exit crossed the
    * promote).  The old face, the primary, is kept until the holder

@@ -10040,6 +10040,11 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
      * it (bounce_bse_action()). */
     handoff_set(session, MyConnect(alias) ? NULL : winner_numeric);
     session->hs_client = alias;
+    /* A device's server that has not read the BX P below yet still names
+     * the old primary in its BX C (bxc_renumbered_primary()).  A split's
+     * promote has no old primary here: its server left with it. */
+    ircd_strncpy(session->hs_renumbered_from, old_primary ? old_numeric : "",
+                 sizeof(session->hs_renumbered_from));
     /* The promoted face shows what the session's face showed: no line, no
      * aggregation (no recompute at a promote, user 2026-11-07). */
     face_keeps_shown_away(session, old_primary, alias);
@@ -16177,6 +16182,10 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
        * Without this, the session stays HOLDING on remote replicas and
        * exit_one_client destroys it instead of re-holding on disconnect. */
       bsess->hs_state = BOUNCE_ACTIVE;
+      /* A device's server that has not read this line yet still names
+       * the old primary in its BX C (bxc_renumbered_primary()). */
+      ircd_strncpy(bsess->hs_renumbered_from, old_numeric,
+                   sizeof(bsess->hs_renumbered_from));
       /* A promotion is never activity: the later of our copy of the
        * session's clock and the promoted device's.  On the new holder
        * (our connection) the promoter's rule, a face's clock never 0;
@@ -17105,6 +17114,38 @@ static void bounce_device_filed_restate(struct BouncerSession *session,
     bounce_emit_hold_inputs(session);
 }
 
+/** A BX C names @a numeric, which no client here has, as its primary:
+ * is it the numeric the primary of the session it names (@a account,
+ * @a sessid) had before a handover we applied (BX P; a promotion of our
+ * own)?  A device's server announces its devices under the primary it
+ * knows, and a line it sent before it read the handover names the old
+ * one: a device attaching while its primary's exit promotes another;
+ * the further devices of a copy whose first device made a held ghost's
+ * server move the session to it, announced right behind the first.
+ * Without this the line files nothing, here and on every server it is
+ * passed on to, and nothing names the device again: its own server
+ * re-points it without a line when it reads the handover.  Its lines
+ * are dropped where it is unknown, and its promotion there is an
+ * unknown numeric.
+ * @return The primary the session has now, or NULL: no such session
+ * here, another numeric, or nobody in the slot. */
+static struct Client *bxc_renumbered_primary(const char *account,
+                                             const char *sessid,
+                                             const char *numeric)
+{
+  struct BouncerSession *s = bounce_find_by_token_sessid(account, sessid);
+  struct Client *p;
+
+  if (!s || !s->hs_renumbered_from[0]
+      || 0 != strcmp(s->hs_renumbered_from, numeric))
+    return NULL;
+  p = s->hs_client;
+  if (!p || !IsUser(p) || !cli_user(p) || !cli_user(p)->server
+      || IsBouncerAlias(p))
+    return NULL;
+  return p;
+}
+
 static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
                                int parc, char *parv[])
 {
@@ -17124,6 +17165,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   char *chan_name;
   char *chan_tok;
   char convert_reason[NICKLEN + 32];
+  char renumbered[6];
   int refiled = 0;
 
   if (parc < 7)
@@ -17174,7 +17216,22 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
     if (relay_left_announced(cptr, primary_numeric, alias_numeric, account,
                              sessid))
       return 0;
-    goto forward;
+    /* A line sent before its server read the handover that renumbered
+     * the session's primary: it names the primary the session has now.
+     * Passed on naming that one -- every server the line goes on to
+     * read the handover before it (it came from one of them, or we
+     * passed it on to them when we applied it). */
+    primary = bxc_renumbered_primary(account, sessid, primary_numeric);
+    if (!primary)
+      goto forward;
+    ircd_snprintf(0, renumbered, sizeof(renumbered), "%s%s",
+                  cli_yxx(cli_user(primary)->server), cli_yxx(primary));
+    log_write(LS_USER, L_INFO, 0, "BX C: %s names %s as the primary of %s "
+              "in %s's session %s, the numeric its primary had before the "
+              "session was handed to %s (%s): read as naming that",
+              cli_name(sptr), primary_numeric, alias_numeric, account,
+              sessid, renumbered, cli_name(primary));
+    primary_numeric = renumbered;
   }
 
   /* Find the server that hosts the alias (from the 2-char numeric prefix) */

@@ -6544,17 +6544,20 @@ static void a_device_announced_after_the_declined_one_was_filed_is_ended_too(voi
 
 /** Not when the session went to the declined copy's side meanwhile.  The
  * declined client's line was read in time and made it the kept client's
- * device; then the kept client handed the session to that device (its
- * server had no other, or split away and we promoted it ourselves).  The
- * session lives on behind the link, known here and agreed on.  A KILL of
- * one of its devices ends the whole session at the server of its primary
- * (a device's KILL is its session's there), so the line for a late
- * device of that copy ends nobody: it is what it always was, passed on,
- * and the device stays unknown here. */
-static void a_late_device_does_not_end_a_session_that_went_to_its_side(void **state)
+ * device; then the kept client handed the session to that device (it was
+ * held by then and its server moved the session, it had no other
+ * device, or its server split away and we promoted it ourselves).  The session lives on behind the link, known here and
+ * agreed on.  A KILL of one of its devices ends the whole session at the
+ * server of its primary (a device's KILL is its session's there), so the
+ * line for a late device of that copy ends nobody.  It names the numeric
+ * the session's primary had before the handover: it is read as naming
+ * the primary the session has now, the device is filed under it, and
+ * the line is passed on naming it -- every server it goes to has read
+ * the handover before it. */
+static void a_late_device_of_a_session_that_went_to_its_side_is_filed_under_its_new_primary(void **state)
 {
   struct two_copies w;
-  struct Client *dev;
+  struct Client *dev, *late;
   int before;
 
   (void)state;
@@ -6563,7 +6566,6 @@ static void a_late_device_does_not_end_a_session_that_went_to_its_side(void **st
   ghosts_allowed = 1;
   session_stubs_allow = 1;
   deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
-  ghosts_allowed = 0;
   dev = findNUser("AEAAB");
   assert_non_null(dev);
 
@@ -6575,10 +6577,75 @@ static void a_late_device_does_not_end_a_session_that_went_to_its_side(void **st
 
   deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
   assert_int_equal(line_starts("one:third.test D "), 0);
-  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
-  assert_int_equal(nlines, before + 1);
-  assert_null(findNUser("AEAAC"));
+  late = findNUser("AEAAC");
+  assert_non_null(late);
+  assert_true(IsBouncerAlias(late));
+  assert_ptr_equal(cli_user(late)->alias_primary, dev);
   assert_ptr_equal(w.record->hs_client, dev);
+  /* passed on naming the primary the session has now, and only so */
+  assert_int_equal(line_starts("v3 BX C AEAAB AEAAC xavier " SID), 1);
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC"), 0);
+  assert_true(nlines > before);
+
+  /* Only the numeric the handover renumbered: another one we do not
+   * have is what it always was, passed on as it came, and files
+   * nothing. */
+  deliver_bx(w.third, "C ACAAZ AEAAD xavier " SID " + default :");
+  assert_null(findNUser("AEAAD"));
+  assert_int_equal(line_starts("v3 BX C ACAAZ AEAAD xavier " SID), 1);
+  ghosts_allowed = 0;
+}
+
+/** The same on the server that made the handover itself: a device of
+ * another server is promoted here in our primary's place (a session
+ * move at a held ghost, a primary that left), and that server's line
+ * for the copy's next device, sent before it read the promotion, still
+ * names our old primary.  It is filed under the promoted device. */
+static void a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the_promoted_one(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = remote_user("phone", far, "ACAAC", "xavier");
+  struct Client *late;
+  char was[8], line[160], sent[160];
+
+  (void)state;
+  make_device(s, phone, dave);
+  ircd_strncpy(was, numeric_of(dave), sizeof(was));
+  session_stubs_allow = 1;
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+  assert_ptr_equal(s->hs_client, phone);
+  /* the old primary has left */
+  RemoveYXXClient(&me, cli_yxx(dave));
+  nlines = 0;
+  ghosts_allowed = 1;
+
+  ircd_snprintf(0, line, sizeof(line), "C %s ACAAD xavier %s + default :",
+                was, s->hs_sessid);
+  deliver_bx(far, "%s", line);
+  ghosts_allowed = 0;
+
+  late = findNUser("ACAAD");
+  assert_non_null(late);
+  assert_true(IsBouncerAlias(late));
+  assert_ptr_equal(cli_user(late)->alias_primary, phone);
+  ircd_snprintf(0, sent, sizeof(sent), "v3 BX C ACAAC ACAAD xavier %s",
+                s->hs_sessid);
+  assert_int_equal(line_starts(sent), 1);
+  ircd_snprintf(0, sent, sizeof(sent), "v3 BX C %s ACAAD", was);
+  assert_int_equal(line_starts(sent), 0);
+
+  /* Only for the session the line names: the same numeric under another
+   * session id files nothing, and is passed on as it came. */
+  ghosts_allowed = 1;
+  ircd_snprintf(0, line, sizeof(line),
+                "C %s ACAAE xavier 0193a5b7c2d17e4f8a6b3d + default :", was);
+  deliver_bx(far, "%s", line);
+  ghosts_allowed = 0;
+  assert_null(findNUser("ACAAE"));
+  ircd_snprintf(0, sent, sizeof(sent),
+                "v3 BX C %s ACAAE xavier 0193a5b7c2d17e4f8a6b3d", was);
+  assert_int_equal(line_starts(sent), 1);
 }
 
 /** The same when the session's primary is on a server behind the link's:
@@ -6886,7 +6953,8 @@ int main(void)
     T(a_rebind_told_for_the_kept_client_ends_nothing_and_keeps_the_note),
     T(a_device_announced_under_a_kept_client_that_left_is_ended_too),
     T(a_device_announced_after_the_declined_one_was_filed_is_ended_too),
-    T(a_late_device_does_not_end_a_session_that_went_to_its_side),
+    T(a_late_device_of_a_session_that_went_to_its_side_is_filed_under_its_new_primary),
+    T(a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the_promoted_one),
     T(a_late_device_does_not_end_a_session_whose_primary_is_behind_the_link),
     T(a_device_announced_after_its_servers_pong_is_not_ended),
     T(only_the_declined_copys_own_announcements_are_answered),
