@@ -3818,17 +3818,47 @@ It reaches the fork servers in three ships.  Fork servers are upgraded
 one at a time, so each ship works beside a neighbour one ship behind it,
 and each needs every fork server to run the one before it:
 
- 1. Ship 1 (this build) answers both forms of the request: the old one
+ 1. Ship 1 answers both forms of the request: the old one
     (bare account names) exactly as before, the new one (from a ship-2
     server) a page at a time.  It still asks in the old form and still
     sends every key in the link burst.  Toward a server without ship 1
     nothing changes.
- 2. Ship 2, once every fork server runs ship 1: a server asks with
-    fingerprints and follows the pages.  It still sends every key in the
-    link burst, and still answers the old form.
+ 2. Ship 2 (this build), once every fork server runs ship 1: a server
+    asks with fingerprints and follows the pages.  It still sends every
+    key in the link burst, and still answers the old form.  A fork server
+    without ship 1 cannot read its requests: it answers none of them (and
+    logs each as malformed), so the catch-up from it stops until it is
+    upgraded.  Do not run ship 2 beside one.
  3. Ship 3, once every fork server runs ship 2: the link burst leaves out
     a logged-in user's keys that count against METADATA_MAX_KEYS, and
     the catch-up brings them; the old form is removed.
+
+How ship 2 asks.  An attach pull, a pull back and the end-of-burst
+sweep send each account with its fingerprint, the sweep eight accounts
+to a request (an account name the new form cannot carry, which no X3
+account name is, is asked by name, alone).  An account with more stored
+rows than a fingerprint covers (4096), or one the store fails to read,
+is asked with the fingerprint of an empty account, so a server that
+holds rows of it sends them all.  When an answer says more rows remain
+("MD +"), the next page is asked for, rows only, from the key it names:
+at once for an attach pull or a pull back, and for the sweep one page at
+a time before its next batch, so it still has one request out.  Such a
+mark is followed only when it answers a request of this server's own:
+for the sweep, the request out, an account that request asked, and only
+once; for an attach pull or a pull back, an account asked of that link
+within the last 60 seconds (the server remembers the last 64 it paged
+per link).  And only when its key comes after the one asked from: a
+server that names the same key again, or an earlier one, ends the
+paging instead of holding the sweep.  Any other is dropped and logged as
+"metadata sync: "MD + ..." from <server> dropped (<why>)", at most once
+per link every 30 seconds.  One account's paging asks at most 64 pages
+(8192 rows) of a link in a turn, then waits its next turn and goes on
+from where it stopped: in the sweep, once every other account was asked;
+after an attach pull or a pull back, at the account's next one (which
+then asks for the rest, rows only, rather than with a fingerprint).  The
+log says when an account is paged ("account <name> differs - paging
+it"), when its turn ends and when it goes on, and the sweep's last line
+counts its pages.
 
 Which form a request is in is told from its first item (up to the
 first comma) and its scope.  A first item without '=' is the old form.
@@ -3843,7 +3873,7 @@ reads otherwise than an older one: a scope-R request for a single
 account whose name looks like "x=+key" (15 bytes or fewer) is read as a
 continuation for account "x".  It is answered with x's rows after "key"
 (none without a store), "MD + <seq> x <last key>" when more remain, and
-"MD ."; if x's CLEAR floor is in force, an old-form pull of x back
+"MD ."; if x's CLEAR floor is in force, a pull of x back
 follows.  An older asker takes x's rows as it takes any, drops the
 "MD +" without a word (it reads it as a line of the nick form whose key,
 a sequence number, is not a valid key), and its pull ends at the "MD .";

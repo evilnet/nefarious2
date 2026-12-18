@@ -173,6 +173,8 @@ int mdsync_floor_receive(struct Client *c, struct Client *s, char sigil, const c
 static int limit_notices;
 void mdsync_limit_notice(struct Client *l, const char *t, const char *k, const char *w) { limit_notices++; }
 void mdsync_on_pull_end(struct Client *l, unsigned long s) { never("mdsync_on_pull_end"); }
+void mdsync_on_pull_more(struct Client *l, unsigned long s, const char *a,
+                         const char *k) { never("mdsync_on_pull_more"); }
 void mdsync_session_miss_notice(struct Client *l, struct Client *s, const char *t,
                                 const char *k, size_t a, size_t b) { never("mdsync_session_miss_notice"); }
 int metadata_account_count_keys(const char *a, int l) { never("metadata_account_count_keys"); return 0; }

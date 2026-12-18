@@ -3122,6 +3122,56 @@ static int ms_metadata_pull_end(struct Client *cptr, struct Client *sptr,
   return 0;
 }
 
+/** MD +: ship 2, in an answer to a pull in the fingerprinted form, "more
+ * rows of this account remain after this key": "MD + <seq> <acct> <key>".
+ * Hop-local like "MD ?" and "MD ." (ms_metadata_pull), so taken only from
+ * a direct server link.  The sequence number is parsed as
+ * ms_metadata_pull_end parses its own; a line short of a field, or with a
+ * bad number, is dropped at L_DEBUG.  mdsync_on_pull_more() checks the
+ * rest and asks for the next page.  A server before ship 2 read this line
+ * as one of the nick form and dropped it.
+ * @param[in] cptr The link whose answer this is (must equal @a sptr).
+ */
+static int ms_metadata_pull_more(struct Client *cptr, struct Client *sptr,
+                                 int parc, char *parv[])
+{
+  const char *p;
+  unsigned long seq = 0;
+
+  if (!MyConnect(cptr) || sptr != cptr || !IsServer(sptr))
+    return 0;
+
+  if (parc < 5 || !parv[2] || !parv[2][0] || !parv[3] || !parv[4]) {
+    log_write(LS_SYSTEM, L_DEBUG, 0,
+              "ms_metadata: more-remains mark from %C short of a field - "
+              "ignored", sptr);
+    return 0;
+  }
+
+  for (p = parv[2]; *p; p++) {
+    unsigned long d;
+
+    if (*p < '0' || *p > '9') {
+      log_write(LS_SYSTEM, L_DEBUG, 0,
+                "ms_metadata: more-remains mark from %C has a malformed "
+                "sequence number '%s' - ignored", sptr, parv[2]);
+      return 0;
+    }
+    d = (unsigned long)(*p - '0');
+    if (seq > (ULONG_MAX - d) / 10) {
+      log_write(LS_SYSTEM, L_DEBUG, 0,
+                "ms_metadata: more-remains mark from %C has an "
+                "out-of-range sequence number '%s' - ignored", sptr,
+                parv[2]);
+      return 0;
+    }
+    seq = seq * 10 + d;
+  }
+
+  mdsync_on_pull_more(cptr, seq, parv[3], parv[4]);
+  return 0;
+}
+
 /* With no store, the stamp of the last row taken or written of each
  * account key (metadata_memory_stamp_take): per account (folded, a chained
  * hash), its keys (folded) in a list, deletes included (a delete must
@@ -3920,6 +3970,9 @@ int ms_metadata(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
   if (kind == MD_T_PULL_END)
     return ms_metadata_pull_end(cptr, sptr, parc, parv);
+
+  if (kind == MD_T_PULL_MORE)
+    return ms_metadata_pull_more(cptr, sptr, parc, parv);
 
   /* An unclassifiable target (bare sigil, empty, trailing garbage
    * after "?"/".") is simply dropped. */

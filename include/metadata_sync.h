@@ -36,6 +36,32 @@ struct MdSyncEobEntry {
 /** Size of a link's pull-back ring (MdSyncLink.pullback). */
 #define MDSYNC_PULLBACK_RING 64
 
+/** Ship 2: the longest key a requester takes back from "MD +", NUL
+ * included (the answerer's walk keeps its keys in a buffer this size, so
+ * a key it names always fits). */
+#define MDSYNC_CURSOR_LEN 160
+
+/** Ship 2: the pages one turn of an account's paging asks of a link, the
+ * first page (the answer to its fingerprint) included: 64 pages of
+ * MDSYNC_PAGE_ROWS, 8192 rows.  A turn that spends it is deferred, not
+ * ended: its paging goes on from the last key named at the account's next
+ * turn (mdsync_on_pull_more()). */
+#define MDSYNC_PAGE_BUDGET 64
+
+/** Ship 2: size of a link's ring of pagings that began with an attach pull
+ * or a pull back, sequence 0 (MdSyncLink.attach_ask). */
+#define MDSYNC_ATTACH_RING 64
+
+/** Ship 2: one account's paging from one link: where it stands and how
+ * much of its turn it has spent. */
+struct MdSyncCursor {
+  char account[ACCOUNTLEN + 1];   /**< folded */
+  char key[MDSYNC_CURSOR_LEN];    /**< the last key the link named in
+                                   *   "MD +", "" before any: its next
+                                   *   page is the rows after it */
+  unsigned int pages;             /**< pages of this turn asked so far */
+};
+
 struct MdSyncLink {
   unsigned long id;       /**< never reused: the pull table's link key */
   struct md_chunk chunk;  /**< reassembly state for a `+`-continued row */
@@ -62,7 +88,7 @@ struct MdSyncLink {
 
   /** Task 10: this link's end-of-burst re-pull queue.  Built once by
    * mdsync_link_eob() (every attached account on the whole network,
-   * at scope 'A'), drained in <=16-account
+   * at scope 'A'), drained in <=8-account (ship 2)
    * batches by mdsync_eob_send_next(), one batch in flight at a time.
    * NULL when no sweep is in progress (also its state right after
    * mdsync_link_free() -- the queue dies with the link).  Kept until the
@@ -104,6 +130,54 @@ struct MdSyncLink {
                                       *   starts to wait if not (M6); it
                                       *   stays as it was through a
                                       *   wait.  0 = no sweep */
+
+  /** Ship 2: the accounts the sweep's batch in flight asked with their
+   * fingerprints (folded; "" once its "MD +" was taken), so a "more
+   * remains" mark is taken only for one of them, once. */
+  char eob_asked[MD_PULL_MAX_ACCOUNTS][ACCOUNTLEN + 1];
+  /** Ship 2: the request in flight is a continuation, eob_cont: its
+   * answer's mark is taken only for that account, only past its key, and
+   * once (cleared when taken). */
+  int eob_asked_cont;
+  struct MdSyncCursor eob_cont;
+  /** Ship 2: the pagings the last answer opened or moved on, asked one at
+   * a time, first in first out, each under the sweep's next sequence
+   * number and before its next batch: one request stays in flight however
+   * many accounts page.  A batch opens at most MD_PULL_MAX_ACCOUNTS and a
+   * continuation, taken from the front, puts back at most one. */
+  struct MdSyncCursor eob_more[MD_PULL_MAX_ACCOUNTS];
+  unsigned int eob_more_count;
+  /** Ship 2: pagings that spent their turn's MDSYNC_PAGE_BUDGET; each
+   * goes on from its key, with a new turn, once the queue has drained.
+   * Grown on demand, at most one entry per account of the sweep at a
+   * time; freed with the sweep. */
+  struct MdSyncCursor *eob_deferred;
+  unsigned int eob_deferred_count;  /**< entries in eob_deferred */
+  unsigned int eob_deferred_next;   /**< the next one to take up */
+  unsigned int eob_deferred_cap;    /**< entries allocated */
+  unsigned int eob_pages_asked;     /**< continuations sent this sweep,
+                                       *   for the completion log line */
+  unsigned int eob_deferrals;       /**< turns deferred this sweep, ditto */
+
+  /** Ship 2: the pagings from this link that began with a sequence-0 ask
+   * (an attach pull, a pull back).  A sequence-0 answer carries no
+   * request identity, so its "more remains" mark is taken for an account
+   * only while an entry here says it was asked within
+   * MDSYNC_PULL_DEADLINE, only past the entry's key, and not once its
+   * turn is deferred.  A deferred entry keeps its key: the account's
+   * next sequence-0 ask of this link goes on from there instead of asking
+   * with a fingerprint.  A ring; account[0] == '\0' marks a free slot. */
+  struct {
+    struct MdSyncCursor c;
+    time_t at;                      /**< when it was last asked */
+    int deferred;                   /**< its turn's budget is spent */
+  } attach_ask[MDSYNC_ATTACH_RING];
+  unsigned int attach_ask_next;     /**< the ring's next slot to reuse */
+
+  /** Ship 2: a "more remains" mark from this link that was dropped (not
+   * asked, did not move on, malformed): logged at most once per
+   * MDSYNC_NOTICE_INTERVAL, with a count of the ones held back. */
+  struct md_log_throttle more_drop_log;
 
   /** A pull request from this link refused as malformed: logged at most
    * once per MDSYNC_NOTICE_INTERVAL (md_log_due()), with a count of the
@@ -401,7 +475,7 @@ extern void mdsync_answer_pull(struct Client *link, unsigned long seq,
  * account's newest-by-timestamp read markers as "MR account target ts"
  * (the channel's canonical spelling when the target names a live channel).
  * Finishes with "MD . seq" whatever else was sent; then pulls back, rows
- * only and in the form of bare names, each account whose CLEAR floor is in
+ * only and with a fingerprint (ship 2), each account whose CLEAR floor is in
  * force.  A no-op when @a link is not IRCv3-aware.
  * @param[in] link The server that asked (every line goes only to it).
  * @param[in] seq The request's sequence number, echoed back in "MD +" and
@@ -481,8 +555,11 @@ extern void mdsync_store_error_notice(struct Client *link, const char *target,
  * on the far side reaches the account's own server.  Skips a
  * remote @a cptr still mid-burst from this server's point of view
  * (Task 10's EOB queue re-pulls it once the burst ends instead).
- * Otherwise sends "MD ? 0 A <account>" (seq 0: unqueued, Task 10's
- * EOB queue numbers its own requests) to every directly-connected
+ * Otherwise sends "MD ? 0 A <account>=<fingerprint>" (ship 2; seq 0:
+ * unqueued, Task 10's EOB queue numbers its own requests), or, when the
+ * account's last paging from that link spent its turn,
+ * "MD ? 0 R <account>=+<key>" to go on from where it stopped
+ * (mdsync_on_pull_more()), to every directly-connected
  * IRCv3-aware server link not itself mid-burst, except a link that
  * account was already pulled from within MDSYNC_PULL_INTERVAL (every
  * pull the window records asked 'A').  The window is per link: one split
@@ -506,8 +583,11 @@ extern void mdsync_on_attach(struct Client *cptr, const char *account);
  * and notes each pulled from @a link as its batch goes, so an attach
  * pull while that batch is out does not ask it again (one still queued
  * is asked by the attach: the sweep has not asked it yet).
- * Sends the first <=16-account "MD ? <seq> <scope> ..." batch itself;
- * mdsync_on_pull_end sends the rest, one batch in flight at a time.  A
+ * Sends the first batch itself, up to MD_PULL_MAX_ACCOUNTS (8) accounts
+ * with their fingerprints, "MD ? <seq> A <acct>=<fp>,..." (ship 2);
+ * mdsync_on_pull_end sends the rest, one request in flight at a time,
+ * the pages an answer opened (mdsync_on_pull_more()) before the next
+ * batch and the deferred ones after the last.  A
  * no-op when @a link is not IRCv3-aware, storage is unavailable, or no
  * account is attached anywhere.  A request unanswered past
  * MDSYNC_PULL_DEADLINE is passed over once the link has sent any
@@ -558,6 +638,32 @@ extern void mdsync_legacy_path_notice(struct Client *sptr);
  * @param[in] seq The sequence number it echoed back.
  */
 extern void mdsync_on_pull_end(struct Client *link, unsigned long seq);
+
+/** Handle "MD + <seq> <account> <key>" from @a link (ship 2): its answer
+ * to this server's fingerprinted ask held more rows of @a account than one
+ * page, and the rows after @a key remain.  Taken only when it answers an
+ * ask of this server's own and moves on, else dropped (logged at most
+ * once per link per 30 s, with a count): for a sweep's request (@a seq
+ * not 0), only the request in flight, only for an account that request
+ * asked, once, and for a continuation only past the key it asked from;
+ * for sequence 0 (an attach pull, a pull back), only for an account asked
+ * of @a link within MDSYNC_PULL_DEADLINE (MdSyncLink.attach_ask), only
+ * past the key it last asked from.  A key, or an account, the request
+ * forms could not carry back is dropped too.  A taken mark asks for the
+ * next page, "MD ? <seq> R <account>=+<key>": at once for sequence 0;
+ * for the sweep through its queue (MdSyncLink.eob_more), each under its
+ * own sequence number, before its next batch.  A paging's turn is
+ * MDSYNC_PAGE_BUDGET pages; one that spends it is deferred, not ended:
+ * the sweep goes on from its key once every other account had its first
+ * turn, and a sequence-0 paging at the account's next sequence-0 ask of
+ * @a link.
+ * @param[in] link The direct link the mark came on.
+ * @param[in] seq The sequence number of the request it answers.
+ * @param[in] account The account with rows remaining.
+ * @param[in] key The last key the page sent.
+ */
+extern void mdsync_on_pull_more(struct Client *link, unsigned long seq,
+                                const char *account, const char *key);
 
 /** Seconds an end-of-burst re-pull request may go unanswered (M6)
  * before it is passed over, or -- the first request to a link that has

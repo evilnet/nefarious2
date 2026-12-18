@@ -2,7 +2,7 @@
  * mdsync_sweep_cmocka.c - the end-of-burst sweep's deadline (M6)
  *
  * At a link's end of burst this server re-pulls every attached account
- * from it, 16 to a request, one request out at a time: the next goes
+ * from it, 8 to a request (ship 2: with fingerprints), one request out at a time: the next goes
  * when "MD . <seq>" answers the last.  A request never answered stalled
  * the sweep for the life of the link.  These cases hold the deadline to
  * its rules, on the REAL code:
@@ -116,6 +116,26 @@ void sendto_opmask_butone(struct Client *one, unsigned int mask,
     fail_msg("an oper notice the sweep does not have: %s", pattern);
 }
 
+/* Ship 2: what the asks carry.  Every account here holds nothing: the
+ * fingerprint of an empty account, "0.0000000000000000". */
+int metadata_account_fingerprint(const char *account, struct md_fp *out)
+{
+  (void)account;
+  md_fp_init(out);
+  return 0;
+}
+void md_fp_init(struct md_fp *fp) { memset(fp, 0, sizeof(*fp)); }
+int md_fp_format(char *buf, size_t len, const struct md_fp *fp)
+{
+  return snprintf(buf, len, "%lu.%016llx", (unsigned long)fp->rows,
+                  (unsigned long long)fp->sum);
+}
+int md_pull_account_wire_ok(const char *name)
+{
+  return name && name[0] && strlen(name) <= 15 && !strpbrk(name, "=, \r\n")
+         && name[0] != ':';
+}
+
 static int timers_added;
 struct Timer *timer_init(struct Timer *timer) { return timer; }
 void timer_add(struct Timer *timer, EventCallBack call, void *data,
@@ -147,12 +167,12 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   list = va_arg(ap, const char *);
   va_end(ap);
   (void)scope;
-  sscanf(list, "%15[^,]", sent[n_sent].first);
+  sscanf(list, "%15[^,=]", sent[n_sent].first);
   n_sent++;
 }
 
 /* ------------------------------------------------------------------ */
-/* One link, a sweep of 40 accounts                                    */
+/* One link, a sweep of 20 accounts                                    */
 /* ------------------------------------------------------------------ */
 
 static struct Server me_serv;
@@ -186,11 +206,11 @@ static int setup(void **state)
 
   st = mdsync_link_state(&link_cli);
   assert_non_null(st);
-  st->eob_queue = (struct MdSyncEobEntry *)MyMalloc(40 * sizeof(*st->eob_queue));
-  for (i = 0; i < 40; i++) {
+  st->eob_queue = (struct MdSyncEobEntry *)MyMalloc(20 * sizeof(*st->eob_queue));
+  for (i = 0; i < 20; i++) {
     snprintf(st->eob_queue[i].account, sizeof(st->eob_queue[i].account), "acct%02d", i);
   }
-  st->eob_queue_count = 40;
+  st->eob_queue_count = 20;
   mdsync_eob_send_next(&link_cli, st);
   assert_int_equal(n_sent, 1);
   assert_string_equal(sent[0].first, "acct00");
@@ -238,18 +258,18 @@ static void an_unanswered_request_moves_on(void **state)
   (void)state;
   mdsync_on_pull_end(&link_cli, sent[0].seq);      /* the first, answered */
   assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].first, "acct16");
+  assert_string_equal(sent[1].first, "acct08");
 
   CurrentTime += MDSYNC_PULL_DEADLINE;             /* the second is not */
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
   assert_int_equal(n_sent, 3);
-  assert_string_equal(sent[2].first, "acct32");
+  assert_string_equal(sent[2].first, "acct16");
   /* an account is noted as pulled when its batch is sent: the batch
    * passed over is out of the pull window by now, so an attach may pull
    * one of its accounts; the batch asked just now is in it */
-  assert_false(mdsync_pull_recent(&link_cli, "acct16"));
-  assert_true(mdsync_pull_recent(&link_cli, "acct39"));
+  assert_false(mdsync_pull_recent(&link_cli, "acct08"));
+  assert_true(mdsync_pull_recent(&link_cli, "acct19"));
 
   mdsync_on_pull_end(&link_cli, sent[1].seq);      /* late: ignored */
   assert_int_equal(n_sent, 3);
@@ -269,7 +289,7 @@ static void a_link_that_never_answers_waits(void **state)
   assert_int_equal(wait_notices, 1);
   assert_int_equal(n_sent, 1);
   assert_false(mdsync_pull_recent(&link_cli, "acct00"));
-  assert_false(mdsync_pull_recent(&link_cli, "acct39"));
+  assert_false(mdsync_pull_recent(&link_cli, "acct19"));
 
   CurrentTime += MDSYNC_PULL_DEADLINE;             /* nothing more sent */
   mdsync_sweep_check();
@@ -279,7 +299,7 @@ static void a_link_that_never_answers_waits(void **state)
 
   mdsync_on_pull_end(&link_cli, sent[0].seq);      /* only slow, after all */
   assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].first, "acct16");
+  assert_string_equal(sent[1].first, "acct08");
   assert_int_equal(resume_lines, 1);
   assert_int_equal(resume_notices, 1);
   assert_int_equal(resume_waited, 2 * MDSYNC_PULL_DEADLINE);
@@ -310,13 +330,13 @@ static void a_silent_link_s_sweep_goes_on_at_its_first_answer(void **state)
   checks_for(24 * 3600L);                          /* a day of silence */
   assert_int_equal(n_sent, 1);
   assert_non_null(st->eob_queue);
-  assert_int_equal(st->eob_queue_count, 40);
-  assert_int_equal(st->eob_queue_next, 16);
+  assert_int_equal(st->eob_queue_count, 20);
+  assert_int_equal(st->eob_queue_next, 8);
   assert_int_equal(st->eob_outstanding_seq, sent[0].seq);
 
   mdsync_on_pull_end(&link_cli, sent[0].seq);      /* not too late */
   assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].first, "acct16");
+  assert_string_equal(sent[1].first, "acct08");
   assert_int_equal(resume_lines, 1);
   assert_int_equal(resume_notices, 1);
   assert_int_equal(resume_waited, MDSYNC_PULL_DEADLINE + 24 * 3600L);
@@ -326,7 +346,7 @@ static void a_silent_link_s_sweep_goes_on_at_its_first_answer(void **state)
   assert_int_equal(n_sent, 2);
   mdsync_on_pull_end(&link_cli, sent[1].seq);
   assert_int_equal(n_sent, 3);
-  assert_string_equal(sent[2].first, "acct32");
+  assert_string_equal(sent[2].first, "acct16");
   mdsync_on_pull_end(&link_cli, sent[2].seq);      /* the last: drained */
   assert_null(st->eob_queue);
   assert_int_equal(st->eob_deadline, 0);
@@ -346,7 +366,7 @@ static void a_link_that_never_answers_holds_its_queue(void **state)
   checks_for(7 * 24 * 3600L);                      /* a week */
   assert_int_equal(n_sent, 1);
   assert_non_null(st->eob_queue);
-  assert_int_equal(st->eob_queue_next, 16);
+  assert_int_equal(st->eob_queue_next, 8);
   assert_int_equal(st->eob_outstanding_seq, sent[0].seq);
   assert_int_equal(warnings, 1);
   assert_int_equal(wait_notices, 1);
@@ -426,7 +446,7 @@ static void a_link_heard_from_passes_its_first_request_over(void **state)
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);
   assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].first, "acct16");
+  assert_string_equal(sent[1].first, "acct08");
   assert_int_equal(st->eob_unanswered, 1);
   assert_int_equal(st->eob_waiting, 0);
   assert_int_equal(wait_notices, 0);               /* it never waited: */
@@ -457,7 +477,7 @@ static void a_link_heard_from_while_its_sweep_waits_moves_on(void **state)
   mdsync_sweep_check();
   assert_int_equal(warnings, 1);                   /* the pass-over's */
   assert_int_equal(n_sent, 2);
-  assert_string_equal(sent[1].first, "acct16");
+  assert_string_equal(sent[1].first, "acct08");
   assert_int_equal(st->eob_unanswered, 1);
   assert_non_null(st->eob_queue);
   assert_int_equal(wait_notices, 1);
@@ -471,7 +491,7 @@ static void a_last_batch_passed_over_completes(void **state)
   mdsync_on_pull_end(&link_cli, sent[0].seq);
   mdsync_on_pull_end(&link_cli, sent[1].seq);
   assert_int_equal(n_sent, 3);
-  assert_string_equal(sent[2].first, "acct32");   /* the last, acct32-39 */
+  assert_string_equal(sent[2].first, "acct16");   /* the last, acct16-19 */
 
   CurrentTime += MDSYNC_PULL_DEADLINE;
   mdsync_sweep_check();
