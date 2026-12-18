@@ -5003,6 +5003,229 @@ int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
 }
 
 /** See include/bouncer_session.h. */
+void bounce_relay_declined(struct Client *kept, struct Client *link,
+                           const char *declined)
+{
+  struct User *u;
+
+  if (!kept || !link || !declined || !IsUser(kept) || MyConnect(kept)
+      || !(u = cli_user(kept)))
+    return;
+  if (!IsServer(link) || !MyConnect(link) || !cli_serv(link))
+    return;
+  /* A user numeric of the link's own server: the N came from the
+   * incoming client's server itself (bounce_relay_keeps()), and the
+   * KILL that may follow goes over this link, to that server. */
+  if (strlen(declined) != 5 || FindNServer(declined) != link)
+    return;
+  ircd_strncpy(u->relay_declined, declined, sizeof(u->relay_declined));
+  u->relay_declined_serial = cli_serv(link)->link_serial;
+  u->relay_declined_answered = 0;
+}
+
+/** The BX C that makes @a alias_numeric a device of @a primary answers a
+ * decline noted for it (bounce_relay_declined()): the declined client
+ * is known here from now on, and is not ended when @a primary leaves.
+ * The note stays: the lines for the copy's other devices follow this
+ * one (bounce_relay_kept_left()). */
+static void relay_declined_settled(struct Client *primary,
+                                   const char *alias_numeric)
+{
+  struct User *u = primary && IsUser(primary) ? cli_user(primary) : NULL;
+
+  if (!u || !u->relay_declined[0] || !alias_numeric
+      || 0 != strcmp(u->relay_declined, alias_numeric))
+    return;
+  u->relay_declined_answered = 1;
+}
+
+/** A client that kept its nick here against an N a direct link sent, and
+ * left before that link's server had answered our burst (struct Server
+ * relay_left; bounce_relay_kept_left()).  One entry when it leaves, and
+ * one more for each device ended in its name since
+ * (relay_left_announced()). */
+struct RelayLeft {
+  struct RelayLeft *next;
+  char kept[6];     /**< the client that left, by its full numeric */
+  char ended[6];    /**< a client ended toward the link for it; "" none */
+};
+
+/** Remember on @a link that @a kept left, and @a ended ("" or NULL:
+ * nobody) was ended toward it then. */
+static void relay_left_note(struct Client *link, const char *kept,
+                            const char *ended)
+{
+  struct RelayLeft *n = (struct RelayLeft *)MyCalloc(1, sizeof(*n));
+
+  ircd_strncpy(n->kept, kept, sizeof(n->kept));
+  ircd_strncpy(n->ended, ended ? ended : "", sizeof(n->ended));
+  n->next = cli_serv(link)->relay_left;
+  cli_serv(link)->relay_left = n;
+}
+
+/** Is @a kept remembered on @a link as a kept client that left; with
+ * @a ended, was that client ended toward it in @a kept's name? */
+static int relay_left_has(struct Client *link, const char *kept,
+                          const char *ended)
+{
+  const struct RelayLeft *n;
+
+  for (n = cli_serv(link)->relay_left; n; n = n->next)
+    if (0 == strcmp(n->kept, kept)
+        && (!ended || 0 == strcmp(n->ended, ended)))
+      return 1;
+  return 0;
+}
+
+/** @a link has answered our burst, or is gone: nothing is remembered for
+ * it any more. */
+static void relay_left_forget(struct Client *link)
+{
+  struct RelayLeft *n, *next;
+
+  if (!link || !cli_serv(link))
+    return;
+  for (n = cli_serv(link)->relay_left; n; n = next) {
+    next = n->next;
+    MyFree(n);
+  }
+  cli_serv(link)->relay_left = NULL;
+}
+
+/** A BX C read over @a cptr names @a primary_numeric, which we do not
+ * have, as the primary of @a alias_numeric (both well-formed user
+ * numerics).  When that primary is a client we kept against an N
+ * @a cptr sent and that left before @a cptr answered, the line is one
+ * of the declined copy's answers to our burst: its device is ended
+ * toward its server and the line stops here
+ * (bounce_left_announce_action()).  One KILL over @a cptr, once for a
+ * device; nothing else is sent, and no client of ours is touched.  Not
+ * when the session the line names (@a account, @a sessid) has its
+ * primary behind @a cptr by now: the KILL would end that session.
+ * @return non-zero when the line stops here. */
+static int relay_left_announced(struct Client *cptr,
+                                const char *primary_numeric,
+                                const char *alias_numeric,
+                                const char *account, const char *sessid)
+{
+  struct bounce_left_announce_facts f;
+  struct BouncerSession *session;
+  struct Client *server;
+  char yy[3];
+
+  if (!cptr || !IsServer(cptr) || !MyConnect(cptr) || !cli_serv(cptr)
+      || !cli_serv(cptr)->relay_left)
+    return 0;
+  memset(&f, 0, sizeof f);
+  f.kept_left = relay_left_has(cptr, primary_numeric, NULL);
+  f.ended_before = relay_left_has(cptr, primary_numeric, alias_numeric);
+  f.device_known = findNUser(alias_numeric) != NULL;
+  yy[0] = alias_numeric[0];
+  yy[1] = alias_numeric[1];
+  yy[2] = '\0';
+  server = FindNServer(yy);
+  f.device_behind = server && IsServer(server) && cli_from(server) == cptr;
+  /* The session went to that side meanwhile (the declined client was
+   * filed in time and took the kept one's place, or a client behind it
+   * did): the device's KILL would end it at its primary's server. */
+  session = bounce_find_by_token_sessid(account, sessid);
+  f.session_behind = session && session->hs_client
+                     && cli_from(session->hs_client) == cptr;
+  switch (bounce_left_announce_action(&f)) {
+  case BOUNCE_LEFT_PASS:
+    return 0;
+  case BOUNCE_LEFT_STOP:
+    return 1;
+  case BOUNCE_LEFT_END:
+    break;
+  }
+  sendto_opmask_butone(0, SNO_OLDSNO,
+                       "Bouncer same-nick: %s is announced as a device of "
+                       "%s, which left before %C answered our N for it; "
+                       "it is ended there",
+                       alias_numeric, primary_numeric, cptr);
+  log_write(LS_USER, L_INFO, 0,
+            "Bouncer same-nick: %s is announced as a device of %s, which "
+            "left before %s answered our N for it; it is ended there",
+            alias_numeric, primary_numeric, cli_name(cptr));
+  relay_left_note(cptr, primary_numeric, alias_numeric);
+  sendcmdto_one(&me, CMD_KILL, cptr, "%s :%s (%s)", alias_numeric,
+                cli_name(&me), BOUNCE_DECLINED_END_REASON);
+  return 1;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_relay_kept_left(struct Client *kept)
+{
+  struct bounce_declined_facts f;
+  struct Client *link;
+  struct User *u;
+  char declined[6];
+  char full[6];
+  unsigned long serial;
+  int answered;
+  int ends;
+
+  if (!kept || !IsUser(kept) || !(u = cli_user(kept))
+      || !u->relay_declined[0])
+    return 0;
+  ircd_strncpy(declined, u->relay_declined, sizeof(declined));
+  serial = u->relay_declined_serial;
+  answered = u->relay_declined_answered;
+  u->relay_declined[0] = '\0';
+  u->relay_declined_serial = 0;
+  u->relay_declined_answered = 0;
+
+  /* The declined client's server, by its numeric: never a pointer kept
+   * across the link's life. */
+  link = FindNServer(declined);
+  memset(&f, 0, sizeof f);
+  f.noted = 1;
+  /* A link whose socket is dead takes no line: its server is about to
+   * leave with every client it has. */
+  f.same_link = link && IsServer(link) && MyConnect(link) && !IsDead(link)
+                && cli_serv(link)
+                && cli_serv(link)->link_serial == serial;
+  /* Its BX C for the declined client, if it sends one, comes before its
+   * PONG to the PING we send behind our burst
+   * (bounce_away_restate_to()): the BX C answers our N, the PONG a line
+   * behind the whole burst, and until that PONG is read the link's merge
+   * window is open (bounce_away_barrier_pong()).  Not its END_OF_BURST_ACK:
+   * a server sends one right behind its own END_OF_BURST
+   * (server_finish_burst()), before it has read a line of ours. */
+  f.unanswered = f.same_link && cli_serv(link)->away_merge;
+  /* Answered: its server's BX C made it a device here.  Should that
+   * device have left again since, its numeric may be another client's. */
+  f.declined_known = answered || findNUser(declined) != NULL;
+  ends = bounce_declined_ends(&f);
+  /* The lines for the declined copy's other devices follow the declined
+   * client's own, and name this client: until the link's PONG each of
+   * them is answered as it is read (relay_left_announced()). */
+  if (bounce_declined_watches(&f) && u->server) {
+    ircd_snprintf(0, full, sizeof(full), "%s%s", cli_yxx(u->server),
+                  cli_yxx(kept));
+    relay_left_note(link, full, ends ? declined : NULL);
+  }
+  if (!ends)
+    return 0;
+
+  sendto_opmask_butone(0, SNO_OLDSNO,
+                       "Bouncer same-nick: %s left before %C answered our N "
+                       "for it; %s, declined for it, is ended there",
+                       cli_name(kept), link, declined);
+  log_write(LS_USER, L_INFO, 0,
+            "Bouncer same-nick: %s (account %s, session %s) left before %s "
+            "answered our N for it; %s, declined for it, is ended there",
+            cli_name(kept), cli_account(kept), cli_session_id(kept),
+            cli_name(link), declined);
+  /* As the classic rules end an incoming client: by its numeric, to the
+   * link it came over.  We have no client under it. */
+  sendcmdto_one(&me, CMD_KILL, link, "%s :%s (%s)", declined, cli_name(&me),
+                BOUNCE_DECLINED_END_REASON);
+  return 1;
+}
+
+/** See include/bouncer_session.h. */
 void bounce_successor_installed(struct Client *cptr, struct Client *old,
                                 struct Client *new_primary)
 {
@@ -11702,6 +11925,11 @@ static void rebound_identity(struct Client *c, const struct rebind_n *n)
   /* Another client now, under another numeric: what a burst of ours
    * introduced to a link was the ghost (bounce_set_burst_n_hint()). */
   cli_user(c)->burst_intro_serial = 0;
+  /* A decline noted for it (bounce_relay_declined()) stays: the declined
+   * client's server is told of this rebind too and announces its device
+   * again under the new numeric (rebind_tell_our_devices()), which
+   * settles the note; and should this client leave before that, the
+   * declined client is ended as for any other leaving. */
 }
 
 /** Tell the other fork servers that our ghost is being rebound (BX B,
@@ -16902,6 +17130,12 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   primary = bx_find_user_strict(primary_numeric);
   if (!primary) {
     Debug((DEBUG_INFO, "BX C: primary %s not found", primary_numeric));
+    /* An answer to our burst from the server of a copy whose N we
+     * declined, read after the client we kept had left: its device is
+     * ended toward its server, and the line stops here. */
+    if (relay_left_announced(cptr, primary_numeric, alias_numeric, account,
+                             sessid))
+      return 0;
     goto forward;
   }
 
@@ -17248,6 +17482,10 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   add_client_to_list(alias);
 
 track_alias:
+
+  /* This line is the answer a decline waits for (bounce_relay_declined()):
+   * the declined client is the primary's device here from now on. */
+  relay_declined_settled(primary, alias_numeric);
 
   /* Apply mode string from BX C if present — overrides modes copied from
    * the local view of the primary, which may be stale or incomplete.
@@ -20730,6 +20968,9 @@ void bounce_away_merge_link_gone(struct Client *link)
     cli_serv(link)->away_merge =
       bounce_away_merge_window(BOUNCE_AWAY_MERGE_LINK_GONE,
                                cli_serv(link)->away_merge, 0);
+  /* Its server's clients go with it: no line of theirs is still to be
+   * answered (relay_left_announced()). */
+  relay_left_forget(link);
   away_merge_decide_pending(link, BOUNCE_AWAY_MERGE_LINK_GONE);
 }
 
@@ -20891,6 +21132,10 @@ int bounce_away_barrier_pong(struct Client *link, const char *token)
   cli_serv(link)->away_merge =
     bounce_away_merge_window(BOUNCE_AWAY_MERGE_PONG,
                              cli_serv(link)->away_merge, IsIRCv3Aware(link));
+  /* ...and every answer to a client we kept against one of its N lines:
+   * a BX C that names a primary we do not have is, from here on, what it
+   * always was (relay_left_announced()). */
+  relay_left_forget(link);
   away_merge_decide_pending(link, BOUNCE_AWAY_MERGE_PONG);
   if (!restate_link_ok(link))
     return 1;

@@ -2260,6 +2260,97 @@ static void test_relay_leaves_a_relayed_n_to_the_classic_rules(void **state)
   assert_int_equal(bounce_relay_keeps(&f, &lo, &ghost), 0);
 }
 
+/* A declined N whose kept client leaves first (bounce_declined_ends) */
+
+/** The server between declined an N because the client it has keeps.
+ * The N's own server answers our burst's N for that client by making
+ * its client a device (BX C) or by rebinding a ghost.  When the client
+ * we have leaves before that answer is read, nothing will name the
+ * declined client here again: it is ended toward its server -- exactly
+ * while a decline is noted, the link is the establishment the N came
+ * over, the answer can still be on its way, and no client under the
+ * declined numeric is known here. */
+static void test_declined_client_ends_only_while_unanswered_and_unknown(void **state)
+{
+  int bits;
+
+  (void)state;
+  for (bits = 0; bits < 16; bits++) {
+    struct bounce_declined_facts f;
+
+    memset(&f, 0, sizeof f);
+    f.noted = bits & 1;
+    f.same_link = (bits >> 1) & 1;
+    f.unanswered = (bits >> 2) & 1;
+    f.declined_known = (bits >> 3) & 1;
+    assert_int_equal(bounce_declined_ends(&f),
+                     f.noted && f.same_link && f.unanswered
+                     && !f.declined_known);
+  }
+  assert_int_equal(bounce_declined_ends(NULL), 0);
+}
+
+/** While a decline is noted, the link is the establishment the N came
+ * over and its server has not answered, the copy's lines can still be
+ * on their way -- whether or not the declined client itself was made a
+ * device here in time.  That is when the leaving is remembered for the
+ * link (bounce_declined_watches()). */
+static void test_a_kept_clients_leaving_is_remembered_while_unanswered(void **state)
+{
+  int bits;
+
+  (void)state;
+  for (bits = 0; bits < 16; bits++) {
+    struct bounce_declined_facts f;
+
+    memset(&f, 0, sizeof f);
+    f.noted = bits & 1;
+    f.same_link = (bits >> 1) & 1;
+    f.unanswered = (bits >> 2) & 1;
+    f.declined_known = (bits >> 3) & 1;
+    assert_int_equal(bounce_declined_watches(&f),
+                     f.noted && f.same_link && f.unanswered);
+  }
+  assert_int_equal(bounce_declined_watches(NULL), 0);
+}
+
+/** A BX C whose primary we do not have (bounce_left_announce_action()).
+ * Nothing changes unless that primary is a kept client whose leaving was
+ * remembered for the link the line came over.  Then the line stops
+ * here, and its device is ended toward its server -- unless it is the
+ * declined client, ended already when the kept one left, or a client we
+ * know, or one that is not behind that link: we end nothing we know and
+ * send no KILL where its client cannot be.  Nor when the session went to
+ * that side meanwhile and its primary is behind the link: a device's
+ * KILL ends the whole session at the server of its primary, and that is
+ * a session we have and agree on. */
+static void test_a_device_announced_under_a_kept_client_that_left(void **state)
+{
+  int bits;
+
+  (void)state;
+  for (bits = 0; bits < 32; bits++) {
+    struct bounce_left_announce_facts f;
+    enum bounce_left_announce want;
+
+    memset(&f, 0, sizeof f);
+    f.kept_left = bits & 1;
+    f.ended_before = (bits >> 1) & 1;
+    f.device_known = (bits >> 2) & 1;
+    f.device_behind = (bits >> 3) & 1;
+    f.session_behind = (bits >> 4) & 1;
+    if (!f.kept_left || f.device_known || !f.device_behind
+        || f.session_behind)
+      want = BOUNCE_LEFT_PASS;
+    else if (f.ended_before)
+      want = BOUNCE_LEFT_STOP;
+    else
+      want = BOUNCE_LEFT_END;
+    assert_int_equal(bounce_left_announce_action(&f), want);
+  }
+  assert_int_equal(bounce_left_announce_action(NULL), BOUNCE_LEFT_PASS);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2326,6 +2417,9 @@ int main(void)
     cmocka_unit_test(test_relay_leaves_a_relayed_n_to_the_classic_rules),
     cmocka_unit_test(test_relay_keeps_by_the_homes_own_order),
     cmocka_unit_test(test_relay_needs_every_fact),
+    cmocka_unit_test(test_declined_client_ends_only_while_unanswered_and_unknown),
+    cmocka_unit_test(test_a_kept_clients_leaving_is_remembered_while_unanswered),
+    cmocka_unit_test(test_a_device_announced_under_a_kept_client_that_left),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

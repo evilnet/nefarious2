@@ -412,3 +412,44 @@ int bounce_relay_keeps(const struct bounce_relay_facts *f,
    * keeps against a live primary. */
   return bounce_nick_verdict(existing, incoming, 1, 0, 0) == BNV_KEEP_LOCAL;
 }
+
+/** See include/bouncer_converge.h. */
+int bounce_declined_ends(const struct bounce_declined_facts *f)
+{
+  if (!f || !f->noted)
+    return 0;
+  /* Another establishment of the link, or none: that server's clients
+   * left with the link, or were introduced again by its new burst. */
+  if (!f->same_link)
+    return 0;
+  /* Its answer to our burst has been read whole. */
+  if (!f->unanswered)
+    return 0;
+  /* The answer made it a device here: settled. */
+  return !f->declined_known;
+}
+
+/** See include/bouncer_converge.h. */
+int bounce_declined_watches(const struct bounce_declined_facts *f)
+{
+  /* Whether or not the declined client was made a device here in time:
+   * the lines for the copy's other devices follow that one. */
+  return f && f->noted && f->same_link && f->unanswered;
+}
+
+/** See include/bouncer_converge.h. */
+enum bounce_left_announce
+bounce_left_announce_action(const struct bounce_left_announce_facts *f)
+{
+  if (!f || !f->kept_left)
+    return BOUNCE_LEFT_PASS;
+  /* We end nothing we know, and send no KILL where its client cannot
+   * be. */
+  if (f->device_known || !f->device_behind)
+    return BOUNCE_LEFT_PASS;
+  /* Nor a KILL that would end more than the device: at the server of
+   * its primary a device's KILL ends the whole session. */
+  if (f->session_behind)
+    return BOUNCE_LEFT_PASS;
+  return f->ended_before ? BOUNCE_LEFT_STOP : BOUNCE_LEFT_END;
+}

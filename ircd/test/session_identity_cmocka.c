@@ -5550,6 +5550,9 @@ static void between_two_copies_unburst(struct two_copies *w, const char *kc)
   marks_trusted_on(w->third);
   cli_serv(w->third)->link_serial = 7;
   SetBurst(w->third);
+  /* registered, as server_estab() leaves it: its barrier PONG, which
+   * follows every line it makes reading our burst, is still to come */
+  bounce_away_merge_link_up(w->third);
   w->theirs.state_known = 1;
   w->theirs.lastnick = 1794400000;
   w->theirs.sessid = SID;
@@ -6177,6 +6180,463 @@ static void the_yielding_servers_bx_c_files_its_client_as_a_device(void **state)
   assert_int_equal(nexits, 0);
 }
 
+/** The KILL that ends a declined client toward its own server. */
+#define DECLINED_KILL \
+  "one:third.test D AEAAB :hub.test (" BOUNCE_DECLINED_END_REASON ")"
+
+/** The server between declined third.test's N because the client it has
+ * keeps.  third.test answers our burst's N for that client: its own
+ * becomes the kept one's device (BX C).  When the kept client leaves us
+ * before that line is read -- its server split away, it quit, it was
+ * killed -- the BX C names a primary we no longer have and creates
+ * nothing, and third.test, losing the primary too, promotes its client
+ * back: a live user we are never told of again, whose lines we drop.
+ * So the declined client is ended toward its own server, as the classic
+ * rules would have ended it at the N.  Once, and nothing else is sent. */
+static void a_declined_client_is_ended_when_the_kept_one_leaves_first(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  before = nlines;
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(nlines, before);
+
+  assert_int_equal(bounce_relay_kept_left(w.old), 1);
+  assert_int_equal(line_count(DECLINED_KILL), 1);
+  assert_int_equal(nlines, before + 1);
+  assert_int_equal(logged_count_at(L_INFO, "AEAAB", "left before"), 1);
+  assert_int_equal(nexits, 0);
+
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before + 1);
+}
+
+/** Only until its server has answered our burst: until its PONG to the
+ * PING we send behind our burst (bounce_away_restate_to()), which that
+ * server queues behind every line it made reading the burst.  Once the
+ * PONG is read either the BX C has made the declined client known or
+ * its server did not swap (a ghost rebound away, the classic rules).
+ * Nothing of it is left to end, and its numeric may be another client's
+ * by then.
+ *
+ * Not its acknowledgement of the end of our burst: a server sends one
+ * right behind its own END_OF_BURST (server_finish_burst()), before it
+ * has read a line of ours, and both are read here in the same moment as
+ * its N. */
+static void a_declined_client_is_ended_only_until_its_server_answered_our_burst(void **state)
+{
+  struct two_copies w;
+  char token[BOUNCE_AWAY_BARRIER_TOKENLEN];
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+
+  /* its own burst is done and it has acknowledged, behind its own
+   * END_OF_BURST; our PING is out and its PONG not read */
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  ClearBurst(w.third);
+  ClearBurstAck(w.third);
+  bounce_away_restate_to(w.third);
+  assert_int_equal(bounce_relay_kept_left(w.old), 1);
+  assert_int_equal(line_count(DECLINED_KILL), 1);
+
+  /* a PONG that is not the barrier's answers nothing */
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(bounce_away_barrier_pong(w.third, "third.test"), 0);
+  assert_int_equal(bounce_relay_kept_left(w.old), 1);
+  assert_int_equal(line_count(DECLINED_KILL), 2);
+
+  /* answered */
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_true(bounce_away_barrier_token(token, sizeof(token), 7));
+  assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+  before = nlines;
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+}
+
+/** Not when the declined client is known here: its server's BX C made it
+ * the kept client's device, which is the line that settles the decline.
+ * The BX C marks the note answered, so a device that leaves again is not
+ * ended under a numeric that may be another client's by then. */
+static void a_declined_client_its_server_made_a_device_is_not_ended(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_string_equal(cli_user(w.old)->relay_declined, "AEAAB");
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  ghosts_allowed = 0;
+  assert_non_null(findNUser("AEAAB"));
+  assert_int_equal(cli_user(w.old)->relay_declined_answered, 1);
+
+  before = nlines;
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+  assert_string_equal(cli_user(w.old)->relay_declined, "");
+  assert_int_equal(cli_user(w.old)->relay_declined_answered, 0);
+
+  /* answered, and the device gone again: not ended under its numeric */
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  cli_user(w.old)->relay_declined_answered = 1;
+  RemoveYXXClient(w.third, "AAB");
+  assert_null(findNUser("AEAAB"));
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+  ghosts_allowed = 1;
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  ghosts_allowed = 0;
+  assert_non_null(findNUser("AEAAB"));
+  before = nlines;
+
+  /* known here, the note still standing: not ended either */
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+}
+
+/** Only over the establishment of the link the N came over.  A link that
+ * went and came back has had another burst of ours, and its server has
+ * introduced its clients again. */
+static void a_declined_client_is_ended_only_over_the_link_that_sent_it(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  cli_serv(w.third)->link_serial = 8;
+  before = nlines;
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+}
+
+/** What is noted: a user of another server, a numeric of the link's own
+ * server.  Anything else notes nothing, and a client nothing is noted
+ * for ends nobody. */
+static void a_decline_is_noted_only_for_another_servers_user_and_the_links_own_numeric(void **state)
+{
+  struct two_copies w;
+  struct Client *ours;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  before = nlines;
+  /* nothing noted */
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  /* a numeric of another server than the link's */
+  bounce_relay_declined(w.old, w.third, "ACAAQ");
+  assert_string_equal(cli_user(w.old)->relay_declined, "");
+  /* not a user numeric */
+  bounce_relay_declined(w.old, w.third, "AE");
+  assert_string_equal(cli_user(w.old)->relay_declined, "");
+  bounce_relay_declined(w.old, w.third, NULL);
+  assert_string_equal(cli_user(w.old)->relay_declined, "");
+  /* a client of ours never has an N declined for it here */
+  ours = local_user("erin", 9, "erin");
+  bounce_relay_declined(ours, w.third, "AEAAB");
+  assert_string_equal(cli_user(ours)->relay_declined, "");
+  assert_int_equal(bounce_relay_kept_left(ours), 0);
+  assert_int_equal(bounce_relay_kept_left(w.old), 0);
+  assert_int_equal(nlines, before);
+}
+
+/** A rebind told for the kept client (BX B) renumbers our copy in place.
+ * The BX C that answers our burst names the old numeric and creates
+ * nothing, but the declined client's server is told of the rebind too
+ * (we pass the line on) and announces its device again under the new
+ * numeric (rebind_tell_our_devices()).  So the rebind ends nothing, and
+ * the note stays with the client: should it leave before that second
+ * announcement, the declined client is ended as for any other leaving. */
+static void a_rebind_told_for_the_kept_client_ends_nothing_and_keeps_the_note(void **state)
+{
+  struct told_rebind w;
+  struct Client *third;
+
+  (void)state;
+  a_rebind_elsewhere(&w);
+  third = server_link("third.test", "AE]]]");
+  SetIRCv3Aware(third);
+  cli_serv(third)->link_serial = 7;
+  SetBurst(third);
+  bounce_away_merge_link_up(third);
+  /* its acknowledgement came behind its own END_OF_BURST, as always */
+  ClearBurst(third);
+  ClearBurstAck(third);
+  bounce_relay_declined(w.dave, third, "AEAAB");
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_int_equal(line_count(DECLINED_KILL), 0);
+  assert_string_equal(cli_user(w.dave)->relay_declined, "AEAAB");
+  assert_int_equal((int)cli_user(w.dave)->relay_declined_serial, 7);
+
+  /* the renumbered client leaves before the device is announced again */
+  assert_int_equal(bounce_relay_kept_left(w.dave), 1);
+  assert_int_equal(line_count(DECLINED_KILL), 1);
+  assert_string_equal(cli_user(w.dave)->relay_declined, "");
+}
+
+/** The KILL that ends another device of the declined copy. */
+#define DEVICE_KILL \
+  "one:third.test D AEAAC :hub.test (" BOUNCE_DECLINED_END_REASON ")"
+
+/** As exit_one_client() ends a user: the hook, then its numeric is free. */
+static int leaves_us(struct Client *c)
+{
+  int ended = bounce_relay_kept_left(c);
+
+  RemoveYXXClient(cli_user(c)->server, cli_yxx(c));
+  return ended;
+}
+
+/** The declined client's server answers our burst's N with one BX C for
+ * each client of its copy: the declined one, then every other device it
+ * has, which follow the kept client too.  When the kept client left us
+ * first, each of those lines names a primary we no longer have and files
+ * nothing.  The declined client was ended when the kept one left; but
+ * when a device was promoted into the kept client's place, or its
+ * session ended, the copy's other devices stay live on their server,
+ * following a primary we have or nobody, and are never named to us
+ * again.  Each is ended toward its server as its line is read, and the
+ * line goes no further: no server behind us could file it either.  The
+ * declined client is not ended a second time, under a numeric that may
+ * be another client's by then. */
+static void a_device_announced_under_a_kept_client_that_left_is_ended_too(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(leaves_us(w.old), 1);
+  assert_int_equal(line_count(DECLINED_KILL), 1);
+  before = nlines;
+
+  /* the declined client's own line: ended already */
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  assert_int_equal(nlines, before);
+  /* the copy's other device */
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 1);
+  assert_int_equal(nlines, before + 1);
+  assert_int_equal(logged_count_at(L_INFO, "AEAAC", "left before"), 1);
+  /* said again: not ended again, its numeric may be another client's */
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 1);
+  assert_int_equal(nlines, before + 1);
+  assert_null(findNUser("AEAAB"));
+  assert_null(findNUser("AEAAC"));
+  assert_int_equal(nexits, 0);
+}
+
+/** The same when the declined client's own line was read in time and
+ * made it a device here.  The kept client's leaving ends nobody then,
+ * but the lines for the copy's other devices can still be on their way
+ * until the link's PONG. */
+static void a_device_announced_after_the_declined_one_was_filed_is_ended_too(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  ghosts_allowed = 0;
+  assert_non_null(findNUser("AEAAB"));
+
+  assert_int_equal(leaves_us(w.old), 0);
+  assert_int_equal(line_count(DECLINED_KILL), 0);
+  before = nlines;
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 1);
+  assert_int_equal(nlines, before + 1);
+  assert_null(findNUser("AEAAC"));
+}
+
+/** Not when the session went to the declined copy's side meanwhile.  The
+ * declined client's line was read in time and made it the kept client's
+ * device; then the kept client handed the session to that device (its
+ * server had no other, or split away and we promoted it ourselves).  The
+ * session lives on behind the link, known here and agreed on.  A KILL of
+ * one of its devices ends the whole session at the server of its primary
+ * (a device's KILL is its session's there), so the line for a late
+ * device of that copy ends nobody: it is what it always was, passed on,
+ * and the device stays unknown here. */
+static void a_late_device_does_not_end_a_session_that_went_to_its_side(void **state)
+{
+  struct two_copies w;
+  struct Client *dev;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  ghosts_allowed = 0;
+  dev = findNUser("AEAAB");
+  assert_non_null(dev);
+
+  /* the kept client hands the session to the device third.test has */
+  deliver_bx(far, "P ACAAB AEAAB " SID " dave");
+  assert_ptr_equal(w.record->hs_client, dev);
+  assert_int_equal(leaves_us(w.old), 0);
+  before = nlines;
+
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_starts("one:third.test D "), 0);
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
+  assert_int_equal(nlines, before + 1);
+  assert_null(findNUser("AEAAC"));
+  assert_ptr_equal(w.record->hs_client, dev);
+}
+
+/** The same when the session's primary is on a server behind the link's:
+ * the KILL would pass that server on its way and end the session there. */
+static void a_late_device_does_not_end_a_session_whose_primary_is_behind_the_link(void **state)
+{
+  struct two_copies w;
+  struct Client *deep, *far_primary;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  deep = server_behind(w.third, "deep.test", "AG]]]");
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(leaves_us(w.old), 1);
+  far_primary = remote_user("dave", deep, "AGAAB", "xavier");
+  w.record->hs_client = far_primary;
+
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 0);
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
+
+  /* a primary that is not behind the link: the device is ended, alone */
+  w.record->hs_client = remote_user("dave2", far, "ACAAD", "xavier");
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 1);
+}
+
+/** Only until the link's PONG to the PING behind our burst, as for the
+ * declined client itself: every line its server made reading our burst
+ * has been read by then.  A later BX C that names a primary we do not
+ * have is what it always was, and is passed on. */
+static void a_device_announced_after_its_servers_pong_is_not_ended(void **state)
+{
+  struct two_copies w;
+  char token[BOUNCE_AWAY_BARRIER_TOKENLEN];
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  ClearBurst(w.third);
+  ClearBurstAck(w.third);
+  bounce_away_restate_to(w.third);
+  assert_int_equal(leaves_us(w.old), 1);
+  assert_true(bounce_away_barrier_token(token, sizeof(token), 7));
+  assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 0);
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
+}
+
+/** Only a line that names the client that left, read over the link whose
+ * N was declined for it, for a device behind that link that we do not
+ * know.  Anything else is what it always was: passed on, nobody ended.
+ * A device on a server behind the link is ended over the link. */
+static void only_the_declined_copys_own_announcements_are_answered(void **state)
+{
+  struct two_copies w;
+  struct Client *other, *deep;
+  char from_deep[] = "C ACAAB AGAAC xavier " SID " + default :";
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  other = server_link("other.test", "AF]]]");
+  deep = server_behind(w.third, "deep.test", "AG]]]");
+  remote_user("erin", w.third, "AEAAD", "erin");
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(leaves_us(w.old), 1);
+
+  /* another primary we do not have */
+  deliver_bx(w.third, "C ACAAQ AEAAC xavier " SID " + default :");
+  /* the line came over another link */
+  deliver_bx(other, "C ACAAB AFAAC xavier " SID " + default :");
+  /* a device that is not behind the link */
+  deliver_bx(w.third, "C ACAAB AFAAD xavier " SID " + default :");
+  /* a client we know under the device's numeric */
+  deliver_bx(w.third, "C ACAAB AEAAD xavier " SID " + default :");
+  assert_int_equal(line_starts("one:third.test D "), 1);
+  assert_int_equal(line_starts("one:other.test D "), 0);
+  assert_int_equal(line_starts("v3 BX C "), 4);
+  assert_non_null(findNUser("AEAAD"));
+
+  deliver_bx_from(w.third, deep, from_deep);
+  assert_int_equal(line_count("one:third.test D AGAAC :hub.test ("
+                              BOUNCE_DECLINED_END_REASON ")"), 1);
+  assert_int_equal(line_starts("v3 BX C "), 4);
+  assert_int_equal(nexits, 0);
+}
+
+/** A link that went takes what was noted for it along: its server's
+ * clients left with it, and a new establishment has a burst and a PONG
+ * of its own. */
+static void a_link_that_went_answers_no_late_announcement(void **state)
+{
+  struct two_copies w;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  assert_int_equal(leaves_us(w.old), 1);
+
+  bounce_away_merge_link_gone(w.third);
+  cli_serv(w.third)->link_serial = 8;
+  bounce_away_merge_link_up(w.third);
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 0);
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
+}
+
+/** A link whose socket is dead takes no line: nothing is sent, and
+ * nothing is said to have been ended there.  Its server is about to
+ * leave with every client it has. */
+static void nothing_is_ended_over_a_dead_link(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  SetFlag(w.third, FLAG_DEADSOCKET);
+  before = nlines;
+  assert_int_equal(leaves_us(w.old), 0);
+  assert_int_equal(nlines, before);
+  assert_int_equal(logged_count_at(L_INFO, "AEAAB", "left before"), 0);
+
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 0);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -6345,6 +6805,20 @@ int main(void)
     T(the_declined_copys_attach_never_renumbers_a_primary_we_can_see),
     T(an_attach_naming_an_unknown_client_is_otherwise_as_before),
     T(the_yielding_servers_bx_c_files_its_client_as_a_device),
+    T(a_declined_client_is_ended_when_the_kept_one_leaves_first),
+    T(a_declined_client_is_ended_only_until_its_server_answered_our_burst),
+    T(a_declined_client_its_server_made_a_device_is_not_ended),
+    T(a_declined_client_is_ended_only_over_the_link_that_sent_it),
+    T(a_decline_is_noted_only_for_another_servers_user_and_the_links_own_numeric),
+    T(a_rebind_told_for_the_kept_client_ends_nothing_and_keeps_the_note),
+    T(a_device_announced_under_a_kept_client_that_left_is_ended_too),
+    T(a_device_announced_after_the_declined_one_was_filed_is_ended_too),
+    T(a_late_device_does_not_end_a_session_that_went_to_its_side),
+    T(a_late_device_does_not_end_a_session_whose_primary_is_behind_the_link),
+    T(a_device_announced_after_its_servers_pong_is_not_ended),
+    T(only_the_declined_copys_own_announcements_are_answered),
+    T(a_link_that_went_answers_no_late_announcement),
+    T(nothing_is_ended_over_a_dead_link),
     T(a_successor_stands_beside_the_client_it_follows),
     T(a_successor_pair_ends_with_either_client),
     T(a_bx_x_of_a_live_client_hands_its_channels_over),

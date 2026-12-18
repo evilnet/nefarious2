@@ -2598,6 +2598,43 @@ extern int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
                               const char *incoming_acct,
                               const char *incoming_kc_id);
 
+/** The comment on the KILL that ends a declined client whose kept client
+ * left first (bounce_relay_kept_left()). */
+#define BOUNCE_DECLINED_END_REASON "Bouncer session merge interrupted"
+
+/** Note that this server, standing between two copies of a session,
+ * declined an N because @a kept keeps its nick (bounce_relay_meets()).
+ * Kept on @a kept's user: one decline at a time, a later one replaces
+ * it.  Nothing is noted
+ * unless @a kept is a user of another server, @a link a direct link and
+ * @a declined a user numeric of that link's own server.
+ * @param[in,out] kept  The client we have, which keeps.
+ * @param[in] link      The link the N came over (its own server's).
+ * @param[in] declined  The numeric the N introduced (YYXXX). */
+extern void bounce_relay_declined(struct Client *kept, struct Client *link,
+                                  const char *declined);
+
+/** @a kept leaves this server (exit_one_client(): a QUIT, a KILL, its
+ * server's SQUIT, the BX P receiver's exit of the old face, a
+ * collision).  When an N was declined for it and the declined client's
+ * server has not answered our burst yet (its PONG to the PING behind our
+ * burst is not read: the link's merge window is open; and its socket is
+ * not dead), two things follow.  The declined client is ended toward
+ * its own server unless its BX C had made it a device here
+ * (bounce_declined_ends()): one KILL over the link the N came over, and
+ * nothing else.  And the leaving is remembered for that link until its
+ * PONG (bounce_declined_watches()): each BX C read over it that still
+ * names @a kept as its primary -- the declined copy's other devices,
+ * announced behind the declined client's own line -- ends its device
+ * toward its server and goes no further
+ * (bounce_left_announce_action()).  The note is dropped either way.
+ * (A rebind that renumbers @a kept in place is no leaving: the note
+ * stays with the client.  The reap of an alias does not come here: a
+ * kept client that was made a device in place keeps its note, and is
+ * reaped without it being read.)
+ * @return non-zero when the declined client was ended. */
+extern int bounce_relay_kept_left(struct Client *kept);
+
 /** The successor's N is installed: @a new_primary stands beside @a old
  * under one nick until the line that settles them.  The pair is noted on
  * the record that names @a old (hs_succ_old, hs_succ_new), and our legacy

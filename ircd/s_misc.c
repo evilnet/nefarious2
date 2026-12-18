@@ -441,6 +441,12 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
     /* F-MB2: drop any S2S multiline batch this user was the sender of,
      * before teardown frees the Client (deliver reads batch->sender). */
     s2s_multiline_cleanup_sender(bcptr);
+    /* An N we declined because this client kept its nick: when its
+     * server has not answered for the declined client yet, that client
+     * is ended there, or we would never hear of it again
+     * (bounce_relay_kept_left()).  Whatever way this client leaves: a
+     * QUIT, a KILL, its server's SQUIT. */
+    bounce_relay_kept_left(bcptr);
 
     /* Bouncer aliases: minimal silent teardown.
      * No QUIT to channels, no chathistory.

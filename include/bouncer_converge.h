@@ -612,6 +612,117 @@ extern int bounce_relay_keeps(const struct bounce_relay_facts *f,
                               const struct bounce_nick_side *existing,
                               const struct bounce_nick_side *incoming);
 
+/** What a server that declined an N for a client of another server
+ * (bounce_relay_keeps()) knows when that client leaves it before the
+ * declined client's server answered. */
+struct bounce_declined_facts {
+  int noted;          /**< an N was declined for the client that leaves */
+  int same_link;      /**< the link that N came over is up, and is the
+                       *   establishment it came over */
+  int unanswered;     /**< that link has not answered the PING we queue
+                       *   behind our burst (its merge window is open):
+                       *   its server's answer to our N for the kept
+                       *   client can still be on its way */
+  int declined_known; /**< a client under the declined numeric is known
+                       *   here: its server's BX C made it a device */
+};
+
+/** Is the declined client ended toward its own server?
+ *
+ * A declined N is neither installed nor passed on: its server is trusted
+ * to read our burst's N for the client we kept and to answer it, by
+ * making its own client that one's device (BX C) or by rebinding a held
+ * ghost.  That answer is sent before the server's PONG to the PING we
+ * queue behind our burst (bounce_away_restate_to()): it queues the PONG
+ * behind every line it made reading the burst.  (Not before its
+ * END_OF_BURST_ACK: a server sends one right behind its own
+ * END_OF_BURST, before it has read a line of ours.)
+ * When the kept client leaves us first -- its server splits away, it
+ * quits, it is killed, a device is promoted into its place -- the BX C
+ * names a primary we do not have and creates nothing, and the declined
+ * client's server promotes its client back when it hears the kept one
+ * left: a live user we were told of once, declined, and are never told
+ * of again.  Its lines are dropped here and on every server behind us.
+ *
+ * So the declined client is ended toward its server, which is what the
+ * classic rules did at the N: only while a decline is noted, over the
+ * same establishment of the link, while the answer can still be on its
+ * way, and while no client under the declined numeric is known here.
+ * After the PONG nothing is ended: the numeric may be another client's
+ * by then.
+ *
+ * @return non-zero when the declined client is to be ended. */
+extern int bounce_declined_ends(const struct bounce_declined_facts *f);
+
+/** Is the leaving of a client we kept remembered for the link its
+ * declined N came over?
+ *
+ * The declined client's server answers our burst's N for the kept
+ * client with one line for each client of its copy: the BX C that makes
+ * the declined client a device, then one for every other device it
+ * has.  Any of them can still be on its way until the link's PONG,
+ * whether or not the declined client's own line was read in time.  So
+ * the leaving is remembered under the conditions of
+ * bounce_declined_ends() except the last: while a decline is noted,
+ * over the same establishment of the link, until its PONG.
+ *
+ * @return non-zero when the leaving is to be remembered for the link. */
+extern int bounce_declined_watches(const struct bounce_declined_facts *f);
+
+/** What a server knows of a BX C whose primary it does not have. */
+struct bounce_left_announce_facts {
+  int kept_left;      /**< the primary the line names kept its nick here
+                       *   against an N the line's link sent, and its
+                       *   leaving is remembered for that link
+                       *   (bounce_declined_watches()) */
+  int ended_before;   /**< the line's device is the declined client that
+                       *   was ended when the kept one left */
+  int device_known;   /**< a client under the device's numeric is known
+                       *   here */
+  int device_behind;  /**< the device's server is known and is reached
+                       *   over the link the line came over */
+  int session_behind; /**< the session the line names is known here and
+                       *   its primary is reached over the link the line
+                       *   came over */
+};
+
+/** What becomes of such a line. */
+enum bounce_left_announce {
+  BOUNCE_LEFT_PASS,   /**< nothing of this: the line is treated as any BX C
+                       *   whose primary is not known, and passed on */
+  BOUNCE_LEFT_STOP,   /**< the line stops here, nothing is sent: its
+                       *   device was ended already */
+  BOUNCE_LEFT_END     /**< its device is ended toward its server, and the
+                       *   line stops here */
+};
+
+/** A BX C names a primary we do not have: is its device ended toward its
+ * own server?
+ *
+ * Any server drops a BX C whose primary it does not know, and the device
+ * stays live on its server, unknown here and on every server behind us:
+ * its lines are dropped with no error.  When the primary is a client we
+ * kept against a declined N and that left before the link answered
+ * (bounce_declined_watches()), the line is one of the declined copy's
+ * answers to our burst, and its device is in that state by our doing:
+ * we declined the copy's N, so nothing else will name its clients to
+ * us.  It is ended toward its server, as the declined client itself is
+ * (bounce_declined_ends()), and the line goes no further, since no
+ * server behind us has the primary either.
+ *
+ * Never a client we know, never over another link than the line's, and
+ * never the declined client a second time: its numeric may be another
+ * client's by now.  And never a device of a session whose primary is
+ * behind that link: the declined client was filed here in time and the
+ * session went to its side when the kept client left, so it is a session
+ * we have and agree on, and at the server of its primary the KILL of one
+ * device ends all of it.  That line is passed on as any other whose
+ * primary is not known.
+ *
+ * @param[in] f The facts; NULL gives BOUNCE_LEFT_PASS. */
+extern enum bounce_left_announce
+bounce_left_announce_action(const struct bounce_left_announce_facts *f);
+
 /** Short names for logs: "classic", "keep", ... */
 extern const char *bounce_nick_verdict_name(enum bounce_nick_verdict v);
 extern const char *bounce_nick_action_name(enum bounce_nick_action a);

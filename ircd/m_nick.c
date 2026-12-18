@@ -1075,6 +1075,10 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
               old_full, cli_name(acptr), cli_name(cli_user(acptr)->server),
               parv[parc - 2], cli_name(cptr), incoming_acct,
               cli_session_id(acptr));
+    /* That server's answer names the client we have.  Should it leave us
+     * before the answer is read, the declined client is ended there
+     * (bounce_relay_kept_left()). */
+    bounce_relay_declined(acptr, cptr, parv[parc - 2]);
     return 0;
   }
   /*

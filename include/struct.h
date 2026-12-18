@@ -42,6 +42,8 @@ struct Membership;
 struct SLink;
 struct MdSyncLink;
 
+struct RelayLeft;       /* bouncer_session.c: a kept client that left a link unanswered */
+
 /** Describes a server on the network. */
 struct Server {
   struct Client*  up;           /**< Server one closer to me */
@@ -80,7 +82,16 @@ struct Server {
                                      open (registration to barrier PONG): a
                                      session away decision due on a line
                                      from it waits for the PONG (W3 Task 16
-                                     fix round 5) */
+                                     fix round 5).  Also read as "its
+                                     server's answers to our burst can
+                                     still be on their way" by the declined
+                                     N's rules (bounce_relay_kept_left()) */
+  struct RelayLeft *relay_left; /**< Direct link, until its barrier PONG:
+                                     the clients that kept their nick here
+                                     against an N it sent and left before
+                                     it answered (bouncer_session.c,
+                                     bounce_relay_kept_left()); freed at the
+                                     PONG and with the link */
 
   struct MdSyncLink *mdsync;    /**< W4 stamped account-metadata sync state
                                      for this direct link (metadata_sync.h);
@@ -114,6 +125,19 @@ struct User {
    * link at a time: a later burst to another link replaces it.  Never
    * set for a client of ours. */
   unsigned long      burst_intro_serial;
+  /** Another server's user that kept its nick here against an N we
+   * declined as the server between (bounce_relay_meets()): the numeric
+   * that N introduced, "" none, and the establishment of the link it
+   * came over (struct Server link_serial) -- bounce_relay_declined().
+   * Read, and dropped, when this client leaves
+   * (bounce_relay_kept_left()), which acts on it only until the
+   * declined client's server has answered our burst.  The BX C that
+   * makes the declined client a device marks it answered.  It stays
+   * through a rebind that renumbers this client in place.  One at a
+   * time: a later decline for this client replaces it. */
+  char               relay_declined[6];
+  unsigned long      relay_declined_serial;
+  unsigned char      relay_declined_answered;
   char*              own_away_msg;   /**< its own text (state 1), or NULL */
   struct UserAwayEvent* own_away_ev; /**< the event its last report carried
                                       * (time, msgid), lazily; NULL none */

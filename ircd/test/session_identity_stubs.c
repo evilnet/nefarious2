@@ -204,6 +204,15 @@ const char *batch_current_id(void)
   return "";
 }
 
+struct Client;
+/* The away text a restatement at a link's barrier PONG would send: the
+ * text as it is (no case restates an away). */
+const char *away_text_for(struct Client *viewer, const char *away)
+{
+  (void)viewer;
+  return away;
+}
+
 /* A revive registers the ghost's socket with the event engine: done. */
 int bounce_transplant_register(void)
 {
