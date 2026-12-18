@@ -1976,6 +1976,7 @@ static struct bounce_relay_facts between_two_copies(void)
   f.adjacent = 1;
   f.in_burst = 1;
   f.introduced = 1;
+  f.all_follow = 1;
   return f;
 }
 
@@ -2214,6 +2215,8 @@ static void test_relay_needs_every_fact(void **state)
   f = between_two_copies(); f.introduced = 0;           /* it reached us after our burst */
   assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
   f = between_two_copies(); f.adjacent = 0;             /* a server between relayed the N */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.all_follow = 0;           /* a fork server on the older rules */
   assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
 }
 

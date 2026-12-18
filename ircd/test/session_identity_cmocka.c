@@ -6074,6 +6074,78 @@ static void the_server_between_needs_every_fact(void **state)
   assert_int_equal(nlines, 0);
 }
 
+/** A server on the tree of servers, under @a up: the list the code walks
+ * to ask every server it knows. */
+static struct DLink tree_dl[6];
+static int ntree;
+static void on_the_tree(struct Client *up, struct Client *server)
+{
+  struct DLink *dl;
+
+  assert_true(ntree < 6);
+  dl = &tree_dl[ntree++];
+  memset(dl, 0, sizeof(*dl));
+  dl->value.cptr = server;
+  dl->next = cli_serv(up)->down;
+  cli_serv(up)->down = dl;
+}
+
+/** Only while every fork server follows.  The server that yields relays
+ * the N of the client we kept to the servers behind it, with no hold
+ * mark; one that runs the rules before these answers it with a KILL of
+ * that client, and where that KILL crosses the client's handover to a
+ * device the user is left on one side only.  So with one server that
+ * speaks the bouncer lines ('F') and does not announce these rules
+ * ('K'), anywhere we know of, the classic rules decide here as they did.
+ * A legacy server announces neither letter and is never sent that N. */
+static void the_server_between_declines_only_while_every_fork_server_follows(void **state)
+{
+  struct two_copies w;
+  struct Client *deep, *stock;
+
+  between_two_copies(&w, KC_X);
+  ntree = 0;
+  on_the_tree(&me, far);
+  on_the_tree(&me, w.third);
+  SetBxfAware(far);
+  SetRelayRules(far);
+  SetBxfAware(w.third);
+  SetRelayRules(w.third);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+
+  /* a fork server behind the N's link, on the rules before these */
+  deep = server_behind(w.third, "deep.test", "AF]]]");
+  on_the_tree(w.third, deep);
+  SetBxfAware(deep);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayRules(deep);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+
+  /* the N's own server */
+  ClrFlag(w.third, FLAG_RELAY_RULES);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayRules(w.third);
+
+  /* the server of the client we have */
+  ClrFlag(far, FLAG_RELAY_RULES);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayRules(far);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+
+  /* a legacy server announces neither letter */
+  stock = server_behind(far, "stock.test", "AG]]]");
+  on_the_tree(far, stock);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  (void)state;
+}
+
 /** The declined copy's server still announces its copy of the session in
  * its burst.  Its BS A names the client whose N we declined: our record
  * keeps the primary we can see and that primary's numeric -- the
@@ -6799,6 +6871,7 @@ int main(void)
     T(the_server_between_decides_from_its_record_as_it_is),
     T(the_server_between_declines_only_with_the_lower_numeric),
     T(the_server_between_needs_every_fact),
+    T(the_server_between_declines_only_while_every_fork_server_follows),
     T(a_burst_states_the_session_id_and_no_mark_for_another_servers_client),
     T(the_server_between_declines_only_for_a_client_its_burst_introduced),
     T(the_declined_copys_attach_leaves_our_record_whole),

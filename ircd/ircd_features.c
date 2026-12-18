@@ -548,7 +548,7 @@ feature_notify_compress_level(void)
 
 /** P10_MESSAGE_TAGS changed (SET, RESET, REHASH).  What a server sends
  * only at link time does not follow the change on links already up: the
- * SERVER line's flag H, and the session id each client's N carried (a
+ * SERVER line's flags H and K, and the session id each client's N carried (a
  * client introduced while this was FALSE has a different id on every
  * peer, so a "!sessid" METADATA row for it is dropped there).  Tell the
  * operator to relink.  Silent before the server is set up (the conf's
@@ -560,13 +560,13 @@ feature_notify_p10_message_tags(void)
     return;
   log_write(LS_SYSTEM, L_WARNING, 0,
             "P10_MESSAGE_TAGS changed to %s with server links up: SQUIT "
-            "and relink them (link-time flag H and session ids do not "
-            "follow the change)",
+            "and relink them (link-time flags H and K and session ids do "
+            "not follow the change)",
             feature_bool(FEAT_P10_MESSAGE_TAGS) ? "TRUE" : "FALSE");
   sendto_opmask_butone(0, SNO_NETWORK,
                        "P10_MESSAGE_TAGS changed to %s with server links up; "
-                       "SQUIT and relink them (flag H and session ids are "
-                       "only exchanged at link time)",
+                       "SQUIT and relink them (flags H and K and session ids "
+                       "are only exchanged at link time)",
                        feature_bool(FEAT_P10_MESSAGE_TAGS) ? "TRUE" : "FALSE");
 }
 

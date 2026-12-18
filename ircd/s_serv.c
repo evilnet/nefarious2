@@ -56,6 +56,7 @@
 #include "s_misc.h"
 #include "s_user.h"
 #include "send.h"
+#include "server_flags.h"
 #include "shun.h"
 #include "struct.h"
 #include "sys.h"
@@ -145,29 +146,21 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 
   if (IsUnknown(cptr)) {
     int holdmark = feature_bool(FEAT_P10_MESSAGE_TAGS);
+    char flags[SERVER_OWN_FLAGS_LEN];
 
     if (aconf->passwd[0])
       sendrawto_one(cptr, MSG_PASS " :%s", aconf->passwd);
     /*
-     *  Pass my info to the new server.
-     *  Flag string: h=hub, 6=ipv6, o=oplevels, v=IRCv3-aware S2S extensions,
-     *               F=BX F (reconcile-end) handshake supported,
-     *               H=bouncer hold mark (,H) stamped and relayed -- only
-     *                 while P10_MESSAGE_TAGS is on, as the mark rides the
-     *                 compact tags,
-     *               N=the one writer of its session users' nicks (BX W),
-     *                 always: both ends of a route must agree,
-     *               S=status messages relayed as PRIVMSG/NOTICE marked
-     *                 ,P<status> (always).
-     *  Legacy peers ignore unknown flag chars (set_server_flags has no
-     *  default in its switch).
+     *  Pass my info to the new server.  The flag letters, and which of
+     *  them follow a feature: server_own_flags() (server_flags.h), the
+     *  one writer for this line and completed_connection()'s.
      */
-    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
+    sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s %s :%s",
 		  cli_name(&me), cli_serv(&me)->timestamp,
 		  cli_serv(cptr)->timestamp, MAJOR_PROTOCOL, NumServCap(&me),
-		  feature_bool(FEAT_HUB) ? "h" : "",
-                  feature_bool(FEAT_OPLEVELS) ? "o" : "",
-                  holdmark ? "H" : "",
+		  server_own_flags(flags, sizeof(flags),
+				   feature_bool(FEAT_HUB),
+				   feature_bool(FEAT_OPLEVELS), holdmark),
 		  *(cli_info(&me)) ? cli_info(&me) : "IRCers United");
     if (holdmark)
       SetHoldMarkSent(cptr);
@@ -233,7 +226,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
     if (!match(cli_name(&me), cli_name(cptr)))
       continue;
     sendcmdto_one(&me, CMD_SERVER, acptr,
-		  "%s 2 0 %Tu J%02u %s%s +%s%s%s%s%s%s%s%s%s%s :%s", cli_name(cptr),
+		  "%s 2 0 %Tu J%02u %s%s +%s%s%s%s%s%s%s%s%s%s%s :%s", cli_name(cptr),
 		  cli_serv(cptr)->timestamp, Protocol(cptr), NumServCap(cptr),
 		  IsHub(cptr) ? "h" : "", IsService(cptr) ? "s" : "",
 		  IsIPv6(cptr) ? "6" : "", IsOpLevels(cptr) ? "o" : "",
@@ -243,6 +236,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 		  IsHoldMark(cptr) ? "H" : "",
 		  IsNickWriter(cptr) ? "N" : "",
 		  IsStatusMsgAware(cptr) ? "S" : "",
+		  IsRelayRules(cptr) ? "K" : "",
                   cli_info(cptr));
   }
 
@@ -303,7 +297,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
       if (0 == match(cli_name(&me), cli_name(acptr)))
         continue;
       sendcmdto_one(cli_serv(acptr)->up, CMD_SERVER, cptr,
-		    "%s %d 0 %Tu %s%u %s%s +%s%s%s%s%s%s%s%s%s%s :%s", cli_name(acptr),
+		    "%s %d 0 %Tu %s%u %s%s +%s%s%s%s%s%s%s%s%s%s%s :%s", cli_name(acptr),
 		    cli_hopcount(acptr) + 1, cli_serv(acptr)->timestamp,
 		    protocol_str, Protocol(acptr), NumServCap(acptr),
 		    IsHub(acptr) ? "h" : "", IsService(acptr) ? "s" : "",
@@ -314,6 +308,7 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 		    IsHoldMark(acptr) ? "H" : "",
 		    IsNickWriter(acptr) ? "N" : "",
 		    IsStatusMsgAware(acptr) ? "S" : "",
+		    IsRelayRules(acptr) ? "K" : "",
                     cli_info(acptr));
     }
   }

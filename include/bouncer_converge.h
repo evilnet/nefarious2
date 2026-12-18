@@ -542,6 +542,11 @@ struct bounce_relay_facts {
                           *   burst's N, as a client nobody vouches for */
   int in_burst;          /**< the N's link is still bursting to us: the N
                           *   is of that burst */
+  int all_follow;        /**< every server known here that speaks the
+                          *   bouncer lines ('F') announces these rules
+                          *   ('K'): none of them answers the N a
+                          *   yielding server relays with the classic
+                          *   rules */
 };
 
 /** The relay rule: does the client we have keep its nick against an

@@ -3507,7 +3507,10 @@ only to a peer that announced the IRCv3 SERVER flag v.  Every fork
 server announces v whatever this is set to, and reads a region it is
 sent, so a fork peer with this FALSE still receives tags; a legacy peer
 (a stock ircu server, X3) never gets them.  While this is TRUE the
-SERVER line also announces flag H (the bouncer hold marks); H is sent
+SERVER line also announces flag H (the bouncer hold marks) and flag K
+(this server follows the relay rules for two same-nick clients of one
+bouncer session met across a server that hosts neither, and passes on
+the session id the servers behind it follow them by).  Both are sent
 only in the SERVER line, so after changing this at runtime, SQUIT and
 relink (the server logs a warning and tells opers on the network
 snomask when it changes with links up).
@@ -3519,7 +3522,11 @@ server makes up its own id.  Metadata of a client with no account is
 addressed by its session id ("MD !<id>"), so such a server drops it
 (logged at L_WARNING; opers told once per link per 600 s).  The
 bouncer relies on the same ids and on flag H, so a mixed setting
-breaks it as well.
+breaks it as well.  While any fork server it knows of announces no K
+(this FALSE there, or an older build), a server that hosts neither of
+two same-nick clients of one session declines no N between them: there
+the meeting is decided by the classic collision rules, as before the
+letter existed (at one nick timestamp both clients end).
 
 Upgrade note: before this default changed, a server with no
 P10_MESSAGE_TAGS line sent no tags and announced no H.  It now does

@@ -62,6 +62,7 @@
 #include "s_misc.h"
 #include "s_user.h"
 #include "send.h"
+#include "server_flags.h"
 #include "struct.h"
 #include "websocket.h"
 #include "sys.h"
@@ -650,6 +651,7 @@ static int completed_connection(struct Client* cptr)
   time_t newts;
   struct Client *acptr;
   int i;
+  char flags[SERVER_OWN_FLAGS_LEN];
 #ifdef USE_SSL
   int r;
   char *sslfp;
@@ -738,19 +740,15 @@ static int completed_connection(struct Client* cptr)
   cli_lasttime(cptr) = CurrentTime;
   ClearPingSent(cptr);
 
-  /* Flag string: h=hub, 6=ipv6, o=oplevels, v=IRCv3-aware S2S extensions,
-   * F=BX F (reconcile-end) handshake supported, H=bouncer hold mark (,H)
-   * stamped and relayed (only while P10_MESSAGE_TAGS is on: the mark
-   * rides the compact tags), N=the one writer of its session users' nicks
-   * (BX W; always, so both ends of a route agree), S=status messages
-   * relayed as PRIVMSG/NOTICE marked ,P<status> (always).
-   * Legacy peers ignore unknown flag chars. */
-  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s +%s6%svF%sNS :%s",
+  /* The flag letters, and which of them follow a feature:
+   * server_own_flags() (server_flags.h), the one writer for this line and
+   * server_estab()'s. */
+  sendrawto_one(cptr, MSG_SERVER " %s 1 %Tu %Tu J%s %s%s %s :%s",
                 cli_name(&me), cli_serv(&me)->timestamp, newts,
 		MAJOR_PROTOCOL, NumServCap(&me),
-		feature_bool(FEAT_HUB) ? "h" : "",
-                feature_bool(FEAT_OPLEVELS) ? "o" : "",
-                feature_bool(FEAT_P10_MESSAGE_TAGS) ? "H" : "",
+		server_own_flags(flags, sizeof(flags), feature_bool(FEAT_HUB),
+				 feature_bool(FEAT_OPLEVELS),
+				 feature_bool(FEAT_P10_MESSAGE_TAGS)),
                 cli_info(&me));
   if (feature_bool(FEAT_P10_MESSAGE_TAGS))
     SetHoldMarkSent(cptr);

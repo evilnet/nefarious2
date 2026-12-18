@@ -339,6 +339,7 @@ IRCD_SRC = \
 	s_misc.c \
 	s_numeric.c \
 	s_serv.c \
+	server_flags.c \
 	s_stats.c \
 	s_user.c \
 	sasl_auth.c \

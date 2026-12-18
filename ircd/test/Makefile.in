@@ -140,6 +140,7 @@ CMOCKA_TESTPROGS = \
 	session_identity_cmocka \
 	dbuf_find_line_cmocka \
 	input_hold_cmocka \
+	server_flags_cmocka \
 	s2s_handlers_cmocka \
 	burst_gate_release_cmocka \
 	services_reply_cmocka \
@@ -309,6 +310,7 @@ DEP_SRC = \
 	session_identity_cmocka.c \
 	dbuf_find_line_cmocka.c \
 	input_hold_cmocka.c \
+	server_flags_cmocka.c \
 	s2s_handlers_cmocka.c \
 	burst_gate_release_cmocka.c \
 	services_reply_cmocka.c \
@@ -1120,6 +1122,14 @@ input_hold_test.o: ../input_hold.c
 	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../input_hold.c
 input_hold_cmocka: $(INPUT_HOLD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(INPUT_HOLD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# server_flags tests - the flag letters of our own SERVER line
+# (ircd/server_flags.c): which follow a feature (h, o, H, K).
+SERVER_FLAGS_CMOCKA_OBJS = server_flags_cmocka.o server_flags_test.o
+server_flags_test.o: ../server_flags.c
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../server_flags.c
+server_flags_cmocka: $(SERVER_FLAGS_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SERVER_FLAGS_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # s2s_handlers tests - server-to-server handlers against a fake network:
 # the REAL m_burst.o, m_destruct.o, m_endburst.o, m_join.o, m_svsnick.o,

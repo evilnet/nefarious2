@@ -4945,6 +4945,41 @@ static int burst_introduced(struct Client *c, struct Client *link)
          && cli_user(c)->burst_intro_serial == cli_serv(link)->link_serial;
 }
 
+/** Does every fork server at or behind @a s ('F', the BX F handshake)
+ * announce the relay rules ('K')?  A server relays only the flag letters
+ * it knows itself, so a fork server on the rules before these hides the
+ * 'K' of every server behind it: those count as not following, which is
+ * the safe answer.  A stock server passes on neither letter: a fork
+ * server behind one is not seen as such, and is not asked. */
+static int relay_rules_at_and_behind(struct Client *s)
+{
+  struct DLink *dl;
+
+  if (!s || !cli_serv(s))
+    return 1;
+  if (IsBxfAware(s) && !IsRelayRules(s))
+    return 0;
+  for (dl = cli_serv(s)->down; dl; dl = dl->next)
+    if (!relay_rules_at_and_behind(dl->value.cptr))
+      return 0;
+  return 1;
+}
+
+/** Does every fork server we know of ('F') follow the relay rules ('K')?
+ * The tree as it is now: a server whose SERVER line has not been read
+ * yet is not in it.  A legacy server announces neither letter: a
+ * yielding server sends it no N of the kept client, only the
+ * renumbering. */
+static int relay_rules_everywhere(void)
+{
+  struct DLink *dl;
+
+  for (dl = cli_serv(&me)->down; dl; dl = dl->next)
+    if (!relay_rules_at_and_behind(dl->value.cptr))
+      return 0;
+  return 1;
+}
+
 /** See include/bouncer_session.h. */
 int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
                        struct Client *acptr,
@@ -4985,6 +5020,9 @@ int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
    * is of its own burst. */
   f.introduced = burst_introduced(acptr, cptr);
   f.in_burst = IsBurst(cptr) ? 1 : 0;
+  /* No fork server we know of answers a relayed N of the kept client
+   * with the classic rules. */
+  f.all_follow = relay_rules_everywhere();
   /* The client we have, from our record of its session as it is now: a
    * held ghost, or a live primary.  Its server's own lines keep the
    * record up; the incoming client's server reads nothing of it (our

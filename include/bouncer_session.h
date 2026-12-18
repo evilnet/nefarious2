@@ -2579,6 +2579,19 @@ extern int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
  * (bounce_set_burst_n_hint()), at the nick time @a acptr carries, and
  * only when @a acptr has the lower numeric of the two.
  *
+ * And only while every fork server we know of (SERVER flag 'F', the
+ * BX F handshake) announces these rules ('K').  One that does not is a
+ * build before them, which answers the N a yielding server relays with a
+ * KILL of @a acptr, or a server with P10_MESSAGE_TAGS off, which follows
+ * that N itself but relays it without the session id it must carry, so
+ * that the servers behind it send that KILL -- either way from a side
+ * this server cannot see into.  The server tree is read as it is at
+ * this N.  It does not hold a server whose SERVER line we have not read
+ * yet (one that linked behind the incoming client's server after that
+ * server sent its burst: the N we decline was sent before it), nor, as a
+ * fork server, one behind a stock server, which passes on neither
+ * letter.
+ *
  * Nothing is changed.  On 1 the caller drops the N: the incoming
  * client's server yields to @a acptr on reading our N, and introduces its
  * client as a device (BX C) or rebinds its held ghost.  On 0 the classic

@@ -377,6 +377,20 @@ int bounce_relay_keeps(const struct bounce_relay_facts *f,
    * yield). */
   if (!f->adjacent)
     return 0;
+  /* When that server yields it relays the N of the client we kept to the
+   * servers behind it, with no hold mark.  A server that follows these
+   * rules installs it and waits for the line that settles the two; a
+   * build before them answers with a KILL of the client we kept, and so
+   * does every server behind one that has the compact tags off (it
+   * relays that N without the session id) -- from a side we cannot see
+   * into.  Where that KILL crosses the client's handover to a device,
+   * the device stays on its own side and is known nowhere on the other.
+   * So only while every fork server the caller knows of announces these
+   * rules: with one that does not, the classic rules decide here as they
+   * did, and both end where everyone can see it.  (What the caller
+   * cannot know of: bounce_relay_meets().) */
+  if (!f->all_follow)
+    return 0;
   /* That server meets the client we have by the N our burst sent it,
    * which states no hold mark for another server's client, and this N
    * is of its own burst: the two lines cross, and neither server has
