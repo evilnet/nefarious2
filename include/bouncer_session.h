@@ -1705,6 +1705,24 @@ extern void bounce_note_burst_stamp(struct Client *c, struct Client *link,
  * link's burst over): the caller reads @a c as it is now. */
 extern char bounce_burst_stamp_for(struct Client *c, struct Client *link);
 
+/** Stage the session id (,S) and the hold mark (,H) for the N a link
+ * burst to @a link sends for @a acptr: bounce_set_n_sessid_hint().
+ *
+ * A client of ours: the caller keeps the mark staged
+ * (bounce_note_burst_stamp()).  A client of another server gets no mark
+ * -- only its own server knows its state, and what that server stamped
+ * at its N is not known now -- and the server on @a link reads it as a
+ * client nobody vouches for.  What is kept for it is that this
+ * establishment of @a link met it by our burst (one link at a time: a
+ * later burst to another link replaces it), which bounce_relay_meets()
+ * asks.
+ *
+ * @param[in] acptr The client about to be introduced.
+ * @param[in] link  The link the burst goes to.
+ * @return The hold mark staged, or 0 when none is.
+ */
+extern char bounce_set_burst_n_hint(struct Client *acptr, struct Client *link);
+
 /** Generate a UUID v7 session ID and write its 22-char base64 form
  * (followed by nul) to @a buf.  Exposed so list.c can mint a per-Client
  * session ID at make_client time; bouncer-session adoption reuses the
@@ -2512,6 +2530,39 @@ extern int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
                                   const struct bounce_nick_side *theirs,
                                   const char *incoming_acct,
                                   const char *incoming_kc_id);
+
+/** Does the client @a acptr, another server's primary of a session we
+ * have a record of, keep its nick against the N that arrived for that
+ * nick over ANOTHER link than the one @a acptr is behind?  We stand
+ * between two copies of one session: bounce_relay_keeps() over what
+ * bounce_successor_meets() reads, with the client we have read from our
+ * record of its session as it is now (bounce_record_hold_mark(): a held
+ * ghost, or a live primary).
+ *
+ * Only for an N the incoming client's own server sent us in its burst
+ * over its own link (@a sptr is @a cptr, still bursting), with a hold
+ * mark we trust on it, about a client our burst to that link introduced
+ * (bounce_set_burst_n_hint()), at the nick time @a acptr carries, and
+ * only when @a acptr has the lower numeric of the two.
+ *
+ * Nothing is changed.  On 1 the caller drops the N: the incoming
+ * client's server yields to @a acptr on reading our N, and introduces its
+ * client as a device (BX C) or rebinds its held ghost.  On 0 the classic
+ * rules decide, as before.
+ * @param[in] cptr   The link the N came over.
+ * @param[in] sptr   The server the N introduces a user of.
+ * @param[in] acptr  The client that holds the nick here.
+ * @param[in] theirs The incoming side: its hold mark's state, its nick
+ *                   timestamp, session id (NULL when the line carried
+ *                   none) and full numeric.
+ * @param[in] incoming_acct  The account the N carries; NULL if none.
+ * @param[in] incoming_kc_id The Keycloak id the N carries; "" if none.
+ */
+extern int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
+                              struct Client *acptr,
+                              const struct bounce_nick_side *theirs,
+                              const char *incoming_acct,
+                              const char *incoming_kc_id);
 
 /** The successor's N is installed: @a new_primary stands beside @a old
  * under one nick until the line that settles them.  The pair is noted on

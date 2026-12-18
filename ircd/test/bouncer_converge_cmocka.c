@@ -1914,8 +1914,350 @@ static void test_successor_needs_every_fact(void **state)
   assert_int_equal(bounce_same_link_successor(&f), 0);
   f = upstream_merge(); f.kc_conflict = 1;          /* two Keycloak users */
   assert_int_equal(bounce_same_link_successor(&f), 0);
-  f = upstream_merge(); f.incoming_live_primary = 0; /* held, outside, unknown */
+  f = upstream_merge(); f.incoming_live_primary = 0; /* held, or outside */
   assert_int_equal(bounce_same_link_successor(&f), 0);
+}
+
+/** An N with no hold mark we trust is followed at equal nick times: the
+ * home's own condition for merging without a mark (bounce_nick_verdict(),
+ * "Classic, but equal TS merges"), so a merge the home may make is one
+ * the server behind it can follow.  A differing time is the classic
+ * collision for the home too. */
+static void test_successor_of_an_unmarked_merge_at_equal_nick_times(void **state)
+{
+  struct bounce_successor_facts f = upstream_merge();
+
+  (void)state;
+  f.incoming_live_primary = 0;
+  f.incoming_unknown = 1;
+  f.same_lastnick = 1;
+  assert_int_equal(bounce_same_link_successor(&f), 1);
+  f.same_lastnick = 0;
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  /* A mark that says held, or a login in no session, is not unknown:
+   * equal times do not make it a merge. */
+  f = upstream_merge();
+  f.incoming_live_primary = 0;
+  f.incoming_unknown = 0;
+  f.same_lastnick = 1;
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  /* Every other fact is still needed. */
+  f = upstream_merge();
+  f.incoming_live_primary = 0;
+  f.incoming_unknown = 1;
+  f.same_lastnick = 1;
+  f.same_link = 0;
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+  f.same_link = 1;
+  f.record_names_existing = 0;
+  assert_int_equal(bounce_same_link_successor(&f), 0);
+}
+
+/* The server between two copies of a session (bounce_relay_keeps) */
+
+/** What a server knows in the case the rule is for: the client it has is
+ * another server's primary of the session on its record, behind one
+ * link; the N of the session's other primary comes over another link,
+ * from that client's own server, in that link's burst. */
+static struct bounce_relay_facts between_two_copies(void)
+{
+  struct bounce_relay_facts f;
+
+  memset(&f, 0, sizeof f);
+  f.from_server = 1;
+  f.aware = 1;
+  f.sessid_current = 1;
+  f.existing_remote_user = 1;
+  f.same_account = 1;
+  f.other_link = 1;
+  f.same_sessid = 1;
+  f.record_names_existing = 1;
+  f.kc_conflict = 0;
+  f.adjacent = 1;
+  f.in_burst = 1;
+  f.introduced = 1;
+  return f;
+}
+
+/** What the classic rules leave of two same-account clients under one
+ * nick, on the server that has @a have and reads the N of @a comes: the
+ * older nick stays, equal times end both.  Written out here, not read
+ * from the code under test. */
+enum classic_left { CLASSIC_BOTH_END, CLASSIC_HAVE_STAYS, CLASSIC_COMES_STAYS };
+static enum classic_left classic_leaves(time_t have, time_t comes)
+{
+  if (have == comes)
+    return CLASSIC_BOTH_END;
+  return have < comes ? CLASSIC_HAVE_STAYS : CLASSIC_COMES_STAYS;
+}
+
+/** The incoming client's own server reads the client we have from our
+ * burst, and our burst states no hold mark for a client of another
+ * server: it reads a client nobody vouches for.  What it then decides
+ * for its own client @a home against ours @a ours, with its burst to us
+ * sent or held back. */
+static enum bounce_nick_verdict home_reads_no_mark(const struct nick_spec *home,
+                                                   const struct nick_spec *ours,
+                                                   int gated)
+{
+  struct bounce_nick_side l = known(home->held, home->lastnick, home->sessid,
+                                    home->numeric);
+  struct bounce_nick_side i = unknown(ours->lastnick, ours->sessid,
+                                      ours->numeric);
+
+  return bounce_nick_verdict(&l, &i, home->member, 0, gated);
+}
+
+/** The server between declines an N only where the incoming client's own
+ * server cannot end up keeping that client alone -- by anything that
+ * server does with an N of ours that carries no mark:
+ *
+ *  - its verdict never keeps its client (a keep refuses our N: it would
+ *    have its client and not ours, we ours and not its) -- whichever
+ *    state it reads its client in.  The mark the N carries is what its
+ *    burst stated, not always what it decided from: behind a burst gate
+ *    a server one release older reads its client as it is then and
+ *    states it as it is when the gate opens, and a second link's burst
+ *    replaces the mark a server kept;
+ *  - the classic rules it may fall back to end both at one nick time,
+ *    never ours alone.
+ *
+ * And only at one nick time.  At differing times the classic rules end
+ * one of the two and keep the other, on that server and here alike: both
+ * reach it by themselves, and a decline would add nothing but a way to
+ * disagree. */
+static void test_relay_keeps_only_where_the_other_server_cannot_keep(void **state)
+{
+  /* test_antisymmetric's set, session members only on our side: the
+   * server between decides only for a client its record names as a
+   * primary. */
+  static const struct nick_spec sides[] = {
+    { 1, 1, 100, OLDER, "ACAAA" },
+    { 1, 1, 100, NEWER, "BjAAA" },
+    { 0, 1, 100, OLDER, "ACAAB" },
+    { 0, 1, 200, NEWER, "BjAAB" },
+    { 1, 1, 300, OLDER, "BjAAC" },
+    { 0, 1, 100, NEWER, "BjAAD" },
+    { 0, 0,  50, MINTED, "ACAAE" },
+    { 0, 0, 300, MINTED, "BjAAF" },
+  };
+  const int n = (int)(sizeof sides / sizeof sides[0]);
+  struct bounce_relay_facts f = between_two_copies();
+  int a, b, gated, reads_held, kept = 0, left = 0, apart = 0, ghost_older = 0;
+  int higher_left = 0;
+
+  (void)state;
+  for (a = 0; a < n; a++)
+    for (b = 0; b < n; b++) {
+      struct bounce_nick_side l, i;
+      int keeps;
+
+      if (a == b || !sides[a].member)
+        continue;
+      l = known(sides[a].held, sides[a].lastnick, sides[a].sessid,
+                sides[a].numeric);
+      i = known(sides[b].held, sides[b].lastnick, sides[b].sessid,
+                sides[b].numeric);
+      i.non_member = !sides[b].member;
+      keeps = bounce_relay_keeps(&f, &l, &i);
+      if (keeps) {
+        /* One nick time, a member's N, and ours keeps by the marks. */
+        assert_true(sides[a].lastnick == sides[b].lastnick);
+        assert_true(sides[b].member);
+        assert_int_equal(v_spec(&sides[a], &sides[b]), BNV_KEEP_LOCAL);
+        /* The other server, reading no mark of ours, never keeps --
+         * read its own client as held or as live, whatever the N says... */
+        for (gated = 0; gated <= 1; gated++)
+          for (reads_held = 0; reads_held <= 1; reads_held++) {
+            struct nick_spec home = sides[b];
+
+            home.held = reads_held;
+            assert_int_not_equal(home_reads_no_mark(&home, &sides[a], gated),
+                                 BNV_KEEP_LOCAL);
+          }
+        /* ...which is the lower numeric on our side. */
+        assert_true(strcmp(sides[a].numeric, sides[b].numeric) < 0);
+        /* ...and its classic rules end both. */
+        assert_int_equal(classic_leaves(sides[b].lastnick, sides[a].lastnick),
+                         CLASSIC_BOTH_END);
+        kept++;
+      } else {
+        /* Never left to the classic rules where ours keeps at one nick
+         * time with the lower numeric: those would end both. */
+        assert_false(v_spec(&sides[a], &sides[b]) == BNV_KEEP_LOCAL
+                     && sides[b].member
+                     && sides[a].lastnick == sides[b].lastnick
+                     && strcmp(sides[a].numeric, sides[b].numeric) < 0);
+        /* Left to them with the higher numeric, although ours keeps by
+         * the marks (a live primary against a held ghost): that ghost's
+         * server, had it read its client as live, kept it. */
+        if (v_spec(&sides[a], &sides[b]) == BNV_KEEP_LOCAL && sides[b].member
+            && sides[a].lastnick == sides[b].lastnick) {
+          struct nick_spec home = sides[b];
+
+          assert_true(strcmp(sides[a].numeric, sides[b].numeric) > 0);
+          assert_true(!sides[a].held && sides[b].held);
+          home.held = 0;
+          assert_int_equal(home_reads_no_mark(&home, &sides[a], 0),
+                           BNV_KEEP_LOCAL);
+          higher_left++;
+        }
+        left++;
+      }
+      if (sides[a].lastnick != sides[b].lastnick) {
+        /* Differing nick times: never declined. */
+        assert_int_equal(keeps, 0);
+        apart++;
+        /* A live session primary on the other server, reading no mark of
+         * ours: the classic rules there too, whatever ours is.  The two
+         * servers keep the same client -- the older nick. */
+        if (!sides[b].held && sides[b].member) {
+          assert_int_equal(home_reads_no_mark(&sides[b], &sides[a], 0),
+                           BNV_CLASSIC);
+          assert_true((classic_leaves(sides[a].lastnick, sides[b].lastnick)
+                       == CLASSIC_HAVE_STAYS)
+                      == (classic_leaves(sides[b].lastnick, sides[a].lastnick)
+                          == CLASSIC_COMES_STAYS));
+          /* The sequence a stated mark broke: a held ghost here with
+           * the older nick, a later login there.  With a mark that
+           * server would keep its login whatever the nick times (a live
+           * client beats a held ghost) while the classic rules here end
+           * that login alone. */
+          if (sides[a].held && sides[a].lastnick < sides[b].lastnick) {
+            assert_int_equal(v_spec(&sides[b], &sides[a]), BNV_KEEP_LOCAL);
+            assert_int_equal(classic_leaves(sides[a].lastnick,
+                                            sides[b].lastnick),
+                             CLASSIC_HAVE_STAYS);
+            ghost_older++;
+          }
+        }
+      }
+    }
+  assert_true(kept > 0);
+  assert_true(left > 0);
+  assert_true(apart > 0);
+  assert_true(ghost_older > 0);
+  assert_true(higher_left > 0);
+}
+
+/** At one nick time, and only for the lower numeric: of two live
+ * primaries, a live one against a held ghost, of two held ghosts of the
+ * session.  A live primary with the HIGHER numeric keeps against a held
+ * ghost by the order the clients' own servers use, but not here: the
+ * ghost's server may have read it as live, and kept it. */
+static void test_relay_keeps_by_the_homes_own_order(void **state)
+{
+  struct bounce_relay_facts f = between_two_copies();
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side ghost = known(1, 100, OLDER, "AGAAB");
+  struct bounce_nick_side ghost_lo = known(1, 100, OLDER, "AEAAB");
+  struct bounce_nick_side nobody = known(0, 100, OLDER, "AGAAB");
+
+  (void)state;
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &lo), 0);
+  /* live against held: the live one keeps with the lower numeric only */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &ghost), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &ghost_lo), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost, &lo), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost_lo, &hi), 0);
+  /* two held ghosts of the session */
+  assert_int_equal(bounce_relay_keeps(&f, &ghost_lo, &ghost), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost, &ghost_lo), 0);
+  /* A state nobody vouches for is never declined: the N carried no mark
+   * we trust, so what its server decides from is not known. */
+  nobody.state_known = 0;
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &nobody), 0);
+  /* Our held copy against a state nobody vouches for: classic. */
+  assert_int_equal(bounce_relay_keeps(&f, &ghost_lo, &nobody), 0);
+  /* A login in no session: classic. */
+  nobody.state_known = 1;
+  nobody.non_member = 1;
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &nobody), 0);
+}
+
+/** Each fact alone missing leaves the meeting to the classic rules. */
+static void test_relay_needs_every_fact(void **state)
+{
+  struct bounce_relay_facts f;
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+
+  (void)state;
+  f = between_two_copies();
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 1);
+  assert_int_equal(bounce_relay_keeps(NULL, &lo, &hi), 0);
+  assert_int_equal(bounce_relay_keeps(&f, NULL, &hi), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &lo, NULL), 0);
+
+  f = between_two_copies(); f.from_server = 0;          /* a nick change */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.aware = 0;                /* a legacy server's user */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.sessid_current = 0;       /* no ,S on the line */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.existing_remote_user = 0; /* ours, an alias, no account */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.same_account = 0;         /* two users, one nick */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.other_link = 0;           /* a server behind decided */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.same_sessid = 0;          /* two sessions of the account */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.record_names_existing = 0; /* another primary on record */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.kc_conflict = 1;          /* two Keycloak users */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.in_burst = 0;             /* the link's burst is over */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.introduced = 0;           /* it reached us after our burst */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  f = between_two_copies(); f.adjacent = 0;             /* a server between relayed the N */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+}
+
+/** Only at one nick time.  At differing times the classic rules end
+ * exactly one of the two, here and on the incoming client's server, and
+ * both keep the older nick: nothing is gained by declining, and a
+ * decline can disagree with that server (its held ghost with the older
+ * nick, revived a moment before it reads our N, is kept by its classic
+ * rules; declined here it would be on its side only, and ours nowhere). */
+static void test_relay_keeps_only_at_one_nick_time(void **state)
+{
+  struct bounce_relay_facts f = between_two_copies();
+  struct bounce_nick_side live = known(0, 200, OLDER, "AEAAB");
+  struct bounce_nick_side ghost = known(1, 100, OLDER, "AGAAB");
+  struct bounce_nick_side peer = known(0, 100, OLDER, "AGAAB");
+
+  (void)state;
+  /* ours the newer: the verdict alone would keep the live one */
+  assert_int_equal(bounce_nick_verdict(&live, &ghost, 1, 0, 0), BNV_KEEP_LOCAL);
+  assert_int_equal(bounce_relay_keeps(&f, &live, &ghost), 0);
+  /* at the same nick time it keeps: the classic rules would end both */
+  live.lastnick = 100;
+  assert_int_equal(bounce_relay_keeps(&f, &live, &ghost), 1);
+  /* ours the older: the classic rules keep it, there and here */
+  live.lastnick = 50;
+  assert_int_equal(bounce_nick_verdict(&live, &peer, 1, 0, 0), BNV_KEEP_LOCAL);
+  assert_int_equal(bounce_relay_keeps(&f, &live, &ghost), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &live, &peer), 0);
+}
+
+/** An N that reaches us through a server between is not declined: that
+ * server, not the incoming client's own, reads our burst, and decides
+ * for itself. */
+static void test_relay_leaves_a_relayed_n_to_the_classic_rules(void **state)
+{
+  struct bounce_relay_facts f = between_two_copies();
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side ghost = known(1, 100, OLDER, "AGAAB");
+
+  (void)state;
+  f.adjacent = 0;
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &ghost), 0);
 }
 
 int main(void)
@@ -1978,6 +2320,12 @@ int main(void)
     cmocka_unit_test(test_yield_id_rules),
     cmocka_unit_test(test_successor_of_an_upstream_merge),
     cmocka_unit_test(test_successor_needs_every_fact),
+    cmocka_unit_test(test_successor_of_an_unmarked_merge_at_equal_nick_times),
+    cmocka_unit_test(test_relay_keeps_only_where_the_other_server_cannot_keep),
+    cmocka_unit_test(test_relay_keeps_only_at_one_nick_time),
+    cmocka_unit_test(test_relay_leaves_a_relayed_n_to_the_classic_rules),
+    cmocka_unit_test(test_relay_keeps_by_the_homes_own_order),
+    cmocka_unit_test(test_relay_needs_every_fact),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

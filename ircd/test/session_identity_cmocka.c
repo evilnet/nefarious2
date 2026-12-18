@@ -94,7 +94,8 @@ static int exit_killed[MAXOBJ];
 static char exit_event[MAXOBJ][S2S_MSGID_BUFSIZE];
 static int nexits;
 
-/** P10_MESSAGE_TAGS: off, unless a case about an event's msgid turns it
+/** P10_MESSAGE_TAGS (message tags between servers: an event's msgid and
+ * the hold marks ride on them): off, unless a case about either turns it
  * on. */
 static int p10_tags_on;
 /** The event armed for the next exit (exit_arm_s2s_event()), the link an
@@ -385,6 +386,21 @@ static int max_hold;
 /** The chghost capability: off, unless a case about a changed face turns
  * it on. */
 static int chghost_on;
+
+/** send.c: what was staged for the tag region of the next line to a
+ * server -- the session id (,S) and the hold mark (,H). */
+static char staged_sessid[BOUNCER_SESSID_LEN + 1];
+static char staged_held;
+
+void sendcmdto_set_s2s_sessid(const char *sessid)
+{
+  ircd_strncpy(staged_sessid, sessid ? sessid : "", sizeof(staged_sessid));
+}
+
+void sendcmdto_set_s2s_held(char mark)
+{
+  staged_held = mark;
+}
 
 int feature_bool(enum Feature feat)
 {
@@ -860,6 +876,8 @@ static int world_setup(void **state)
   CurrentTime = 1794500000;
   max_hold = 3600;
   chghost_on = 0;
+  staged_sessid[0] = '\0';
+  staged_held = 0;
   hidden_rule_host = hidden_rule_user = NULL;
   cloak_asked = 0;
   cloak_saw_host[0] = '\0';
@@ -3889,6 +3907,30 @@ static void a_rebind_told_renumbers_our_copy_in_place(void **state)
   assert_int_equal(nexits, 0);
 }
 
+/** The copy renumbered in place stands for another client now.  What our
+ * burst to a link introduced was the ghost, under its own numeric: the
+ * server on that link met the ghost by our burst, and hears of the
+ * client it became by this line, passed on.  So the note the relay rule
+ * asks (bounce_relay_meets()) goes with the old numeric. */
+static void a_rebind_told_drops_the_note_of_our_burst(void **state)
+{
+  struct told_rebind w;
+  struct Client *third;
+
+  a_rebind_elsewhere(&w);
+  third = server_link("third.test", "AE]]]");
+  SetIRCv3Aware(third);
+  cli_serv(third)->link_serial = 7;
+  bounce_set_burst_n_hint(w.dave, third);
+  assert_int_equal(cli_user(w.dave)->burst_intro_serial, 7);
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  assert_ptr_equal(findNUser("ADAAC"), w.dave);
+  assert_int_equal(cli_user(w.dave)->burst_intro_serial, 0);
+  (void)state;
+}
+
 /** L: the client is live on its server.  Our copy of the session, whose
  * primary the renumbered client is, is live and held nowhere, under the
  * new server and numeric -- the pair a member's end resolves the primary
@@ -5163,9 +5205,13 @@ static void an_upstream_merge_is_met_as_a_successor(void **state)
   assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
                                           "xavier", KC_X), 0);
   w.theirs.non_member = 0;
+  /* a state nobody vouches for, under another nick timestamp: the
+   * classic collision for the deciding server too */
   w.theirs.state_known = 0;
+  w.theirs.lastnick = cli_lastnick(w.old) + 5;
   assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
                                           "xavier", KC_X), 0);
+  w.theirs.lastnick = cli_lastnick(w.old);
   w.theirs.state_known = 1;
   /* the record names another primary, or none */
   w.record->hs_client = NULL;
@@ -5416,6 +5462,542 @@ static void figures_named_by_a_successor_are_its_records(void **state)
   assert_int_equal(w.record->hs_stated_attach_time, 0);
 }
 
+/** An N with no hold mark we trust, at the nick timestamp the client we
+ * have carries, is a merge the deciding server may make without a mark
+ * (it reads the client it hosts as live and the other as unknown, and at
+ * equal timestamps merges): followed as a marked one is.  A server one
+ * release older between us and the deciding one passes no mark on. */
+static void an_unmarked_merge_at_equal_nick_times_is_met_as_a_successor(void **state)
+{
+  struct upstream_merge w;
+  struct Client *third = server_link("third.test", "AE]]]");
+
+  an_upstream_merge(&w, KC_X);
+  cli_lastnick(w.old) = 1794400000;
+  w.theirs.state_known = 0;
+  w.theirs.lastnick = 1794400000;
+
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 1);
+  /* Nothing changed. */
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_int_equal(nlines, 0);
+
+  /* another nick timestamp */
+  w.theirs.lastnick = 1794400001;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.lastnick = 1794400000;
+  /* every other fact as for a marked one: the link, the session id, the
+   * record, the account, the Keycloak user */
+  assert_int_equal(bounce_successor_meets(third, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.sessid = "0193a5b7c2d17e4f8a6b3d";
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.theirs.sessid = SID;
+  w.record->hs_client = NULL;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 0);
+  w.record->hs_client = w.old;
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "yolanda", KC_X), 0);
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_Y), 0);
+  assert_int_equal(bounce_successor_meets(far, w.edge, w.old, &w.theirs,
+                                          "xavier", KC_X), 1);
+}
+
+/* ------------------------------------------------------------------ */
+/* The server between two copies of a session                          */
+/* ------------------------------------------------------------------ */
+
+/** A link whose server stamps hold marks and trusts ours. */
+static void marks_trusted_on(struct Client *link)
+{
+  SetIRCv3Aware(link);
+  SetHoldMark(link);
+  SetHoldMarkSent(link);
+}
+
+/** This server between two copies of dave's session: `far` hosts dave
+ * (ACAAB), the primary on our record; third.test, another link, hosts
+ * the session's other primary (AEAAB), whose N it sends in its burst
+ * with the session's id and the mark of a live primary.  Every server
+ * stamps hold marks and trusts them.  Our own burst to third.test
+ * introduced the client we have, and said nothing of it but its N and
+ * its session id: a burst states no hold mark for a client of another
+ * server. */
+struct two_copies {
+  struct Client *third, *old;
+  struct BouncerSession *record;
+  struct bounce_nick_side theirs;
+};
+
+/** The scene before our burst to third.test: that server has not met
+ * the client we have. */
+static void between_two_copies_unburst(struct two_copies *w, const char *kc)
+{
+  memset(w, 0, sizeof(*w));
+  w->record = copy_of_daves_session(&w->old, kc);
+  ircd_strncpy(w->record->hs_ghost_numeric, "AAB",
+               sizeof(w->record->hs_ghost_numeric));
+  cli_lastnick(w->old) = 1794400000;
+  p10_tags_on = 1;
+  marks_trusted_on(far);
+  cli_serv(far)->link_serial = 3;
+  w->third = server_link("third.test", "AE]]]");
+  marks_trusted_on(w->third);
+  cli_serv(w->third)->link_serial = 7;
+  SetBurst(w->third);
+  w->theirs.state_known = 1;
+  w->theirs.lastnick = 1794400000;
+  w->theirs.sessid = SID;
+  w->theirs.numeric = "AEAAB";
+  staged_sessid[0] = '\0';
+  staged_held = 0;
+}
+
+static void between_two_copies(struct two_copies *w, const char *kc)
+{
+  between_two_copies_unburst(w, kc);
+  bounce_set_burst_n_hint(w->old, w->third);
+  staged_sessid[0] = '\0';
+  staged_held = 0;
+}
+
+/** A link burst's N for a client of another server carries the session
+ * id that client carries and no hold mark: only its own server knows its
+ * state, and what that server stamped at its N is not known now.  The
+ * server on the link reads it as a client nobody vouches for, as it
+ * always has. */
+static void a_burst_states_the_session_id_and_no_mark_for_another_servers_client(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies_unburst(&w, KC_X);
+
+  assert_int_equal(bounce_set_burst_n_hint(w.old, w.third), 0);
+  assert_string_equal(staged_sessid, SID);
+  assert_int_equal(staged_held, 0);
+
+  /* a held ghost on our record: no mark either */
+  w.record->hs_state = BOUNCE_HOLDING;
+  staged_sessid[0] = '\0';
+  assert_int_equal(bounce_set_burst_n_hint(w.old, w.third), 0);
+  assert_string_equal(staged_sessid, SID);
+  assert_int_equal(staged_held, 0);
+  (void)state;
+}
+
+/** The decline is only for a client our burst to that link introduced:
+ * then the link's server met it during its own burst, and decided from
+ * the hold mark its burst stated for its client -- the mark we read on
+ * the N.  A client that reached us after our burst went out was relayed
+ * to that server later, and it decided from its client as it was by
+ * then: the classic rules here, as before. */
+static void the_server_between_declines_only_for_a_client_its_burst_introduced(void **state)
+{
+  struct two_copies w;
+  struct Client *fourth;
+
+  between_two_copies_unburst(&w, KC_X);
+  /* our burst to the link went out before the client reached us */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* our burst introduced it */
+  bounce_set_burst_n_hint(w.old, w.third);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  /* an earlier establishment of that link: this one has not met it by
+   * our burst */
+  cli_serv(w.third)->link_serial = 8;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  cli_serv(w.third)->link_serial = 7;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  /* a later burst of ours, to another link: one link at a time */
+  fourth = server_link("fourth.test", "AH]]]");
+  marks_trusted_on(fourth);
+  cli_serv(fourth)->link_serial = 9;
+  bounce_set_burst_n_hint(w.old, fourth);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_int_equal(nexits, 0);
+  (void)state;
+}
+
+/** The N of the session's other primary, over another link than the one
+ * our record's primary is behind, at the nick time ours carries: the
+ * classic rules would end both, and with them the session everywhere.
+ * We decide as the server of the client we have would, from our record
+ * of it and the mark on the N.  It keeps (two live primaries, ours the
+ * lower numeric): the N is declined.  Nothing is changed and nothing is
+ * said -- the other server, which read our N with no mark at the same
+ * nick time, merges by the same order and yields. */
+static void the_server_between_declines_the_n_its_client_keeps_against(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  nlines = 0;
+
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", ""), 1);
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_null(w.record->hs_succ_old);
+  assert_null(w.record->hs_succ_new);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+
+  /* a held ghost on the other side: our live one keeps */
+  w.theirs.held = 1;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  w.theirs.held = 0;
+}
+
+/** Only an N that the incoming client's own server sent us itself.  One
+ * that a server between relayed is that server's to decide first, and it
+ * hosts neither client: the classic rules, here as there. */
+static void the_server_between_leaves_a_relayed_n_to_the_classic_rules(void **state)
+{
+  struct two_copies w;
+  struct Client *edge;
+
+  between_two_copies(&w, KC_X);
+  edge = server_behind(w.third, "edge.test", "AH]]]");
+  SetIRCv3Aware(edge);
+  w.theirs.numeric = "AHAAB";
+
+  assert_int_equal(bounce_relay_meets(w.third, edge, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.held = 1;
+  assert_int_equal(bounce_relay_meets(w.third, edge, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* the same N from its own server is declined */
+  w.theirs.held = 0;
+  w.theirs.numeric = "AEAAB";
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+}
+
+/** Only at one nick time, and never against an N with no mark we trust.
+ * At differing nick times the classic rules end one of the two and keep
+ * the older, here and on the incoming client's server alike: each
+ * reaches that by itself. */
+static void the_server_between_declines_only_at_one_nick_time(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+
+  /* a held ghost that holds the nick longer than our live client, or
+   * for a shorter time */
+  w.theirs.held = 1;
+  w.theirs.lastnick = cli_lastnick(w.old) - 60;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.lastnick = cli_lastnick(w.old) + 60;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* as long: declined */
+  w.theirs.lastnick = cli_lastnick(w.old);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  /* a live primary, later or earlier than ours */
+  w.theirs.held = 0;
+  w.theirs.lastnick = cli_lastnick(w.old) + 60;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.lastnick = cli_lastnick(w.old) - 60;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.lastnick = cli_lastnick(w.old);
+  /* no mark on the N */
+  w.theirs.state_known = 0;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** Where the client we have does not keep, the incoming one should win:
+ * that is its server's and our client's server's to carry out, not ours.
+ * The classic rules decide here, as before. */
+static void the_server_between_leaves_what_its_client_loses_to_the_classic_rules(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+
+  /* the incoming one is the lower numeric */
+  w.theirs.numeric = "AAAAB";
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.numeric = "AEAAB";
+  /* a login in no session */
+  w.theirs.non_member = 1;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.non_member = 0;
+
+  /* our copy is a held ghost, the incoming one live */
+  w.record->hs_state = BOUNCE_HOLDING;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** The client we have is read from our record of its session as it is
+ * when the N arrives: a live primary, or a held ghost when the record is
+ * held and no device of the session is connected -- as its own server
+ * reads it.  Nothing was stated to the other server, and nothing that
+ * server does depends on what our record says. */
+static void the_server_between_decides_from_its_record_as_it_is(void **state)
+{
+  struct two_copies w;
+  struct Client *phone;
+
+  between_two_copies(&w, KC_X);
+
+  /* a live primary against a live primary: the lower numeric, ours */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+
+  /* held, nobody connected: a ghost never keeps against a live client */
+  w.record->hs_state = BOUNCE_HOLDING;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* two held ghosts of the session: the lower numeric keeps */
+  w.theirs.held = 1;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  w.theirs.numeric = "AAAAB";
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.numeric = "AEAAB";
+  w.theirs.held = 0;
+
+  /* held, with a device connected somewhere: live, as at its home */
+  phone = remote_user("dave", far, "ACAAC", "xavier");
+  make_device(w.record, phone, w.old);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** Only with the lower numeric.  The incoming client's server may have
+ * read its own client in another state than the mark its N carries (a
+ * burst held back by a gate on a build one release older, a stamp a
+ * second link's burst replaced): read as a live primary with the lower
+ * numeric, it kept it and refused our N.  A live client of ours keeps
+ * against a held ghost whichever numeric by the order the clients' own
+ * servers use, but is declined for here only with the lower one. */
+static void the_server_between_declines_only_with_the_lower_numeric(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  nlines = 0;
+
+  /* ours ACAAB, live, against a held ghost AEAAB: declined */
+  w.theirs.held = 1;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  /* the same ghost under a lower numeric than ours: the classic rules */
+  w.theirs.numeric = "AAAAB";
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* a live primary there with the lower numeric: the classic rules too */
+  w.theirs.held = 0;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+}
+
+/** With any fact missing the meeting is a collision as before. */
+static void the_server_between_needs_every_fact(void **state)
+{
+  struct two_copies w;
+  struct Client *plain, *mine;
+
+  between_two_copies(&w, KC_X);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+
+  /* over the link its holder is behind: a server there decided
+   * (bounce_successor_meets()) */
+  assert_int_equal(bounce_relay_meets(far, far, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* the link's burst is over: its server has met the client we have by
+   * more than our burst's N */
+  ClearBurst(w.third);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetBurst(w.third);
+  /* from a server that does not run the merge */
+  plain = server_behind(w.third, "plain.test", "AF]]]");
+  assert_int_equal(bounce_relay_meets(w.third, plain, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  /* another account, or none */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "yolanda", KC_X), 0);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      NULL, ""), 0);
+  /* another Keycloak user under the name */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_Y), 0);
+  /* no session id on the line, or another session's */
+  w.theirs.sessid = NULL;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.sessid = "0193a5b7c2d17e4f8a6b3d";
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.theirs.sessid = SID;
+  /* the record names another primary, or none */
+  w.record->hs_client = NULL;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.record->hs_client = w.old;
+  /* the holder is a device, not a primary */
+  SetBouncerAlias(w.old);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  ClearBouncerAlias(w.old);
+  /* the holder is ours: this server decides that meeting itself */
+  mine = local_user("dave", 4, "xavier");
+  client_set_session_id(mine, SID);
+  w.record->hs_client = mine;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, mine, &w.theirs,
+                                      "xavier", KC_X), 0);
+  w.record->hs_client = w.old;
+  assert_int_equal(bounce_relay_meets(NULL, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, NULL,
+                                      "xavier", KC_X), 0);
+
+  /* and with every fact back, it is declined again */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  assert_int_equal(nlines, 0);
+}
+
+/** The declined copy's server still announces its copy of the session in
+ * its burst.  Its BS A names the client whose N we declined: our record
+ * keeps the primary we can see and that primary's numeric -- the
+ * declined copy's would be read with the record's origin once the slot
+ * empties, and name some other client of that server -- and the line's
+ * time is not our primary's activity.  It is passed on as it came. */
+static void the_declined_copys_attach_leaves_our_record_whole(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  w.record->hs_last_active = CurrentTime - 900;
+  nlines = 0;
+
+  deliver_bs(w.third, "A xavier " SID " AAB %lu 0",
+             (unsigned long)(CurrentTime - 5));
+
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAB");
+  assert_string_equal(w.record->hs_origin, "AC");
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_int_equal(w.record->hs_last_active, CurrentTime - 900);
+  assert_int_equal(nlines, 1);
+  assert_int_equal(line_starts("v3 BS A xavier " SID " AAB "), 1);
+}
+
+/** The same line while the declined copy's numeric differs from the one
+ * our record keeps: the kept one stays. */
+static void the_declined_copys_attach_never_renumbers_a_primary_we_can_see(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  w.record->hs_state = BOUNCE_HOLDING;
+  nlines = 0;
+
+  deliver_bs(w.third, "A xavier " SID " AAQ %lu 0",
+             (unsigned long)CurrentTime);
+
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAB");
+  assert_int_equal(w.record->hs_state, BOUNCE_HOLDING);
+  assert_int_equal(line_starts("v3 BS A xavier " SID " AAQ "), 1);
+}
+
+/** As before where the rule does not reach: with nobody in the slot the
+ * numeric is all we know of the primary, and outside a burst the line
+ * says a connection attached there. */
+static void an_attach_naming_an_unknown_client_is_otherwise_as_before(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+
+  /* nobody in the slot */
+  w.record->hs_client = NULL;
+  deliver_bs(w.third, "A xavier " SID " AAQ %lu 0",
+             (unsigned long)CurrentTime);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAQ");
+  assert_null(w.record->hs_client);
+
+  /* outside a burst */
+  w.record->hs_client = w.old;
+  ircd_strncpy(w.record->hs_ghost_numeric, "AAB",
+               sizeof(w.record->hs_ghost_numeric));
+  w.record->hs_state = BOUNCE_HOLDING;
+  ClearBurst(w.third);
+  deliver_bs(w.third, "A xavier " SID " AAQ %lu 0",
+             (unsigned long)CurrentTime);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAQ");
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_ptr_equal(w.record->hs_client, w.old);
+}
+
+/** After the decline the other server reads our N, yields, and
+ * introduces its client as a device of the one we kept (BX C).  It is
+ * filed here as any device of another server's primary is: on the
+ * record's roster, following the primary our record names, and the line
+ * goes on.  Nobody leaves. */
+static void the_yielding_servers_bx_c_files_its_client_as_a_device(void **state)
+{
+  struct two_copies w;
+  struct Client *dev;
+
+  between_two_copies(&w, KC_X);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  nlines = 0;
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :");
+  ghosts_allowed = 0;
+
+  dev = findNUser("AEAAB");
+  assert_non_null(dev);
+  assert_true(IsBouncerAlias(dev));
+  assert_ptr_equal(cli_user(dev)->alias_primary, w.old);
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAB");
+  assert_int_equal(w.record->hs_alias_count, 1);
+  assert_string_equal(w.record->hs_aliases[0].ba_numeric, "AEAAB");
+  assert_int_equal(line_starts("v3 BX C ACAAB AEAAB xavier " SID), 1);
+  assert_int_equal(nexits, 0);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -5523,6 +6105,7 @@ int main(void)
     T(a_rebind_cuts_a_long_realname_between_characters),
     T(a_rebind_cuts_a_long_realname_between_characters_too),
     T(a_rebind_told_renumbers_our_copy_in_place),
+    T(a_rebind_told_drops_the_note_of_our_burst),
     T(a_rebind_told_live_makes_our_record_live),
     T(a_rebind_told_held_keeps_our_record_held_there),
     T(a_rebind_told_is_passed_on_as_it_came),
@@ -5563,6 +6146,20 @@ int main(void)
     T(a_larger_total_heard_is_saved),
     T(a_merged_records_larger_total_is_saved),
     T(an_upstream_merge_is_met_as_a_successor),
+    T(an_unmarked_merge_at_equal_nick_times_is_met_as_a_successor),
+    T(the_server_between_declines_the_n_its_client_keeps_against),
+    T(the_server_between_leaves_a_relayed_n_to_the_classic_rules),
+    T(the_server_between_declines_only_at_one_nick_time),
+    T(the_server_between_leaves_what_its_client_loses_to_the_classic_rules),
+    T(the_server_between_decides_from_its_record_as_it_is),
+    T(the_server_between_declines_only_with_the_lower_numeric),
+    T(the_server_between_needs_every_fact),
+    T(a_burst_states_the_session_id_and_no_mark_for_another_servers_client),
+    T(the_server_between_declines_only_for_a_client_its_burst_introduced),
+    T(the_declined_copys_attach_leaves_our_record_whole),
+    T(the_declined_copys_attach_never_renumbers_a_primary_we_can_see),
+    T(an_attach_naming_an_unknown_client_is_otherwise_as_before),
+    T(the_yielding_servers_bx_c_files_its_client_as_a_device),
     T(a_successor_stands_beside_the_client_it_follows),
     T(a_successor_pair_ends_with_either_client),
     T(a_bx_x_of_a_live_client_hands_its_channels_over),

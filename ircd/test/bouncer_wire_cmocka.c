@@ -831,6 +831,70 @@ static void bsa_every_input(void **s)
   }
 }
 
+/* bounce_bsa_keeps_seen_primary(resolved, in_burst, slot_seen): a burst's
+ * BS A that names a client we do not have -- its N was refused here, or
+ * lost to a collision -- while another server's primary we can see holds
+ * the slot. */
+
+static void bsa_in_a_burst_never_renumbers_a_primary_we_can_see(void **s)
+{
+  (void)s;
+  assert_true(bounce_bsa_keeps_seen_primary(0, 1, 1));
+}
+
+static void bsa_seen_primary_rule_needs_every_fact(void **s)
+{
+  int r, b, v;
+  (void)s;
+  for (r = 0; r < 2; r++)
+    for (b = 0; b < 2; b++)
+      for (v = 0; v < 2; v++)
+        assert_int_equal(bounce_bsa_keeps_seen_primary(r, b, v),
+                         !r && b && v);
+  /* Outside a burst the line says a client attached there: as before.
+   * With nobody in the slot the numeric is all we know of the primary. */
+  assert_false(bounce_bsa_keeps_seen_primary(0, 0, 1));
+  assert_false(bounce_bsa_keeps_seen_primary(0, 1, 0));
+  /* A client we can resolve is bounce_bsa_action()'s. */
+  assert_false(bounce_bsa_keeps_seen_primary(1, 1, 1));
+}
+
+/* bounce_record_hold_mark(record_names_client, record_holding,
+ *                         live_aliases): what our record of a session
+ * says of another server's client it names as its primary, as a hold
+ * mark.  Never sent. */
+
+static void record_mark_is_the_homes_own_computation(void **s)
+{
+  (void)s;
+  /* The record's primary, live: what its home stamps. */
+  assert_int_equal(bounce_record_hold_mark(1, 0, 0), BOUNCE_HOLD_MARK_PRIMARY);
+  assert_int_equal(bounce_record_hold_mark(1, 0, 3), BOUNCE_HOLD_MARK_PRIMARY);
+  /* Held, nobody connected anywhere. */
+  assert_int_equal(bounce_record_hold_mark(1, 1, 0), BOUNCE_HOLD_MARK_HELD);
+  /* A held ghost with a live device counts as live, as at its home
+   * (bounce_session_held()). */
+  assert_int_equal(bounce_record_hold_mark(1, 1, 1), BOUNCE_HOLD_MARK_PRIMARY);
+  /* The same two answers the home's stamp gives for those facts. */
+  assert_int_equal(bounce_record_hold_mark(1, 1, 0), bounce_hold_stamp(1, 1));
+  assert_int_equal(bounce_record_hold_mark(1, 0, 0), bounce_hold_stamp(0, 1));
+}
+
+static void record_mark_is_none_without_a_record_that_names_the_client(void **s)
+{
+  int h, a;
+  (void)s;
+  /* Never the outsider mark: what a client outside every session is, only
+   * its own server knows. */
+  for (h = 0; h < 2; h++)
+    for (a = 0; a < 2; a++) {
+      assert_int_equal(bounce_record_hold_mark(0, h, a), 0);
+      assert_int_not_equal(bounce_record_hold_mark(1, h, a),
+                           BOUNCE_HOLD_MARK_OUTSIDER);
+      assert_true(bounce_hold_mark_valid(bounce_record_hold_mark(1, h, a)));
+    }
+}
+
 /* bounce_bsa_yields(in_burst, slot_ours_held, cand_member, ours_holding,
  *                   kc_conflict) */
 
@@ -5197,6 +5261,10 @@ int main(void)
     cmocka_unit_test(bsa_never_installs_a_client_of_ours),
     cmocka_unit_test(bsa_keeps_the_numeric_of_a_client_not_known_here),
     cmocka_unit_test(bsa_every_input),
+    cmocka_unit_test(bsa_in_a_burst_never_renumbers_a_primary_we_can_see),
+    cmocka_unit_test(bsa_seen_primary_rule_needs_every_fact),
+    cmocka_unit_test(record_mark_is_the_homes_own_computation),
+    cmocka_unit_test(record_mark_is_none_without_a_record_that_names_the_client),
     cmocka_unit_test(bsa_attach_elsewhere_makes_our_held_copy_yield),
     cmocka_unit_test(bsa_yield_needs_every_fact),
     cmocka_unit_test(bsd_applies_to_a_slot_not_ours),

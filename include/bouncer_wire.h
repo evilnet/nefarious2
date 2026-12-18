@@ -223,6 +223,31 @@ extern enum bounce_merge_choice bounce_merge_choose(int we_lose,
  */
 extern char bounce_hold_stamp(int held, int primary);
 
+/** What our own record of a session says of a client of ANOTHER server
+ * it names as its primary, as a hold mark.
+ *
+ * Only a client's own server knows all of its state, and stamps the mark
+ * its N carries (bounce_hold_stamp()).  What another server knows is
+ * what its record of the session says, kept up by that server's own
+ * lines: the record's primary is a held ghost (the record is held and no
+ * device of the session is connected: bounce_hold_stamp()'s held) or a
+ * live primary.  Without a record that names the client it knows
+ * nothing: no mark, never the outsider mark.
+ *
+ * This is never sent: a burst states no hold mark for another server's
+ * client.  The server between two copies of a session reads the client
+ * it has this way (bounce_relay_meets()).
+ *
+ * @param[in] record_names_client Our record of a session names the client
+ *                                as its primary (one record, not two).
+ * @param[in] record_holding      That record is held.
+ * @param[in] live_aliases        Devices of that session we can see.
+ * @return BOUNCE_HOLD_MARK_HELD or BOUNCE_HOLD_MARK_PRIMARY, or 0 for
+ *         nothing known.
+ */
+extern char bounce_record_hold_mark(int record_names_client,
+                                    int record_holding, int live_aliases);
+
 /** Is @a mark one of the three hold marks?  A receiver keeps only these;
  * anything else on the wire reads as no mark. */
 extern int bounce_hold_mark_valid(char mark);
@@ -492,7 +517,8 @@ enum bounce_bsa_action {
                         *   it takes the primary slot, its numeric is kept */
   BOUNCE_BSA_NUMERIC,  /**< the client it names is not known here and the
                         *   slot is not ours: only its numeric is kept (a
-                        *   holder that restarted renumbered its ghost) */
+                        *   holder that restarted renumbered its ghost) --
+                        *   unless bounce_bsa_keeps_seen_primary() */
   BOUNCE_BSA_IGNORE    /**< the slot and the kept numeric stay as they are */
 };
 
@@ -523,6 +549,32 @@ enum bounce_bsa_action {
 extern enum bounce_bsa_action bounce_bsa_action(int resolved, int cand_alias,
                                                 int cand_on_roster,
                                                 int cand_ours, int slot_ours);
+
+/** Does a BS A that names a client not known here leave the numeric our
+ * record keeps alone, although bounce_bsa_action() would take it?
+ *
+ * A link burst sends its users' N before its sessions' BS A, so a BS A of
+ * a burst names a client we have -- unless its N was declined here (the
+ * same-nick rules kept the client we have: bounce_relay_keeps(), or a
+ * classic collision).  The numeric it carries is then the declined
+ * copy's.  While another server's primary we can see holds the slot,
+ * the numeric our record keeps is that primary's, and stays: it is read
+ * with the record's origin when the slot empties, and the declined
+ * copy's would name some other client of that origin, or none.  The
+ * line's time is not our primary's activity either.
+ *
+ * Outside a burst the line says a connection attached at the sender, and
+ * is taken as before; with nobody in the slot the numeric is all we know
+ * of the primary, as before.
+ *
+ * @param[in] resolved  Nonzero if the named numeric is a user here.
+ * @param[in] in_burst  Nonzero if the sender is bursting.
+ * @param[in] slot_seen Nonzero if our record's primary is a user we have
+ *                      (another server's; ours is bounce_bsa_action()'s).
+ * @return 1 to change nothing of our record, else 0.
+ */
+extern int bounce_bsa_keeps_seen_primary(int resolved, int in_burst,
+                                         int slot_seen);
 
 /** Does a BS A our held copy of a session ignored make that copy yield?
  *

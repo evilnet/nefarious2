@@ -4931,7 +4931,75 @@ int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
                             cli_user(acptr)->kc_id, incoming_kc_id);
   f.incoming_live_primary = theirs->state_known && !theirs->held
                             && !theirs->non_member;
+  f.incoming_unknown = !theirs->state_known;
+  f.same_lastnick = theirs->lastnick == cli_lastnick(acptr);
   return bounce_same_link_successor(&f);
+}
+
+/** Did our burst to this establishment of @a link introduce @a c, a
+ * user of another server (bounce_set_burst_n_hint())? */
+static int burst_introduced(struct Client *c, struct Client *link)
+{
+  return c && link && IsUser(c) && cli_user(c) && !MyConnect(c)
+         && cli_serv(link) && cli_user(c)->burst_intro_serial
+         && cli_user(c)->burst_intro_serial == cli_serv(link)->link_serial;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
+                       struct Client *acptr,
+                       const struct bounce_nick_side *theirs,
+                       const char *incoming_acct,
+                       const char *incoming_kc_id)
+{
+  struct bounce_relay_facts f;
+  struct bounce_nick_side existing;
+  struct BouncerSession *record;
+  char full[6];
+
+  if (!cptr || !sptr || !acptr || !theirs)
+    return 0;
+  memset(&f, 0, sizeof f);
+  f.from_server = IsServer(sptr) ? 1 : 0;
+  f.aware = IsIRCv3Aware(sptr) ? 1 : 0;
+  f.sessid_current = theirs->sessid && theirs->sessid[0];
+  f.existing_remote_user = !MyConnect(acptr) && IsUser(acptr)
+                           && cli_user(acptr) && !IsBouncerAlias(acptr)
+                           && IsAccount(acptr) && cli_user(acptr)->server;
+  /* Nothing below can be read without both. */
+  if (!f.existing_remote_user || !f.sessid_current)
+    return 0;
+  f.same_account = incoming_acct
+                   && 0 == ircd_strcmp(incoming_acct, cli_account(acptr));
+  f.other_link = cli_from(acptr) != cptr;
+  /* The incoming client's own server said so itself: the one that read
+   * our burst. */
+  f.adjacent = sptr == cptr;
+  f.same_sessid = 0 == strcmp(theirs->sessid, cli_session_id(acptr));
+  record = successor_record_naming(acptr, theirs->sessid);
+  f.record_names_existing = record != NULL;
+  f.kc_conflict =
+    bounce_side_kc_conflict(record ? bounce_session_kc_id(record) : NULL,
+                            cli_user(acptr)->kc_id, incoming_kc_id);
+  /* That server meets the client we have by our burst's N, and this N
+   * is of its own burst. */
+  f.introduced = burst_introduced(acptr, cptr);
+  f.in_burst = IsBurst(cptr) ? 1 : 0;
+  /* The client we have, from our record of its session as it is now: a
+   * held ghost, or a live primary.  Its server's own lines keep the
+   * record up; the incoming client's server reads nothing of it (our
+   * burst states no hold mark for another server's client). */
+  memset(&existing, 0, sizeof existing);
+  bounce_nick_side_from_stamp(&existing, NULL,
+    bounce_record_hold_mark(record != NULL,
+                           record && record->hs_state == BOUNCE_HOLDING,
+                           record ? session_own_alias_count(record) : 0));
+  ircd_snprintf(0, full, sizeof(full), "%s%s",
+                cli_yxx(cli_user(acptr)->server), cli_yxx(acptr));
+  existing.lastnick = cli_lastnick(acptr);
+  existing.sessid = cli_session_id(acptr);
+  existing.numeric = full;
+  return bounce_relay_keeps(&f, &existing, theirs);
 }
 
 /** See include/bouncer_session.h. */
@@ -8769,6 +8837,7 @@ bsc_forward:
     enum bounce_bsa_action bsa;
     struct Client *slot;
     int slot_ours;
+    int slot_seen_kept = 0;   /* a primary we can see kept its numeric */
     int bsa_la_carried = 0;   /* the line's la became our primary's time */
 
     session = bounce_find_by_token_sessid(account, sessid);
@@ -8847,6 +8916,17 @@ bsc_forward:
       cand_ours = resolved && MyConnect(primary);
       bsa = bounce_bsa_action(resolved, cand_alias, cand_roster, cand_ours,
                               slot_ours);
+      /* A burst's line for a client we do not have -- its N was declined
+       * here -- while another server's primary we can see holds the
+       * slot: the numeric we keep is that primary's, and stays
+       * (bounce_bsa_keeps_seen_primary()). */
+      if (bsa == BOUNCE_BSA_NUMERIC
+          && bounce_bsa_keeps_seen_primary(resolved, IsBurstOrBurstAck(sptr),
+                                           slot && IsUser(slot)
+                                           && !IsBouncerAlias(slot))) {
+        bsa = BOUNCE_BSA_IGNORE;
+        slot_seen_kept = 1;
+      }
       /* An install the account or Keycloak check refuses changes nothing
        * either. */
       if (bsa == BOUNCE_BSA_INSTALL
@@ -8899,8 +8979,11 @@ bsc_forward:
                   : slot_ours ? (IsBouncerHold(slot)
                                  ? "our held ghost holds the primary slot: "
                                  : "our live primary holds the primary slot: ")
+                  : slot_seen_kept ? "it is not known here, and the primary "
+                                     "we have holds the slot: "
                   : "the account or Keycloak check refused it",
-                  (!cand_roster && !cand_ours && slot_ours) ? cli_name(slot) : "");
+                  (!cand_roster && !cand_ours && (slot_ours || slot_seen_kept))
+                    ? cli_name(slot) : "");
     }
 
     /* Outside a burst the sender announces that a client attached: its
@@ -11616,6 +11699,9 @@ static void rebound_identity(struct Client *c, const struct rebind_n *n)
   rebound_face(c, n->username, &n->hiding);
   ircd_strncpy(cli_info(c), n->info, REALLEN + 1);
   cli_lastnick(c) = n->lastnick;
+  /* Another client now, under another numeric: what a burst of ours
+   * introduced to a link was the ghost (bounce_set_burst_n_hint()). */
+  cli_user(c)->burst_intro_serial = 0;
 }
 
 /** Tell the other fork servers that our ghost is being rebound (BX B,
@@ -20034,6 +20120,21 @@ char bounce_burst_stamp_for(struct Client *c, struct Client *link)
   if (!IsBurst(link) || IsBurstGated(link))
     return 0;
   return cli_burst_stamp(c);
+}
+
+/** See include/bouncer_session.h. */
+char bounce_set_burst_n_hint(struct Client *acptr, struct Client *link)
+{
+  char mark = bounce_set_n_sessid_hint(acptr);
+
+  if (!acptr || !link || !IsUser(acptr) || !cli_user(acptr)
+      || MyConnect(acptr))
+    return mark;      /* ours: stamped above, kept by the caller */
+  /* Another server's: this establishment of the link meets it by our
+   * burst.  A serial is never used twice. */
+  cli_user(acptr)->burst_intro_serial =
+    cli_serv(link) ? cli_serv(link)->link_serial : 0;
+  return mark;
 }
 
 /** Purge per-Client ephemeral session-scoped state on exit.

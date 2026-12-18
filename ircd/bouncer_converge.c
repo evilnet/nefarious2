@@ -344,6 +344,71 @@ int bounce_same_link_successor(const struct bounce_successor_facts *f)
    * record that names it as its primary. */
   if (!f->same_sessid || !f->record_names_existing || f->kc_conflict)
     return 0;
-  /* What a merge relays: a live primary. */
-  return f->incoming_live_primary != 0;
+  /* What a merge relays: a live primary.  Or a client nobody vouches
+   * for, at the nick timestamp ours carries: the deciding server's own
+   * condition for merging without a mark (bounce_nick_verdict()). */
+  return f->incoming_live_primary
+         || (f->incoming_unknown && f->same_lastnick);
+}
+
+int bounce_relay_keeps(const struct bounce_relay_facts *f,
+                       const struct bounce_nick_side *existing,
+                       const struct bounce_nick_side *incoming)
+{
+  if (!f || !existing || !incoming)
+    return 0;
+  /* An introduction, by a server that runs the merge, under a session
+   * id the line itself carried. */
+  if (!f->from_server || !f->aware || !f->sessid_current)
+    return 0;
+  /* The client we have is another server's user of the same account,
+   * behind another link: no server has met the two yet. */
+  if (!f->existing_remote_user || !f->same_account || !f->other_link)
+    return 0;
+  /* One session, one user: the id the client we have carries, on the
+   * record that names it as its primary. */
+  if (!f->same_sessid || !f->record_names_existing || f->kc_conflict)
+    return 0;
+  /* The N comes from the incoming client's own server, over its own link
+   * to us: the server that read our burst, and decides this meeting for
+   * its client.  A server between it and us reads our burst instead, and
+   * hosts neither client: it decides for itself, and not as we would
+   * have it (two servers between would each wait for the other's side to
+   * yield). */
+  if (!f->adjacent)
+    return 0;
+  /* That server meets the client we have by the N our burst sent it,
+   * which states no hold mark for another server's client, and this N
+   * is of its own burst: the two lines cross, and neither server has
+   * decided on a later line of the other.  A client that reached us
+   * after our burst it meets by a relayed N; after its burst it has had
+   * our later lines too. */
+  if (!f->introduced || !f->in_burst || !incoming->state_known)
+    return 0;
+  /* One nick time only.  The incoming client's server reads no hold
+   * mark for the client we have: at differing nick times it runs the
+   * classic rules (or, for a held ghost of its own, the rebind that asks
+   * no nick time), and so must we -- a decline here would keep a client
+   * that server's side ends, or end one it keeps.  At one nick time it
+   * merges by itself: a live primary of its own keeps only the lower
+   * numeric, a held ghost of its own never keeps. */
+  if (existing->lastnick != incoming->lastnick)
+    return 0;
+  /* Only for the lower numeric.  The hold mark this N carries is what
+   * that server's burst stated, and not always what it decided from: a
+   * server one release older, its burst held back by a gate, reads its
+   * client as it is when it meets ours and states it as it is when the
+   * gate opens; a second link's burst replaces the mark a server kept.
+   * Read as a live primary, its client keeps there with the lower
+   * numeric, and it refuses our N; read as a held ghost it never keeps.
+   * With the lower numeric here, that server cannot keep its own
+   * however it read it. */
+  if (strcmp(or_empty(existing->numeric), or_empty(incoming->numeric)) >= 0)
+    return 0;
+  /* And as the server of the client we have would, had the two met
+   * there: the record's primary (a held ghost holds the slot too) keeps
+   * as a live primary against a live primary or a held ghost, or as a
+   * held ghost against a held ghost of the session.  A held ghost never
+   * keeps against a live primary. */
+  return bounce_nick_verdict(existing, incoming, 1, 0, 0) == BNV_KEEP_LOCAL;
 }

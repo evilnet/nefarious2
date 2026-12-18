@@ -467,9 +467,12 @@ int server_finish_burst(struct Client *cptr)
        * The hint also stages the hold mark (,H) of a user of ours: one
        * computation, so ",S names a session" and the mark agree.  It
        * stages none for a user of another server: only its home server
-       * stamps one, and what it stamped then is not known now.  The mark
-       * is cleared with the hint, for the same reasons. */
-      held_mark = IsIRCv3Aware(cptr) ? bounce_set_n_sessid_hint(acptr) : 0;
+       * stamps one, and what it stamped then is not known now; what is
+       * kept for such a user is that this link met it by our burst
+       * (bounce_set_burst_n_hint()).  The mark is cleared with the hint,
+       * for the same reasons. */
+      held_mark = IsIRCv3Aware(cptr) ? bounce_set_burst_n_hint(acptr, cptr)
+                                     : 0;
       sendcmdto_one(cli_user(acptr)->server, CMD_NICK, cptr,
 		    "%s %d %Tu %s %s %s%s%s%s %s%s :%s",
 		    cli_name(acptr), cli_hopcount(acptr) + 1, cli_lastnick(acptr),

@@ -1022,6 +1022,54 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       bounce_successor_installed(cptr, acptr, new_primary);
     return rc;
   }
+  /* The other way round: the client we have is behind ANOTHER link than
+   * the one the N came over.  We stand between two primaries of one
+   * session, each on its own server, and neither server has met the
+   * other's client: the N must pass here first.  The classic rules ended
+   * both here, by KILL, and with them the session on every server.
+   *
+   * The incoming client's server decides this meeting when it reads the
+   * N our burst sent it for the client we have.  That N states no hold
+   * mark, so at one nick time that server merges by itself: a live
+   * primary of its own keeps only with the lower numeric, a held ghost
+   * of its own never keeps.  We decide it from the other side, for the
+   * client we have, from our record of its session and the mark on this
+   * N (bounce_relay_meets()).  Where ours keeps at that one nick time
+   * and has the lower numeric -- the order under which that server
+   * cannot keep its own, read as held or as live -- the N is declined:
+   * it is not installed and goes no further, as a client's own server
+   * declines it (BNA_REFUSE).  The incoming client's server yields on
+   * reading ours and introduces its client as a device (BX C), or
+   * rebinds its held ghost.  Where ours does not keep, nothing here can
+   * carry the merge out -- we host neither client -- and the classic
+   * rules decide, as before.
+   *
+   * Only an N of that server's own burst, sent by itself (sptr is the
+   * link): one relayed by a server between is that server's to decide,
+   * which hosts neither client either.  Only for a client our burst to
+   * that link introduced.  And only at one nick time: at differing times
+   * that server runs the classic rules, and so do we. */
+  if (bounce_relay_meets(cptr, sptr, acptr, &theirs, incoming_acct,
+                         incoming_kc_id)) {
+    char old_full[6];
+
+    ircd_snprintf(0, old_full, sizeof(old_full), "%s%s",
+                  cli_yxx(cli_user(acptr)->server), cli_yxx(acptr));
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "Bouncer same-nick: %s (%s, on %s) keeps against %s "
+                         "from %C, account %s: declined here, its server "
+                         "yields",
+                         old_full, cli_name(acptr),
+                         cli_name(cli_user(acptr)->server), parv[parc - 2],
+                         cptr, incoming_acct);
+    log_write(LS_USER, L_INFO, 0,
+              "Bouncer same-nick: %s (%s, on %s) keeps against %s from %s, "
+              "account %s, session %s: declined here, its server yields",
+              old_full, cli_name(acptr), cli_name(cli_user(acptr)->server),
+              parv[parc - 2], cli_name(cptr), incoming_acct,
+              cli_session_id(acptr));
+    return 0;
+  }
   /*
    * If the older one is "non-person", the new entry is just
    * allowed to overwrite it. Just silently drop non-person,

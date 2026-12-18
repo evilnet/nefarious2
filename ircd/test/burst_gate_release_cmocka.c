@@ -44,6 +44,7 @@ int bounce_hold_marks_trusted(struct Client *h) { (void)h; return 0; }
 void bounce_note_burst_stamp(struct Client *c, struct Client *l, char m) { (void)c; (void)l; (void)m; }
 void bounce_session_record_legacy_intro(struct BouncerSession *s, const char *p, const char *f)
 { (void)s; (void)p; (void)f; }
+char bounce_set_burst_n_hint(struct Client *c, struct Client *l) { (void)c; (void)l; return 0; }
 char bounce_set_n_sessid_hint(struct Client *c) { (void)c; return 0; }
 void client_send_privs(struct Client *f, struct Client *t, struct Client *c) { (void)f; (void)t; (void)c; }
 int feature_bool(enum Feature f) { (void)f; return 0; }

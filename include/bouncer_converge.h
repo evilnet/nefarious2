@@ -477,6 +477,10 @@ struct bounce_successor_facts {
   int incoming_live_primary; /**< the N's hold mark, trusted, says a live
                           *   primary of a session (not held, not a login
                           *   in no session, not unknown) */
+  int incoming_unknown;  /**< the N carries no hold mark we trust: its
+                          *   client's state is not known */
+  int same_lastnick;     /**< the N's nick timestamp is the one the client
+                          *   we have carries */
 };
 
 /** The same-link successor rule: does an incoming N introduce the
@@ -493,6 +497,16 @@ struct bounce_successor_facts {
  * the N on the same link.  So no collision: the N is installed beside
  * the client we have, and the settling line is followed.
  *
+ * The N says a live primary by its hold mark -- or carries no mark we
+ * trust at all (a server between us and the deciding one passes none
+ * on, tags are off on the path) and the nick timestamp the client we
+ * have carries: with a differing timestamp the deciding server runs the
+ * classic rules itself, with an equal one it merges without a mark, so a
+ * merge it may make is one we can follow.  An equal timestamp does not
+ * prove a merge happened: should some path relay such an N with no
+ * settling line behind it, the two stay under one nick here until either
+ * leaves (registered).
+ *
  * Every fact must hold; with any missing the classic collision rules
  * decide, as before.  Equal session ids only: two logins of one account
  * racing on two servers carry different ids, and the deciding server
@@ -501,6 +515,102 @@ struct bounce_successor_facts {
  * @return 1 when the N introduces the successor, else 0.
  */
 extern int bounce_same_link_successor(const struct bounce_successor_facts *f);
+
+/** What a server that stands between two same-nick clients of one
+ * session knows when an N names the nick of a client it has behind
+ * another link (bounce_relay_keeps()). */
+struct bounce_relay_facts {
+  int from_server;       /**< the N introduces a user (a server's line) */
+  int aware;             /**< that user's server is IRCv3-aware */
+  int sessid_current;    /**< the N carried a session id of its own */
+  int existing_remote_user; /**< the client we have: a registered user of
+                          *   another server with an account, not an alias */
+  int same_account;      /**< both under one account name */
+  int other_link;        /**< the client we have is behind another link
+                          *   than the one the N came over */
+  int same_sessid;       /**< the N's session id is the one the client we
+                          *   have carries */
+  int record_names_existing; /**< our record of that session names the
+                          *   client we have as its primary */
+  int kc_conflict;       /**< the two carry different Keycloak ids */
+  int adjacent;          /**< the N comes from the incoming client's own
+                          *   server over that server's own link to us:
+                          *   the server that read our burst itself */
+  int introduced;        /**< our burst to the N's link (this
+                          *   establishment of it) introduced the client
+                          *   we have: its server meets it by that
+                          *   burst's N, as a client nobody vouches for */
+  int in_burst;          /**< the N's link is still bursting to us: the N
+                          *   is of that burst */
+};
+
+/** The relay rule: does the client we have keep its nick against an
+ * incoming N, where its own server would keep it and the incoming
+ * client's server cannot?
+ *
+ * A server between two same-nick clients of one session hosts neither,
+ * and neither home has met the other's client yet: the N has to pass
+ * here first.  The classic rules here end both at one nick time, and
+ * with them the session on every server.
+ *
+ * The incoming client's server meets the client we have by the N our
+ * burst sent it.  That N states no hold mark -- a burst never does for
+ * another server's client -- so that server decides as it always has
+ * against a client nobody vouches for: at differing nick times the
+ * classic rules (or, for a held ghost of its own, the rebind, which asks
+ * no nick time); at one nick time it merges by itself -- a live primary
+ * of its own keeps only with the lower numeric and yields otherwise, a
+ * held ghost of its own never keeps.  While our link still bursts to it
+ * and its own burst has gone out, it reads its own client from the hold
+ * mark that burst stated, the mark @a incoming carries; otherwise as the
+ * client is at that moment.
+ *
+ * We read the client we have from our own record of its session
+ * (@a existing: a held ghost or a live primary) and decide as its server
+ * would, had the two met there: bounce_nick_verdict().  The N is
+ * declined only where that keeps, the two nick times are one, AND the
+ * client we have has the lower numeric: a live primary against a live
+ * primary or a held ghost, a held ghost against a held ghost of the
+ * session.
+ *
+ * The lower numeric is what makes the decline safe on every reading.
+ * Read as a live primary, the incoming client keeps at its own server
+ * only with the lower numeric (and our N is refused there); read as a
+ * held ghost it never keeps.  The mark @a incoming carries is what that
+ * server's burst stated, and not always what it decided from: a server
+ * one release older whose burst is held back by a gate reads its client
+ * as it is when it meets ours and states it as it is when the gate
+ * opens, and a second link's burst replaces the mark a server kept.  So
+ * a live primary of ours with the HIGHER numeric is left to the classic
+ * rules against a held ghost, although the clients' own servers would
+ * keep it.  Nor does it depend on our record: a wrong reading of the
+ * client we have can lose the merge, never leave each side with a
+ * client the other does not have.  At differing nick times both servers
+ * run the classic rules, which agree.
+ *
+ * Only for an N of the incoming client's server's own burst, sent over
+ * its own link (a server between reads our burst in its place and
+ * decides for itself), about a client our burst to that link introduced
+ * (one that reached us later it met by a relayed N, and read its own
+ * client as it was by then), with a hold mark we trust on it.
+ *
+ * On keep the incoming N is declined here and goes no further: the
+ * incoming client's server yields on reading our N, and the line it
+ * sends then (BX C) introduces its client as a device, or it rebinds its
+ * held ghost in place.  On anything else -- the incoming client should
+ * win, the classic verdict, a fact missing -- the classic collision
+ * rules decide, as before: this server never demotes, finishes or
+ * announces a client it does not host.
+ *
+ * @param[in] f        The facts; NULL gives 0.
+ * @param[in] existing The client we have: its state by our record, its
+ *                     nick timestamp, session id and full numeric.
+ * @param[in] incoming The incoming N's side.
+ * @return 1 when the incoming N is declined, else 0.
+ */
+extern int bounce_relay_keeps(const struct bounce_relay_facts *f,
+                              const struct bounce_nick_side *existing,
+                              const struct bounce_nick_side *incoming);
 
 /** Short names for logs: "classic", "keep", ... */
 extern const char *bounce_nick_verdict_name(enum bounce_nick_verdict v);

@@ -108,6 +108,12 @@ struct User {
    * con_pre_away (a remote client shares its link's Connection, #13). */
   unsigned char      own_away_known; /**< 1 once its server said */
   unsigned char      own_away;       /**< 0 present, 1 away, 2 AWAY * */
+  /** Another server's user: the establishment of the link our burst last
+   * introduced it to (struct Server link_serial, never reused; 0 none)
+   * -- bounce_set_burst_n_hint(), read by bounce_relay_meets().  One
+   * link at a time: a later burst to another link replaces it.  Never
+   * set for a client of ours. */
+  unsigned long      burst_intro_serial;
   char*              own_away_msg;   /**< its own text (state 1), or NULL */
   struct UserAwayEvent* own_away_ev; /**< the event its last report carried
                                       * (time, msgid), lazily; NULL none */

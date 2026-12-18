@@ -241,6 +241,20 @@ enum bounce_bsa_action bounce_bsa_action(int resolved, int cand_alias,
   return resolved ? BOUNCE_BSA_INSTALL : BOUNCE_BSA_NUMERIC;
 }
 
+int bounce_bsa_keeps_seen_primary(int resolved, int in_burst, int slot_seen)
+{
+  return !resolved && in_burst && slot_seen;
+}
+
+char bounce_record_hold_mark(int record_names_client, int record_holding,
+                             int live_aliases)
+{
+  if (!record_names_client)
+    return 0;
+  /* The record's primary: held as its own server reads it, else live. */
+  return bounce_hold_stamp(record_holding && !live_aliases, 1);
+}
+
 int bounce_bsa_yields(int in_burst, int slot_ours_held, int cand_member,
                       int ours_holding, int kc_conflict)
 {
