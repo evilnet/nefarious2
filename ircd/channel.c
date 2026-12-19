@@ -6269,15 +6269,14 @@ mode_parse(struct ModeBuf *mbuf, struct Client *cptr, struct Client *sptr,
       if (state.flags & MODE_PARSE_SET)
         *state.chptr->mode.redir = '\0';
     }
-    if (*state.chptr->mode.key && !(state.done & DONE_KEY_DEL))
-      modebuf_mode_string(state.mbuf, MODE_DEL | MODE_KEY,
-			  state.chptr->mode.key, 0);
-    if (*state.chptr->mode.upass && !(state.done & DONE_UPASS_DEL))
-      modebuf_mode_string(state.mbuf, MODE_DEL | MODE_UPASS,
-			  state.chptr->mode.upass, 0);
-    if (*state.chptr->mode.apass && !(state.done & DONE_APASS_DEL))
-      modebuf_mode_string(state.mbuf, MODE_DEL | MODE_APASS,
-			  state.chptr->mode.apass, 0);
+    /*
+     * The key and the two passwords are ms_burst()'s: it clears ours
+     * before the BURST's mode string is parsed, so one set by now is the
+     * winner's, and it settles one the BURST did not carry once the BURST
+     * is relayed.  Told away here, the winner's own was named, and with a
+     * limit the modebuf filled up and was flushed before the relay read
+     * the winner's modes out of it.
+     */
   }
 
   if (state.done & DONE_BANCLEAN) /* process bans */

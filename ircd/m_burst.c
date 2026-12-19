@@ -477,6 +477,68 @@ int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
   return 0;
 }
 
+/** Settle a key or password of ours that the lost timestamp cleared and
+ * the winning BURST did not replace.
+ *
+ * A BURST made by the server it comes from carries that server's whole
+ * channel, so one it does not carry, the winner does not have: ours stays
+ * cleared, and our members and the other servers are told -- a server
+ * behind us that keeps its own at a lost timestamp (an older build, a
+ * stock server) hears of it only from us.  A BURST passed on by another
+ * server may have lost one on the way: a server that keeps its own at a
+ * lost timestamp where it sorts first, or is the same, passes the BURST on
+ * without it.  Then ours is put back, as that server has it; a server on
+ * the way that cleared one tells us.  So is one the BURST names and the
+ * parse refused (not clean): the winner has one we cannot hold.  And so is
+ * an Apass or Upass when we do not announce op-levels: a server sends a
+ * link that does not take them a BURST without them (channel_modes()),
+ * so the one we are sent does not say whether the winner has one.
+ *
+ * What is told names none of ours: "*".  A server removes whatever key
+ * or password a forced MODE names (ours, a stock server's, services'),
+ * and members are shown none (DEST_NOKEY).
+ *
+ * @param[in] mbuf The handler's modebuf, which tells our members.
+ * @param[in,out] voided The modebuf that tells the other servers, made
+ *   here (in @a voidbuf) when the handler has not made it yet.
+ * @param[in] voidbuf Storage for it.
+ * @param[in] cptr The link the BURST came in on.
+ * @param[in] sptr The server that made the BURST.
+ * @param[in] chptr The channel.
+ * @param[in] burst_modes The BURST's mode string, or NULL for none.
+ * @param[in] carried Whether a BURST from the server that made it carries
+ *   this one at all: the key always; Apass and Upass only while we announce
+ *   op-levels.
+ * @param[in,out] now The channel's key, Upass or Apass.
+ * @param[in] lost Ours, from before the wipe-out.
+ * @param[in] letter Its mode letter.
+ * @param[in] mode Its MODE_ flag.
+ */
+static void burst_settle_lost(struct ModeBuf *mbuf, struct ModeBuf **voided,
+                              struct ModeBuf *voidbuf, struct Client *cptr,
+                              struct Client *sptr, struct Channel *chptr,
+                              const char *burst_modes, int carried,
+                              char *now, const char *lost, char letter,
+                              unsigned int mode)
+{
+  char *told;
+
+  if (!*lost || *now)
+    return; /* none of ours, or the winner's is set */
+  if (cptr != sptr || !carried
+      || (burst_modes && strchr(burst_modes, letter))) {
+    ircd_strncpy(now, lost, KEYLEN + 1);
+    return;
+  }
+  /* each modebuf keeps a reference to what it is given and frees it */
+  DupString(told, "*");
+  modebuf_mode_string(mbuf, MODE_DEL | mode, told, 1);
+  if (!*voided)
+    modebuf_init(*voided = voidbuf, &me, cptr, chptr, MODEBUF_DEST_SERVER);
+  DupString(told, "*");
+  modebuf_mode_string(*voided, MODE_DEL | mode, told, 1);
+}
+
 /*
  * ms_burst - server message handler
  *
@@ -558,6 +620,10 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   struct NetRiderKick *riders = NULL;   /* this BURST's Net Rider KICKs */
   int nriders = 0, riders_max = 0;
   unsigned int wiped_exmode = 0;        /* our extended modes, at a TS loss */
+  char lost_key[KEYLEN + 1] = "";       /* our key and passwords, at a TS loss */
+  char lost_upass[KEYLEN + 1] = "";
+  char lost_apass[KEYLEN + 1] = "";
+  const char *burst_modes = NULL;       /* the BURST's mode string */
   int lost_persist = 0;                 /* our +z went at a TS loss */
   unsigned int wipe_exmode = ~0u;       /* the extended modes a TS loss takes */
 
@@ -818,6 +884,17 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     /* wipeout any limit and keys that are set */
     parse_flags |= (MODE_PARSE_SET | MODE_PARSE_WIPEOUT);
 
+    /* The key and the two passwords go with the rest (doc/p10.txt): each
+     * is enforced straight off its string, so it is cleared here, and the
+     * BURST's mode string sets the winner's whatever they sort (the rule
+     * for two channels of one timestamp finds nothing to compare).  Ours
+     * are kept for burst_settle_lost(), once the BURST is relayed.  The
+     * Net Rider pass above has judged our members by them already. */
+    ircd_strncpy(lost_key, chptr->mode.key, sizeof(lost_key));
+    ircd_strncpy(lost_upass, chptr->mode.upass, sizeof(lost_upass));
+    ircd_strncpy(lost_apass, chptr->mode.apass, sizeof(lost_apass));
+    *chptr->mode.key = *chptr->mode.upass = *chptr->mode.apass = '\0';
+
     /* mark bans for wipeout */
     for (lp = chptr->banlist; lp; lp = lp->next)
       lp->flags |= BAN_BURST_WIPEOUT;
@@ -853,6 +930,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   while (param < parc) {
     switch (*parv[param]) {
     case '+': /* parameter introduces a mode string */
+      burst_modes = parv[param];
       param += mode_parse(mbuf, cptr, sptr, chptr, parc - param,
 			  parv + param, parse_flags, NULL);
       if (parse_flags & MODE_PARSE_SET)
@@ -1177,6 +1255,22 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     mode_except_invalidate(chptr);
 
   if (parse_flags & MODE_PARSE_SET) { /* any modes changed? */
+    /* Our key and passwords that the BURST did not replace (cleared at
+     * the wipe-out above).  Before the members: the modebuf that tells
+     * the other servers is the one their status changes go in. */
+    if (parse_flags & MODE_PARSE_WIPEOUT) {
+      int oplevels = feature_bool(FEAT_OPLEVELS);
+
+      burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
+                        burst_modes, 1, chptr->mode.key, lost_key, 'k',
+                        MODE_KEY);
+      burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
+                        burst_modes, oplevels, chptr->mode.upass, lost_upass,
+                        'U', MODE_UPASS);
+      burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
+                        burst_modes, oplevels, chptr->mode.apass, lost_apass,
+                        'A', MODE_APASS);
+    }
     /* first deal with channel members */
     for (member = chptr->members; member; member = member->next_member) {
       if (member->status & CHFL_BURST_JOINED) { /* joined during burst */

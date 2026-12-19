@@ -197,9 +197,13 @@ static int join_on_removedelay;
 static int msgid_off;
 static int chmode_z;      /* FEAT_CHMODE_Z: a TLS user may set +Z */
 static int z_strict;      /* FEAT_CHMODE_Z_STRICT */
+static int oplevels;      /* FEAT_OPLEVELS: we announce 'o', so a link's
+                           * BURST carries Apass and Upass */
 int feature_bool(enum Feature feat)
 {
   switch (feat) {
+  case FEAT_OPLEVELS:
+    return oplevels;
   case FEAT_MSGID:
     return !msgid_off;
   case FEAT_CHMODE_Z:
@@ -613,6 +617,7 @@ static int setup(void **state)
   hlc_init(1);
   CurrentTime = time(NULL);
   join_on_removedelay = 0;
+  oplevels = 0;
   chmode_z = z_strict = 0;
   echo_quiet = mirror_calls = mirror_quiet_calls = nechoes = 0;
   user_logs = 0;
@@ -3077,6 +3082,361 @@ static void burst_ts_loss_tells_the_other_servers_what_it_voided(void **state)
   assert_true(any_line(" B #b 1600000000") < to_servers);
 }
 
+/* ------------------------------------------------------------------
+ * A channel's key, Upass and Apass at a lost timestamp.  The wipe-out told
+ * them away (-k, -U, -A) and kept them, so the losing server went on
+ * asking for its own key; and a BURST's key was taken only when it sorted
+ * before ours -- the rule for two channels of the SAME timestamp -- so a
+ * losing server kept its own and passed the BURST on without the winner's.
+ * The real parser and BURST handler.  Our "#k" is at 1700000000; its
+ * members are three clients of the BURST's side, none of ours, so the Net
+ * Rider pass kicks nobody here and the channel outlives it, as it does
+ * where a member behind us keeps it.
+ * ------------------------------------------------------------------ */
+
+static struct Channel *key_world(const char *key, const char *apass,
+                                 const char *upass)
+{
+  static const char *nick[] = { "n1", "n2", "n3" };
+  struct Channel *c = chan_new("#k", MODE_NOPRIVMSGS | MODE_TOPICLIMIT, 0);
+  int i;
+
+  oplevels = 1;   /* the link's BURST carries Apass and Upass */
+  if (key) {
+    ircd_strncpy(c->mode.key, key, KEYLEN + 1);
+    c->mode.mode |= MODE_KEY;
+  }
+  if (apass) {
+    ircd_strncpy(c->mode.apass, apass, KEYLEN + 1);
+    c->mode.mode |= MODE_APASS;
+  }
+  if (upass) {
+    ircd_strncpy(c->mode.upass, upass, KEYLEN + 1);
+    c->mode.mode |= MODE_UPASS;
+  }
+  SetServerYXX(&peer, &peer, "AC]]]");
+  for (i = 0; i < 3; i++) {
+    user_init(&named[i], &peer, nick[i], named_num[i] + 2);
+    SetRemoteNumNick(&named[i].cli, named_num[i]);
+    join(c, &named[i], 0);
+  }
+  return c;
+}
+
+/** A BURST of "#k" at @a ts, made by @a from (the link itself, or a
+ * server behind it that the link passes it on for): @a modes (none when
+ * NULL), then the mode parameters @a p (NULL-terminated, may be empty),
+ * then the three members. */
+static void key_burst_from(struct Client *from, const char *ts,
+                           const char *modes, const char *const *p)
+{
+  static char buf[12][64];
+  char *parv[14];
+  int n = 0;
+
+  buf[0][0] = '\0';
+  parv[n++] = buf[0];
+  ircd_strncpy(buf[n], "#k", sizeof(buf[0]));
+  parv[n] = buf[n];
+  n++;
+  ircd_strncpy(buf[n], ts, sizeof(buf[0]));
+  parv[n] = buf[n];
+  n++;
+  if (modes) {
+    ircd_strncpy(buf[n], modes, sizeof(buf[0]));
+    parv[n] = buf[n];
+    n++;
+  }
+  for (; p && *p; p++, n++) {
+    ircd_strncpy(buf[n], *p, sizeof(buf[0]));
+    parv[n] = buf[n];
+  }
+  ircd_strncpy(buf[n], "ACAAB,ACAAC,ACAAD", sizeof(buf[0]));
+  parv[n] = buf[n];
+  n++;
+  parv[n] = NULL;
+  ms_burst(&peer, from, n, parv);
+  sendcmdto_reset_s2s_overrides();
+}
+
+/** A BURST of "#k" made by the link itself. */
+static void key_burst(const char *ts, const char *modes, const char *const *p)
+{
+  key_burst_from(&peer, ts, modes, p);
+}
+
+/** AD, a server behind the link, whose BURST the link passes on. */
+static struct Client *key_far_server(void)
+{
+  memset(&edge, 0, sizeof(edge));
+  memset(&edge_serv, 0, sizeof(edge_serv));
+  cli_connect(&edge) = cli_connect(&peer);
+  cli_serv(&edge) = &edge_serv;
+  cli_status(&edge) = STAT_SERVER;
+  strcpy(cli_name(&edge), "ad.test");
+  strcpy(cli_yxx(&edge), "AD");
+  edge_serv.up = &peer;
+  SetServerYXX(&peer, &edge, "AD]]]");
+  return &edge;
+}
+
+/** The line that tells the other servers what the lost timestamp took
+ * of ours, or NULL. */
+static const char *key_told_to_servers(void)
+{
+  return any_line("AB M #k -");
+}
+
+static void burst_ts_loss_takes_the_losers_key(void **state)
+{
+  struct Channel *c = key_world("sesame", NULL, NULL);
+  const char *relay;
+
+  key_burst("1600000000", "+nt", NULL);
+
+  assert_int_equal(c->creationtime, 1600000000);
+  assert_string_equal(c->mode.key, "");
+  relay = any_line(" B #k 1600000000");
+  assert_non_null(relay);
+  assert_null(strstr(relay, "sesame"));
+}
+
+static void burst_ts_loss_takes_the_winners_key_whatever_it_sorts(void **state)
+{
+  static const char *const key[] = { "zebra", NULL };
+  struct Channel *c = key_world("sesame", NULL, NULL);
+  const char *relay;
+
+  key_burst("1600000000", "+ntk", key);
+
+  assert_string_equal(c->mode.key, "zebra");
+  /* and the servers behind us are told it, so each judges its own members
+   * by it (the Net Rider rule) */
+  relay = any_line(" B #k 1600000000");
+  assert_non_null(relay);
+  assert_non_null(strstr(relay, " zebra "));
+}
+
+/* At the same timestamp neither channel is the older: the key that sorts
+ * first is kept on both sides, as before. */
+static void burst_at_our_ts_keeps_the_key_that_sorts_first(void **state)
+{
+  static const char *const later[] = { "zebra", NULL };
+  static const char *const earlier[] = { "apple", NULL };
+  struct Channel *c = key_world("sesame", NULL, NULL);
+
+  key_burst("1700000000", "+ntk", later);
+  assert_string_equal(c->mode.key, "sesame");
+  key_burst("1700000000", "+ntk", earlier);
+  assert_string_equal(c->mode.key, "apple");
+}
+
+static void burst_ts_loss_takes_the_losers_apass_and_upass(void **state)
+{
+  struct Channel *c = key_world(NULL, "adminpw", "userpw");
+
+  key_burst("1600000000", "+nt", NULL);
+
+  assert_string_equal(c->mode.apass, "");
+  assert_string_equal(c->mode.upass, "");
+}
+
+static void burst_ts_loss_takes_the_winners_apass_and_upass_whatever_they_sort(void **state)
+{
+  static const char *const pass[] = { "zadmin", "zuser", NULL };
+  struct Channel *c = key_world(NULL, "aadmin", "auser");
+
+  key_burst("1600000000", "+ntAU", pass);
+
+  assert_string_equal(c->mode.apass, "zadmin");
+  assert_string_equal(c->mode.upass, "zuser");
+  /* and the servers behind us are told them */
+  assert_non_null(any_line(" B #k 1600000000"));
+  assert_non_null(strstr(any_line(" B #k 1600000000"), " zadmin"));
+  assert_non_null(strstr(any_line(" B #k 1600000000"), " zuser"));
+}
+
+/* A winner that replaces our key, Apass and Upass and sets a limit: the
+ * parse told the three away again after setting them, seven changes in a
+ * buffer that holds six, so the buffer was flushed before the relay read
+ * the winner's modes out of it. */
+static void burst_ts_loss_relays_every_mode_of_a_winner_that_replaces_all_three(void **state)
+{
+  static const char *const p[] = { "akey", "10", "aadmin", "auser", NULL };
+  struct Channel *c = key_world("zkey", "zadmin", "zuser");
+  const char *relay;
+
+  key_burst("1600000000", "+ntklAU", p);
+
+  assert_string_equal(c->mode.key, "akey");
+  assert_string_equal(c->mode.apass, "aadmin");
+  assert_string_equal(c->mode.upass, "auser");
+  assert_int_equal(c->mode.limit, 10);
+  relay = any_line(" B #k 1600000000");
+  assert_non_null(relay);
+  assert_non_null(strstr(relay, " akey"));
+  assert_non_null(strstr(relay, " 10"));
+  assert_non_null(strstr(relay, " aadmin"));
+  assert_non_null(strstr(relay, " auser"));
+  /* every one was replaced: nothing of ours to tell away */
+  assert_null(key_told_to_servers());
+}
+
+/* A BURST made by the server it comes from carries that server's whole
+ * channel: a key or password it does not carry, the winner does not have.
+ * Ours stays cleared, and our members and the other servers are told (a
+ * server behind us that keeps its own at a lost timestamp, an older build
+ * or a stock one, hears it only from us), after the BURST, under its
+ * timestamp. */
+static void burst_ts_loss_tells_the_other_servers_the_key_it_lost(void **state)
+{
+  struct Channel *c = key_world("sesame", "adminpw", "userpw");
+  const char *to_servers, *to_members;
+  int i;
+
+  join(c, &watcher, 0);
+  key_burst("1600000000", "+nt", NULL);
+
+  assert_string_equal(c->mode.key, "");
+  assert_string_equal(c->mode.apass, "");
+  assert_string_equal(c->mode.upass, "");
+  /* A server removes whatever key or password a forced MODE names
+   * (fork, stock and services alike): the line names none of ours. */
+  to_servers = key_told_to_servers();
+  assert_non_null(to_servers);
+  assert_non_null(strstr(to_servers, "AB M #k -"));
+  assert_non_null(strchr(to_servers + 8, 'k'));
+  assert_non_null(strchr(to_servers + 8, 'U'));
+  assert_non_null(strchr(to_servers + 8, 'A'));
+  assert_non_null(strstr(to_servers, " * * * 1600000000"));
+  assert_string_equal(to_servers + strlen(to_servers) - 11, " 1600000000");
+  assert_true(any_line(" B #k 1600000000") < to_servers);
+  /* our members are told */
+  to_members = any_line(" MODE #k ");
+  assert_non_null(to_members);
+  assert_non_null(strchr(to_members, 'k'));
+  /* and no line shows any of the three, to members or to servers */
+  for (i = 0; i < nlines; i++) {
+    assert_null(strstr(lines[i], "sesame"));
+    assert_null(strstr(lines[i], "adminpw"));
+    assert_null(strstr(lines[i], "userpw"));
+  }
+}
+
+/* A server that does not announce op-levels is sent no Apass or Upass in
+ * a BURST: one the BURST does not carry may be the winner's all the same.
+ * Ours stay, as for a BURST passed on, and nobody is told of them; the
+ * key, which every BURST carries, goes as above. */
+static void with_oplevels_off_a_burst_leaves_our_apass_and_upass(void **state)
+{
+  struct Channel *c = key_world("sesame", "adminpw", "userpw");
+  const char *to_servers;
+
+  oplevels = 0;
+  key_burst("1600000000", "+nt", NULL);
+
+  assert_string_equal(c->mode.key, "");
+  assert_string_equal(c->mode.apass, "adminpw");
+  assert_string_equal(c->mode.upass, "userpw");
+  to_servers = key_told_to_servers();
+  assert_non_null(to_servers);
+  assert_string_equal(to_servers, "AB M #k -k * 1600000000");
+}
+
+/* A BURST passed on by the server between us may have lost the winner's
+ * key on the way: a server that keeps its own key at a lost timestamp
+ * where it sorts first or is the same (an older build, a stock server)
+ * passes the BURST on without one.  So ours stays, as that server has it,
+ * and nobody is told; a server between that does clear it tells us. */
+static void a_burst_passed_on_without_a_key_leaves_ours(void **state)
+{
+  struct Channel *c = key_world("sesame", "adminpw", "userpw");
+
+  key_burst_from(key_far_server(), "1600000000", "+nt", NULL);
+
+  assert_int_equal(c->creationtime, 1600000000);
+  assert_string_equal(c->mode.key, "sesame");
+  assert_string_equal(c->mode.apass, "adminpw");
+  assert_string_equal(c->mode.upass, "userpw");
+  assert_null(key_told_to_servers());
+  assert_null(strstr(any_line(" B #k 1600000000"), "sesame"));
+}
+
+/* ... but one it does carry is the winner's, whatever it sorts. */
+static void a_burst_passed_on_with_a_key_sets_it_whatever_it_sorts(void **state)
+{
+  static const char *const key[] = { "zebra", NULL };
+  struct Channel *c = key_world("apple", NULL, NULL);
+
+  key_burst_from(key_far_server(), "1600000000", "+ntk", key);
+
+  assert_string_equal(c->mode.key, "zebra");
+  assert_non_null(strstr(any_line(" B #k 1600000000"), " zebra"));
+  assert_null(key_told_to_servers());
+}
+
+/* A BURST with no mode string at all (a channel with every mode off, a
+ * zannel) is a winner with none: the same rule ... */
+static void a_burst_with_no_modes_takes_the_losers_key(void **state)
+{
+  struct Channel *c = key_world("sesame", "adminpw", "userpw");
+
+  key_burst("1600000000", NULL, NULL);
+
+  assert_int_equal(c->creationtime, 1600000000);
+  assert_string_equal(c->mode.key, "");
+  assert_string_equal(c->mode.apass, "");
+  assert_string_equal(c->mode.upass, "");
+  assert_non_null(key_told_to_servers());
+}
+
+/* ... and the same for one passed on. */
+static void a_burst_with_no_modes_passed_on_leaves_ours(void **state)
+{
+  struct Channel *c = key_world("sesame", NULL, NULL);
+
+  key_burst_from(key_far_server(), "1600000000", NULL, NULL);
+
+  assert_int_equal(c->creationtime, 1600000000);
+  assert_string_equal(c->mode.key, "sesame");
+  assert_null(key_told_to_servers());
+}
+
+/* A key and passwords the same as ours are the winner's too: passed on,
+ * so a server behind us that kept its own hears them. */
+static void burst_ts_loss_relays_a_key_and_passwords_like_ours(void **state)
+{
+  static const char *const p[] = { "sesame", "adminpw", "userpw", NULL };
+  struct Channel *c = key_world("sesame", "adminpw", "userpw");
+  const char *relay;
+
+  key_burst("1600000000", "+ntkAU", p);
+
+  assert_string_equal(c->mode.key, "sesame");
+  assert_string_equal(c->mode.apass, "adminpw");
+  assert_string_equal(c->mode.upass, "userpw");
+  relay = any_line(" B #k 1600000000");
+  assert_non_null(relay);
+  assert_non_null(strstr(relay, " sesame"));
+  assert_non_null(strstr(relay, " adminpw"));
+  assert_non_null(strstr(relay, " userpw"));
+  assert_null(key_told_to_servers());
+}
+
+/* A key the BURST names and that is not clean is refused: the winner has
+ * a key we cannot hold, so ours is kept rather than leave the channel
+ * with none, and nobody is told. */
+static void a_key_the_burst_names_and_we_refuse_leaves_ours(void **state)
+{
+  static const char *const key[] = { "a,b", NULL };
+  struct Channel *c = key_world("sesame", NULL, NULL);
+
+  key_burst("1600000000", "+ntk", key);
+
+  assert_string_equal(c->mode.key, "sesame");
+  assert_null(key_told_to_servers());
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -3152,6 +3512,20 @@ int main(void)
     cmocka_unit_test_setup(a_kick_of_a_successor_over_another_link_is_the_same, setup),
     cmocka_unit_test_setup(burst_ts_loss_relays_its_modes_whatever_it_voids, setup),
     cmocka_unit_test_setup(burst_ts_loss_tells_the_other_servers_what_it_voided, setup),
+    cmocka_unit_test_setup(burst_ts_loss_takes_the_losers_key, setup),
+    cmocka_unit_test_setup(burst_ts_loss_takes_the_winners_key_whatever_it_sorts, setup),
+    cmocka_unit_test_setup(burst_at_our_ts_keeps_the_key_that_sorts_first, setup),
+    cmocka_unit_test_setup(burst_ts_loss_takes_the_losers_apass_and_upass, setup),
+    cmocka_unit_test_setup(burst_ts_loss_takes_the_winners_apass_and_upass_whatever_they_sort, setup),
+    cmocka_unit_test_setup(burst_ts_loss_relays_every_mode_of_a_winner_that_replaces_all_three, setup),
+    cmocka_unit_test_setup(burst_ts_loss_tells_the_other_servers_the_key_it_lost, setup),
+    cmocka_unit_test_setup(a_burst_passed_on_without_a_key_leaves_ours, setup),
+    cmocka_unit_test_setup(a_burst_passed_on_with_a_key_sets_it_whatever_it_sorts, setup),
+    cmocka_unit_test_setup(a_burst_with_no_modes_takes_the_losers_key, setup),
+    cmocka_unit_test_setup(a_burst_with_no_modes_passed_on_leaves_ours, setup),
+    cmocka_unit_test_setup(burst_ts_loss_relays_a_key_and_passwords_like_ours, setup),
+    cmocka_unit_test_setup(a_key_the_burst_names_and_we_refuse_leaves_ours, setup),
+    cmocka_unit_test_setup(with_oplevels_off_a_burst_leaves_our_apass_and_upass, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
