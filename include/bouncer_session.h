@@ -2010,6 +2010,17 @@ extern void bounce_recompute_session_caps(struct Client *primary);
  */
 extern void bounce_burst(struct Client *cptr);
 
+/** Say to @a link, in our burst to it, each channel a D.2 swap handed to
+ * a client of @a link's side while that burst was held back (the
+ * memberships marked CHFL_UNTOLD): the swap's own lines passed the link
+ * over, and a burst's channel lines cannot tell a server what its own
+ * client is in.  Each is said once, in the lines the swap would have
+ * sent, by a device of ours that follows the client there.  After the
+ * session lines (the link knows the device) and the channels.
+ * @param[in] link Server our burst goes to.
+ */
+extern void bounce_burst_untold_channels(struct Client *link);
+
 /** Handle incoming BS P10 message from another server.
  * @param[in] cptr Connected server.
  * @param[in] sptr Source server.

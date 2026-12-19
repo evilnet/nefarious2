@@ -64,6 +64,11 @@ struct MetadataEntry;
 #define CHFL_DEOPPED            0x0004  /**< Is de-opped by a server */
 #define CHFL_SERVOPOK           0x0008  /**< Server op allowed */
 #define CHFL_ZOMBIE             0x0010  /**< Kicked from channel */
+#define CHFL_UNTOLD             0x0020  /**< Made here for another server's
+                                             client, whose own server has
+                                             not been told: our burst to it
+                                             is held back
+                                             (bounce_burst_untold_channels()) */
 #define CHFL_BURST_JOINED       0x0100  /**< Just joined by net.junction */
 #define CHFL_BANNED             0x1000  /**< Channel member is banned */
 #define CHFL_SILENCE_IPMASK     0x2000  /**< silence mask is a CIDR */

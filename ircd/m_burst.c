@@ -1121,6 +1121,10 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	      member->status &= ~(lost | CHFL_CHANNEL_MANAGER);
 	      if (lost & CHFL_CHANOP)
 	        member->status |= CHFL_DEOPPED;
+	      /* Its own server has said the membership itself: nothing of
+	       * it is left for our burst to tell that server
+	       * (bounce_burst_untold_channels()). */
+	      member->status &= ~CHFL_UNTOLD;
 	    }
 	    /* Synchronize with the burst. */
 	    member->status |= CHFL_BURST_JOINED | (current_mode & (CHFL_CHANOP|CHFL_HALFOP|CHFL_VOICE));

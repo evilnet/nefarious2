@@ -2593,6 +2593,60 @@ static void test_burst_ts_win_keeps_a_named_members_status(void **state)
   assert_int_equal(nmode_clients, 0);
 }
 
+/* A membership a swap made here behind a held-back burst is marked
+ * CHFL_UNTOLD until that burst says it to the member's own server
+ * (bounce_burst_untold_channels()).  When that server's older channel
+ * wins and its BURST names the member, it has said the membership itself
+ * and what was earned here is void: nothing is left to tell. */
+static void test_burst_ts_loss_leaves_a_named_member_nothing_untold(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB,ACAAA:o");
+
+  assert_false(m->status & CHFL_CHANOP);
+  assert_false(m->status & CHFL_UNTOLD);
+}
+
+/* A member the winning BURST does not name is in the channel by our word
+ * alone: its status goes with the wipe-out, the membership is still to
+ * be told. */
+static void test_burst_ts_loss_keeps_untold_for_a_member_it_does_not_name(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAA:o");
+
+  assert_false(m->status & CHFL_CHANOP);
+  assert_true(m->status & CHFL_UNTOLD);
+}
+
+/* At our own timestamp the status earned here stands and the member's
+ * own server does not know it: still to be told. */
+static void test_burst_at_our_ts_keeps_what_is_untold(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(999000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB");
+
+  assert_true(m->status & CHFL_CHANOP);
+  assert_true(m->status & CHFL_UNTOLD);
+}
 
 /* A server's JOIN with an older timestamp wipes +Z too. */
 static void test_join_older_ts_of_sslonly_returns_the_devices(void **state)
@@ -3306,6 +3360,9 @@ int main(void)
     T(test_burst_ts_loss_voids_a_named_device_membership_silently),
     T(test_burst_at_our_ts_keeps_a_named_members_status),
     T(test_burst_ts_win_keeps_a_named_members_status),
+    T(test_burst_ts_loss_leaves_a_named_member_nothing_untold),
+    T(test_burst_ts_loss_keeps_untold_for_a_member_it_does_not_name),
+    T(test_burst_at_our_ts_keeps_what_is_untold),
     T(test_join_older_ts_of_sslonly_returns_the_devices),
     T(test_join_same_ts_returns_nobody),
     T(test_join_grows_the_profile_of_a_logged_in_connection),
