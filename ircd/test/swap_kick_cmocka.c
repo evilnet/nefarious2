@@ -280,13 +280,14 @@ struct line {
   struct Client *from;
   const char *tok;
   struct Client *to;
+  struct Client *one;       /* a line to every link: the one passed over */
   char text[160];
 };
 static struct line lines[MAXLINES];
 static int nlines, lines_wanted;
 static const char *chan_modes = "+";
 static void line_note(struct Client *from, const char *tok, struct Client *to,
-                      const char *pattern, va_list vl)
+                      struct Client *one, const char *pattern, va_list vl)
 {
   struct line *l;
 
@@ -296,6 +297,7 @@ static void line_note(struct Client *from, const char *tok, struct Client *to,
   l->from = from;
   l->tok = tok;
   l->to = to;
+  l->one = one;
   ircd_vsnprintf(to ? to : &me, l->text, sizeof(l->text), pattern, vl);
 }
 void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
@@ -310,7 +312,7 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
     return;
   }
   va_start(vl, pattern);
-  line_note(from, tok, NULL, pattern, vl);
+  line_note(from, tok, NULL, one, pattern, vl);
   va_end(vl);
 }
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
@@ -321,7 +323,7 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
   if (!lines_wanted)
     fail_msg("sendcmdto_one called");
   va_start(vl, pattern);
-  line_note(from, tok, to, pattern, vl);
+  line_note(from, tok, to, NULL, pattern, vl);
   va_end(vl);
 }
 /* A channel's modes: what the case set (chan_modes), no parameters. */
@@ -333,6 +335,24 @@ void channel_modes(struct Client *cptr, char *mbuf, char *pbuf, int buflen,
 }
 struct Client *findNUser(const char *yxx) { return bxv_device; }
 struct Channel *hSeekChannel(const char *name) { return chan; }
+/* Every channel: the one channel of these cases. */
+struct Channel *GlobalChannelList;
+/* A +Z channel's plaintext devices leave it: each one counted, and taken
+ * off the member list (the device's own membership only). */
+static int sslonly_drops;
+void sslonly_drop_plaintext_devices(struct Channel *chptr)
+{
+  struct Membership **mp;
+
+  for (mp = &chptr->members; *mp; ) {
+    struct Membership *m = *mp;
+    if (IsMemberAlias(m) && IsBouncerAlias(m->user) && !IsSSL(m->user)) {
+      sslonly_drops++;
+      *mp = m->next_member;
+    } else
+      mp = &m->next_member;
+  }
+}
 /* A filing is counted; a case that reads the membership afterwards asks
  * for it to be made too (filing_real). */
 static int filing_real, filed_oplevel;
@@ -505,7 +525,7 @@ static void assert_kicked_everywhere_else(void)
 static void a_seen_face_is_kicked_before_the_channel(void **state)
 {
   world(0);
-  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+  bounce_swap_kick(chan, &face.cli, &survivor.cli, "its admission modes");
 
   assert_int_equal(chan_kicks, 1);
   assert_int_equal(ntold, 0);
@@ -524,7 +544,7 @@ static void a_seen_face_is_kicked_before_the_channel(void **state)
 static void a_hidden_face_is_kicked_before_its_own_connections(void **state)
 {
   world(CHFL_DELAYED);
-  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+  bounce_swap_kick(chan, &face.cli, &survivor.cli, "its admission modes");
 
   assert_int_equal(chan_kicks, 0);
   assert_int_equal(ntold, 2);
@@ -540,7 +560,7 @@ static void no_row_without_a_msgid(void **state)
 {
   world(0);
   msgid_off = 1;
-  bounce_swap_kick(chan, &face.cli, &survivor.cli);
+  bounce_swap_kick(chan, &face.cli, &survivor.cli, "its admission modes");
 
   assert_int_equal(chan_kicks, 1);
   assert_int_equal(kick_rows, 0);
@@ -1165,6 +1185,8 @@ static void a_successor_takes_only_what_the_other_holds_as_a_user(void **state)
 static struct Client other;                    /* a third server */
 static struct Connection other_con;
 static struct Server other_serv;
+static struct Client beyond;                   /* a server behind far */
+static struct Server beyond_serv;
 static struct DLink down_far, down_other;
 static struct Membership followed[4];
 
@@ -1182,6 +1204,14 @@ static void follow(int slot, struct fake_client *f, unsigned int status)
   chan->members = m;
   m->next_channel = f->user.channel;
   f->user.channel = m;
+}
+
+/** No device of ours in #sw: the survivor alone on the member list
+ * (follow() puts the face, slot 1, at its head). */
+static void no_device_in_the_channel(void)
+{
+  chan->members = &followed[0];
+  followed[0].next_member = NULL;
 }
 
 /** After a swap behind a held-back burst: the face and its phone are
@@ -1208,13 +1238,28 @@ static void followed_world(unsigned int status)
   down_other.value.cptr = &other;
   me_serv.down = &down_far;
 
+  /* A server behind far, linked through it; nobody's server yet. */
+  memset(&beyond, 0, sizeof(beyond));
+  memset(&beyond_serv, 0, sizeof(beyond_serv));
+  cli_connect(&beyond) = cli_connect(&far);
+  cli_serv(&beyond) = &beyond_serv;
+  beyond_serv.up = &far;
+  cli_status(&beyond) = STAT_SERVER;
+  strcpy(cli_name(&beyond), "leaf3.test");
+  strcpy(cli_yxx(&beyond), "AD");
+  far_serv.up = &me;
+
   SetBouncerAlias(&face.cli);
   face.user.alias_primary = &survivor.cli;
   phone.user.alias_primary = &survivor.cli;
   chan->members = NULL;
   chan->creationtime = 1699990000;
+  chan->next = NULL;
+  GlobalChannelList = chan;
   follow(0, &survivor, status | CHFL_UNTOLD);
   follow(1, &face, CHFL_ALIAS);
+  untold_marks = 1;
+  sslonly_drops = 0;
   LocalClientArray[0] = &face.cli;
   LocalClientArray[1] = &phone.cli;
   HighestFd = 1;
@@ -1243,7 +1288,7 @@ static void a_burst_says_the_channel_a_swap_handed_over_behind_it(void **state)
   followed_world(CHFL_CHANOP | CHFL_VOICE);
   chan_modes = "+nt";
 
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
 
   assert_int_equal(nlines, 5);
   assert_line(0, &me, TOK_BURST, &far, "#sw 1699990000 +nt");
@@ -1256,7 +1301,7 @@ static void a_burst_says_the_channel_a_swap_handed_over_behind_it(void **state)
 
   assert_false(followed[0].status & CHFL_UNTOLD);
   nlines = 0;
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
 }
 
@@ -1266,7 +1311,7 @@ static void an_untold_channel_without_status_or_modes(void **state)
 {
   followed_world(0);
 
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
 
   assert_int_equal(nlines, 4);
   assert_line(0, &me, TOK_BURST, &far, "#sw 1699990000");
@@ -1276,18 +1321,18 @@ static void an_untold_channel_without_status_or_modes(void **state)
 }
 
 /** Two devices of one primary in one channel: the channel is said once,
- * by the first of them. */
+ * by the first of them on its member list. */
 static void a_channel_two_devices_follow_in_is_said_once(void **state)
 {
   followed_world(CHFL_CHANOP);
   follow(2, &phone, CHFL_ALIAS);
 
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
 
   assert_int_equal(nlines, 5);
-  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(1, &phone.cli, TOK_JOIN, &far, "#sw 1699990000");
   assert_line(3, &me, TOK_MODE, &far, "#sw +o ABAAD 1699990000");
-  assert_line(4, &me, TOK_BOUNCER_TRANSFER, &far, "V AAAAB +#sw");
+  assert_line(4, &me, TOK_BOUNCER_TRANSFER, &far, "V AAAAC +#sw");
 }
 
 /** Only the link the primary is behind is told: every other link learns
@@ -1296,62 +1341,347 @@ static void a_link_the_primary_is_not_behind_is_told_nothing(void **state)
 {
   followed_world(CHFL_CHANOP);
 
-  bounce_burst_untold_channels(&other);
+  bounce_settle_untold_channels(&other);
 
   assert_int_equal(nlines, 0);
   assert_true(followed[0].status & CHFL_UNTOLD);
 }
 
-/** Nothing is said where there is nothing to say: the primary's own
- * server knows the membership (it said it itself, or was told at the
- * swap), the primary is not in the channel here, the device follows a
- * user of our own, the device or the primary was kicked and is not gone
- * yet, the channel is one server's own, or the link does not speak BX. */
+/** Nothing is said or done where there is nothing to settle: the
+ * primary's own server knows the membership (it said it itself, or was
+ * told at the swap), the primary is not in the channel here, the primary
+ * was kicked and is not gone yet, the channel is one server's own, or the
+ * link does not speak BX. */
 static void nothing_is_said_where_nothing_was_handed_over(void **state)
 {
   followed_world(CHFL_CHANOP);              /* its own server knows it */
   followed[0].status &= ~CHFL_UNTOLD;
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
 
   followed_world(CHFL_CHANOP);              /* the primary is not in it */
   chan->members = &followed[1];
   followed[1].next_member = NULL;
-  bounce_burst_untold_channels(&far);
-  assert_int_equal(nlines, 0);
-
-  followed_world(CHFL_CHANOP);              /* a device of our own user */
-  face.user.alias_primary = &erin.cli;
-  phone.user.alias_primary = &erin.cli;
-  bounce_burst_untold_channels(&far);
-  assert_int_equal(nlines, 0);
-
-  followed_world(CHFL_CHANOP);              /* kicked, not yet gone */
-  followed[1].status |= CHFL_ZOMBIE;
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
 
   followed_world(CHFL_CHANOP | CHFL_ZOMBIE);  /* the primary was kicked */
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
 
   followed_world(CHFL_CHANOP);              /* a channel of one server */
   chan->chname[0] = '&';
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
 
   followed_world(CHFL_CHANOP);              /* a link without BX */
   ClrFlag(&far, FLAG_IRCV3AWARE);
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 0);
+
+  bounce_settle_untold_channels(NULL);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(removed, 0);
+}
+
+/** The KICK a settle sends: the primary leaves the channel here and
+ * toward every link but its own, as its own server's (that server never
+ * had it there); nothing goes to its own server's link. */
+static void assert_settled_by_a_kick(void)
+{
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 1);
+  assert_ptr_equal(serv_kick_from, &far);
+  assert_ptr_equal(serv_kick_butone, &survivor.cli);
+  assert_int_equal(removed, 1);
+  assert_ptr_equal(removed_who, &survivor.cli);
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+}
+
+/** No device of ours that follows the primary is left in the channel to
+ * say it: nothing here can tell the primary's own server, and the
+ * primary leaves (call 4 of the note), so that no server keeps it in the
+ * channel alone.  The device follows a user of our own, it was kicked and
+ * is not gone yet, it is no device at all, or there is none. */
+static void an_untold_channel_no_device_follows_into_is_dropped(void **state)
+{
+  followed_world(CHFL_CHANOP);              /* a device of our own user */
+  face.user.alias_primary = &erin.cli;
+  phone.user.alias_primary = &erin.cli;
+  log_kept = 1;
+  bounce_settle_untold_channels(&far);
+  assert_settled_by_a_kick();
+  assert_non_null(strstr(last_log, "no device"));
+
+  followed_world(CHFL_CHANOP);              /* kicked, not yet gone */
+  followed[1].status |= CHFL_ZOMBIE;
+  bounce_settle_untold_channels(&far);
+  assert_settled_by_a_kick();
 
   followed_world(CHFL_CHANOP);              /* not a device at all */
   ClearBouncerAlias(&face.cli);
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
+  assert_settled_by_a_kick();
+
+  followed_world(CHFL_CHANOP);              /* none */
+  no_device_in_the_channel();
+  bounce_settle_untold_channels(&far);
+  assert_settled_by_a_kick();
+}
+
+/** While what we have of the primary's side is not complete -- a burst
+ * from its link, or from a server between, is not over, or ours to its
+ * link is held back -- nothing is said or done, and the mark stays. */
+static void an_untold_channel_waits_while_the_survivors_side_is_not_complete(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  SetBurst(&far);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+
+  followed_world(CHFL_CHANOP);
+  survivor.user.server = &beyond;
+  SetBurst(&beyond);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 0);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+  /* ... until that burst is over */
+  ClearBurst(&beyond);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 5);
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAD 1699990000");
+
+  followed_world(CHFL_CHANOP);
+  SetBurstGated(&far);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 0);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+}
+
+/** What "not complete" is (untold_held()): a burst on its way from the
+ * primary's server or any server between it and us, or ours to the link
+ * held back; only for a link that speaks BX. */
+static void the_survivors_side_is_held_while_a_burst_on_the_way_is_not_over(void **state)
+{
+  followed_world(0);
+  assert_false(untold_held(&survivor.cli));
+  SetBurst(&far);
+  assert_true(untold_held(&survivor.cli));
+  ClearBurst(&far);
+  SetBurstGated(&far);
+  assert_true(untold_held(&survivor.cli));
+  ClearBurstGated(&far);
+
+  survivor.user.server = &beyond;
+  assert_false(untold_held(&survivor.cli));
+  SetBurst(&beyond);
+  assert_true(untold_held(&survivor.cli));
+
+  ClrFlag(&far, FLAG_IRCV3AWARE);          /* the swap tells it nothing */
+  assert_false(untold_held(&survivor.cli));
+}
+
+/** A lost timestamp's winning modes shut the primary out: it leaves the
+ * channel, and its own server, which never had it there, hears nothing. */
+static void a_refused_untold_channel_is_kicked_away_from_the_survivors_side(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED;
+  log_kept = 1;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_settled_by_a_kick();
+  assert_non_null(strstr(last_log, "older channel"));
+}
+
+/** The winning modes let it in: the channel is said to its own server,
+ * at the timestamp the channel has now, whatever our own channel's
+ * modes would have said. */
+static void an_admitted_untold_channel_is_said_after_a_lost_timestamp(void **state)
+{
+  followed_world(0);
+  followed[0].status |= CHFL_UNTOLD_JUDGED;
+  chan->mode.exmode = EXMODE_OPERONLY;      /* the winner's own +O */
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_BOUNCER_TRANSFER, &far, "V AAAAB +#sw");
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+}
+
+/** No lost timestamp: our channel stands, and the swap's own rule
+ * (+Z, +O, +a) judges it now, as the swap would have. */
+static void an_untold_channel_the_swap_rule_refuses_is_kicked(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  chan->mode.exmode = EXMODE_OPERONLY;
+  log_kept = 1;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_settled_by_a_kick();
+  assert_non_null(strstr(last_log, "admission modes"));
+}
+
+/** Its own server named it in a BURST that did not lose: it is in the
+ * channel over there.  Never kicked, whatever the modes, and never said
+ * by a JOIN, though a device of ours is there to source one: that server
+ * holds the membership, or has just taken it back by its own Net Rider
+ * KICK, which a JOIN from here would undo with no admission check.  Its
+ * status alone is told. */
+static void a_named_untold_channel_tells_only_its_status_whatever_the_modes(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_NAMED;
+  chan->mode.exmode = EXMODE_OPERONLY;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(removed, 0);
+  assert_int_equal(nlines, 1);
+  assert_line(0, &me, TOK_MODE, &far, "#sw +o ABAAD 1699990000");
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+}
+
+/** The primary's side is complete but our burst to its link is still held
+ * back: the judgment is made now.  A refused channel is kicked now (the
+ * KICK goes away from that link); its own server hears nothing. */
+static void a_refused_untold_channel_is_kicked_while_our_burst_is_held_back(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED;
+  SetBurstGated(&far);
+
+  bounce_settle_untold_channels(&far);
+
+  assert_settled_by_a_kick();
+}
+
+/** ... an admitted one waits, marked, for that burst, and is said when it
+ * goes out. */
+static void an_admitted_untold_channel_waits_for_our_held_back_burst(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  SetBurstGated(&far);
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(removed, 0);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+  assert_true(untold_marks > 0);
+
+  ClearBurstGated(&far);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 5);
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ABAAD 1699990000");
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+}
+
+/** In a +Z channel the swap's rule refuses a plaintext device that stays
+ * in as the primary's device, whichever of its devices is first on the
+ * member list (the one a JOIN would come from can be a TLS one). */
+static void a_plaintext_device_in_plus_z_refuses_whichever_device_comes_first(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  follow(2, &phone, CHFL_ALIAS);            /* first on the list */
+  SetSSL(&phone.cli);
+  SetSSL(&survivor.cli);                    /* the face stays plaintext */
+  chan->mode.exmode = EXMODE_SSLONLY;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_settled_by_a_kick();
+}
+
+/** ... and with no device of ours left there, its status alone. */
+static void a_named_untold_channel_with_no_device_tells_the_status_alone(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_NAMED;
+  no_device_in_the_channel();
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(nlines, 1);
+  assert_line(0, &me, TOK_MODE, &far, "#sw +o ABAAD 1699990000");
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+
+  /* With no status, nothing at all. */
+  followed_world(0);
+  followed[0].status |= CHFL_UNTOLD_NAMED;
+  no_device_in_the_channel();
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+}
+
+/** In a +Z channel a plaintext device leaves first (#165: +Z is per
+ * connection), and the primary, which its own server has there, stays:
+ * its status alone is said. */
+static void a_named_untold_channel_in_plus_z_drops_a_plaintext_device(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_NAMED;
+  chan->mode.exmode = EXMODE_SSLONLY;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(sslonly_drops, 1);
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(nlines, 1);
+  assert_line(0, &me, TOK_MODE, &far, "#sw +o ABAAD 1699990000");
+}
+
+/** A swap while the primary's side is not complete says nothing toward
+ * that side: every line goes to the other links, passing the primary's
+ * link over, and the membership is marked.  When the side is complete,
+ * it is said there. */
+static void a_swap_tells_an_incomplete_side_nothing_and_says_it_later(void **state)
+{
+  struct SLink taken;
+
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;       /* as the demote made it */
+  untold_marks = 0;
+  SetBurst(&far);
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+
+  assert_int_equal(nlines, 5);
+  assert_line(0, &me, TOK_BURST, &other, "#sw 1699990000");
+  assert_line(1, &face.cli, TOK_JOIN, NULL, "#sw 1699990000");
+  assert_ptr_equal(lines[1].one, &far);
+  assert_line(2, &me, TOK_BURST, &other, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, NULL, "#sw +o ABAAD 1699990000");
+  assert_ptr_equal(lines[3].one, &far);
+  assert_line(4, &me, TOK_BOUNCER_TRANSFER, NULL, "V AAAAB +#sw");
+  assert_ptr_equal(lines[4].one, &far);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+  assert_true(untold_marks > 0);
+
+  nlines = 0;
+  bounce_settle_untold_channels(&far);      /* still bursting */
   assert_int_equal(nlines, 0);
 
-  bounce_burst_untold_channels(NULL);
-  assert_int_equal(nlines, 0);
+  ClearBurst(&far);
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_false(followed[0].status & CHFL_UNTOLD);
 }
 
 /** A swap says the same of each channel it hands over to every link
@@ -1376,6 +1706,10 @@ static void a_swap_says_the_channel_to_every_link_not_held_back(void **state)
   assert_line(4, &me, TOK_BURST, &other, "#sw 1699990000");
   assert_line(5, &me, TOK_MODE, NULL, "#sw +o ABAAD 1699990000");
   assert_line(6, &me, TOK_BOUNCER_TRANSFER, NULL, "V AAAAB +#sw");
+  /* no link passed over */
+  assert_null(lines[2].one);
+  assert_null(lines[5].one);
+  assert_null(lines[6].one);
   /* the primary's own server was told */
   assert_false(followed[0].status & CHFL_UNTOLD);
 }
@@ -1383,7 +1717,7 @@ static void a_swap_says_the_channel_to_every_link_not_held_back(void **state)
 /** A link whose burst is held back is passed over by the swap.  When it
  * is the link the primary is behind, the membership is marked: that
  * link's burst says the channel when it goes out
- * (bounce_burst_untold_channels()). */
+ * (bounce_settle_untold_channels()). */
 static void a_swap_passes_over_a_link_whose_burst_is_held_back(void **state)
 {
   struct SLink taken;
@@ -1407,7 +1741,7 @@ static void a_swap_passes_over_a_link_whose_burst_is_held_back(void **state)
   /* ... and the burst, when it goes out, says it to that link */
   ClearBurstGated(&far);
   nlines = 0;
-  bounce_burst_untold_channels(&far);
+  bounce_settle_untold_channels(&far);
   assert_int_equal(nlines, 5);
   assert_line(0, &me, TOK_BURST, &far, "#sw 1699990000");
   assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
@@ -1464,6 +1798,19 @@ int main(void)
     cmocka_unit_test(a_channel_two_devices_follow_in_is_said_once),
     cmocka_unit_test(a_link_the_primary_is_not_behind_is_told_nothing),
     cmocka_unit_test(nothing_is_said_where_nothing_was_handed_over),
+    cmocka_unit_test(an_untold_channel_no_device_follows_into_is_dropped),
+    cmocka_unit_test(an_untold_channel_waits_while_the_survivors_side_is_not_complete),
+    cmocka_unit_test(the_survivors_side_is_held_while_a_burst_on_the_way_is_not_over),
+    cmocka_unit_test(a_refused_untold_channel_is_kicked_away_from_the_survivors_side),
+    cmocka_unit_test(an_admitted_untold_channel_is_said_after_a_lost_timestamp),
+    cmocka_unit_test(an_untold_channel_the_swap_rule_refuses_is_kicked),
+    cmocka_unit_test(a_named_untold_channel_tells_only_its_status_whatever_the_modes),
+    cmocka_unit_test(a_refused_untold_channel_is_kicked_while_our_burst_is_held_back),
+    cmocka_unit_test(an_admitted_untold_channel_waits_for_our_held_back_burst),
+    cmocka_unit_test(a_plaintext_device_in_plus_z_refuses_whichever_device_comes_first),
+    cmocka_unit_test(a_named_untold_channel_with_no_device_tells_the_status_alone),
+    cmocka_unit_test(a_named_untold_channel_in_plus_z_drops_a_plaintext_device),
+    cmocka_unit_test(a_swap_tells_an_incomplete_side_nothing_and_says_it_later),
     cmocka_unit_test(a_swap_says_the_channel_to_every_link_not_held_back),
     cmocka_unit_test(a_swap_passes_over_a_link_whose_burst_is_held_back),
     cmocka_unit_test(a_held_back_link_the_primary_is_not_behind_marks_nothing),

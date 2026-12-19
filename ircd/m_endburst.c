@@ -167,6 +167,17 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
    * ahead of their traffic. */
   chathistory_server_eob(sptr);
 
+  /* What we have of the clients behind this link may be complete now:
+   * the channels a swap handed them while it was not, held back from
+   * their own servers, are judged and said or left
+   * (bounce_settle_untold_channels()).  After ClearBurst, which it reads;
+   * a repeated EB ends nothing and settles nothing.  Before the gates
+   * below open: a Net Rider KICK it sends toward a gated link is dropped,
+   * and that link's burst then no longer names the client in the
+   * channel, so its users never see it join and leave. */
+  if (was_burst)
+    bounce_settle_untold_channels(cptr);
+
   /* Convergence-completion event: a gated peer waiting only because
    * this one was IsBurst can release its gate now (subject to the
    * other condition, hs_restore_pending, also being clear). */

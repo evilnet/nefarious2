@@ -673,11 +673,13 @@ int server_finish_burst(struct Client *cptr)
     }
   }
   /* The channels a swap handed to a client of cptr's side while this
-   * burst was held back: the swap's own lines passed cptr over, and the
-   * channel lines above cannot tell a server what its own client is
-   * in. */
+   * burst was held back, or while cptr's own burst was not over: the
+   * swap's own lines passed cptr over, and the channel lines above cannot
+   * tell a server what its own client is in.  Those whose side is
+   * complete by now are judged and said here; the rest wait for that
+   * side's end of burst (bounce_settle_untold_channels()). */
   if (feature_bool(FEAT_BOUNCER_ENABLE))
-    bounce_burst_untold_channels(cptr);
+    bounce_settle_untold_channels(cptr);
   sendcmdto_one(&me, CMD_END_OF_BURST, cptr, "");
   /* Pair EA with EB so the EOB handshake completes symmetrically even
    * when our EB is delayed relative to peer's (e.g., legacy-peer burst

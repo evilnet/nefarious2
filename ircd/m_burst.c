@@ -209,6 +209,48 @@ netride_kicks(struct Client *victim, int check_modes,
   return 0;
 }
 
+/** Our @a chptr loses its timestamp to a BURST (@a parc, @a parv as
+ * ms_burst() has them): each member a swap made here for another server's
+ * client and has not told that client's own server (CHFL_UNTOLD) is judged
+ * by the Net Rider rule on the BURST's modes, the key compared with ours
+ * before the wipe-out takes it.  Nobody is kicked here: the client is not
+ * ours, and the swap's word of the channel waits for that side's end of
+ * burst, where the judgment is acted on (bounce_settle_untold_channels()).
+ * A member the BURST names is cleared later, on its member list.  A second
+ * loss judges again and can refuse, never readmit.  A member its own server named in an earlier BURST
+ * that did not lose (CHFL_UNTOLD_NAMED) is not judged: that server holds
+ * the membership and judges it itself, against its own key. */
+static void
+burst_judge_untold(struct Channel *chptr, int parc, char **parv)
+{
+  struct Membership *member;
+  int param, check_modes = 0, check_exmodes = 0;
+
+  for (param = 3; param < parc; param++)
+    if (parv[param][0] == '+') {
+      check_modes = netride_modes(parc - param, parv + param, chptr->mode.key);
+      check_exmodes = netride_exmodes(parc - param, parv + param, chptr->mode.key);
+      break;
+    }
+  if (check_modes < 0 || check_exmodes < 0)
+    return;   /* the caller refuses the line */
+  for (member = chptr->members; member; member = member->next_member) {
+    if (!(member->status & CHFL_UNTOLD) || MyConnect(member->user))
+      continue;
+    /* Its own server named it: that server holds the membership and
+     * judges it itself at this loss, against its own key.  A second
+     * judgment here, against ours, could disagree with it. */
+    if (member->status & CHFL_UNTOLD_NAMED)
+      continue;
+    /* A refusal stands: a plain member refused at an earlier loss was
+     * kicked then, and this BURST is compared with that winner's modes,
+     * which the member never passed. */
+    member->status |= CHFL_UNTOLD_JUDGED;
+    if (netride_kicks(member->user, check_modes, check_exmodes))
+      member->status |= CHFL_UNTOLD_REFUSED;
+  }
+}
+
 /** A Net Rider KICK ms_burst() made, kept until the channel has taken the
  * BURST's TS and modes: its row is stored then, under the surviving
  * incarnation, unless the merged channel is +P. */
@@ -702,6 +744,8 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   if (!chptr->creationtime || chptr->creationtime > timestamp) {
+    /* Before the kicks below, which can take the channel. */
+    burst_judge_untold(chptr, parc, parv);
     /*
      * Kick local members if channel is +i or +k and our TS was larger
      * than the burst TS (anti net.ride). The modes hack is here because
@@ -1200,9 +1244,21 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	      if (lost & CHFL_CHANOP)
 	        member->status |= CHFL_DEOPPED;
 	      /* Its own server has said the membership itself: nothing of
-	       * it is left for our burst to tell that server
-	       * (bounce_burst_untold_channels()). */
-	      member->status &= ~CHFL_UNTOLD;
+	       * it is left to tell that server or to judge
+	       * (bounce_settle_untold_channels()). */
+	      member->status &= ~CHFL_UNTOLD_MARKS;
+	    } else if (member->status & CHFL_UNTOLD) {
+	      /* A BURST that did not lose names it.  After a loss (a later
+	       * line of the winning BURST): its own server has said the
+	       * membership, and the loss took what we gave it -- nothing is
+	       * left.  Else the status earned here stands and is unknown
+	       * over there: still to be told, but the client is in the
+	       * channel on that side by that server's own word, and is
+	       * never kicked from here. */
+	      if (member->status & CHFL_UNTOLD_JUDGED)
+	        member->status &= ~CHFL_UNTOLD_MARKS;
+	      else
+	        member->status |= CHFL_UNTOLD_NAMED;
 	    }
 	    /* Synchronize with the burst. */
 	    member->status |= CHFL_BURST_JOINED | (current_mode & (CHFL_CHANOP|CHFL_HALFOP|CHFL_VOICE));

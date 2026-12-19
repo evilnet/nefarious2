@@ -2010,16 +2010,24 @@ extern void bounce_recompute_session_caps(struct Client *primary);
  */
 extern void bounce_burst(struct Client *cptr);
 
-/** Say to @a link, in our burst to it, each channel a D.2 swap handed to
- * a client of @a link's side while that burst was held back (the
- * memberships marked CHFL_UNTOLD): the swap's own lines passed the link
- * over, and a burst's channel lines cannot tell a server what its own
- * client is in.  Each is said once, in the lines the swap would have
- * sent, by a device of ours that follows the client there.  After the
- * session lines (the link knows the device) and the channels.
- * @param[in] link Server our burst goes to.
+/** Settle the channels a D.2 swap handed to a client of @a link's side
+ * while what we had of that side was not complete -- a burst from there
+ * was not over, or ours to it was held back (the memberships marked
+ * CHFL_UNTOLD): the swap's lines passed that link over, since the
+ * client's side could hold an older channel of the name that shuts the
+ * client out, and a burst's channel lines cannot tell a server what its
+ * own client is in.  Once that side is complete, each is judged
+ * (bounce_untold_settle()): said once, in the lines the swap would have
+ * sent, by a device of ours that follows the client there; or its status
+ * alone, when the client's own server has the membership; or the client
+ * leaves it by a Net Rider KICK toward every server but its own.
+ * Called where that side may have become complete: our burst to @a link
+ * goes out (after the session lines, which make the device known there,
+ * and the channels), and a burst behind @a link ends (ms_end_of_burst()).
+ * A membership still waiting is left marked.
+ * @param[in] link A link of ours.
  */
-extern void bounce_burst_untold_channels(struct Client *link);
+extern void bounce_settle_untold_channels(struct Client *link);
 
 /** Handle incoming BS P10 message from another server.
  * @param[in] cptr Connected server.

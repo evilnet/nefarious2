@@ -64,11 +64,24 @@ struct MetadataEntry;
 #define CHFL_DEOPPED            0x0004  /**< Is de-opped by a server */
 #define CHFL_SERVOPOK           0x0008  /**< Server op allowed */
 #define CHFL_ZOMBIE             0x0010  /**< Kicked from channel */
-#define CHFL_UNTOLD             0x0020  /**< Made here for another server's
-                                             client, whose own server has
-                                             not been told: our burst to it
+#define CHFL_UNTOLD             0x0020  /**< Made here by a swap for another
+                                             server's client, whose own
+                                             server has not been told: what
+                                             we have of its side is not
+                                             complete, or our burst to it
                                              is held back
-                                             (bounce_burst_untold_channels()) */
+                                             (bounce_settle_untold_channels()) */
+#define CHFL_UNTOLD_JUDGED      0x0040  /**< ... and the channel lost its
+                                             timestamp to a BURST that did
+                                             not name the client */
+#define CHFL_UNTOLD_REFUSED     0x0080  /**< ... whose modes shut the
+                                             client out (the Net Rider
+                                             rule) */
+#define CHFL_UNTOLD_NAMED       0x0200  /**< ... or a BURST that did not
+                                             lose named it: its own server
+                                             has it in the channel */
+#define CHFL_UNTOLD_MARKS       (CHFL_UNTOLD | CHFL_UNTOLD_JUDGED \
+                                 | CHFL_UNTOLD_REFUSED | CHFL_UNTOLD_NAMED)
 #define CHFL_BURST_JOINED       0x0100  /**< Just joined by net.junction */
 #define CHFL_BANNED             0x1000  /**< Channel member is banned */
 #define CHFL_SILENCE_IPMASK     0x2000  /**< silence mask is a CIDR */

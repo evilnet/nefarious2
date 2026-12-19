@@ -11,7 +11,7 @@
  *
  * And where the burst says the channels a swap handed to a client of the
  * link's side while the burst was held back
- * (bounce_burst_untold_channels()): after the channel bursts and before
+ * (bounce_settle_untold_channels()): after the channel bursts and before
  * the burst's end.
  *
  * This includes the REAL s_serv.c, compiled with -ffunction-sections and
@@ -56,7 +56,7 @@ static void note(char what)
     order[n] = what;
 }
 void bounce_burst(struct Client *c) { (void)c; note('S'); }
-void bounce_burst_untold_channels(struct Client *c) { followed_to = c; note('F'); }
+void bounce_settle_untold_channels(struct Client *c) { followed_to = c; note('F'); }
 struct BouncerSession *bounce_get_session(struct Client *c) { (void)c; return NULL; }
 int bounce_hold_marks_trusted(struct Client *h) { (void)h; return 0; }
 void bounce_note_burst_stamp(struct Client *c, struct Client *l, char m) { (void)c; (void)l; (void)m; }

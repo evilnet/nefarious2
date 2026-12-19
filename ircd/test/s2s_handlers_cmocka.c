@@ -142,6 +142,12 @@ static struct Client *gate_released_at_eb;
 static int nlegacy_notices;              /* mdsync_legacy_path_notice */
 static int nlink_eob;                    /* mdsync_link_eob */
 static struct Client *legacy_notice_for;
+/* The settle of what swaps held back (bounce_settle_untold_channels()):
+ * how often, for which link, whether the server a case watches was still
+ * bursting then, and whether the link a case gates was still gated. */
+static int nsettles, settle_saw_burst, settle_saw_gated;
+static struct Client *settle_gate_watch;
+static struct Client *settle_link, *settle_watch;
 
 static struct Client *fake_client(const char *name, int status)
 {
@@ -450,6 +456,8 @@ static int world_setup(void **state)
   nsasl_linked = 0;
   nlegacy_notices = 0;
   nlink_eob = 0;
+  nsettles = settle_saw_burst = settle_saw_gated = 0;
+  settle_link = settle_watch = settle_gate_watch = NULL;
   legacy_notice_for = NULL;
   sasl_linked_by = NULL;
   nreflood = 0;
@@ -1308,6 +1316,14 @@ void bounce_release_idle_gates(void)
 
 void bounce_prune_stale_aliases(void)
 {
+}
+
+void bounce_settle_untold_channels(struct Client *link)
+{
+  nsettles++;
+  settle_link = link;
+  settle_saw_burst = settle_watch && IsBurst(settle_watch);
+  settle_saw_gated = settle_gate_watch && IsBurstGated(settle_gate_watch);
 }
 
 void bounce_post_burst_reconcile(void)
@@ -2593,9 +2609,9 @@ static void test_burst_ts_win_keeps_a_named_members_status(void **state)
   assert_int_equal(nmode_clients, 0);
 }
 
-/* A membership a swap made here behind a held-back burst is marked
- * CHFL_UNTOLD until that burst says it to the member's own server
- * (bounce_burst_untold_channels()).  When that server's older channel
+/* A membership a swap made here while the member's side was not complete
+ * is marked CHFL_UNTOLD until it is settled with the member's own server
+ * (bounce_settle_untold_channels()).  When that server's older channel
  * wins and its BURST names the member, it has said the membership itself
  * and what was earned here is void: nothing is left to tell. */
 static void test_burst_ts_loss_leaves_a_named_member_nothing_untold(void **state)
@@ -2610,7 +2626,171 @@ static void test_burst_ts_loss_leaves_a_named_member_nothing_untold(void **state
   deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB,ACAAA:o");
 
   assert_false(m->status & CHFL_CHANOP);
-  assert_false(m->status & CHFL_UNTOLD);
+  assert_false(m->status & CHFL_UNTOLD_MARKS);
+}
+
+/* A member the winning BURST does not name is judged there, by the Net
+ * Rider rule on the winning modes against what we had (the key compared
+ * before the wipe-out): the swap's word of it waits for that side's end of
+ * burst (bounce_settle_untold_channels()). */
+static void test_burst_ts_loss_judges_an_untold_member_it_does_not_name(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  /* A key we did not have: refused. */
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntk sesame ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD);
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+  assert_false(m->status & CHFL_UNTOLD_NAMED);
+}
+
+static void test_burst_ts_loss_judges_by_invite_only(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nti ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* A second loss inside the window (an older channel from another link)
+ * never readmits a member the first refused: a plain member was kicked at
+ * the first loss, and the second BURST is compared with the first
+ * winner's modes, which the member never passed (its key, for one). */
+static void test_burst_second_ts_loss_never_readmits_a_refused_member(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nti ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+  /* Modes that would let it in on their own. */
+  deliver(ms_burst, xa_ac, xa_ac, "#x 998000 +nt ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* A second loss can still refuse a member the first admitted, as it would
+ * kick a plain member that survived the first. */
+static void test_burst_second_ts_loss_can_refuse_an_admitted_member(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAA:o");
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 998000 +nti ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* Modes that let it in, the same key we had, or none at all: judged and
+ * admitted. */
+static void test_burst_ts_loss_admits_an_untold_member_the_modes_let_in(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD);
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+static void test_burst_ts_loss_admits_by_the_key_we_had(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  ircd_strncpy(ch->mode.key, "sesame", sizeof(ch->mode.key));
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntk sesame ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+static void test_burst_ts_loss_admits_with_no_modes(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* A member nobody marked is not judged. */
+static void test_burst_ts_loss_judges_only_an_untold_member(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntk sesame ACAAA:o");
+  assert_false(m->status & CHFL_UNTOLD_MARKS);
+}
+
+/* A member its own server named (a BURST of that side that did not lose):
+ * that server holds the membership and judges it itself at any later loss
+ * of the timestamp; a judgment here would be a second one, with our key
+ * against its own.  Nothing is judged, and the mark stays named. */
+static void test_burst_ts_loss_leaves_a_named_member_to_its_own_server(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_NAMED);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntk sesame ACAAA:o");
+
+  assert_true(m->status & CHFL_UNTOLD_NAMED);
+  assert_true(m->status & CHFL_UNTOLD);
+  assert_false(m->status & CHFL_UNTOLD_JUDGED);
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* A later line of the winning BURST that names the member: its own server
+ * said the membership; nothing is left to tell or to judge. */
+static void test_burst_later_line_naming_a_judged_member_leaves_nothing_untold(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntk sesame ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 ACAAB");
+
+  assert_false(m->status & CHFL_UNTOLD_MARKS);
 }
 
 /* A member the winning BURST does not name is in the channel by our word
@@ -2646,6 +2826,27 @@ static void test_burst_at_our_ts_keeps_what_is_untold(void **state)
 
   assert_true(m->status & CHFL_CHANOP);
   assert_true(m->status & CHFL_UNTOLD);
+  /* ... and its own server has the membership: it was named. */
+  assert_true(m->status & CHFL_UNTOLD_NAMED);
+  assert_false(m->status & (CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED));
+}
+
+/* When ours wins, a BURST that names the member says the same. */
+static void test_burst_ts_win_names_an_untold_member(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(999000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_UNTOLD);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 2000000 +ntk sesame ACAAB");
+
+  assert_true(m->status & CHFL_CHANOP);
+  assert_true(m->status & CHFL_UNTOLD);
+  assert_true(m->status & CHFL_UNTOLD_NAMED);
+  assert_false(m->status & (CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED));
 }
 
 /* A server's JOIN with an older timestamp wipes +Z too. */
@@ -3173,6 +3374,53 @@ static void test_end_of_burst_relayed(void **state)
   assert_ptr_equal(legacy_notice_for, ad);
 }
 
+/* A burst that ends settles what swaps held back for the clients behind
+ * its link (bounce_settle_untold_channels()): once, for the link, with the
+ * ending server's burst already over.  A repeated EB ends nothing and
+ * settles nothing. */
+static void test_end_of_burst_settles_what_swaps_held_back(void **state)
+{
+  struct Client *ac, *ad;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  ad = behind(ac, "leafb.test", "AD");
+  SetBurst(ad);
+  settle_watch = ad;
+
+  deliver(ms_end_of_burst, ac, ad, "");
+
+  assert_int_equal(nsettles, 1);
+  assert_ptr_equal(settle_link, ac);
+  assert_false(settle_saw_burst);
+
+  deliver(ms_end_of_burst, ac, ad, "");         /* the same line again */
+  assert_int_equal(nsettles, 1);
+}
+
+/* The settle runs before the end of burst releases other links' held-back
+ * bursts: a Net Rider KICK it sends toward such a link is dropped, and the
+ * burst that goes out after it no longer names the client there, so that
+ * link's users never see it join and leave. */
+static void test_end_of_burst_settles_before_it_releases_gates(void **state)
+{
+  struct Client *ac, *ad, *ae;
+  (void)state;
+  ac = linked("leafa.test", "AC", 1);
+  ad = behind(ac, "leafb.test", "AD");
+  ae = linked("leafc.test", "AE", 1);
+  SetBurst(ad);
+  SetBurstGated(ae);
+  gate_released_at_eb = ae;
+  settle_gate_watch = ae;
+
+  deliver(ms_end_of_burst, ac, ad, "");
+
+  assert_int_equal(nsettles, 1);
+  assert_true(settle_saw_gated);
+  assert_false(IsBurstGated(ae));
+  gate_released_at_eb = NULL;
+}
+
 /* The stock-path notice (M9) is asked once per burst that ends.  A
  * repeated EB, from a link of our own or relayed, ends no burst and
  * brings no server: it asks nothing.  (For a server the notice has no
@@ -3362,7 +3610,18 @@ int main(void)
     T(test_burst_ts_win_keeps_a_named_members_status),
     T(test_burst_ts_loss_leaves_a_named_member_nothing_untold),
     T(test_burst_ts_loss_keeps_untold_for_a_member_it_does_not_name),
+    T(test_burst_ts_loss_judges_an_untold_member_it_does_not_name),
+    T(test_burst_ts_loss_judges_by_invite_only),
+    T(test_burst_second_ts_loss_never_readmits_a_refused_member),
+    T(test_burst_second_ts_loss_can_refuse_an_admitted_member),
+    T(test_burst_ts_loss_admits_an_untold_member_the_modes_let_in),
+    T(test_burst_ts_loss_admits_by_the_key_we_had),
+    T(test_burst_ts_loss_admits_with_no_modes),
+    T(test_burst_ts_loss_judges_only_an_untold_member),
+    T(test_burst_ts_loss_leaves_a_named_member_to_its_own_server),
+    T(test_burst_later_line_naming_a_judged_member_leaves_nothing_untold),
     T(test_burst_at_our_ts_keeps_what_is_untold),
+    T(test_burst_ts_win_names_an_untold_member),
     T(test_join_older_ts_of_sslonly_returns_the_devices),
     T(test_join_same_ts_returns_nobody),
     T(test_join_grows_the_profile_of_a_logged_in_connection),
@@ -3386,6 +3645,8 @@ int main(void)
     T(test_end_of_burst_from_a_server),
     T(test_end_of_burst_from_a_user),
     T(test_end_of_burst_relayed),
+    T(test_end_of_burst_settles_what_swaps_held_back),
+    T(test_end_of_burst_settles_before_it_releases_gates),
     T(test_end_of_burst_repeated_asks_the_stock_path_notice_once),
     T(test_end_of_burst_repeated_starts_no_second_sweep),
     T(test_end_of_burst_refloods_the_storage_ads),

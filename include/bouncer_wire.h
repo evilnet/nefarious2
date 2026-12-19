@@ -1397,6 +1397,10 @@ struct bounce_swap_facts {
   int survivor_oper;     /**< the survivor is an IRC operator */
   int admin_only;        /**< the channel is +a */
   int survivor_admin;    /**< the survivor is an IRC administrator */
+  int held;              /**< what we have of the survivor's side is not
+                          *   complete: a burst on its way from there is
+                          *   not over, or ours to it is held back
+                          *   (bounce_untold_settle()) */
 };
 
 /** What a D.2 swap does with one membership of the face it demoted
@@ -1430,10 +1434,82 @@ struct bounce_swap_facts {
  * channel (a client of another server is never in one); and a channel the
  * survivor is in already (its own membership stands).
  *
+ * While the survivor's side is held (@a f->held) a membership is taken
+ * whatever the modes: the channel may yet lose to an older one of the
+ * survivor's side, whose modes are the ones that count.  It is judged
+ * when that side is complete (bounce_untold_settle()).
+ *
  * @param[in] f The facts; NULL is SKIP.
  */
 extern enum bounce_swap_member
 bounce_swap_membership(const struct bounce_swap_facts *f);
+
+/** What becomes of a membership a D.2 swap made for a client of another
+ * server whose own server was not told it (CHFL_UNTOLD). */
+enum bounce_untold_verdict {
+  BOUNCE_UNTOLD_WAIT,    /**< not yet: the client's side is not complete */
+  BOUNCE_UNTOLD_SAY,     /**< tell the client's own server, in the swap's
+                          *   lines, from a device of ours there */
+  BOUNCE_UNTOLD_KICK,    /**< the client leaves the channel here and
+                          *   toward every server but its own (Net Rider) */
+  BOUNCE_UNTOLD_STATUS   /**< tell the client's own server only the status
+                          *   the client has here (op, halfop, voice): it
+                          *   has the membership */
+};
+
+/** The facts bounce_untold_settle() reads; each is 0 or 1. */
+struct bounce_untold_facts {
+  int held;              /**< a burst on its way from the client's side is
+                          *   not over, or ours to it is held back */
+  int judged;            /**< the channel lost its timestamp to a BURST of
+                          *   the client's side, which did not name it
+                          *   (CHFL_UNTOLD_JUDGED) */
+  int refused;           /**< ... and that BURST's modes shut the client
+                          *   out by the Net Rider rule
+                          *   (CHFL_UNTOLD_REFUSED) */
+  int swap_refused;      /**< the swap's own rule refuses the client by
+                          *   the channel's modes now
+                          *   (bounce_swap_membership()) */
+  int device_here;       /**< a device of ours that follows the client is
+                          *   in the channel */
+  int named;             /**< a BURST of the client's side that did not
+                          *   lose named it: its own server has it in the
+                          *   channel (CHFL_UNTOLD_NAMED) */
+  int gated;             /**< the client's side is complete, but our burst
+                          *   to its link is still held back: nothing can
+                          *   be said to its own server yet */
+};
+
+/** The judgment of a membership a swap made behind a burst that was not
+ * over (W3 12c-2a; the ride fix, 2026-12-19).
+ *
+ * The swap tells the client's own server nothing of the channels it hands
+ * the client while what we have of that side is incomplete: the client's
+ * side can hold an older channel of the same name that would not let it
+ * in.  When it is complete:
+ *
+ * - The channel lost its timestamp to that side (@a judged): the winning
+ *   modes decide, by the Net Rider rule a netjoin applies to a plain user
+ *   (a different key, +i, +r, +a, +O, +Z).
+ * - Else the swap's own rule decides, on the modes the channel has now.
+ * - Refused: KICK.  Allowed: SAY, through a device of ours in the
+ *   channel; with none left nothing here can say it, and the client
+ *   leaves (KICK), so that no server keeps it in the channel alone.
+ * - Its own server named it in a BURST that did not lose (@a named; a
+ *   channel both sides held at one timestamp, or ours won): it is in the
+ *   channel over there by that server's own word, and a KICK from here
+ *   would leave it in on that side alone.  Never KICK, and never a JOIN:
+ *   that server holds the membership, or has just taken it back by its
+ *   own Net Rider KICK, which a JOIN from here would undo with no
+ *   admission check.  STATUS: what it earned here, alone.
+ * - Our burst to the client's link still held back (@a gated): a KICK
+ *   goes now (away from that server); SAY and STATUS wait for that
+ *   burst.
+ *
+ * @param[in] f The facts; NULL is WAIT.
+ */
+extern enum bounce_untold_verdict
+bounce_untold_settle(const struct bounce_untold_facts *f);
 
 /* ---------------------------------------------------------------- */
 /* Which session a client of the account goes into (W3 12c-2b)      */

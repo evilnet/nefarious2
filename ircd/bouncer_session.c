@@ -12486,9 +12486,15 @@ static void bounce_announce_alias(struct BouncerSession *session,
  *   no server would send, and logs no HACK.
  * - Our history gets the KICK of the face, under its one msgid and time
  *   (no other server stores it: the survivor's never held the face there,
- *   and a legacy server stores nothing). */
+ *   and a legacy server stores nothing).
+ *
+ * The settle of a membership the swap held back from the survivor's side
+ * (bounce_settle_untold_channels()) kicks the same way, with @a face the
+ * survivor itself: by then the survivor holds the membership here, its
+ * devices are alias members of it, and its removal takes them out.
+ * @param[in] why What shut it out, for the log. */
 static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
-                             struct Client *survivor)
+                             struct Client *survivor, const char *why)
 {
   char msgid[64] = "";
   uint64_t ms = 0;
@@ -12510,9 +12516,9 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
     sendcmdto_set_client_event(msgid, ms);
   shown = channel_show_netrider_kick(chptr, find_member_link(chptr, face), face);
   sendcmdto_set_client_msgid(NULL);
-  log_write(LS_USER, L_INFO, 0, "Bouncer swap: %s may not be in %s (its "
-            "admission modes): %s leaves it (Net Rider)", cli_name(survivor),
-            chptr->chname, cli_name(face));
+  log_write(LS_USER, L_INFO, 0, "Bouncer swap: %s may not be in %s (%s): %s "
+            "leaves it (Net Rider)", cli_name(survivor), chptr->chname, why,
+            cli_name(face));
 #ifdef USE_ROCKSDB
   /* Our members saw the face kicked: the row, under the KICK's msgid and
    * time.  Before the removal: it can destroy chptr, and the row takes the
@@ -12529,6 +12535,46 @@ static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
   remove_user_from_channel(face, chptr);
   presence_set_event_time(0);
   sendcmdto_set_inbound_link(inbound);
+}
+
+/** Memberships a swap marked CHFL_UNTOLD that may still be anywhere:
+ * bounce_settle_untold_channels() walks the channel list only while there
+ * may be, and counts them again as it goes. */
+static unsigned int untold_marks;
+
+/** What we have of @a primary's side is not complete: a burst on its way
+ * from the primary's server, or from any server between it and us, is not
+ * over (FLAG_BURST: set where a link is established, and for a server
+ * introduced as joining behind one; cleared at its end of burst).  That
+ * side can hold an older channel of a name a swap hands the primary, whose
+ * modes would shut it out, and nothing of it is here yet.  Only a link
+ * that speaks BX: no other is told the swap's channels.
+ * @param[in] primary A client of another server. */
+static int untold_side_open(struct Client *primary)
+{
+  struct Client *home = cli_from(primary);
+  struct Client *s;
+
+  if (!home || !IsIRCv3Aware(home))
+    return 0;
+  for (s = cli_user(primary)->server; s && !IsMe(s);
+       s = cli_serv(s) ? cli_serv(s)->up : NULL)
+    if (IsBurst(s))
+      return 1;
+  return 0;
+}
+
+/** Nothing a swap hands @a primary can be said to its own server now: its
+ * side is not complete (untold_side_open()), or our burst to the link it
+ * is behind is held back.
+ * @param[in] primary A client of another server. */
+static int untold_held(struct Client *primary)
+{
+  struct Client *home = cli_from(primary);
+
+  if (!home || !IsIRCv3Aware(home))
+    return 0;
+  return IsBurstGated(home) || untold_side_open(primary);
 }
 
 /** The modes of @a chptr toward @a link alone, as a memberless BURST at
@@ -12556,17 +12602,60 @@ static void swap_burst_modes_to(struct Channel *chptr, struct Client *link)
  * channel with no mode goes in the zannel form ("B #chan <ts>"), which
  * still makes the channel exist where it did not, so the JOIN after it
  * never makes it afresh with the receiver's own default modes (fix round
- * 2). */
-static void bounce_swap_burst_modes(struct Channel *chptr)
+ * 2).
+ * @param[in] skip A link passed over (NULL: none). */
+static void bounce_swap_burst_modes(struct Channel *chptr, struct Client *skip)
 {
   struct DLink *dl;
 
   for (dl = cli_serv(&me)->down; dl; dl = dl->next) {
     struct Client *link = dl->value.cptr;
 
-    if (IsIRCv3Aware(link) && !IsBurstGated(link))
+    if (IsIRCv3Aware(link) && !IsBurstGated(link) && link != skip)
       swap_burst_modes_to(chptr, link);
   }
+}
+
+/** The status @a pm gives @a primary in @a chptr (op, halfop, voice), as
+ * a server MODE at the channel's TS: to @a link alone, or (@a link NULL)
+ * to every IRCv3-aware link that is not held back but @a skip.  Nothing
+ * for no status. */
+static void swap_status_mode(struct Client *primary, struct Channel *chptr,
+                             struct Membership *pm, struct Client *link,
+                             struct Client *skip)
+{
+  char letters[4];
+  char args[3 * 6 + 3];
+  size_t len = 0;
+  int nl = 0;
+  int i;
+
+  if (pm->status & CHFL_CHANOP)
+    letters[nl++] = 'o';
+  if (pm->status & CHFL_HALFOP)
+    letters[nl++] = 'h';
+  if (pm->status & CHFL_VOICE)
+    letters[nl++] = 'v';
+  letters[nl] = '\0';
+  if (!nl)
+    return;
+  args[0] = '\0';
+  for (i = 0; i < nl; i++)
+    str_appendf(args, sizeof(args), &len, "%s%s%s", i ? " " : "",
+                cli_yxx(cli_user(primary)->server), cli_yxx(primary));
+  if (feature_bool(FEAT_MSGID)) {
+    char msgid[64];
+    generate_msgid(msgid, sizeof(msgid));
+    sendcmdto_set_s2s_tags(history_event_time_ms(NULL), msgid);
+    if (!link)
+      sendcmdto_want_s2s_tags(1);
+  }
+  if (link)
+    sendcmdto_one(&me, CMD_MODE, link, "%H +%s %s %Tu", chptr, letters,
+                  args, chptr->creationtime);
+  else
+    sendcmdto_serv_butone_v3(&me, CMD_MODE, skip, "%H +%s %s %Tu", chptr,
+                             letters, args, chptr->creationtime);
 }
 
 /** Say one channel a D.2 swap handed @a primary, in the lines and the
@@ -12577,19 +12666,17 @@ static void bounce_swap_burst_modes(struct Channel *chptr)
  *
  * @param[in] link NULL: to every IRCv3-aware link whose burst is not
  *   held back, as the swap says it.  Else to @a link alone, the server
- *   @a primary is behind: its burst was held back at the swap and goes
- *   out now (bounce_burst_untold_channels()).
+ *   @a primary is behind: the swap passed it over, and what we have of
+ *   that side is complete now (bounce_settle_untold_channels()).
+ * @param[in] skip With @a link NULL: a link passed over (NULL: none), the
+ *   one @a primary is behind while what we have of its side is not
+ *   complete.
  */
 static void swap_announce_channel(struct Client *alias, struct Client *primary,
                                   struct Channel *chptr, struct Membership *pm,
-                                  struct Client *link)
+                                  struct Client *link, struct Client *skip)
 {
   char alias_full[6];
-  char letters[4];
-  char args[3 * 6 + 3];
-  size_t len = 0;
-  int nl = 0;
-  int i;
 
   ircd_snprintf(0, alias_full, sizeof(alias_full), "%s%s", cli_yxx(&me),
                 cli_yxx(alias));
@@ -12597,7 +12684,7 @@ static void swap_announce_channel(struct Client *alias, struct Client *primary,
   if (link)
     swap_burst_modes_to(chptr, link);
   else
-    bounce_swap_burst_modes(chptr);
+    bounce_swap_burst_modes(chptr, skip);
   /* A line to one link takes the tags armed here by itself.  Only the
    * senders to every link have to be asked for them, and an ask nobody
    * answers would tag the next such line instead. */
@@ -12611,54 +12698,29 @@ static void swap_announce_channel(struct Client *alias, struct Client *primary,
   if (link)
     sendcmdto_one(alias, CMD_JOIN, link, "%H %Tu", chptr, chptr->creationtime);
   else
-    sendcmdto_serv_butone_v3(alias, CMD_JOIN, NULL, "%H %Tu", chptr,
+    sendcmdto_serv_butone_v3(alias, CMD_JOIN, skip, "%H %Tu", chptr,
                              chptr->creationtime);
   if (link)
     swap_burst_modes_to(chptr, link);
   else
-    bounce_swap_burst_modes(chptr);
+    bounce_swap_burst_modes(chptr, skip);
 
-  if (pm->status & CHFL_CHANOP)
-    letters[nl++] = 'o';
-  if (pm->status & CHFL_HALFOP)
-    letters[nl++] = 'h';
-  if (pm->status & CHFL_VOICE)
-    letters[nl++] = 'v';
-  letters[nl] = '\0';
-  if (nl) {
-    args[0] = '\0';
-    for (i = 0; i < nl; i++)
-      str_appendf(args, sizeof(args), &len, "%s%s%s", i ? " " : "",
-                  cli_yxx(cli_user(primary)->server), cli_yxx(primary));
-    if (feature_bool(FEAT_MSGID)) {
-      char msgid[64];
-      generate_msgid(msgid, sizeof(msgid));
-      sendcmdto_set_s2s_tags(history_event_time_ms(NULL), msgid);
-      if (!link)
-        sendcmdto_want_s2s_tags(1);
-    }
-    if (link)
-      sendcmdto_one(&me, CMD_MODE, link, "%H +%s %s %Tu", chptr, letters,
-                    args, chptr->creationtime);
-    else
-      sendcmdto_serv_butone_v3(&me, CMD_MODE, NULL, "%H +%s %s %Tu", chptr,
-                               letters, args, chptr->creationtime);
-  }
+  swap_status_mode(primary, chptr, pm, link, skip);
 
   if (link)
     sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "V %s +%s", alias_full,
                   chptr->chname);
   else
-    sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL, "V %s +%s",
+    sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, skip, "V %s +%s",
                              alias_full, chptr->chname);
   if (link)
-    Debug((DEBUG_INFO, "Bouncer burst: %s is told that %s took %s's "
-           "membership of %s%s%s", cli_name(link), cli_name(primary),
-           alias_full, chptr->chname, nl ? " +" : "", letters));
+    Debug((DEBUG_INFO, "Bouncer swap: %s is told that %s took %s's "
+           "membership of %s", cli_name(link), cli_name(primary),
+           alias_full, chptr->chname));
   else
-    Debug((DEBUG_INFO, "Bouncer swap: %s takes %s's membership of %s%s%s",
-           cli_name(primary), alias_full, chptr->chname, nl ? " +" : "",
-           letters));
+    Debug((DEBUG_INFO, "Bouncer swap: %s takes %s's membership of %s%s",
+           cli_name(primary), alias_full, chptr->chname,
+           skip ? " (its own server's side is not complete)" : ""));
 }
 
 /** Tell the IRCv3-aware links the channels a D.2 swap handed @a primary
@@ -12702,6 +12764,14 @@ static void bounce_swap_announce_channels(struct Client *alias,
 {
   struct SLink *lp;
   struct Client *home = cli_from(primary);
+  /* What we have of the primary's side is not complete: an older channel
+   * of one of these names may still come from there, with modes that
+   * would shut the primary out.  Its own server is told nothing of these
+   * channels until that side is complete; then each is judged and said,
+   * or the primary leaves it (bounce_settle_untold_channels()).  Every
+   * other link is told now, as before: what it is told is ours to say,
+   * and the settle's KICK takes it back where it must. */
+  int held = untold_held(primary);
   /* The swap runs inside the line that introduced the primary: none of
    * these lines is that line's relay, so they carry their own tags, never
    * its msgid, time, session id or hold mark (as a burst run inside
@@ -12722,52 +12792,156 @@ static void bounce_swap_announce_channels(struct Client *alias,
      * channel as it names any user.  The link the primary is behind is
      * the one server that makes the JOIN its client's, and no burst tells
      * a server what its own client is in: the membership is marked, and
-     * that burst says the channel when it goes out
-     * (bounce_burst_untold_channels()). */
-    if (IsBurstGated(home) && IsIRCv3Aware(home))
+     * said when that side is complete. */
+    if (held) {
       pm->status |= CHFL_UNTOLD;
-    swap_announce_channel(alias, primary, chptr, pm, NULL);
+      pm->status &= ~(CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED
+                      | CHFL_UNTOLD_NAMED);
+      untold_marks++;
+    }
+    swap_announce_channel(alias, primary, chptr, pm, NULL, held ? home : NULL);
   }
   sendcmdto_set_inbound_link(inbound);
 }
 
+/** Would the swap's own rule (bounce_swap_membership()) refuse @a primary
+ * in @a chptr by the modes the channel has now?  @a plaintext: a device of
+ * ours that follows it stays in the channel over a plaintext connection
+ * (for +Z, the face the swap judged; any of them, since the one a JOIN
+ * would come from can be another). */
+static int untold_swap_refuses(struct Channel *chptr, struct Client *primary,
+                               int plaintext)
+{
+  struct bounce_swap_facts f;
+
+  memset(&f, 0, sizeof f);
+  f.swap = 1;
+  f.ssl_only = (chptr->mode.exmode & EXMODE_SSLONLY) != 0;
+  f.survivor_plaintext = !IsSSL(primary);
+  f.face_plaintext = plaintext;
+  f.oper_only = (chptr->mode.exmode & EXMODE_OPERONLY) != 0;
+  f.survivor_oper = IsAnOper(primary) ? 1 : 0;
+  f.admin_only = (chptr->mode.exmode & EXMODE_ADMINONLY) != 0;
+  f.survivor_admin = IsAdmin(primary) ? 1 : 0;
+  return bounce_swap_membership(&f) == BOUNCE_SWAP_KICK;
+}
+
+/** A connection of ours that follows @a primary and is an alias member of
+ * @a chptr, the first on the channel's member list; NULL: none.
+ * @param[out] plaintext Set when any such connection is plaintext. */
+static struct Client *untold_device(struct Channel *chptr,
+                                    struct Client *primary, int *plaintext)
+{
+  struct Membership *m;
+  struct Client *first = NULL;
+
+  *plaintext = 0;
+  for (m = chptr->members; m; m = m->next_member) {
+    struct Client *c = m->user;
+
+    if (IsMemberAlias(m) && !IsZombie(m) && MyConnect(c)
+        && IsBouncerAlias(c) && cli_alias_primary(c) == primary) {
+      if (!first)
+        first = c;
+      if (!IsSSL(c))
+        *plaintext = 1;
+    }
+  }
+  return first;
+}
+
 /** See include/bouncer_session.h. */
-void bounce_burst_untold_channels(struct Client *link)
+void bounce_settle_untold_channels(struct Client *link)
 {
   struct Client *inbound;
-  int fd;
+  struct Channel *chptr;
+  struct Channel *next;
+  unsigned int left = 0;
 
-  if (!link || !IsIRCv3Aware(link))
+  if (!link || !IsIRCv3Aware(link) || !untold_marks)
     return;
   /* As the swap's own lines: never the relay of a line being handled. */
   inbound = sendcmdto_inbound_link();
   sendcmdto_set_inbound_link(NULL);
-  for (fd = 0; fd <= HighestFd; fd++) {
-    struct Client *alias = LocalClientArray[fd];
-    struct Client *primary;
-    struct Membership *am;
+  for (chptr = GlobalChannelList; chptr; chptr = next) {
+    struct Membership *pm;
 
-    if (!alias || !IsUser(alias) || !IsBouncerAlias(alias))
-      continue;
-    primary = cli_alias_primary(alias);
-    if (!primary || !IsUser(primary) || MyConnect(primary)
-        || cli_from(primary) != link)
-      continue;
-    for (am = cli_user(alias)->channel; am; am = am->next_channel) {
-      struct Channel *chptr = am->channel;
-      struct Membership *pm;
+    next = chptr->next;
+  again:
+    for (pm = chptr->members; pm; pm = pm->next_member) {
+      struct Client *primary = pm->user;
+      struct bounce_untold_facts f;
+      struct Client *device;
+      int plaintext;
+      char name[CHANNELLEN + 1];
 
-      if (!IsMemberAlias(am) || IsZombie(am) || IsLocalChannel(chptr->chname))
+      if (!(pm->status & CHFL_UNTOLD))
         continue;
-      pm = find_member_link(chptr, primary);
-      if (!pm || IsZombie(pm) || !(pm->status & CHFL_UNTOLD))
+      /* Nothing left to say it of: a member gone to zombie, a client of
+       * ours (a later move made it ours), a local channel. */
+      if (IsZombie(pm) || !IsUser(primary) || MyConnect(primary)
+          || IsLocalChannel(chptr->chname)) {
+        pm->status &= ~CHFL_UNTOLD_MARKS;
         continue;
-      /* Said once: a second device of the primary in the channel finds
-       * no mark. */
-      pm->status &= ~CHFL_UNTOLD;
-      swap_announce_channel(alias, primary, chptr, pm, link);
+      }
+      /* Another link's: its own settle. */
+      if (cli_from(primary) != link) {
+        left++;
+        continue;
+      }
+      memset(&f, 0, sizeof f);
+      /* The primary's side complete, or not: the judgment waits for it.
+       * Our burst to its link held back: what is said to that link waits
+       * for it; a KICK, which goes away from it, does not. */
+      f.held = untold_side_open(primary);
+      if (f.held) {
+        left++;
+        continue;
+      }
+      f.gated = IsBurstGated(link);
+      f.named = (pm->status & CHFL_UNTOLD_NAMED) != 0;
+      /* Its own server has it in a +Z channel: a plaintext device of ours
+       * is out of it, as the mirror keeps it out (#165). */
+      if (f.named && !f.gated && (chptr->mode.exmode & EXMODE_SSLONLY))
+        sslonly_drop_plaintext_devices(chptr);
+      device = untold_device(chptr, primary, &plaintext);
+      f.device_here = device != NULL;
+      f.judged = (pm->status & CHFL_UNTOLD_JUDGED) != 0;
+      f.refused = (pm->status & CHFL_UNTOLD_REFUSED) != 0;
+      f.swap_refused = untold_swap_refuses(chptr, primary, plaintext);
+      switch (bounce_untold_settle(&f)) {
+      case BOUNCE_UNTOLD_WAIT:
+        left++;
+        continue;
+      case BOUNCE_UNTOLD_SAY:
+        pm->status &= ~CHFL_UNTOLD_MARKS;
+        swap_announce_channel(device, primary, chptr, pm, link, NULL);
+        continue;
+      case BOUNCE_UNTOLD_STATUS:
+        pm->status &= ~CHFL_UNTOLD_MARKS;
+        swap_status_mode(primary, chptr, pm, link, NULL);
+        continue;
+      case BOUNCE_UNTOLD_KICK:
+        pm->status &= ~CHFL_UNTOLD_MARKS;
+        ircd_strncpy(name, chptr->chname, sizeof(name));
+        bounce_swap_kick(chptr, primary, primary,
+                         f.judged && f.refused
+                         ? "the modes of the older channel that won"
+                         : f.swap_refused ? "its admission modes"
+                         : "no device of the session is left in it to tell "
+                           "its own server");
+        /* The removal can destroy the channel, and changes its member
+         * list either way: look again from the start, by name. */
+        chptr = FindChannel(name);
+        if (!chptr)
+          break;
+        goto again;
+      }
+      if (!chptr)
+        break;
     }
   }
+  untold_marks = left;
   sendcmdto_set_inbound_link(inbound);
 }
 
@@ -12892,6 +13066,7 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
   int64_t quit_time = 0;
   struct Client *new_primary_server;
   enum bounce_demote_bar bar;
+  int held;
 
   /* The same decision the callers made before asking (a same-nick merge
    * decides before the new primary's N is relayed): never into a primary
@@ -12906,6 +13081,13 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
     return -1;
   }
   new_primary_server = cli_user(new_primary)->server;
+  /* A swap while what we have of the new primary's side is not complete:
+   * every membership is taken, and judged when that side is
+   * (bounce_swap_announce_channels(), bounce_settle_untold_channels()).
+   * With that side complete and only our burst to it held back, the
+   * swap's rule judges now, as it always has; what it takes is said
+   * when that burst goes out. */
+  held = taken ? untold_side_open(new_primary) : 0;
 
   Debug((DEBUG_INFO,
          "bounce_demote_live: %s (account %s, session %s) demoting to "
@@ -12930,7 +13112,9 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
    * again.  The channel goes on @a taken, for the finish to announce.  A
    * channel whose admission modes new_primary does not meet (+Z, +O, +a)
    * is left instead: acptr leaves it everywhere by a Net Rider KICK
-   * (bounce_swap_membership(); fix round 1). */
+   * (bounce_swap_membership(); fix round 1) -- unless new_primary's side
+   * is not complete here yet: then every one is taken, and judged when it
+   * is, against the modes that stand then (@a held). */
   /* A reconcile demote (no swap; W3 12c-3, ruling W3-T12c-3-a): the face
    * leaves the network once, as its legacy links see it, and the session
    * keeps only the channels its new primary is in -- the face and its
@@ -12971,9 +13155,10 @@ int bounce_demote_live_primary_to_alias(struct Client *acptr,
     f.survivor_oper = IsAnOper(new_primary) ? 1 : 0;
     f.admin_only = (chptr->mode.exmode & EXMODE_ADMINONLY) != 0;
     f.survivor_admin = IsAdmin(new_primary) ? 1 : 0;
+    f.held = held;
     switch (bounce_swap_membership(&f)) {
     case BOUNCE_SWAP_KICK:
-      bounce_swap_kick(chptr, acptr, new_primary);
+      bounce_swap_kick(chptr, acptr, new_primary, "its admission modes");
       continue;    /* acptr is no member of it any more */
     case BOUNCE_SWAP_TAKE: {
       struct Membership *nm;

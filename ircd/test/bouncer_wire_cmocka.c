@@ -2399,6 +2399,144 @@ static void swap_kicks_from_an_oper_or_admin_channel_a_survivor_without_it(void 
   assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_KICK);
 }
 
+static void a_held_swap_takes_what_it_would_kick(void **s)
+{
+  struct bounce_swap_facts f;
+  (void)s;
+  /* The survivor's side is not complete yet: the channel may lose to an
+   * older one of that side, whose modes are the ones that count.  The
+   * membership is taken, and judged when that side is complete
+   * (bounce_untold_settle()). */
+  f = swap_member(); f.held = 1; f.ssl_only = 1; f.survivor_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
+  f = swap_member(); f.held = 1; f.ssl_only = 1; f.face_plaintext = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
+  f = swap_member(); f.held = 1; f.oper_only = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
+  f = swap_member(); f.held = 1; f.admin_only = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_TAKE);
+  /* What is skipped stays skipped. */
+  f = swap_member(); f.held = 1; f.survivor_member = 1; f.oper_only = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
+  f = swap_member(); f.held = 1; f.swap = 0; f.oper_only = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
+  f = swap_member(); f.held = 1; f.face_alias = 1;
+  assert_int_equal(bounce_swap_membership(&f), BOUNCE_SWAP_SKIP);
+}
+
+/* bounce_untold_settle(facts) */
+
+static void an_untold_membership_waits_while_its_side_is_held(void **s)
+{
+  int bits;
+  (void)s;
+  for (bits = 0; bits < 16; bits++) {
+    struct bounce_untold_facts f;
+    memset(&f, 0, sizeof f);
+    f.held = 1;
+    f.judged = bits & 1;          f.refused = (bits >> 1) & 1;
+    f.swap_refused = (bits >> 2) & 1; f.device_here = (bits >> 3) & 1;
+    assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_WAIT);
+  }
+  assert_int_equal(bounce_untold_settle(NULL), BOUNCE_UNTOLD_WAIT);
+}
+
+static void an_untold_membership_judged_at_a_lost_timestamp_follows_the_winner(void **s)
+{
+  struct bounce_untold_facts f;
+  (void)s;
+  /* The winning modes decide; the swap's rule on the channel as it is now
+   * is not asked again. */
+  memset(&f, 0, sizeof f);
+  f.judged = 1; f.device_here = 1; f.swap_refused = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_SAY);
+  f.refused = 1; f.swap_refused = 0;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+}
+
+static void an_untold_membership_not_judged_follows_the_swap_rule(void **s)
+{
+  struct bounce_untold_facts f;
+  (void)s;
+  /* No lost timestamp: our channel stands, and the swap's own rule
+   * judges, now that the survivor's side is complete. */
+  memset(&f, 0, sizeof f);
+  f.device_here = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_SAY);
+  f.swap_refused = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+  /* A refusal recorded without a judgment is no judgment. */
+  f.swap_refused = 0; f.refused = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_SAY);
+}
+
+static void an_untold_membership_no_device_follows_into_is_dropped(void **s)
+{
+  struct bounce_untold_facts f;
+  (void)s;
+  /* Nothing here can say it to the client's own server: the client
+   * leaves the channel, allowed in or not. */
+  memset(&f, 0, sizeof f);
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+  f.judged = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+}
+
+static void an_untold_membership_its_own_server_named_is_never_kicked(void **s)
+{
+  int bits;
+  (void)s;
+  /* The client's own server named it in a BURST it did not lose: the
+   * client is in the channel over there, by that server's word.  A KICK
+   * here would leave it in the channel on its own side alone.  What is
+   * left to say is the status earned here, alone: never a JOIN, which
+   * that server already holds -- or has just taken back by its own Net
+   * Rider KICK, which a JOIN from here would undo with no admission
+   * check. */
+  for (bits = 0; bits < 8; bits++) {
+    struct bounce_untold_facts f;
+    memset(&f, 0, sizeof f);
+    f.named = 1;
+    f.refused = bits & 1; f.swap_refused = (bits >> 1) & 1;
+    f.judged = (bits >> 2) & 1;
+    f.device_here = 1;
+    assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_STATUS);
+    f.device_here = 0;
+    assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_STATUS);
+    /* ... it waits while our burst to that server is held back ... */
+    f.gated = 1;
+    assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_WAIT);
+    /* ... and for its side. */
+    f.gated = 0; f.held = 1;
+    assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_WAIT);
+  }
+}
+
+static void an_untold_membership_is_kicked_while_our_burst_is_held_back(void **s)
+{
+  struct bounce_untold_facts f;
+  (void)s;
+  /* The client's side is complete: the judgment is made now (the swap-
+   * time judgment moved to this moment).  A KICK goes away from the
+   * client's own server and needs nothing from it; only what is said to
+   * that server waits for our burst to it. */
+  memset(&f, 0, sizeof f);
+  f.gated = 1;
+  f.judged = 1; f.refused = 1; f.device_here = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+  f.judged = 0; f.refused = 0; f.swap_refused = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+  f.swap_refused = 0; f.device_here = 0;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_KICK);
+  /* Allowed in, with a device to say it: waits. */
+  f.device_here = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_WAIT);
+  f.judged = 1;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_WAIT);
+  f.gated = 0;
+  assert_int_equal(bounce_untold_settle(&f), BOUNCE_UNTOLD_SAY);
+}
+
 static void swap_membership_matrix(void **s)
 {
   int bits;
@@ -5153,6 +5291,13 @@ int main(void)
     cmocka_unit_test(swap_keeps_the_survivors_own_membership),
     cmocka_unit_test(swap_kicks_from_a_tls_only_channel_a_plaintext_session),
     cmocka_unit_test(swap_kicks_from_an_oper_or_admin_channel_a_survivor_without_it),
+    cmocka_unit_test(a_held_swap_takes_what_it_would_kick),
+    cmocka_unit_test(an_untold_membership_waits_while_its_side_is_held),
+    cmocka_unit_test(an_untold_membership_judged_at_a_lost_timestamp_follows_the_winner),
+    cmocka_unit_test(an_untold_membership_not_judged_follows_the_swap_rule),
+    cmocka_unit_test(an_untold_membership_no_device_follows_into_is_dropped),
+    cmocka_unit_test(an_untold_membership_its_own_server_named_is_never_kicked),
+    cmocka_unit_test(an_untold_membership_is_kicked_while_our_burst_is_held_back),
     cmocka_unit_test(swap_membership_matrix),
     cmocka_unit_test(repoint_takes_an_alias_of_the_outgoing_client),
     cmocka_unit_test(repoint_takes_a_roster_alias_that_follows_nobody),

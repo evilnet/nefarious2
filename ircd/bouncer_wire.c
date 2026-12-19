@@ -621,6 +621,11 @@ bounce_swap_membership(const struct bounce_swap_facts *f)
    * client of another server can be in, that the survivor is not in. */
   if (f->face_alias || f->zombie || f->local_channel || f->survivor_member)
     return BOUNCE_SWAP_SKIP;
+  /* While the survivor's side is not complete, our channel's modes may
+   * not be the ones that stand: taken now, judged when it is
+   * (bounce_untold_settle()). */
+  if (f->held)
+    return BOUNCE_SWAP_TAKE;
   /* The channel's admission modes, as m_join reads them, for the
    * survivor; +Z for the face too, which stays in as a device. */
   if ((f->ssl_only && (f->survivor_plaintext || f->face_plaintext))
@@ -628,6 +633,27 @@ bounce_swap_membership(const struct bounce_swap_facts *f)
       || (f->admin_only && !f->survivor_admin))
     return BOUNCE_SWAP_KICK;
   return BOUNCE_SWAP_TAKE;
+}
+
+enum bounce_untold_verdict
+bounce_untold_settle(const struct bounce_untold_facts *f)
+{
+  if (!f || f->held)
+    return BOUNCE_UNTOLD_WAIT;
+  /* Its own server has it in the channel: never out from here alone, and
+   * never a JOIN (that server holds the membership, or has just taken it
+   * back itself): the status earned here, once it can be said. */
+  if (f->named)
+    return f->gated ? BOUNCE_UNTOLD_WAIT : BOUNCE_UNTOLD_STATUS;
+  /* A lost timestamp's winning modes, else our channel's own.  A KICK
+   * goes away from the client's own server: it does not wait for our
+   * burst to it. */
+  if (f->judged ? f->refused : f->swap_refused)
+    return BOUNCE_UNTOLD_KICK;
+  /* Allowed in, and nothing here to say it from: out, everywhere alike. */
+  if (!f->device_here)
+    return BOUNCE_UNTOLD_KICK;
+  return f->gated ? BOUNCE_UNTOLD_WAIT : BOUNCE_UNTOLD_SAY;
 }
 
 
