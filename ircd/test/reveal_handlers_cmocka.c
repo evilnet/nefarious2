@@ -3323,43 +3323,90 @@ static void burst_ts_loss_tells_the_other_servers_the_key_it_lost(void **state)
   }
 }
 
-/* A server that does not announce op-levels is sent no Apass or Upass in
- * a BURST: one the BURST does not carry may be the winner's all the same.
- * Ours stay, as for a BURST passed on, and nobody is told of them; the
- * key, which every BURST carries, goes as above. */
-static void with_oplevels_off_a_burst_leaves_our_apass_and_upass(void **state)
+/* The losing channel's Apass and Upass are never kept: a JOIN with either
+ * gives ops in the winning channel.  A server that does not announce
+ * op-levels is sent no Apass or Upass in a BURST, so the BURST does not say
+ * whether the winner has one; ours go all the same (a password the winner
+ * has and we lack refuses a JOIN here, one we kept would let the losing
+ * channel's holder in), and our members and the other servers are told. */
+static void with_oplevels_off_a_burst_takes_our_apass_and_upass_too(void **state)
 {
   struct Channel *c = key_world("sesame", "adminpw", "userpw");
   const char *to_servers;
+  int i;
 
   oplevels = 0;
   key_burst("1600000000", "+nt", NULL);
 
   assert_string_equal(c->mode.key, "");
-  assert_string_equal(c->mode.apass, "adminpw");
-  assert_string_equal(c->mode.upass, "userpw");
+  assert_string_equal(c->mode.apass, "");
+  assert_string_equal(c->mode.upass, "");
   to_servers = key_told_to_servers();
   assert_non_null(to_servers);
-  assert_string_equal(to_servers, "AB M #k -k * 1600000000");
+  assert_non_null(strchr(to_servers + 8, 'k'));
+  assert_non_null(strchr(to_servers + 8, 'U'));
+  assert_non_null(strchr(to_servers + 8, 'A'));
+  assert_non_null(strstr(to_servers, " * * * 1600000000"));
+  for (i = 0; i < nlines; i++) {
+    assert_null(strstr(lines[i], "adminpw"));
+    assert_null(strstr(lines[i], "userpw"));
+  }
 }
 
 /* A BURST passed on by the server between us may have lost the winner's
  * key on the way: a server that keeps its own key at a lost timestamp
  * where it sorts first or is the same (an older build, a stock server)
- * passes the BURST on without one.  So ours stays, as that server has it,
- * and nobody is told; a server between that does clear it tells us. */
-static void a_burst_passed_on_without_a_key_leaves_ours(void **state)
+ * passes the BURST on without one.  So our key stays, as that server has
+ * it, and nobody is told of it; a server between that does clear it tells
+ * us.  Our Apass and Upass go whoever passed the BURST on: a kept one
+ * would let the losing channel's holder take ops here.  Our members are
+ * told, naming neither; the other servers are not: the server in front of
+ * us, if it clears them too, has told every server already, and one that
+ * gets the BURST from us clears its own. */
+static void a_burst_passed_on_keeps_our_key_and_takes_our_passwords(void **state)
 {
   struct Channel *c = key_world("sesame", "adminpw", "userpw");
+  const char *to_members;
+  int i;
 
+  join(c, &watcher, 0);
   key_burst_from(key_far_server(), "1600000000", "+nt", NULL);
 
   assert_int_equal(c->creationtime, 1600000000);
   assert_string_equal(c->mode.key, "sesame");
-  assert_string_equal(c->mode.apass, "adminpw");
-  assert_string_equal(c->mode.upass, "userpw");
+  assert_string_equal(c->mode.apass, "");
+  assert_string_equal(c->mode.upass, "");
   assert_null(key_told_to_servers());
-  assert_null(strstr(any_line(" B #k 1600000000"), "sesame"));
+  to_members = any_line(" MODE #k ");
+  assert_non_null(to_members);
+  assert_null(strchr(strstr(to_members, " MODE #k ") + 9, 'k'));
+  assert_non_null(strchr(to_members, 'U'));
+  assert_non_null(strchr(to_members, 'A'));
+  for (i = 0; i < nlines; i++) {
+    assert_null(strstr(lines[i], "sesame"));
+    assert_null(strstr(lines[i], "adminpw"));
+    assert_null(strstr(lines[i], "userpw"));
+  }
+}
+
+/* A password the BURST names and that is not clean is refused: the winner
+ * has one we cannot hold.  Ours goes all the same (unlike the key, which
+ * is kept rather than leave the channel open): a password left out refuses
+ * a JOIN, one kept from the losing channel lets its holder take ops. */
+static void a_password_the_burst_names_and_we_refuse_takes_ours(void **state)
+{
+  static const char *const p[] = { "a,b", NULL };
+  struct Channel *c = key_world(NULL, "adminpw", "userpw");
+  const char *to_servers;
+
+  key_burst("1600000000", "+ntU", p);
+
+  assert_string_equal(c->mode.upass, "");
+  assert_string_equal(c->mode.apass, "");
+  to_servers = key_told_to_servers();
+  assert_non_null(to_servers);
+  assert_non_null(strchr(to_servers + 8, 'U'));
+  assert_non_null(strchr(to_servers + 8, 'A'));
 }
 
 /* ... but one it does carry is the winner's, whatever it sorts. */
@@ -3519,13 +3566,14 @@ int main(void)
     cmocka_unit_test_setup(burst_ts_loss_takes_the_winners_apass_and_upass_whatever_they_sort, setup),
     cmocka_unit_test_setup(burst_ts_loss_relays_every_mode_of_a_winner_that_replaces_all_three, setup),
     cmocka_unit_test_setup(burst_ts_loss_tells_the_other_servers_the_key_it_lost, setup),
-    cmocka_unit_test_setup(a_burst_passed_on_without_a_key_leaves_ours, setup),
+    cmocka_unit_test_setup(a_burst_passed_on_keeps_our_key_and_takes_our_passwords, setup),
     cmocka_unit_test_setup(a_burst_passed_on_with_a_key_sets_it_whatever_it_sorts, setup),
     cmocka_unit_test_setup(a_burst_with_no_modes_takes_the_losers_key, setup),
     cmocka_unit_test_setup(a_burst_with_no_modes_passed_on_leaves_ours, setup),
     cmocka_unit_test_setup(burst_ts_loss_relays_a_key_and_passwords_like_ours, setup),
     cmocka_unit_test_setup(a_key_the_burst_names_and_we_refuse_leaves_ours, setup),
-    cmocka_unit_test_setup(with_oplevels_off_a_burst_leaves_our_apass_and_upass, setup),
+    cmocka_unit_test_setup(with_oplevels_off_a_burst_takes_our_apass_and_upass_too, setup),
+    cmocka_unit_test_setup(a_password_the_burst_names_and_we_refuse_takes_ours, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

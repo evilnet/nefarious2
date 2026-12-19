@@ -526,15 +526,30 @@ int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
  * channel, so one it does not carry, the winner does not have: ours stays
  * cleared, and our members and the other servers are told -- a server
  * behind us that keeps its own at a lost timestamp (an older build, a
- * stock server) hears of it only from us.  A BURST passed on by another
- * server may have lost one on the way: a server that keeps its own at a
- * lost timestamp where it sorts first, or is the same, passes the BURST on
- * without it.  Then ours is put back, as that server has it; a server on
- * the way that cleared one tells us.  So is one the BURST names and the
- * parse refused (not clean): the winner has one we cannot hold.  And so is
- * an Apass or Upass when we do not announce op-levels: a server sends a
- * link that does not take them a BURST without them (channel_modes()),
- * so the one we are sent does not say whether the winner has one.
+ * stock server) hears of it only from us.
+ *
+ * The key is put back where the BURST does not say whether the winner has
+ * one: a BURST passed on by another server may have lost it on the way (a
+ * server that keeps its own at a lost timestamp where it sorts first, or
+ * is the same, passes the BURST on without it), so ours stays, as that
+ * server has it, and a server on the way that cleared it tells us; and a
+ * key the BURST names and the parse refused (not clean) is one the winner
+ * has and we cannot hold.  Kept, the key leaves the channel closed;
+ * cleared, it would leave it open while the winner is keyed.
+ *
+ * An Apass or Upass is never put back.  A JOIN with either gives ops (the
+ * Apass, channel manager too) past the key, invite-only, the limit and
+ * bans, so one kept from the losing channel would let whoever holds it
+ * take ops in the winning channel here.  Cleared where the winner has one,
+ * it refuses a JOIN here until it is set again.  So ours stay cleared
+ * also for a BURST passed on, for a password the parse refused, and when
+ * we do not announce op-levels (a server sends such a link a BURST without
+ * them, channel_modes(), so the BURST does not say whether the winner has
+ * one), and our members are told.  The other servers are told only by the
+ * server that got the BURST from the server that made it: one that gets it
+ * passed on clears its own, and the server in front of it, if it clears
+ * them too, has told every server already (each telling again would send
+ * every server behind it a line per server in front).
  *
  * What is told names none of ours: "*".  A server removes whatever key
  * or password a forced MODE names (ours, a stock server's, services'),
@@ -548,9 +563,6 @@ int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
  * @param[in] sptr The server that made the BURST.
  * @param[in] chptr The channel.
  * @param[in] burst_modes The BURST's mode string, or NULL for none.
- * @param[in] carried Whether a BURST from the server that made it carries
- *   this one at all: the key always; Apass and Upass only while we announce
- *   op-levels.
  * @param[in,out] now The channel's key, Upass or Apass.
  * @param[in] lost Ours, from before the wipe-out.
  * @param[in] letter Its mode letter.
@@ -559,22 +571,23 @@ int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
 static void burst_settle_lost(struct ModeBuf *mbuf, struct ModeBuf **voided,
                               struct ModeBuf *voidbuf, struct Client *cptr,
                               struct Client *sptr, struct Channel *chptr,
-                              const char *burst_modes, int carried,
-                              char *now, const char *lost, char letter,
-                              unsigned int mode)
+                              const char *burst_modes, char *now,
+                              const char *lost, char letter, unsigned int mode)
 {
   char *told;
 
   if (!*lost || *now)
     return; /* none of ours, or the winner's is set */
-  if (cptr != sptr || !carried
-      || (burst_modes && strchr(burst_modes, letter))) {
+  if (mode == MODE_KEY
+      && (cptr != sptr || (burst_modes && strchr(burst_modes, letter)))) {
     ircd_strncpy(now, lost, KEYLEN + 1);
     return;
   }
   /* each modebuf keeps a reference to what it is given and frees it */
   DupString(told, "*");
   modebuf_mode_string(mbuf, MODE_DEL | mode, told, 1);
+  if (cptr != sptr)
+    return; /* a password, passed on: the server in front tells the rest */
   if (!*voided)
     modebuf_init(*voided = voidbuf, &me, cptr, chptr, MODEBUF_DEST_SERVER);
   DupString(told, "*");
@@ -1315,16 +1328,14 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
      * the wipe-out above).  Before the members: the modebuf that tells
      * the other servers is the one their status changes go in. */
     if (parse_flags & MODE_PARSE_WIPEOUT) {
-      int oplevels = feature_bool(FEAT_OPLEVELS);
-
       burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
-                        burst_modes, 1, chptr->mode.key, lost_key, 'k',
+                        burst_modes, chptr->mode.key, lost_key, 'k',
                         MODE_KEY);
       burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
-                        burst_modes, oplevels, chptr->mode.upass, lost_upass,
+                        burst_modes, chptr->mode.upass, lost_upass,
                         'U', MODE_UPASS);
       burst_settle_lost(mbuf, &voided, &voidbuf, cptr, sptr, chptr,
-                        burst_modes, oplevels, chptr->mode.apass, lost_apass,
+                        burst_modes, chptr->mode.apass, lost_apass,
                         'A', MODE_APASS);
     }
     /* first deal with channel members */
