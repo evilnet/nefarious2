@@ -547,6 +547,7 @@ int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
 int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
   struct ModeBuf modebuf, *mbuf = 0;
+  struct ModeBuf voidbuf, *voided = 0;
   struct Channel *chptr;
   time_t timestamp;
   struct Membership *member;
@@ -744,7 +745,9 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
   /* turn off burst joined flag */
   for (member = chptr->members; member; member = member->next_member)
-    member->status &= ~(CHFL_BURST_JOINED|CHFL_BURST_ALREADY_OPPED|CHFL_BURST_ALREADY_VOICED);
+    member->status &= ~(CHFL_BURST_JOINED | CHFL_BURST_ALREADY_OPPED
+                        | CHFL_BURST_ALREADY_HALFOPPED
+                        | CHFL_BURST_ALREADY_VOICED);
 
   if (!chptr->creationtime) /* mark channel as created during BURST */
     chptr->mode.mode |= MODE_BURSTADDED;
@@ -1099,6 +1102,26 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
               member->status |= CHFL_BURST_ALREADY_HALFOPPED;
 	    if (member->status & CHFL_VOICE)
 	      member->status |= CHFL_BURST_ALREADY_VOICED;
+	    /* Our channel lost to the burst's older one: every status our
+	     * side gave is void.  The wipe-out below takes it from the
+	     * members the burst does not name.  A member it names can hold
+	     * one from our side as well -- a client of the burst's side
+	     * that a swap made a member here, with the status of the device
+	     * of ours it took the membership from
+	     * (bounce_demote_live_primary_to_alias()) -- and keeps only what
+	     * the burst itself gives it.  Nothing is said of it here: a
+	     * change put in the modebuf before the BURST is relayed can
+	     * flush it, and the relayed line would go out without the
+	     * winner's modes (burst_relay_modes()).  The pass after the
+	     * relay tells it, from the status remembered just above. */
+	    if (parse_flags & MODE_PARSE_WIPEOUT) {
+	      unsigned int lost = member->status & ~current_mode
+	                          & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE);
+
+	      member->status &= ~(lost | CHFL_CHANNEL_MANAGER);
+	      if (lost & CHFL_CHANOP)
+	        member->status |= CHFL_DEOPPED;
+	    }
 	    /* Synchronize with the burst. */
 	    member->status |= CHFL_BURST_JOINED | (current_mode & (CHFL_CHANOP|CHFL_HALFOP|CHFL_VOICE));
 	    SetOpLevel(member, oplevel);
@@ -1159,6 +1182,35 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
           modebuf_mode_client(mbuf, MODE_ADD | CHFL_HALFOP, member->user, OpLevel(member));
 	if ((member->status & CHFL_VOICE) && !(member->status & CHFL_BURST_ALREADY_VOICED))
 	  modebuf_mode_client(mbuf, MODE_ADD | CHFL_VOICE, member->user, OpLevel(member));
+	/* What the lost timestamp took from a member the BURST names
+	 * (the member loop above).  Our members are told, as the
+	 * wipe-out below tells them of the members it does not name.
+	 * So is every server but the BURST's own, in a line of its
+	 * own behind the relayed BURST: a server that keeps a named
+	 * member's status at a lost timestamp would go on showing one
+	 * the winning channel never gave.  Of a device's membership
+	 * nobody is told: everyone sees the primary alone. */
+	if ((parse_flags & MODE_PARSE_WIPEOUT) && !IsMemberAlias(member)) {
+	  static const struct { unsigned int had, has; } st[] = {
+	    { CHFL_BURST_ALREADY_OPPED, CHFL_CHANOP },
+	    { CHFL_BURST_ALREADY_HALFOPPED, CHFL_HALFOP },
+	    { CHFL_BURST_ALREADY_VOICED, CHFL_VOICE },
+	  };
+	  unsigned int i;
+
+	  for (i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
+	    if (!(member->status & st[i].had) || (member->status & st[i].has))
+	      continue;
+	    modebuf_mode_client(mbuf, MODE_DEL | st[i].has, member->user,
+	                        OpLevel(member));
+	    if (!voided)
+	      modebuf_init(voided = &voidbuf, &me, cptr, chptr,
+	                   MODEBUF_DEST_SERVER);
+	    /* a removal carries no op level */
+	    modebuf_mode_client(voided, MODE_DEL | st[i].has, member->user,
+	                        MAXOPLEVEL + 1);
+	  }
+	}
       } else if (parse_flags & MODE_PARSE_WIPEOUT) { /* wipeout old ops */
 	if (!IsMemberAlias(member)) {
 	  if (member->status & CHFL_CHANOP)
@@ -1173,6 +1225,8 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 			 | CHFL_DEOPPED;
       }
     }
+    if (voided)
+      modebuf_flush(voided);
 
     /* Now deal with channel bans */
     lp_p = &chptr->banlist;

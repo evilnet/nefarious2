@@ -338,6 +338,19 @@ static int ban_invalidations, except_invalidations;
 static unsigned int flushed_exrem, flushed_exadd, flushed_dest;
 static int nflushes;
 
+/* The status changes put in the modebuf, in order. */
+struct mode_client_note {
+  unsigned int mode;
+  struct Client *who;
+  int oplevel;
+  unsigned int dest;        /**< of the buffer the change was put in */
+  struct Client *source;
+  struct Client *connect;
+};
+static struct mode_client_note mode_clients[32];
+static int nmode_clients;
+static unsigned int flushed_dests[8];
+
 /* channel_store_modes_changed() calls: the extended modes before, and the
  * channel's when it was called. */
 static int nstore_changed;
@@ -444,6 +457,7 @@ static int world_setup(void **state)
   gate_released_at_eb = NULL;
   flushed_exrem = flushed_exadd = flushed_dest = 0;
   nflushes = 0;
+  nmode_clients = 0;
   nstore_changed = 0;
   store_changed_old = store_changed_new = 0;
   nsslonly_changed = sslonly_drops = sslonly_returns = 0;
@@ -995,7 +1009,15 @@ void modebuf_mode(struct ModeBuf *mbuf, unsigned int mode)
 void modebuf_mode_client(struct ModeBuf *mbuf, unsigned int mode,
                          struct Client *client, int oplevel)
 {
-  (void)mbuf; (void)mode; (void)client; (void)oplevel;
+  if (nmode_clients < 32) {
+    mode_clients[nmode_clients].mode = mode;
+    mode_clients[nmode_clients].who = client;
+    mode_clients[nmode_clients].oplevel = oplevel;
+    mode_clients[nmode_clients].dest = mbuf->mb_dest;
+    mode_clients[nmode_clients].source = mbuf->mb_source;
+    mode_clients[nmode_clients].connect = mbuf->mb_connect;
+    nmode_clients++;
+  }
 }
 
 void modebuf_mode_string(struct ModeBuf *mbuf, unsigned int mode,
@@ -1026,6 +1048,8 @@ int modebuf_flush(struct ModeBuf *mbuf)
   flushed_exrem = mbuf->mb_exrem;
   flushed_exadd = mbuf->mb_exadd;
   flushed_dest = mbuf->mb_dest;
+  if (nflushes < 8)
+    flushed_dests[nflushes] = mbuf->mb_dest;
   nflushes++;
   return 0;
 }
@@ -2352,6 +2376,224 @@ static void test_burst_ts_win_returns_nobody(void **state)
   assert_int_equal(sslonly_returns, 0);
 }
 
+/* ====================================================================
+ * A timestamp loss voids every status our side gave
+ *
+ * The wipe-out takes the status of each member of ours the BURST does not
+ * name.  A member it does name can hold one from our side too: a client
+ * of the BURST's side that a swap made a member here, with the status of
+ * the device of ours it took the membership from.  It keeps what the
+ * BURST itself gives it and nothing else.
+ * ==================================================================== */
+
+static struct Membership *held_here(struct Channel *ch, unsigned int status)
+{
+  return add_member(ch, remote_user(xa_ac, "amy", "ACAAB"), status, 0);
+}
+
+/** Was a change of @a mode for @a who put in the modebuf? */
+static int mode_client_noted(unsigned int mode, struct Client *who)
+{
+  int i;
+
+  for (i = 0; i < nmode_clients; i++)
+    if (mode_clients[i].mode == mode && mode_clients[i].who == who)
+      return 1;
+  return 0;
+}
+
+/** The change of @a mode for @a who put in a buffer for @a dest, if any. */
+static const struct mode_client_note *
+mode_client_noted_for(unsigned int dest, unsigned int mode, struct Client *who)
+{
+  int i;
+
+  for (i = 0; i < nmode_clients; i++)
+    if (mode_clients[i].mode == mode && mode_clients[i].who == who
+        && (mode_clients[i].dest & dest))
+      return &mode_clients[i];
+  return NULL;
+}
+
+/** Was a buffer for exactly @a dest flushed? */
+static int dest_flushed(unsigned int dest)
+{
+  int i;
+
+  for (i = 0; i < nflushes && i < 8; i++)
+    if (flushed_dests[i] == dest)
+      return 1;
+  return 0;
+}
+
+static void test_burst_ts_loss_voids_a_named_members_status_from_our_side(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE | CHFL_CHANNEL_MANAGER);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB,ACAAA:o");
+
+  assert_int_equal(ch->creationtime, 999000);
+  assert_false(m->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE
+                            | CHFL_CHANNEL_MANAGER));
+  assert_true(m->status & CHFL_DEOPPED);
+  /* our members are told, as of any member the wipe-out takes it from */
+  assert_true(mode_client_noted(MODE_DEL | CHFL_CHANOP, m->user));
+  assert_true(mode_client_noted(MODE_DEL | CHFL_HALFOP, m->user));
+  assert_true(mode_client_noted(MODE_DEL | CHFL_VOICE, m->user));
+  assert_false(mode_client_noted(MODE_ADD | CHFL_CHANOP, m->user));
+}
+
+/* The servers on our other links are told too.  One of them that keeps
+ * a named member's status at a lost timestamp (a server without this
+ * rule) would otherwise show an operator the winning channel never had:
+ * the line that used to correct it, the other side's bounce of the
+ * status, changes nothing here any more and is passed on by nobody. */
+static void test_burst_ts_loss_tells_the_other_links_what_it_voided(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  const struct mode_client_note *op, *voice;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_VOICE);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB,ACAAA:o");
+
+  op = mode_client_noted_for(MODEBUF_DEST_SERVER, MODE_DEL | CHFL_CHANOP,
+                             m->user);
+  voice = mode_client_noted_for(MODEBUF_DEST_SERVER, MODE_DEL | CHFL_VOICE,
+                                m->user);
+  assert_non_null(op);
+  assert_non_null(voice);
+  /* a line of its own: from us, to the servers alone, to every link but
+   * the BURST's, and with no op level (a removal carries none) */
+  assert_int_equal(op->dest, MODEBUF_DEST_SERVER);
+  assert_ptr_equal(op->source, &me);
+  assert_ptr_equal(op->connect, xa_ac);
+  assert_true(op->oplevel > MAXOPLEVEL);
+  assert_true(dest_flushed(MODEBUF_DEST_SERVER));
+  /* our members are told in the handler's own buffer, as before */
+  assert_non_null(mode_client_noted_for(MODEBUF_DEST_CHANNEL,
+                                        MODE_DEL | CHFL_CHANOP, m->user));
+}
+
+/* Nothing voided: no line of that kind. */
+static void test_burst_ts_loss_that_voids_nothing_tells_the_links_nothing(void **state)
+{
+  struct Channel *ch;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  held_here(ch, CHFL_CHANOP);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB:o,ACAAA:o");
+
+  assert_false(dest_flushed(MODEBUF_DEST_SERVER));
+  assert_int_equal(nflushes, 1);
+}
+
+/* What is told is what the member held when this BURST came.  A mark an
+ * earlier BURST left on the membership (it had a halfop then, and lost
+ * it since) is not a status this one took. */
+static void test_burst_ts_loss_tells_no_removal_of_a_status_long_gone(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_BURST_ALREADY_OPPED | CHFL_BURST_ALREADY_HALFOPPED
+                    | CHFL_BURST_ALREADY_VOICED);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB,ACAAA:o");
+
+  assert_false(mode_client_noted(MODE_DEL | CHFL_CHANOP, m->user));
+  assert_false(mode_client_noted(MODE_DEL | CHFL_HALFOP, m->user));
+  assert_false(mode_client_noted(MODE_DEL | CHFL_VOICE, m->user));
+  assert_false(dest_flushed(MODEBUF_DEST_SERVER));
+}
+
+/* What the BURST itself gives the member stays, said to nobody again. */
+static void test_burst_ts_loss_keeps_what_the_burst_gives_a_named_member(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_VOICE);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB:o");
+
+  assert_true(m->status & CHFL_CHANOP);
+  assert_false(m->status & CHFL_VOICE);
+  assert_false(m->status & CHFL_DEOPPED);
+  assert_false(mode_client_noted(MODE_DEL | CHFL_CHANOP, m->user));
+  assert_false(mode_client_noted(MODE_ADD | CHFL_CHANOP, m->user));
+  assert_true(mode_client_noted(MODE_DEL | CHFL_VOICE, m->user));
+}
+
+/* A device's membership is voided the same way and told to nobody, as
+ * in the wipe-out: our members see the primary alone. */
+static void test_burst_ts_loss_voids_a_named_device_membership_silently(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE | CHFL_ALIAS);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB");
+
+  assert_false(m->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE));
+  assert_true(m->status & CHFL_DEOPPED);
+  assert_false(mode_client_noted(MODE_DEL | CHFL_CHANOP, m->user));
+  assert_false(mode_client_noted(MODE_DEL | CHFL_HALFOP, m->user));
+  assert_false(mode_client_noted(MODE_DEL | CHFL_VOICE, m->user));
+}
+
+/* At our own timestamp nothing of ours is void... */
+static void test_burst_at_our_ts_keeps_a_named_members_status(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(999000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_VOICE);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAB");
+
+  assert_true(m->status & CHFL_CHANOP);
+  assert_true(m->status & CHFL_VOICE);
+  assert_int_equal(nmode_clients, 0);
+}
+
+/* ...nor when ours wins. */
+static void test_burst_ts_win_keeps_a_named_members_status(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(999000, 0, 1);
+  m = held_here(ch, CHFL_CHANOP | CHFL_VOICE);
+
+  deliver(ms_burst, xa_ac, xa_ac, "#x 2000000 +nt ACAAB");
+
+  assert_true(m->status & CHFL_CHANOP);
+  assert_true(m->status & CHFL_VOICE);
+  assert_int_equal(nmode_clients, 0);
+}
+
+
 /* A server's JOIN with an older timestamp wipes +Z too. */
 static void test_join_older_ts_of_sslonly_returns_the_devices(void **state)
 {
@@ -3056,6 +3298,14 @@ int main(void)
     T(test_burst_ts_loss_keeping_sslonly_returns_nobody),
     T(test_burst_ts_loss_without_modes_returns_the_devices),
     T(test_burst_ts_win_returns_nobody),
+    T(test_burst_ts_loss_voids_a_named_members_status_from_our_side),
+    T(test_burst_ts_loss_tells_the_other_links_what_it_voided),
+    T(test_burst_ts_loss_that_voids_nothing_tells_the_links_nothing),
+    T(test_burst_ts_loss_tells_no_removal_of_a_status_long_gone),
+    T(test_burst_ts_loss_keeps_what_the_burst_gives_a_named_member),
+    T(test_burst_ts_loss_voids_a_named_device_membership_silently),
+    T(test_burst_at_our_ts_keeps_a_named_members_status),
+    T(test_burst_ts_win_keeps_a_named_members_status),
     T(test_join_older_ts_of_sslonly_returns_the_devices),
     T(test_join_same_ts_returns_nobody),
     T(test_join_grows_the_profile_of_a_logged_in_connection),

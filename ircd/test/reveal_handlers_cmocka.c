@@ -2985,6 +2985,98 @@ static void a_kick_of_a_successor_over_another_link_is_the_same(void **state)
   assert_null(any_line("ACAAB"));
 }
 
+/* ------------------------------------------------------------------ */
+/* A BURST that wins on its timestamp, with the real modebuf            */
+/* ------------------------------------------------------------------ */
+
+/* What ms_burst() reaches besides: no stored history, no relocation
+ * tombstone, no metadata sync. */
+int history_purge_incarnation(const char *channel, time_t incarnation) { return 0; }
+void relocate_tombstone_burst_done(struct Channel *chptr) {}
+void relocate_tombstone_ts_lost(struct Channel *chptr) {}
+void metadata_channel_forget(struct Channel *chptr) {}
+void metadata_burst_mark(struct Client *link, struct Channel *chptr, int lost) {}
+
+static struct fake_client named[6];
+static const char *named_num[6] = { "ACAAB", "ACAAC", "ACAAD", "ACAAE", "ACAAF", "ACAAG" };
+
+/** Our "#b", younger than the BURST's, with the watcher and six clients
+ * of the BURST's side in it, each an operator by our side's doing. */
+static struct Channel *lost_world(void)
+{
+  static const char *nick[] = { "n1", "n2", "n3", "n4", "n5", "n6" };
+  struct Channel *c = chan_new("#b", MODE_NOPRIVMSGS | MODE_TOPICLIMIT, 0);
+  int i;
+
+  join(c, &watcher, 0);
+  SetServerYXX(&peer, &peer, "AC]]]");
+  for (i = 0; i < 6; i++) {
+    user_init(&named[i], &peer, nick[i], named_num[i] + 2);
+    SetRemoteNumNick(&named[i].cli, named_num[i]);
+    join(c, &named[i], CHFL_CHANOP);
+  }
+  return c;
+}
+
+/** The BURST of the older "#b", naming all six as plain members.  (No
+ * key: the watcher would be a net rider.) */
+static void lost_burst(void)
+{
+  char chname[] = "#b", ts[] = "1600000000", modes[] = "+mnt";
+  char nicks[] = "ACAAB,ACAAC,ACAAD,ACAAE,ACAAF,ACAAG";
+  char *parv[] = { "", chname, ts, modes, nicks, NULL };
+
+  ms_burst(&peer, &peer, 5, parv);
+  sendcmdto_reset_s2s_overrides();
+}
+
+/** The line passed on says the winner's modes, however many statuses of
+ * ours the BURST voids: a modebuf that fills up is flushed, and the relay
+ * reads the BURST's modes out of the handler's modebuf, so no status
+ * change may be in it before the relay has its line. */
+static void burst_ts_loss_relays_its_modes_whatever_it_voids(void **state)
+{
+  struct Channel *c = lost_world();
+  const char *relay;
+  int i;
+
+  lost_burst();
+
+  assert_int_equal(c->creationtime, 1600000000);
+  for (i = 0; i < 6; i++)
+    assert_false(IsChanOp(find_member_link(c, &named[i].cli)));
+  relay = any_line(" B #b 1600000000");
+  assert_non_null(relay);
+  assert_non_null(strstr(relay, " +mtn "));
+  assert_non_null(strstr(relay, "ACAAB,ACAAC,ACAAD,ACAAE,ACAAF,ACAAG"));
+}
+
+/** What the BURST voided is told to our members, and to the servers away
+ * from the BURST's side under its timestamp: one that keeps the status of
+ * a member a BURST names (a stock server, an older build) would keep it
+ * for good. */
+static void burst_ts_loss_tells_the_other_servers_what_it_voided(void **state)
+{
+  const char *to_servers;
+  int i;
+
+  lost_world();
+  lost_burst();
+
+  /* our members: one line, the winner's modes in it */
+  assert_non_null(any_line(" MODE #b -oooooo+mtn n6 n5 n4 n3 n2 n1"));
+  to_servers = any_line("AB M #b -oooooo AC");
+  assert_non_null(to_servers);
+  for (i = 0; i < 6; i++)
+    assert_non_null(strstr(to_servers, named_num[i]));
+  /* no oplevel on a removal, and the channel's new timestamp last */
+  assert_null(strchr(to_servers, ':'));
+  assert_string_equal(to_servers + strlen(to_servers) - 11, " 1600000000");
+  /* after the BURST it corrects: a MODE under an older timestamp than
+   * the receiver's channel would re-date that channel and wipe nothing */
+  assert_true(any_line(" B #b 1600000000") < to_servers);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -3058,6 +3150,8 @@ int main(void)
     cmocka_unit_test_setup(a_kick_of_a_client_not_in_the_channel_is_passed_on, setup),
     cmocka_unit_test_setup(a_kick_of_a_successor_in_the_channel_is_its_own, setup),
     cmocka_unit_test_setup(a_kick_of_a_successor_over_another_link_is_the_same, setup),
+    cmocka_unit_test_setup(burst_ts_loss_relays_its_modes_whatever_it_voids, setup),
+    cmocka_unit_test_setup(burst_ts_loss_tells_the_other_servers_what_it_voided, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
