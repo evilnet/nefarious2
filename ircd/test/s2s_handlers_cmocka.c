@@ -2662,6 +2662,52 @@ static void test_burst_ts_loss_judges_by_invite_only(void **state)
   assert_true(m->status & CHFL_UNTOLD_REFUSED);
 }
 
+/* A winning +Z is not judged at the BURST: it is marked, and judged at the
+ * settle by the TLS of whoever is the primary then (a relay ask's answer
+ * can make it another client, bounce_relay_ask_begin()).  The rest of the
+ * Net Rider rule is judged here as before. */
+static void test_burst_ts_loss_marks_a_won_plus_z_for_the_settle(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);           /* a plaintext member */
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntZ ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_true(m->status & CHFL_UNTOLD_WON_SSLONLY);
+  assert_false(m->status & CHFL_UNTOLD_REFUSED);
+}
+
+/* ... with +i as well: refused now, by the +i, and the +Z marked. */
+static void test_burst_ts_loss_refuses_by_the_rest_beside_a_won_plus_z(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +ntiZ ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_REFUSED);
+  assert_true(m->status & CHFL_UNTOLD_WON_SSLONLY);
+}
+
+/* ... and a BURST without +Z marks none. */
+static void test_burst_ts_loss_without_plus_z_marks_none(void **state)
+{
+  struct Channel *ch;
+  struct Membership *m;
+  (void)state;
+
+  ch = exmode_world(2000000, 0, 1);
+  m = held_here(ch, CHFL_UNTOLD);
+  deliver(ms_burst, xa_ac, xa_ac, "#x 999000 +nt ACAAA:o");
+  assert_true(m->status & CHFL_UNTOLD_JUDGED);
+  assert_false(m->status & CHFL_UNTOLD_WON_SSLONLY);
+}
+
 /* A second loss inside the window (an older channel from another link)
  * never readmits a member the first refused: a plain member was kicked at
  * the first loss, and the second BURST is compared with the first
@@ -3612,6 +3658,9 @@ int main(void)
     T(test_burst_ts_loss_keeps_untold_for_a_member_it_does_not_name),
     T(test_burst_ts_loss_judges_an_untold_member_it_does_not_name),
     T(test_burst_ts_loss_judges_by_invite_only),
+    T(test_burst_ts_loss_marks_a_won_plus_z_for_the_settle),
+    T(test_burst_ts_loss_refuses_by_the_rest_beside_a_won_plus_z),
+    T(test_burst_ts_loss_without_plus_z_marks_none),
     T(test_burst_second_ts_loss_never_readmits_a_refused_member),
     T(test_burst_second_ts_loss_can_refuse_an_admitted_member),
     T(test_burst_ts_loss_admits_an_untold_member_the_modes_let_in),

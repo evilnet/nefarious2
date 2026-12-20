@@ -945,16 +945,32 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
         clear_nick_relay_withhold_legacy();
         new_primary = findNUser(parv[parc - 2]);
         if (new_primary) {
+          /* We yield to an N the server between relayed with no mark
+           * (ship 2b, 'Y'): the client we go under may be a held ghost its
+           * server hands the session back from at once.  What its side is
+           * told of the swap waits for that server's answer
+           * (bounce_relay_ask_begin()): begun before the demote, which
+           * then takes every channel and holds them back; asked behind
+           * the swap's own lines. */
+          int ask = !theirs.state_known && theirs.relayed_yield
+                    && theirs.lastnick == ours.lastnick;
+
           bounce_swap_take_id(bsess, new_primary, their_sessid);
           /* While acptr still has the numeric the legacy links know.
            * Per-link sends: no S2S override is needed after them (the N
            * relay above has consumed its own). */
           bounce_legacy_face_change(acptr, bsess, cptr, parv[parc - 2], NULL);
+          if (ask)
+            bounce_relay_ask_begin(cptr, new_primary, acptr);
           memset(&p, 0, sizeof p);
           p.demoted_alias = acptr;
           p.peer_primary  = new_primary;
           p.legacy_done   = 1;
-          bounce_session_transition(bsess, BST_DEMOTE_TO_ALIAS, &p);
+          if (0 == bounce_session_transition(bsess, BST_DEMOTE_TO_ALIAS, &p)) {
+            if (ask)
+              bounce_relay_ask_go(cptr);
+          } else if (ask)
+            bounce_relay_ask_cancel(acptr);
         }
         return rc;
       }

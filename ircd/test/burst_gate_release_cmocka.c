@@ -44,8 +44,8 @@ void bounce_away_restate_to(struct Client *link) { nrestate++; restate_to = link
 
 const char *away_text_for(struct Client *v, const char *a) { (void)v; return a; }
 /* The order of the burst's tail: the sessions (S), each channel (C), the
- * channels a swap handed over while the burst was held back (F), and the
- * burst's end (E). */
+ * channels a swap handed over while the burst was held back (F), a relay
+ * ask's PING held back with it (A), and the burst's end (E). */
 static char order[16];
 static struct Client *followed_to;
 static void note(char what)
@@ -57,6 +57,8 @@ static void note(char what)
 }
 void bounce_burst(struct Client *c) { (void)c; note('S'); }
 void bounce_settle_untold_channels(struct Client *c) { followed_to = c; note('F'); }
+static struct Client *asked_to;
+void bounce_relay_ask_go(struct Client *c) { asked_to = c; note('A'); }
 struct BouncerSession *bounce_get_session(struct Client *c) { (void)c; return NULL; }
 int bounce_hold_marks_trusted(struct Client *h) { (void)h; return 0; }
 void bounce_note_burst_stamp(struct Client *c, struct Client *l, char m) { (void)c; (void)l; (void)m; }
@@ -143,6 +145,7 @@ static int setup(void **state)
   inbound = NULL;
   memset(order, 0, sizeof(order));
   followed_to = NULL;
+  asked_to = NULL;
   bouncer_on = 0;
   GlobalChannelList = NULL;
   return 0;
@@ -190,7 +193,8 @@ static void a_legacy_link_gets_no_ads(void **state)
  * burst was held back are said after the session lines, which tell the
  * link of the device that sources each JOIN, and after the channel
  * bursts, and before the burst's end: this burst is the only word the
- * link gets of them. */
+ * link gets of them.  A relay ask's PING held back with the burst goes
+ * behind them and before the end (bounce_relay_ask_go()). */
 static void the_burst_says_the_untold_channels_after_the_channels(void **state)
 {
   static struct Channel a_channel;
@@ -201,8 +205,9 @@ static void the_burst_says_the_untold_channels_after_the_channels(void **state)
   memset(&a_channel, 0, sizeof(a_channel));
   GlobalChannelList = &a_channel;
   server_release_burst_gate(&link_cli);
-  assert_string_equal(order, "SCFE");
+  assert_string_equal(order, "SCFAE");
   assert_ptr_equal(followed_to, &link_cli);
+  assert_ptr_equal(asked_to, &link_cli);
 }
 
 /** With the bouncer off the burst says nothing of sessions or devices. */
@@ -217,6 +222,7 @@ static void the_burst_says_none_with_the_bouncer_off(void **state)
   server_release_burst_gate(&link_cli);
   assert_string_equal(order, "CE");
   assert_null(followed_to);
+  assert_null(asked_to);
 }
 
 int main(void)

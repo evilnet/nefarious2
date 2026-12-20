@@ -845,9 +845,13 @@ static struct Client *far;        /* the other fork server, "AC" */
  * call beyond an attach does nothing then (session_identity_stubs.c). */
 extern int session_stubs_allow;
 extern int stub_channels_given;
+/** The one membership find_member_link() finds, and whose. */
+extern void *stub_member_of;
+extern void *stub_member_found;
 
 static int world_setup(void **state)
 {
+  stub_member_of = stub_member_found = NULL;
   nmade = nlines = nexits = nlogged = mode_changes = 0;
   p10_tags_on = nminted = 0;
   minted_for = NULL;
@@ -2615,6 +2619,41 @@ static void a_promotion_says_both_figures_under_the_new_primary(void **state)
   assert_true(line_at("all BX P ") >= 0);
   assert_true(line_is_at("v3 BX U ACAAC :cc=4") > line_at("all BX P "));
   assert_true(line_is_at("v3 BX U ACAAC :ta=86405") > line_at("all BX P "));
+}
+
+/** A promotion of our device in place of another server's primary (that
+ * primary left, its server split away): what a swap held back from a link
+ * on the old primary's membership comes over to the promoted device's,
+ * as the BX P receiver's alias path carries it -- a relay ask's answer
+ * says it as our own client's (swap_kick_cmocka). */
+static void a_promotion_carries_what_a_swap_held_back_to_the_device(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+  struct Membership held, device;
+
+  make_device(s, phone, dave);
+  memset(&held, 0, sizeof(held));
+  held.user = dave;
+  held.channel = chan;
+  held.status = CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_JUDGED;
+  memset(&device, 0, sizeof(device));
+  device.user = phone;
+  device.channel = chan;
+  device.status = CHFL_ALIAS;
+  cli_user(phone)->channel = &device;
+  stub_member_of = dave;
+  stub_member_found = &held;
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+
+  assert_ptr_equal(s->hs_client, phone);
+  assert_false(device.status & CHFL_ALIAS);
+  assert_int_equal(device.status & CHFL_UNTOLD_MARKS,
+                   CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
+  cli_user(phone)->channel = NULL;
 }
 
 /** A promotion to a device of ours opens the new stretch here, and this
@@ -6994,6 +7033,7 @@ int main(void)
     T(a_hold_says_the_count_and_the_closed_total),
     T(a_promotion_says_both_figures_under_the_new_primary),
     T(a_promotion_to_our_own_device_states_the_new_stretch),
+    T(a_promotion_carries_what_a_swap_held_back_to_the_device),
     T(a_bx_p_to_our_device_states_the_stretch_it_opens),
     T(a_device_filed_from_elsewhere_is_answered_with_the_figures),
     T(a_device_filed_under_another_servers_primary_says_nothing),

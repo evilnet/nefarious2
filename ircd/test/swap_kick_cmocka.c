@@ -1770,6 +1770,520 @@ static void a_held_back_link_the_primary_is_not_behind_marks_nothing(void **stat
   assert_false(followed[0].status & CHFL_UNTOLD);
 }
 
+/* ------------------------------------------------------------------ */
+/* The ask (ship 2b, B2): bounce_relay_ask_begin()                     */
+/* ------------------------------------------------------------------ */
+
+/* The asks are kept on the heap. */
+void *DoMalloc(size_t len, const char *type, const char *file, int line)
+{
+  return malloc(len);
+}
+
+/* A device's user modes in the BX C an answer restates: none here. */
+char *umode_str(struct Client *cptr)
+{
+  (void)cptr;
+  return "";
+}
+
+/* The count +H and +P read: not judged here. */
+void channel_authusers_add(struct Channel *chptr, int delta)
+{
+  (void)chptr;
+  (void)delta;
+}
+
+/* A device of the kept client's own copy, on its server (leaf3). */
+static struct fake_client laptop;
+/* A local (&) channel our face is in as a device. */
+static struct Channel *amp;
+
+/** The relay case at the linking server (here): the survivor is a client
+ * of leaf3, behind the link `far` (the server between, both ends of the
+ * link announcing 'Y'); our face, the live primary that yielded to it, is
+ * its device now, with the phone.  The ask is begun as the NICK handler
+ * begins it, before the swap, and the swap hands #sw over. */
+static void asked_world(unsigned int status)
+{
+  struct SLink taken;
+
+  followed_world(status);
+  followed[0].status &= ~CHFL_UNTOLD;       /* as the demote made it */
+  untold_marks = 0;
+  relay_asks = NULL;
+  survivor.user.server = &beyond;
+  user_init(&laptop, &beyond, "dave");
+  strcpy(cli_yxx(&laptop.cli), "AAE");
+  bounce_relay_ask_begin(&far, &survivor.cli, &face.cli);
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+  nlines = 0;
+}
+
+/** The ask's PING has gone; nothing else was sent. */
+static void asked(void)
+{
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 1);
+  nlines = 0;
+}
+
+/** What BX P <survivor> <face> leaves behind here, naming our own face
+ * (the receiver's alias path): the face is a primary with the survivor's
+ * status and marks on its own membership, the survivor is gone, and the
+ * phone follows the face. */
+static void the_face_is_the_primary_now(void)
+{
+  ClearBouncerAlias(&face.cli);
+  face.user.alias_primary = NULL;
+  phone.user.alias_primary = &face.cli;
+  followed[1].status = followed[0].status & ~CHFL_ALIAS;
+  chan->members = &followed[1];
+  followed[1].next_member = NULL;
+}
+
+/** An ask holds every channel the swap hands over back from its link,
+ * whatever that link's side: the swap passes the link over, marks the
+ * membership, and the settle neither says nor judges it there. */
+static void an_ask_holds_the_channels_back_from_its_link(void **state)
+{
+  struct SLink taken;
+
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;
+  untold_marks = 0;
+  relay_asks = NULL;
+  survivor.user.server = &beyond;
+  assert_false(untold_held(&survivor.cli));
+
+  bounce_relay_ask_begin(&far, &survivor.cli, &face.cli);
+  assert_true(untold_held(&survivor.cli));
+  assert_true(untold_side_open(&survivor.cli));   /* the demote takes all */
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+
+  assert_int_equal(nlines, 5);
+  assert_ptr_equal(lines[1].one, &far);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+
+  nlines = 0;
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+  assert_true(followed[0].status & CHFL_UNTOLD);
+}
+
+/** The question: one PING to the survivor's server, over the ask's link,
+ * once. */
+static void an_ask_pings_the_kept_clients_server_once(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  inbound = &far;                 /* inside the N's own line */
+
+  bounce_relay_ask_go(&far);
+
+  assert_int_equal(nlines, 1);
+  assert_line(0, &me, TOK_PING, &far, "hub.test :leaf3.test");
+  assert_ptr_equal(inbound, &far);     /* put back */
+  bounce_relay_ask_go(&far);
+  bounce_relay_ask_go(&other);
+  assert_int_equal(nlines, 1);
+}
+
+/** Our burst to the link held back: the PING waits for its release. */
+static void an_ask_pings_only_when_our_burst_goes_out(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  SetBurstGated(&far);
+
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 0);
+
+  ClearBurstGated(&far);
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 1);
+  assert_line(0, &me, TOK_PING, &far, "hub.test :leaf3.test");
+}
+
+/** Answer B: the PONG, and no BX P before it.  The survivor took our face
+ * as its device: the channel is said naming it, through the face. */
+static void the_pong_answers_that_the_kept_client_stays(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAD 1699990000");
+  assert_line(4, &me, TOK_BOUNCER_TRANSFER, &far, "V AAAAB +#sw");
+  assert_false(followed[0].status & CHFL_UNTOLD_MARKS);
+  assert_false(untold_held(&survivor.cli));
+  /* answered: a second PONG is nobody's */
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+}
+
+/** A PONG over another link, or from another server, answers nothing. */
+static void a_pong_from_elsewhere_answers_nothing(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  assert_int_equal(bounce_relay_ask_pong(&other, &beyond), 0);
+  assert_int_equal(bounce_relay_ask_pong(&far, &far), 0);
+  assert_int_equal(nlines, 0);
+  assert_true(untold_held(&survivor.cli));
+}
+
+/** No PING sent, no PONG taken: an ask behind a held-back burst. */
+static void a_pong_before_the_ping_answers_nothing(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  SetBurstGated(&far);
+  bounce_relay_ask_go(&far);
+
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+  assert_true(untold_held(&survivor.cli));
+}
+
+/** Two asks to one server over one link: each PONG answers the oldest. */
+static void pongs_answer_the_oldest_ask_first(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  bounce_relay_ask_begin(&far, &laptop.cli, &tablet.cli);
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 2);
+  nlines = 0;
+
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+  assert_false(untold_held(&survivor.cli));
+  assert_true(untold_held(&laptop.cli));
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+  assert_false(untold_held(&laptop.cli));
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+}
+
+/** Answer A naming our own face: the channel is said as our own client's
+ * -- the modes, its JOIN, the modes again, its status -- and no BX V (it
+ * is no device).  The PONG after it is taken and says nothing more. */
+static void answer_a_naming_our_own_client_says_it_as_ours(void **state)
+{
+  asked_world(CHFL_CHANOP | CHFL_VOICE);
+  chan_modes = "+nt";
+  asked();
+  the_face_is_the_primary_now();
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_int_equal(nlines, 4);
+  assert_line(0, &me, TOK_BURST, &far, "#sw 1699990000 +nt");
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(2, &me, TOK_BURST, &far, "#sw 1699990000 +nt");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +ov AAAAB AAAAB 1699990000");
+  assert_false(followed[1].status & CHFL_UNTOLD_MARKS);
+
+  nlines = 0;
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+  assert_int_equal(nlines, 0);
+}
+
+/** ... and what it is still a device in -- a local (&) channel the swap
+ * passed over -- it is a member of now, counted as one. */
+static void answer_a_clears_our_new_primarys_device_flags(void **state)
+{
+  struct Membership *m = &followed[3];
+
+  asked_world(CHFL_CHANOP);
+  asked();
+  the_face_is_the_primary_now();
+  free(amp);
+  amp = calloc(1, sizeof(*amp) + sizeof("&loc"));
+  assert_non_null(amp);
+  strcpy(amp->chname, "&loc");
+  amp->aliases = 1;
+  memset(m, 0, sizeof(*m));
+  m->user = &face.cli;
+  m->channel = amp;
+  m->status = CHFL_ALIAS;
+  amp->members = m;
+  m->next_channel = face.user.channel;
+  face.user.channel = m;
+  face.user.joined = 0;
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_false(m->status & CHFL_ALIAS);
+  assert_int_equal(amp->aliases, 0);
+  assert_int_equal(amp->users, 1);
+  assert_int_equal(amp->nonsslusers, 1);
+  assert_int_equal(face.user.joined, 1);
+}
+
+/** ... and our other devices are announced again under it, toward the
+ * ask's link (a no-op where one is filed already). */
+static void answer_a_announces_our_devices_again(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+  the_face_is_the_primary_now();
+  a_session_of_dave();
+  dave_session.hs_state = BOUNCE_ACTIVE;
+  strcpy(dave_session.hs_sessid, "sess1");
+  SetAccount(&face.cli);
+  strcpy(face.user.account, "dave");
+  dave_session.hs_alias_count = 1;
+  strcpy(dave_session.hs_aliases[0].ba_numeric, "AAAAC");
+  strcpy(dave_session.hs_aliases[0].ba_server, "AA");
+  bxv_device = &phone.cli;
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_true(nlines >= 5);
+  assert_line(0, &me, TOK_BOUNCER_TRANSFER, &far,
+              "C AAAAB AAAAC dave sess1 + default :");
+  assert_line(nlines - 1, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
+}
+
+/** Answer A naming a device of the survivor's own copy (its server moved
+ * the session to another connection of its own): said naming that one,
+ * through our face, which follows it now. */
+static void answer_a_naming_another_servers_client_says_it_naming_that_one(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+  /* BX P <survivor> <laptop>: the survivor's status and marks are the
+   * laptop's now, and our devices follow it. */
+  follow(2, &laptop, followed[0].status);
+  chan->members = &followed[2];
+  followed[2].next_member = &followed[1];
+  followed[1].next_member = NULL;
+  face.user.alias_primary = &laptop.cli;
+  phone.user.alias_primary = &laptop.cli;
+
+  relay_ask_renumbered("ADAAD", &laptop.cli);
+
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAE 1699990000");
+  assert_line(4, &me, TOK_BOUNCER_TRANSFER, &far, "V AAAAB +#sw");
+  assert_false(followed[2].status & CHFL_UNTOLD_MARKS);
+}
+
+/** A BX P for a client no ask waits on answers nothing. */
+static void a_renumbering_of_another_client_answers_nothing(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  relay_ask_renumbered("ADAAX", &face.cli);
+
+  assert_int_equal(nlines, 0);
+  assert_true(untold_held(&survivor.cli));
+}
+
+/** Our face leaves before the answer: the channel is said naming the
+ * survivor first (today's outcome), before its BX X goes; its PONG is
+ * still taken when it comes. */
+static void the_demoted_client_leaving_says_the_channels_first(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  bounce_relay_ask_leaving(&face.cli);
+
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAD 1699990000");
+  assert_false(untold_held(&survivor.cli));
+  nlines = 0;
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+  assert_int_equal(nlines, 0);
+
+  /* Another device leaving is no answer. */
+  asked_world(CHFL_CHANOP);
+  asked();
+  bounce_relay_ask_leaving(&phone.cli);
+  assert_int_equal(nlines, 0);
+  assert_true(untold_held(&survivor.cli));
+}
+
+/** A +Z the winning BURST had is judged at the answer, by the TLS of the
+ * client the answer leaves as the primary: our TLS face stays in where
+ * the plaintext ghost it went under would have been kicked. */
+static void a_won_plus_z_is_judged_for_whoever_the_answer_leaves(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_WON_SSLONLY;
+  SetSSL(&face.cli);                        /* the survivor is plaintext */
+  asked();
+  the_face_is_the_primary_now();
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(nlines, 4);
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
+
+  /* Answer B: the plaintext survivor is kicked, as its own server's (leaf3)
+   * toward every link but its own. */
+  asked_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_WON_SSLONLY;
+  SetSSL(&face.cli);
+  asked();
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 1);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 1);
+  assert_ptr_equal(serv_kick_from, &beyond);
+  assert_ptr_equal(serv_kick_butone, &survivor.cli);
+  assert_int_equal(removed, 1);
+  assert_ptr_equal(removed_who, &survivor.cli);
+}
+
+/** An answer naming our own face while the asked server's burst is still
+ * on its way, with no PING sent (our burst to the link held back): the
+ * answered ask stays, and what the swap held back is said as our own
+ * client's at that side's end of burst, not lost. */
+static void an_answer_waits_for_its_sides_end_of_burst(void **state)
+{
+  asked_world(CHFL_CHANOP | CHFL_VOICE);
+  chan_modes = "+nt";
+  SetBurstGated(&far);
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 0);              /* no PING behind a held burst */
+  SetBurst(&beyond);
+  the_face_is_the_primary_now();
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+  assert_int_equal(nlines, 0);
+  assert_true(followed[1].status & CHFL_UNTOLD);
+
+  ClearBurstGated(&far);                    /* our burst goes out */
+  bounce_settle_untold_channels(&far);
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 0);              /* answered: no PING; leaf3 bursts */
+  assert_true(followed[1].status & CHFL_UNTOLD);
+
+  ClearBurst(&beyond);                      /* leaf3's END_OF_BURST */
+  bounce_settle_untold_channels(&far);
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +ov AAAAB AAAAB 1699990000");
+  assert_false(followed[1].status & CHFL_UNTOLD_MARKS);
+  assert_null(relay_asks);
+}
+
+/** An answer naming our own face while the asked server's burst is on its
+ * way, then that server splits before its end of burst: once the split is
+ * over, what waited for that burst is said as our own client's. */
+static void a_split_before_the_sides_end_of_burst_says_what_waited(void **state)
+{
+  asked_world(CHFL_CHANOP | CHFL_VOICE);
+  chan_modes = "+nt";
+  asked();
+  SetBurst(&beyond);
+  the_face_is_the_primary_now();
+  relay_ask_renumbered("ADAAD", &face.cli);
+  assert_int_equal(nlines, 0);
+
+  bounce_prepare_squit_promotions(&beyond);
+  assert_int_equal(nlines, 0);
+  bounce_relay_ask_after_squit();
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +ov AAAAB AAAAB 1699990000");
+  assert_null(relay_asks);
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+}
+
+/** Our own new primary refused by the winning modes leaves the channel
+ * here and toward every link but the ask's (that side never had it there),
+ * as our own server's. */
+static void our_own_refused_primary_is_kicked_toward_every_other_link(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  followed[0].status |= CHFL_UNTOLD_JUDGED | CHFL_UNTOLD_REFUSED;
+  asked();
+  the_face_is_the_primary_now();
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 1);
+  assert_ptr_equal(serv_kick_from, &me);
+  assert_ptr_equal(serv_kick_butone, &far);
+  assert_int_equal(removed, 1);
+  assert_ptr_equal(removed_who, &face.cli);
+}
+
+/** Without an ask, a membership a later move made ours is left as before:
+ * nothing to say it of. */
+static void without_an_ask_our_own_client_is_told_nothing(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  relay_asks = NULL;
+  the_face_is_the_primary_now();
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 0);
+  assert_false(followed[1].status & CHFL_UNTOLD_MARKS);
+}
+
+/** A swap that did not run after all (the demote refused): its ask is
+ * dropped before it is asked, and holds nothing back. */
+static void a_swap_that_did_not_run_drops_its_ask(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;
+  untold_marks = 0;
+  relay_asks = NULL;
+  survivor.user.server = &beyond;
+  bounce_relay_ask_begin(&far, &survivor.cli, &face.cli);
+  assert_true(untold_held(&survivor.cli));
+
+  bounce_relay_ask_cancel(&face.cli);
+
+  assert_null(relay_asks);
+  assert_false(untold_held(&survivor.cli));
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 0);
+}
+
+/** The ask's link lost: the ask goes with it (the next burst states
+ * everything). */
+static void a_lost_link_drops_its_asks(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  bounce_prepare_squit_promotions(&far);
+
+  assert_false(untold_held(&survivor.cli));
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+}
+
+/** The asked server split away behind the link: no PONG is due.  The ask
+ * still waits for its answer (our own promotion of the face, when the
+ * survivor goes with it), and is gone after it. */
+static void a_split_away_server_owes_no_pong(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+
+  bounce_prepare_squit_promotions(&beyond);
+  assert_true(untold_held(&survivor.cli));
+
+  the_face_is_the_primary_now();
+  relay_ask_renumbered("ADAAD", &face.cli);
+  assert_int_equal(nlines, 4);
+  assert_int_equal(bounce_relay_ask_pong(&far, &beyond), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1814,6 +2328,27 @@ int main(void)
     cmocka_unit_test(a_swap_says_the_channel_to_every_link_not_held_back),
     cmocka_unit_test(a_swap_passes_over_a_link_whose_burst_is_held_back),
     cmocka_unit_test(a_held_back_link_the_primary_is_not_behind_marks_nothing),
+    cmocka_unit_test(an_ask_holds_the_channels_back_from_its_link),
+    cmocka_unit_test(an_ask_pings_the_kept_clients_server_once),
+    cmocka_unit_test(an_ask_pings_only_when_our_burst_goes_out),
+    cmocka_unit_test(the_pong_answers_that_the_kept_client_stays),
+    cmocka_unit_test(a_pong_from_elsewhere_answers_nothing),
+    cmocka_unit_test(a_pong_before_the_ping_answers_nothing),
+    cmocka_unit_test(pongs_answer_the_oldest_ask_first),
+    cmocka_unit_test(answer_a_naming_our_own_client_says_it_as_ours),
+    cmocka_unit_test(answer_a_clears_our_new_primarys_device_flags),
+    cmocka_unit_test(answer_a_announces_our_devices_again),
+    cmocka_unit_test(answer_a_naming_another_servers_client_says_it_naming_that_one),
+    cmocka_unit_test(a_renumbering_of_another_client_answers_nothing),
+    cmocka_unit_test(the_demoted_client_leaving_says_the_channels_first),
+    cmocka_unit_test(a_won_plus_z_is_judged_for_whoever_the_answer_leaves),
+    cmocka_unit_test(our_own_refused_primary_is_kicked_toward_every_other_link),
+    cmocka_unit_test(without_an_ask_our_own_client_is_told_nothing),
+    cmocka_unit_test(a_lost_link_drops_its_asks),
+    cmocka_unit_test(a_split_away_server_owes_no_pong),
+    cmocka_unit_test(an_answer_waits_for_its_sides_end_of_burst),
+    cmocka_unit_test(a_swap_that_did_not_run_drops_its_ask),
+    cmocka_unit_test(a_split_before_the_sides_end_of_burst_says_what_waited),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);

@@ -213,7 +213,8 @@ netride_kicks(struct Client *victim, int check_modes,
  * ms_burst() has them): each member a swap made here for another server's
  * client and has not told that client's own server (CHFL_UNTOLD) is judged
  * by the Net Rider rule on the BURST's modes, the key compared with ours
- * before the wipe-out takes it.  Nobody is kicked here: the client is not
+ * before the wipe-out takes it (a won +Z only marked: CHFL_UNTOLD_WON_SSLONLY,
+ * judged at the settle).  Nobody is kicked here: the client is not
  * ours, and the swap's word of the channel waits for that side's end of
  * burst, where the judgment is acted on (bounce_settle_untold_channels()).
  * A member the BURST names is cleared later, on its member list.  A second
@@ -244,10 +245,16 @@ burst_judge_untold(struct Channel *chptr, int parc, char **parv)
       continue;
     /* A refusal stands: a plain member refused at an earlier loss was
      * kicked then, and this BURST is compared with that winner's modes,
-     * which the member never passed. */
+     * which the member never passed.  A won +Z is marked, not judged: +Z
+     * is per connection, and the client the settle judges can be another
+     * than this one by then (a relay ask's answer names the session's
+     * primary, bounce_relay_ask_begin()); the settle judges it. */
     member->status |= CHFL_UNTOLD_JUDGED;
-    if (netride_kicks(member->user, check_modes, check_exmodes))
+    if (netride_kicks(member->user, check_modes,
+                      check_exmodes & ~EXMODE_SSLONLY))
       member->status |= CHFL_UNTOLD_REFUSED;
+    if (check_exmodes & EXMODE_SSLONLY)
+      member->status |= CHFL_UNTOLD_WON_SSLONLY;
   }
 }
 

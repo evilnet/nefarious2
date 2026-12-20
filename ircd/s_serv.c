@@ -681,8 +681,12 @@ int server_finish_burst(struct Client *cptr)
    * tell a server what its own client is in.  Those whose side is
    * complete by now are judged and said here; the rest wait for that
    * side's end of burst (bounce_settle_untold_channels()). */
-  if (feature_bool(FEAT_BOUNCER_ENABLE))
+  if (feature_bool(FEAT_BOUNCER_ENABLE)) {
     bounce_settle_untold_channels(cptr);
+    /* A relay ask's PING held back with this burst (bounce_relay_ask_go(),
+     * ship 2b): behind its channels, before its END_OF_BURST. */
+    bounce_relay_ask_go(cptr);
+  }
   sendcmdto_one(&me, CMD_END_OF_BURST, cptr, "");
   /* Pair EA with EB so the EOB handshake completes symmetrically even
    * when our EB is delayed relative to peer's (e.g., legacy-peer burst

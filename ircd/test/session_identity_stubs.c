@@ -38,7 +38,6 @@ int RAND_bytes(unsigned char *buf, int num)
 NEVER(away_notify_common)
 NEVER(away_send_to_servers)
 NEVER(batch_ref_make)
-NEVER(channel_authusers_add)
 NEVER(channel_recv_member_changed)
 NEVER(check_status_watch)
 NEVER(del_list_watch)
@@ -101,6 +100,12 @@ NEVER(presence_set_event_time)
 NEVER(readmarker_ephemeral_purge)
 NEVER(sendcmdto_set_inbound_link)
 
+/* What a relay ask's answer reaches from a promotion (the settle of the
+ * channels a swap held back): no case here has an ask, so the settle
+ * returns before any channel (relay_ask_renumbered()). */
+void *GlobalChannelList;
+NEVER(sslonly_drop_plaintext_devices)
+
 /* What a hold, a promotion and a yield call beyond an attach (the socket
  * that closes, the user counts' tune file, the channels and the away of
  * a face that leaves): nothing, for a case that says it drives one
@@ -116,10 +121,23 @@ int session_stubs_allow;
   }
 ALLOWED(close_connection)
 
-/* The channels a same-link successor is handed: no case reads a channel,
- * so nobody is found in one (find_member_link) and each membership given
- * is counted (stub_channels_given). */
-ALLOWED(find_member_link)
+/* The channels a same-link successor is handed, and the old primary's
+ * membership a promotion reads: nobody is found in one (find_member_link)
+ * but the one membership a case names (stub_member_found, for the client
+ * stub_member_of), and each membership given is counted
+ * (stub_channels_given). */
+void *stub_member_of;
+void *stub_member_found;
+void *find_member_link(void *chptr, void *who)
+{
+  (void)chptr;
+  if (!session_stubs_allow)
+    fail_msg("find_member_link called");
+  return who && who == stub_member_of ? stub_member_found : 0;
+}
+/* A promoted device's membership counted as a member's (the +H/+P count):
+ * nothing a case reads. */
+ALLOWED(channel_authusers_add)
 int stub_channels_given;
 int add_user_to_channel(void)
 {

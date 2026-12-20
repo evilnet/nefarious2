@@ -2029,6 +2029,68 @@ extern void bounce_burst(struct Client *cptr);
  */
 extern void bounce_settle_untold_channels(struct Client *link);
 
+/** Ship 2b (B2), the ask.  Our live primary @a demoted yields to a
+ * relayed, unmarked N for @a kept at its own nick time, over @a link with
+ * 'Y' at both ends (IsRelayYieldLink()).  When @a kept is a held ghost,
+ * its server moves the session to @a demoted on reading our BX C (a BX P
+ * back) and retires @a kept: every line of ours naming @a kept after that
+ * is dropped there.  So what @a link's side is told of the swap waits for
+ * the answer of @a kept's own server:
+ *
+ * - Begun before the swap: every channel the swap hands @a kept is taken
+ *   and held back from @a link, as while @a kept's side is not complete
+ *   (untold_held()), and neither said nor judged until the answer.
+ * - The question: a PING to @a kept's server over @a link, behind the
+ *   swap's own lines (bounce_relay_ask_go()).  A PING for another server
+ *   is passed on to it and its PONG routed back by our name, so the PONG
+ *   comes after every line that server sent on reading the swap.
+ * - Answer A: a BX P renaming @a kept (from @a kept's side, or our own
+ *   promotion of a device when @a kept leaves) before the PONG.  The
+ *   channels are judged and said naming the new primary: through a device
+ *   of ours, or as our own client's when it is ours (its device flags
+ *   cleared first); and our devices are announced again under it.
+ * - Answer B: the PONG and no BX P (@a kept is a live primary that took
+ *   @a demoted as its device): judged and said naming @a kept.
+ * - @a demoted leaves first: said naming @a kept, before its BX X.
+ * - @a link is lost: dropped; the next burst states everything.
+ * - @a kept's server splits away: no PONG is due; the answer is our own
+ *   promotion (@a kept goes with it), and the link is settled again once
+ *   the split is over (bounce_relay_ask_after_squit()).
+ * An answered ask stays until a settle of @a link finds nothing held back
+ * for the client its answer named (that side's burst not yet over).
+ * @param[in] link The link the N came over.
+ * @param[in] kept The relayed client that keeps (another server's).
+ * @param[in] demoted Our client that goes under it.
+ */
+extern void bounce_relay_ask_begin(struct Client *link, struct Client *kept,
+                                   struct Client *demoted);
+
+/** Send the PING of every ask over @a link not yet asked
+ * (bounce_relay_ask_begin()), unless our burst to @a link is held back:
+ * then this runs again at its release, behind the burst's channels and
+ * before its END_OF_BURST.
+ * @param[in] link A link of ours. */
+extern void bounce_relay_ask_go(struct Client *link);
+
+/** A PONG over @a link, from @a from and addressed to us: the answer to
+ * the oldest ask over @a link to @a from (answer B unless a BX P answered
+ * first).
+ * @return 1 when it was an ask's (nothing else is done with it), else 0. */
+extern int bounce_relay_ask_pong(struct Client *link, struct Client *from);
+
+/** Our device @a demoted is leaving: an ask about it still waiting is
+ * answered as B now (bounce_relay_ask_begin()), before its BX X goes. */
+extern void bounce_relay_ask_leaving(struct Client *demoted);
+
+/** The swap an ask was begun for did not run (the demote refused):
+ * @a demoted's ask, not yet asked, is dropped and holds nothing back. */
+extern void bounce_relay_ask_cancel(struct Client *demoted);
+
+/** A SQUIT is over (exit_client(), after every client behind the lost
+ * server is gone): each link with an ask whose asked server split away is
+ * settled again, so what waited for that server's burst is said now. */
+extern void bounce_relay_ask_after_squit(void);
+
 /** Handle incoming BS P10 message from another server.
  * @param[in] cptr Connected server.
  * @param[in] sptr Source server.

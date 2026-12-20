@@ -1147,6 +1147,12 @@ int exit_client(struct Client *cptr,
    * distinction is local-only state; over the wire it's just "destroy
    * this numeric silently".  Q broadcast for both is suppressed below
    * in the S2S loop. */
+  /* Our device that went under a relayed client whose server has not
+   * answered our ask yet (ship 2b): what the swap held back is said now,
+   * naming that client, while the device is still in the channels to say
+   * it from; its BX X follows (bounce_relay_ask_leaving()). */
+  if (IsUser(victim) && IsBouncerAlias(victim) && MyConnect(victim))
+    bounce_relay_ask_leaving(victim);
   if (IsUser(victim) && (IsBouncerAlias(victim) || IsBouncerHold(victim))) {
     char client_full[6];
     ircd_snprintf(0, client_full, sizeof(client_full), "%s%s",
@@ -1228,6 +1234,10 @@ int exit_client(struct Client *cptr,
     /* Clear active batch and end IRCv3 netsplit batch */
     set_active_network_batch(NULL);
     send_netsplit_batch_end(netsplit_batch_id);
+    /* Every client behind the lost server is gone: a relay ask whose asked
+     * server went with it settles its link again, so what waited for that
+     * server's burst is said now (ship 2b). */
+    bounce_relay_ask_after_squit();
   }
   exit_one_client(victim, comment);
 

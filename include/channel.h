@@ -80,8 +80,15 @@ struct MetadataEntry;
 #define CHFL_UNTOLD_NAMED       0x0200  /**< ... or a BURST that did not
                                              lose named it: its own server
                                              has it in the channel */
+#define CHFL_UNTOLD_WON_SSLONLY 0x0400  /**< ... and the BURST that won had
+                                             +Z: judged at the settle, by
+                                             the TLS of the client that is
+                                             the primary then (a relay
+                                             ask's answer can name another,
+                                             bounce_relay_ask_begin()) */
 #define CHFL_UNTOLD_MARKS       (CHFL_UNTOLD | CHFL_UNTOLD_JUDGED \
-                                 | CHFL_UNTOLD_REFUSED | CHFL_UNTOLD_NAMED)
+                                 | CHFL_UNTOLD_REFUSED | CHFL_UNTOLD_NAMED \
+                                 | CHFL_UNTOLD_WON_SSLONLY)
 #define CHFL_BURST_JOINED       0x0100  /**< Just joined by net.junction */
 #define CHFL_BANNED             0x1000  /**< Channel member is banned */
 #define CHFL_SILENCE_IPMASK     0x2000  /**< silence mask is a CIDR */

@@ -133,6 +133,16 @@ int ms_pong(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       && bounce_away_barrier_pong(cptr, destination))
     return 0;
 
+  /* The answer to a relay ask's PING (bounce_relay_ask_go(), ship 2b): a
+   * server behind this link answers us by name, after every line it made
+   * reading the swap we asked about.  Any other PONG goes on below
+   * untouched. */
+  if (MyConnect(cptr) && sptr != cptr && IsServer(sptr) && parc > 2
+      && !EmptyString(destination)
+      && 0 == ircd_strcmp(destination, cli_name(&me))
+      && bounce_relay_ask_pong(cptr, sptr))
+    return 0;
+
   if (parc > 5)
   {
     /* AsLL pong */
