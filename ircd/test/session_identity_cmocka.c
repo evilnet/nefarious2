@@ -2621,39 +2621,123 @@ static void a_promotion_says_both_figures_under_the_new_primary(void **state)
   assert_true(line_is_at("v3 BX U ACAAC :ta=86405") > line_at("all BX P "));
 }
 
-/** A promotion of our device in place of another server's primary (that
- * primary left, its server split away): what a swap held back from a link
- * on the old primary's membership comes over to the promoted device's,
- * as the BX P receiver's alias path carries it -- a relay ask's answer
- * says it as our own client's (swap_kick_cmocka). */
-static void a_promotion_carries_what_a_swap_held_back_to_the_device(void **state)
+/** A promotion in place of another server's primary (that primary left,
+ * its server split away): dave, on far, holds #chan with what a swap held
+ * back from far's side; @a dev, a device of his session, is an alias
+ * member of it and is promoted.  What its membership took of the marks. */
+static unsigned int marks_after_promoting(struct Client *dave,
+                                          struct BouncerSession *s,
+                                          struct Client *dev)
 {
-  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
-  struct BouncerSession *s = replica_of(dave, SID);
-  struct Client *phone = local_user("phone", 5, "xavier");
-  struct Membership held, device;
+  static struct Membership held, device;
 
-  make_device(s, phone, dave);
+  make_device(s, dev, dave);
   memset(&held, 0, sizeof(held));
   held.user = dave;
   held.channel = chan;
   held.status = CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_JUDGED;
   memset(&device, 0, sizeof(device));
-  device.user = phone;
+  device.user = dev;
   device.channel = chan;
   device.status = CHFL_ALIAS;
-  cli_user(phone)->channel = &device;
+  cli_user(dev)->channel = &device;
   stub_member_of = dave;
   stub_member_found = &held;
   session_stubs_allow = 1;
 
   assert_int_equal(bounce_promote_alias(s, 0), 0);
 
-  assert_ptr_equal(s->hs_client, phone);
+  assert_ptr_equal(s->hs_client, dev);
   assert_false(device.status & CHFL_ALIAS);
-  assert_int_equal(device.status & CHFL_UNTOLD_MARKS,
+  cli_user(dev)->channel = NULL;
+  return device.status & CHFL_UNTOLD_MARKS;
+}
+
+/** The marks say which link was not told the channel: far, the link the
+ * old primary is behind.  A device of ours takes them only while a relay
+ * ask stands for the old primary (the ask's answer records the link; its
+ * settle says it as our own client's, swap_kick_cmocka); with no ask
+ * nothing could say it, and none are taken. */
+static void our_promoted_device_takes_the_marks_only_for_an_ask(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  assert_int_equal(marks_after_promoting(dave, s, phone), 0);
+}
+
+static void our_promoted_device_takes_the_marks_of_an_ask(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  bounce_relay_ask_begin(far, dave, phone);
+  assert_int_equal(marks_after_promoting(dave, s, phone),
                    CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
-  cli_user(phone)->channel = NULL;
+}
+
+/** A device behind the same link: far's side is still the one not told. */
+static void a_promoted_device_behind_the_same_link_takes_the_marks(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *laptop = remote_user("laptop", far, "ACAAC", "xavier");
+
+  assert_int_equal(marks_after_promoting(dave, s, laptop),
+                   CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
+}
+
+/** A device behind another link: its side was told under the swap, and
+ * the marks would make its own link's settle take it for the one not
+ * told (and kick it everywhere but there).  None are taken. */
+static void a_promoted_device_behind_another_link_takes_no_marks(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *third = server_link("third.test", "AE]]]");
+  struct Client *tablet = remote_user("tablet", third, "AEAAB", "xavier");
+
+  assert_int_equal(marks_after_promoting(dave, s, tablet), 0);
+}
+
+/** A stored snapshot that holds marks (a record written by an earlier
+ * build) gives a promoted device none: the promotion restores the
+ * snapshot's modes, never its marks. */
+static void a_stored_snapshot_gives_no_marks(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  ircd_strncpy(s->hs_channels[0].name, chan->chname, CHANNELLEN + 1);
+  s->hs_channels[0].modes = CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_JUDGED;
+  s->hs_chancount = 1;
+  assert_int_equal(marks_after_promoting(dave, s, phone), 0);
+}
+
+/** A snapshot of our primary's channels (a hold's, a persist's) keeps no
+ * swap marks: they say which link was not told, which only the live
+ * membership and its ask can say; a later promotion restores the snapshot
+ * into a device's membership, and they would outlive the ask there. */
+static void a_snapshot_keeps_no_marks(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  static struct Membership held;
+
+  memset(&held, 0, sizeof(held));
+  held.user = dave;
+  held.channel = chan;
+  held.status = CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_JUDGED;
+  cli_user(dave)->channel = &held;
+
+  bounce_snapshot_channels(s, dave);
+
+  cli_user(dave)->channel = NULL;
+  assert_int_equal(s->hs_chancount, 1);
+  assert_int_equal(s->hs_channels[0].modes, CHFL_CHANOP);
 }
 
 /** A promotion to a device of ours opens the new stretch here, and this
@@ -7033,7 +7117,12 @@ int main(void)
     T(a_hold_says_the_count_and_the_closed_total),
     T(a_promotion_says_both_figures_under_the_new_primary),
     T(a_promotion_to_our_own_device_states_the_new_stretch),
-    T(a_promotion_carries_what_a_swap_held_back_to_the_device),
+    T(our_promoted_device_takes_the_marks_only_for_an_ask),
+    T(our_promoted_device_takes_the_marks_of_an_ask),
+    T(a_promoted_device_behind_the_same_link_takes_the_marks),
+    T(a_promoted_device_behind_another_link_takes_no_marks),
+    T(a_snapshot_keeps_no_marks),
+    T(a_stored_snapshot_gives_no_marks),
     T(a_bx_p_to_our_device_states_the_stretch_it_opens),
     T(a_device_filed_from_elsewhere_is_answered_with_the_figures),
     T(a_device_filed_under_another_servers_primary_says_nothing),

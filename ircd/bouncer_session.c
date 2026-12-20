@@ -851,6 +851,8 @@ static int session_still_waits(struct BouncerSession *s);
 static void relay_ask_renumbered(const char *old_full,
                                  struct Client *new_primary);
 static void relay_ask_squit(struct Client *server);
+static unsigned int untold_marks_kept(struct Client *from, struct Client *to,
+                                      unsigned int status);
 
 /** Is @a c the primary @a s's crossed-promote note kept (hs_crossed_kept)? */
 static int crossed_is_kept(struct BouncerSession *s, struct Client *c)
@@ -4126,7 +4128,10 @@ void bounce_snapshot_channels(struct BouncerSession *session,
        member = member->next_channel) {
     ircd_strncpy(session->hs_channels[i].name,
                  member->channel->chname, CHANNELLEN + 1);
-    session->hs_channels[i].modes = member->status;
+    /* Never a swap's marks: only the live membership and its ask say
+     * which link was not told (untold_marks_kept()); a promotion restores
+     * these into a device's membership. */
+    session->hs_channels[i].modes = member->status & ~CHFL_UNTOLD_MARKS;
     session->hs_channels[i].join_tv_sec = member->join_tv.tv_sec;
     session->hs_channels[i].join_tv_usec = member->join_tv.tv_usec;
     memcpy(session->hs_channels[i].join_msgid, member->join_msgid, 16);
@@ -6459,7 +6464,9 @@ static void bounce_restore_channels(struct Client *ghost,
     if (!chptr)
       continue;
 
-    modes = rec->bsr_channels[i].modes | CHFL_HOLDING;
+    /* A record of an earlier build can hold a swap's marks: never
+     * restored (bounce_snapshot_channels() writes none). */
+    modes = (rec->bsr_channels[i].modes & ~CHFL_UNTOLD_MARKS) | CHFL_HOLDING;
     add_user_to_channel(chptr, ghost, modes, 0);
 
     /* Restore persisted join metadata (add_user_to_channel zeroes these) */
@@ -7265,7 +7272,8 @@ int bounce_db_restore(void)
         ircd_strncpy(session->hs_channels[i].name,
                      rec->bsr_channels[i].name,
                      sizeof(session->hs_channels[i].name));
-        session->hs_channels[i].modes = rec->bsr_channels[i].modes;
+        session->hs_channels[i].modes = rec->bsr_channels[i].modes
+                                        & ~CHFL_UNTOLD_MARKS;
         session->hs_channels[i].join_tv_sec = rec->bsr_channels[i].join_tv_sec;
         session->hs_channels[i].join_tv_usec = rec->bsr_channels[i].join_tv_usec;
         memcpy(session->hs_channels[i].join_msgid,
@@ -9993,19 +10001,22 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
       /* Restore mode flags from session replica */
       for (k = 0; k < session->hs_chancount; k++) {
         if (0 == ircd_strcmp(session->hs_channels[k].name, chptr->chname)) {
-          member->status |= session->hs_channels[k].modes;
+          /* Never a swap's marks (a snapshot of an earlier build): they
+           * follow by untold_marks_kept() below, or not at all. */
+          member->status |= session->hs_channels[k].modes & ~CHFL_UNTOLD_MARKS;
           break;
         }
       }
       /* What a swap held back from a link on the old primary's membership
-       * comes over with the channel, as the BX P receiver's alias path
-       * carries it: an ask's answer says it as the new primary's
-       * (relay_ask_renumbered()); without an ask the settle drops it. */
+       * comes over with the channel only where the marks still name that
+       * link (untold_marks_kept(); the BX P receiver keeps the same rule):
+       * an ask's answer then says it naming the new primary
+       * (relay_ask_renumbered()). */
       if (old_primary) {
         struct Membership *om = find_member_link(chptr, old_primary);
 
         if (om)
-          member->status |= om->status & CHFL_UNTOLD_MARKS;
+          member->status |= untold_marks_kept(old_primary, alias, om->status);
       }
 
       /* Fix counters: was tracked in aliases, now in users */
@@ -10205,9 +10216,10 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
   if (old_primary)
     remove_user_from_all_channels(old_primary);
 
-  /* An ask waiting on the old primary has its answer A (it left: a split
-   * that took its server, or its quit): what the swap held back from the
-   * ask's link is judged and said naming the promoted device. */
+  /* An ask for the old primary: waiting, it has its answer A (it left: a
+   * split that took its server, or its quit); answered, it follows the
+   * handover.  What the swap held back from the ask's link is judged and
+   * said naming the promoted device. */
   if (ask_old[0])
     relay_ask_renumbered(ask_old, alias);
 
@@ -12540,7 +12552,7 @@ static void bounce_announce_alias(struct BouncerSession *session,
 
 static void swap_kick_toward(struct Channel *chptr, struct Client *face,
                              struct Client *survivor, const char *why,
-                             struct Client *skip);
+                             struct Client *skip, struct Client *mine);
 
 /** A swap's survivor may not be in @a chptr by its admission modes
  * (bounce_swap_membership() KICK): @a face, the face being demoted, leaves
@@ -12567,16 +12579,22 @@ static void swap_kick_toward(struct Channel *chptr, struct Client *face,
 static void bounce_swap_kick(struct Channel *chptr, struct Client *face,
                              struct Client *survivor, const char *why)
 {
-  swap_kick_toward(chptr, face, survivor, why, survivor);
+  swap_kick_toward(chptr, face, survivor, why, survivor, NULL);
 }
 
 /** bounce_swap_kick(), toward every link but the one @a skip is behind.
  * A relay ask's answer that made our own client the primary kicks it
  * toward every link but the ask's: that side never had it there
- * (bounce_settle_untold_channels()). */
+ * (bounce_settle_untold_channels()).
+ * @param[in] mine NULL, or the link @a survivor is behind when that side
+ * holds it in the channel: the KICK goes there too, from us, as any server
+ * kicks another server's user (its own server answers with the PART, and
+ * each server of that side that no longer has us in burst shows its
+ * operators a HACK(4) notice, as for a stock server's Net Rider KICK); one
+ * msgid and time for every line. */
 static void swap_kick_toward(struct Channel *chptr, struct Client *face,
                              struct Client *survivor, const char *why,
-                             struct Client *skip)
+                             struct Client *skip, struct Client *mine)
 {
   char msgid[64] = "";
   uint64_t ms = 0;
@@ -12589,6 +12607,15 @@ static void swap_kick_toward(struct Channel *chptr, struct Client *face,
   if (feature_bool(FEAT_MSGID)) {
     generate_msgid(msgid, sizeof(msgid));
     ms = history_event_time_ms(NULL);
+  }
+  if (mine) {
+    if (msgid[0]) {
+      sendcmdto_set_s2s_tags(ms, msgid);
+      sendcmdto_want_s2s_tags(1);
+    }
+    sendcmdto_one(&me, CMD_KICK, mine, "%H %C :Net Rider", chptr, survivor);
+  }
+  if (msgid[0]) {
     sendcmdto_set_s2s_tags(ms, msgid);
     sendcmdto_want_s2s_tags(1);
   }
@@ -12663,8 +12690,8 @@ static void relay_ask_free(struct relay_ask *a)
 /** After a settle of @a link: an ask of that link is done once it is
  * answered, owes no PONG, and the settle held nothing back for the client
  * its answer named.  Until then it stays: a settle that finds what it
- * holds for our own client says it as ours only while the ask is there
- * (relay_ask_answered_own()). */
+ * holds for a client of ours, or one behind another link, says it to the
+ * ask's link only while the ask is there (relay_ask_answered_away()). */
 static void relay_ask_release(struct Client *link)
 {
   struct relay_ask *a;
@@ -12701,20 +12728,92 @@ static struct relay_ask *relay_ask_waiting_on(struct Client *c)
   return NULL;
 }
 
-/** An answered ask whose answer named @a c, a client of ours: what the
- * swap held back is said as @a c's own (bounce_settle_untold_channels()). */
-static struct relay_ask *relay_ask_answered_own(struct Client *c)
+/** An ask, answered or not, whose primary to settle is @a c. */
+static struct relay_ask *relay_ask_kept_by(struct Client *c)
 {
   struct relay_ask *a;
   char full[6];
 
-  if (!relay_asks || !MyConnect(c))
+  if (!relay_asks || !c || !IsUser(c))
     return NULL;
   relay_full(c, full);
   for (a = relay_asks; a; a = a->next)
-    if (!a->waiting && full[0] && 0 == strcmp(a->kept, full))
+    if (full[0] && 0 == strcmp(a->kept, full))
       return a;
   return NULL;
+}
+
+/** An ask of @a link, answered or not, whose primary to settle is @a c. */
+static struct relay_ask *relay_ask_of_link(struct Client *link,
+                                           struct Client *c)
+{
+  struct relay_ask *a;
+  char full[6];
+
+  if (!relay_asks || !c || !IsUser(c))
+    return NULL;
+  relay_full(c, full);
+  for (a = relay_asks; a; a = a->next)
+    if (a->link == link && full[0] && 0 == strcmp(a->kept, full))
+      return a;
+  return NULL;
+}
+
+/** The memberships of the client @a full names (its server's numeric and
+ * its own) lose every mark a swap left on them. */
+static void untold_strip(const char *full)
+{
+  struct Client *c = full && full[0] ? findNUser(full) : NULL;
+  struct Membership *m;
+
+  if (!c || !IsUser(c) || !cli_user(c))
+    return;
+  for (m = cli_user(c)->channel; m; m = m->next_channel)
+    m->status &= ~CHFL_UNTOLD_MARKS;
+}
+
+/** An answered ask whose answer named @a c where @a c is not behind the
+ * ask's link: a client of ours, or one behind another link.  What the
+ * swap held back from the ask's link is said to that link naming @a c,
+ * as @a c's own JOIN, and judged by the ask's side
+ * (bounce_settle_untold_channels()).  An answer naming a client behind
+ * the ask's link needs no ask: that link is its own. */
+static struct relay_ask *relay_ask_answered_away(struct Client *c)
+{
+  struct relay_ask *a;
+  char full[6];
+
+  if (!relay_asks || !c || !IsUser(c))
+    return NULL;
+  relay_full(c, full);
+  for (a = relay_asks; a; a = a->next)
+    if (!a->waiting && full[0] && 0 == strcmp(a->kept, full)
+        && (MyConnect(c) || cli_from(c) != a->link))
+      return a;
+  return NULL;
+}
+
+/** The marks a swap left on @a from's membership (in @a status) that a
+ * new primary @a to of the same session takes with the channel.  The
+ * marks say a link was not told the membership: the link @a from is
+ * behind, or an ask's.  They follow @a to only where they still say it:
+ * @a to behind the same link as @a from, or any @a to while an ask stands
+ * for @a from (relay_ask_renumbered() then makes the ask name @a to, and
+ * the ask is the record of the link).  Behind another link they would
+ * make that link's settle take it for the one not told, though the swap
+ * told it; ours with no ask, nothing could say it.  Neither takes any. */
+static unsigned int untold_marks_kept(struct Client *from, struct Client *to,
+                                      unsigned int status)
+{
+  unsigned int marks = status & CHFL_UNTOLD_MARKS;
+
+  if (!marks || !from || !to)
+    return 0;
+  if (relay_ask_kept_by(from))
+    return marks;
+  if (!MyConnect(from) && !MyConnect(to) && cli_from(to) == cli_from(from))
+    return marks;
+  return 0;
 }
 
 /** What we have of @a a's side is not complete: a burst on its way from
@@ -13076,6 +13175,7 @@ static void untold_settle_link(struct Client *link)
       struct bounce_untold_facts f;
       struct Client *device;
       struct relay_ask *own = NULL;
+      struct relay_ask *ask;
       int plaintext;
       char name[CHANNELLEN + 1];
 
@@ -13087,33 +13187,39 @@ static void untold_settle_link(struct Client *link)
         pm->status &= ~CHFL_UNTOLD_MARKS;
         continue;
       }
-      if (MyConnect(primary)) {
-        /* A later move made it ours.  Only a relay ask's answer says it
-         * then, as our own client's, to the ask's link, which the swap
-         * passed over (bounce_relay_ask_begin()); without one, nothing is
-         * left to say it of. */
-        own = relay_ask_answered_own(primary);
-        if (!own) {
-          pm->status &= ~CHFL_UNTOLD_MARKS;
-          continue;
-        }
+      /* A relay ask's answer named it, ours or behind another link than the
+       * ask's: what the swap passed over (bounce_relay_ask_begin()) is said
+       * to the ask's link naming it, as its own JOIN. */
+      own = relay_ask_answered_away(primary);
+      if (own) {
         if (own->link != link) {
           left++;
           continue;
         }
+      } else if (MyConnect(primary)) {
+        /* A later move made it ours with no ask: nothing is left to say it
+         * of (untold_marks_kept() gives it none). */
+        pm->status &= ~CHFL_UNTOLD_MARKS;
+        continue;
       } else if (cli_from(primary) != link) {
         /* Another link's: its own settle. */
         left++;
         continue;
       }
       memset(&f, 0, sizeof f);
+      /* The ask, if any, that waits with what it holds for this primary:
+       * one naming ours or a client behind another link, or one of this
+       * link whose primary is behind it (its answer B, or an answer naming
+       * such a client).  A handover before its side is complete then still
+       * finds it (untold_marks_kept(), relay_ask_renumbered()). */
+      ask = own ? own : relay_ask_of_link(link, primary);
       /* The primary's side complete, or not: the judgment waits for it.
        * Our burst to its link held back: what is said to that link waits
        * for it; a KICK, which goes away from it, does not. */
       f.held = own ? relay_ask_side_open(own) : untold_side_open(primary);
       if (f.held) {
-        if (own)
-          own->left = 1;
+        if (ask)
+          ask->left = 1;
         left++;
         continue;
       }
@@ -13124,7 +13230,8 @@ static void untold_settle_link(struct Client *link)
       if (f.named && !f.gated && (chptr->mode.exmode & EXMODE_SSLONLY))
         sslonly_drop_plaintext_devices(chptr);
       device = untold_device(chptr, primary, &plaintext);
-      /* Our own primary says it itself. */
+      /* An ask's primary says it itself: ours, or one behind another link,
+       * passed on toward a side it is not on. */
       if (own)
         device = primary;
       f.device_here = device != NULL;
@@ -13136,8 +13243,8 @@ static void untold_settle_link(struct Client *link)
       f.swap_refused = untold_swap_refuses(chptr, primary, plaintext);
       switch (bounce_untold_settle(&f)) {
       case BOUNCE_UNTOLD_WAIT:
-        if (own)
-          own->left = 1;
+        if (ask)
+          ask->left = 1;
         left++;
         continue;
       case BOUNCE_UNTOLD_SAY:
@@ -13151,13 +13258,19 @@ static void untold_settle_link(struct Client *link)
       case BOUNCE_UNTOLD_KICK:
         pm->status &= ~CHFL_UNTOLD_MARKS;
         ircd_strncpy(name, chptr->chname, sizeof(name));
+        /* An ask's primary behind another link: its own side was told the
+         * channel under the swap and holds it there, so it is kicked there
+         * too (swap_kick_toward()'s @a mine); everywhere else as its own
+         * server's.  The ask's link, which never had it, gets that one as
+         * a no-op (one skip). */
         swap_kick_toward(chptr, primary, primary,
                          f.judged && f.refused
                          ? "the modes of the older channel that won"
                          : f.swap_refused ? "its admission modes"
                          : "no device of the session is left in it to tell "
                            "its own server",
-                         own ? link : primary);
+                         own && MyConnect(primary) ? link : primary,
+                         own && !MyConnect(primary) ? cli_from(primary) : NULL);
         /* The removal can destroy the channel, and changes its member
          * list either way: look again from the start, by name. */
         chptr = FindChannel(name);
@@ -13317,7 +13430,10 @@ void bounce_relay_ask_cancel(struct Client *demoted)
  * when it left (bounce_relay_ask_begin()).  What the swap held back is
  * judged and said naming @a new_primary; when it is ours, as its own (its
  * device flags cleared first); and our devices are announced again under
- * it, toward the ask's link. */
+ * it, toward the ask's link.  An ask already answered whose primary hands
+ * over again while what it holds still waits for that side's burst (the
+ * settle keeps it then, whatever its answer was) follows it the same way;
+ * our devices are not announced again: the handover's own lines name them. */
 static void relay_ask_renumbered(const char *old_full,
                                  struct Client *new_primary)
 {
@@ -13325,21 +13441,28 @@ static void relay_ask_renumbered(const char *old_full,
   struct BouncerSession *s;
   struct Membership *m;
   struct Client *link;
+  int answer;
 
   if (!relay_asks || !old_full || !new_primary || !IsUser(new_primary))
     return;
   for (a = relay_asks; a; a = a->next)
-    if (a->waiting && 0 == strcmp(a->kept, old_full))
+    if (0 == strcmp(a->kept, old_full))
       break;
   if (!a)
     return;
   link = a->link;
+  answer = a->waiting;
   a->waiting = 0;
   relay_full(new_primary, a->kept);
-  log_write(LS_USER, L_INFO, 0, "Bouncer ask: %s moved to %s before %s "
-            "answered; what the swap held back from %s is said naming it",
-            old_full, a->kept, a->home ? cli_name(a->home) : "the asked server",
-            cli_name(link));
+  if (answer)
+    log_write(LS_USER, L_INFO, 0, "Bouncer ask: %s moved to %s before %s "
+              "answered; what the swap held back from %s is said naming it",
+              old_full, a->kept,
+              a->home ? cli_name(a->home) : "the asked server", cli_name(link));
+  else
+    log_write(LS_USER, L_INFO, 0, "Bouncer ask: %s, the primary after the "
+              "answer, moved to %s; what still waits for %s is said naming it",
+              old_full, a->kept, cli_name(link));
   if (MyConnect(new_primary)) {
     /* A primary is a device nowhere: a membership the BX P left flagged
      * (a local channel the swap passed over) is its own now, counted as
@@ -13361,8 +13484,9 @@ static void relay_ask_renumbered(const char *old_full,
     }
   }
   /* Our devices, again under the new primary: lines of ours that named the
-   * old one reached a server that had retired it. */
-  s = bounce_session_of_primary(new_primary);
+   * old one reached a server that had retired it.  (Not again after an
+   * answer: the handover's own lines name them.) */
+  s = answer ? bounce_session_of_primary(new_primary) : NULL;
   if (s)
     bounce_announce_aliases_to(s, link, 0);
   /* (The settle lets the ask go once nothing is left for it.) */
@@ -13383,6 +13507,10 @@ static void relay_ask_squit(struct Client *server)
   for (a = relay_asks; a; a = next) {
     next = a->next;
     if (bounce_server_behind(a->link, server)) {
+      /* The marks it kept go with it: they name a link that is gone, and
+       * on a client behind another link that link's settle would take
+       * them for its own. */
+      untold_strip(a->kept);
       relay_ask_free(a);
       continue;
     }
@@ -16630,6 +16758,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   time_t device_la = 0;    /* the promoted device's own last activity */
   time_t restate_la = 0;   /* our new primary's clock, said behind the line */
   char restate_numeric[6] = "";
+  char ask_old[6] = "";  /* the old primary's own numeric, for an ask */
   int stretch_opened = 0;  /* our connection became the primary */
 
   if (parc < 6)
@@ -16753,6 +16882,11 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
     }
   }
 
+  /* The one key of an ask for the old primary, as the marks read it
+   * (untold_marks_kept()): its own numeric, never the line's, which names
+   * a crossed face when the primary kept here hands over. */
+  relay_full(old_client, ask_old);
+
   /* SQUIT path: when old_primary was NULL, originating server sends
    * winner_numeric for both params.  If this server already promoted
    * independently, old_client == new_client — nothing to do. */
@@ -16777,8 +16911,13 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       next_member = member->next_channel;
       struct Membership *alias_member = find_member_link(member->channel, new_client);
       if (alias_member && IsMemberAlias(alias_member)) {
-        /* Transfer modes from old to alias, clear CHFL_ALIAS */
-        unsigned int modes = member->status & ~(CHFL_HOLDING | CHFL_ALIAS);
+        /* Transfer modes from old to alias, clear CHFL_ALIAS; a swap's
+         * marks only where they still name the link not told
+         * (untold_marks_kept()). */
+        unsigned int modes = (member->status
+                              & ~(CHFL_HOLDING | CHFL_ALIAS | CHFL_UNTOLD_MARKS))
+                             | untold_marks_kept(old_client, new_client,
+                                                 member->status);
         alias_member->status = modes;
         /* Adjust counters: alias becomes real member */
         member->channel->aliases--;
@@ -16820,7 +16959,11 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
      * channels. */
     for (member = cli_user(old_client)->channel; member; member = next_member) {
       next_member = member->next_channel;
-      unsigned int modes = member->status & ~CHFL_HOLDING;
+      /* A swap's marks only where they still name the link not told
+       * (untold_marks_kept()). */
+      unsigned int modes = (member->status & ~(CHFL_HOLDING | CHFL_UNTOLD_MARKS))
+                           | untold_marks_kept(old_client, new_client,
+                                               member->status);
       if (!find_member_link(member->channel, new_client))
         add_user_to_channel(member->channel, new_client, modes, OpLevel(member));
       remove_user_from_channel(old_client, member->channel);
@@ -17040,10 +17183,11 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
     if (ours)
       bounce_emit_hold_inputs(ours);
   }
-  /* An ask waiting on the old face has its answer A: what the swap held
-   * back from the ask's link is judged and said naming the new one (the
-   * marks came over with the memberships above). */
-  relay_ask_renumbered(old_numeric, new_client);
+  /* An ask for the old face: waiting, it has its answer A; answered, it
+   * follows the handover.  What the swap held back from the ask's link is
+   * judged and said naming the new one (the marks came over with the
+   * memberships above). */
+  relay_ask_renumbered(ask_old, new_client);
 
   return 0;
 }
