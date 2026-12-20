@@ -851,6 +851,7 @@ extern void *stub_member_found;
 
 static int world_setup(void **state)
 {
+  relay_asks = NULL;               /* (a case that failed leaves its own) */
   stub_member_of = stub_member_found = NULL;
   nmade = nlines = nexits = nlogged = mode_changes = 0;
   p10_tags_on = nminted = 0;
@@ -2655,9 +2656,10 @@ static unsigned int marks_after_promoting(struct Client *dave,
 
 /** The marks say which link was not told the channel: far, the link the
  * old primary is behind.  A device of ours takes them only while a relay
- * ask stands for the old primary (the ask's answer records the link; its
- * settle says it as our own client's, swap_kick_cmocka); with no ask
- * nothing could say it, and none are taken. */
+ * ask or a swap's record stands for the old primary (it records the link;
+ * its settle says it as our own client's, swap_kick_cmocka); with neither
+ * (a swap held back by our own burst alone, which names the new primary
+ * when it goes out) nothing could say it, and none are taken. */
 static void our_promoted_device_takes_the_marks_only_for_an_ask(void **state)
 {
   struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
@@ -2689,9 +2691,10 @@ static void a_promoted_device_behind_the_same_link_takes_the_marks(void **state)
                    CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
 }
 
-/** A device behind another link: its side was told under the swap, and
- * the marks would make its own link's settle take it for the one not
- * told (and kick it everywhere but there).  None are taken. */
+/** A device behind another link, with no ask or record: its side was told
+ * under the swap, and the marks would make its own link's settle take it
+ * for the one not told (and kick it everywhere but there).  None are
+ * taken. */
 static void a_promoted_device_behind_another_link_takes_no_marks(void **state)
 {
   struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
@@ -2700,6 +2703,36 @@ static void a_promoted_device_behind_another_link_takes_no_marks(void **state)
   struct Client *tablet = remote_user("tablet", third, "AEAAB", "xavier");
 
   assert_int_equal(marks_after_promoting(dave, s, tablet), 0);
+}
+
+/** A swap with no ask that held #chan back from far's side, still
+ * bursting, recorded the link (relay_ask_record_swap()): our promoted
+ * device takes the marks, and the record, now naming it, says the channel
+ * to far as its own at that side's end of burst (swap_kick_cmocka). */
+static void our_promoted_device_takes_the_marks_of_a_swap_record(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  relay_ask_record_swap(far, dave, phone);
+  assert_int_equal(marks_after_promoting(dave, s, phone),
+                   CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
+}
+
+/** ... and a device behind another link: the record names far, not the
+ * device's own link, so the marks say what they said. */
+static void a_promoted_device_behind_another_link_takes_the_marks_of_a_swap_record(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct BouncerSession *s = replica_of(dave, SID);
+  struct Client *phone = local_user("phone", 5, "xavier");
+  struct Client *third = server_link("third.test", "AE]]]");
+  struct Client *tablet = remote_user("tablet", third, "AEAAB", "xavier");
+
+  relay_ask_record_swap(far, dave, phone);
+  assert_int_equal(marks_after_promoting(dave, s, tablet),
+                   CHFL_UNTOLD | CHFL_UNTOLD_JUDGED);
 }
 
 /** A stored snapshot that holds marks (a record written by an earlier
@@ -2867,6 +2900,68 @@ static void a_demote_says_this_sides_figures_under_the_new_primary(void **state)
   assert_true(IsBouncerAlias(dave));
   assert_int_equal(line_count("v3 BX U ACAAB :cc=6"), 1);
   assert_int_equal(line_count("v3 BX U ACAAB :ta=86403"), 1);
+}
+
+/** Our primary, which a swap's record names (a handover gave it what an
+ * earlier swap held back from far's side), is demoted in its turn: it is
+ * no primary any more, so its own memberships keep no marks and no record
+ * names it.  What its channels still need is the new demote's to say (a
+ * swap tells every other link at once, and records its own); left as
+ * they were, a settle of far would say a device's membership as a
+ * primary's. */
+static void a_demote_drops_the_marks_and_the_record_that_name_our_primary(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  static struct Membership ours, theirs;
+
+  SetIRCv3Aware(far);
+  client_set_session_id(peer, s->hs_sessid);
+  memset(&ours, 0, sizeof(ours));
+  ours.user = dave;
+  ours.channel = chan;
+  ours.status = CHFL_CHANOP | CHFL_UNTOLD | CHFL_UNTOLD_JUDGED;
+  cli_user(dave)->channel = &ours;
+  memset(&theirs, 0, sizeof(theirs));
+  theirs.user = peer;
+  theirs.channel = chan;
+  stub_member_of = peer;                  /* the new primary is a member */
+  stub_member_found = &theirs;
+  relay_ask_record_swap(far, dave, phone);
+  assert_non_null(relay_asks);
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_demote_live_primary_to_alias(dave, peer, s, NULL), 0);
+
+  assert_true(ours.status & CHFL_ALIAS);
+  assert_int_equal(ours.status & CHFL_UNTOLD_MARKS, 0);
+  assert_null(relay_asks);
+  cli_user(dave)->channel = NULL;
+}
+
+/** ... but an ask whose PING is out keeps its place for the PONG (PONGs
+ * are matched oldest first): it names nobody from then on. */
+static void a_demote_leaves_an_asked_record_naming_nobody(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *peer = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  SetIRCv3Aware(far);
+  client_set_session_id(peer, s->hs_sessid);
+  relay_ask_record_swap(far, dave, phone);
+  assert_non_null(relay_asks);
+  relay_asks->asked = 1;
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_demote_live_primary_to_alias(dave, peer, s, NULL), 0);
+
+  assert_non_null(relay_asks);
+  assert_true(relay_asks->asked);
+  assert_null(relay_ask_kept_by(dave));
 }
 
 /** Our held copy of a session yields to another server's live primary:
@@ -7121,6 +7216,10 @@ int main(void)
     T(our_promoted_device_takes_the_marks_of_an_ask),
     T(a_promoted_device_behind_the_same_link_takes_the_marks),
     T(a_promoted_device_behind_another_link_takes_no_marks),
+    T(our_promoted_device_takes_the_marks_of_a_swap_record),
+    T(a_demote_drops_the_marks_and_the_record_that_name_our_primary),
+    T(a_demote_leaves_an_asked_record_naming_nobody),
+    T(a_promoted_device_behind_another_link_takes_the_marks_of_a_swap_record),
     T(a_snapshot_keeps_no_marks),
     T(a_stored_snapshot_gives_no_marks),
     T(a_bx_p_to_our_device_states_the_stretch_it_opens),

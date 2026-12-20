@@ -501,6 +501,7 @@ static void world(unsigned int face_status)
   chan_modes = "+";
   HighestFd = -1;
   memset(LocalClientArray, 0, sizeof(LocalClientArray));
+  relay_asks = NULL;                    /* each case makes its own */
 }
 
 /** What every swap kick does, whoever is told here: the KICK of the
@@ -2475,6 +2476,344 @@ static void answer_b_waits_for_its_side_and_follows_a_handover(void **state)
   assert_null(relay_asks);
 }
 
+/* ------------------------------------------------------------------ */
+/* A swap with no ask: the record of the link it held back from        */
+/* ------------------------------------------------------------------ */
+
+/** A swap with no ask while what we have of the survivor's side is not
+ * complete: the survivor is a user of @a home (far, or a server behind
+ * it), whose burst is not over; #sw is handed over and held back from far.
+ * The other link was told it at once. */
+static void swapped_world(unsigned int status, struct Client *home)
+{
+  struct SLink taken;
+
+  followed_world(status);
+  followed[0].status &= ~CHFL_UNTOLD;       /* as the demote made it */
+  untold_marks = 0;
+  survivor.user.server = home;
+  SetBurst(home);
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+  nlines = 0;
+}
+
+/** What a handover from the survivor to @a f leaves here (the BX P
+ * receiver, or our own promotion): @a f's membership of #sw in @a slot
+ * with the survivor's status and the marks the carry gives it
+ * (untold_marks_kept()), at the head of the member list; our face
+ * follows @a f, or is @a f. */
+static void taken_over_by(int slot, struct fake_client *f)
+{
+  unsigned int status = (followed[0].status & ~(CHFL_ALIAS | CHFL_UNTOLD_MARKS))
+                        | untold_marks_kept(&survivor.cli, &f->cli,
+                                            followed[0].status);
+
+  if (f == &face) {
+    ClearBouncerAlias(&face.cli);
+    face.user.alias_primary = NULL;
+    phone.user.alias_primary = &face.cli;
+    followed[1].status = status;
+    chan->members = &followed[1];
+    followed[1].next_member = NULL;
+    return;
+  }
+  follow(slot, f, status);
+  chan->members = &followed[slot];
+  followed[slot].next_member = &followed[1];
+  followed[1].next_member = NULL;
+  face.user.alias_primary = &f->cli;
+  phone.user.alias_primary = &f->cli;
+}
+
+/** A swap held back from a side that is still bursting, with no ask,
+ * records the link it held back from, as an answered ask with nothing to
+ * ask: no PING, and the swap's own lines as before. */
+static void a_swap_held_back_from_a_bursting_side_records_its_link(void **state)
+{
+  struct SLink taken;
+
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;
+  untold_marks = 0;
+  SetBurst(&far);
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+
+  assert_int_equal(nlines, 5);                    /* to the other link */
+  assert_true(followed[0].status & CHFL_UNTOLD);
+  assert_non_null(relay_asks);
+  assert_null(relay_asks->next);
+  assert_ptr_equal(relay_asks->link, &far);
+  assert_ptr_equal(relay_asks->home, &far);
+  assert_string_equal(relay_asks->kept, "ABAAD");
+  assert_string_equal(relay_asks->demoted, "AAAAB");
+  assert_false(relay_asks->waiting);
+  assert_false(relay_asks->asked);
+  bounce_relay_ask_go(&far);
+  assert_int_equal(nlines, 5);                    /* nothing to ask */
+  ClearBurst(&far);
+  assert_false(untold_side_open(&survivor.cli));  /* no answer awaited */
+}
+
+/** Held back only by our own burst to the link, its side complete: the
+ * burst names whoever is the primary when it goes out, and the settle at
+ * its release says the rest.  Nothing to record. */
+static void a_swap_held_back_only_by_our_gate_records_nothing(void **state)
+{
+  struct SLink taken;
+
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;
+  untold_marks = 0;
+  SetBurstGated(&far);
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+
+  assert_true(followed[0].status & CHFL_UNTOLD);
+  assert_null(relay_asks);
+}
+
+/** A swap that tells the survivor's side at once records nothing. */
+static void a_swap_told_at_once_records_nothing(void **state)
+{
+  struct SLink taken;
+
+  followed_world(CHFL_CHANOP);
+  followed[0].status &= ~CHFL_UNTOLD;
+  untold_marks = 0;
+  memset(&taken, 0, sizeof(taken));
+  taken.value.chptr = chan;
+
+  bounce_swap_announce_channels(&face.cli, &survivor.cli, &taken);
+
+  assert_null(relay_asks);
+}
+
+/** A swap with an ask makes no second record: the ask is the record. */
+static void a_swap_with_an_ask_makes_no_second_record(void **state)
+{
+  asked_world(CHFL_CHANOP);
+
+  assert_non_null(relay_asks);
+  assert_null(relay_asks->next);
+  assert_true(relay_asks->waiting);
+}
+
+/** The survivor hands over to our face while its side is still bursting,
+ * with no ask: the record keeps the marks on the face and follows it, and
+ * at that side's end of burst the channel is said to far as the face's own
+ * JOIN, with its status. */
+static void without_an_ask_a_handover_to_ours_is_said_at_the_sides_end_of_burst(void **state)
+{
+  swapped_world(CHFL_CHANOP, &far);
+  taken_over_by(1, &face);
+  relay_ask_renumbered("ABAAD", &face.cli);
+  assert_int_equal(nlines, 0);
+  assert_true(followed[1].status & CHFL_UNTOLD);
+
+  ClearBurst(&far);
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
+  assert_false(followed[1].status & CHFL_UNTOLD_MARKS);
+  assert_null(relay_asks);
+}
+
+/** ... to a device behind another link: that link was told the channel
+ * under the swap; far is told it naming the device, as its own JOIN, and
+ * the other link's settle says nothing. */
+static void without_an_ask_a_handover_behind_another_link_is_said_to_the_swaps_link(void **state)
+{
+  swapped_world(CHFL_CHANOP, &far);
+  user_init(&remote_dev, &other, "dave");
+  strcpy(cli_yxx(&remote_dev.cli), "AAF");
+  taken_over_by(2, &remote_dev);
+  relay_ask_renumbered("ABAAD", &remote_dev.cli);
+  assert_int_equal(nlines, 0);
+  assert_true(followed[2].status & CHFL_UNTOLD);
+
+  ClearBurst(&far);
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &remote_dev.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ACAAF 1699990000");
+  assert_false(followed[2].status & CHFL_UNTOLD_MARKS);
+  nlines = 0;
+  bounce_settle_untold_channels(&other);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+  assert_int_equal(removed, 0);
+  assert_null(relay_asks);
+}
+
+/** ... to a device behind the same link: as before the record, far's own
+ * settle says it naming that device. */
+static void without_an_ask_a_handover_behind_the_same_link_is_as_before(void **state)
+{
+  swapped_world(CHFL_CHANOP, &far);
+  user_init(&laptop, &beyond, "dave");
+  strcpy(cli_yxx(&laptop.cli), "AAE");
+  taken_over_by(2, &laptop);
+  relay_ask_renumbered("ABAAD", &laptop.cli);
+  assert_true(followed[2].status & CHFL_UNTOLD);
+
+  ClearBurst(&far);
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAE 1699990000");
+  assert_false(followed[2].status & CHFL_UNTOLD_MARKS);
+  assert_null(relay_asks);
+}
+
+/** The survivor's server splits away while its side is still bursting,
+ * with no ask: our own promotion of the face is the handover, and what
+ * the swap held back is said to far as the face's own. */
+static void without_an_ask_a_split_away_side_is_said_after_the_split(void **state)
+{
+  swapped_world(CHFL_CHANOP | CHFL_VOICE, &beyond);
+  chan_modes = "+nt";
+
+  bounce_prepare_squit_promotions(&beyond);
+  assert_non_null(relay_asks);
+  taken_over_by(1, &face);
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +ov AAAAB AAAAB 1699990000");
+  bounce_relay_ask_after_squit();
+  assert_int_equal(nlines, 4);
+  assert_null(relay_asks);
+}
+
+/** The swap's link lost, with no ask, after a handover to a device
+ * behind another link: the record goes, and with it the marks it kept. */
+static void without_an_ask_a_lost_link_takes_the_record_and_its_marks(void **state)
+{
+  swapped_world(CHFL_CHANOP, &far);
+  user_init(&remote_dev, &other, "dave");
+  strcpy(cli_yxx(&remote_dev.cli), "AAF");
+  taken_over_by(2, &remote_dev);
+  relay_ask_renumbered("ABAAD", &remote_dev.cli);
+
+  bxv_device = &remote_dev.cli;                   /* findNUser(): it */
+  bounce_prepare_squit_promotions(&far);
+  bxv_device = NULL;
+  bounce_settle_untold_channels(&other);
+
+  assert_null(relay_asks);
+  assert_false(followed[2].status & CHFL_UNTOLD_MARKS);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(serv_kicks, 0);
+}
+
+/** Two records, of far and of the other link, that have both come to name
+ * our face (two swaps' records after their handovers), each side still
+ * bursting: the face is the primary and its membership of #sw is marked. */
+static void two_records_name_the_face(void)
+{
+  followed_world(CHFL_CHANOP);
+  taken_over_by(1, &face);
+  followed[1].status |= CHFL_UNTOLD;
+  untold_marks = 1;
+  relay_ask_record_swap(&far, &face.cli, &phone.cli);
+  relay_ask_record_swap(&other, &face.cli, &phone.cli);
+  assert_non_null(relay_asks);
+  assert_non_null(relay_asks->next);
+  relay_asks->home = &far;                  /* the sides they wait for */
+  relay_asks->next->home = &other;
+  SetBurst(&far);
+  SetBurst(&other);
+  nlines = 0;
+}
+
+/** A handover moves every record of the client, not only the first. */
+static void a_handover_moves_every_record_of_the_client(void **state)
+{
+  two_records_name_the_face();
+  follow(2, &phone, followed[1].status);
+  chan->members = &followed[2];
+  followed[2].next_member = NULL;
+  ClearBouncerAlias(&phone.cli);
+  phone.user.alias_primary = NULL;
+
+  relay_ask_renumbered("AAAAB", &phone.cli);
+
+  assert_non_null(relay_asks);
+  assert_non_null(relay_asks->next);
+  assert_string_equal(relay_asks->kept, "AAAAC");
+  assert_string_equal(relay_asks->next->kept, "AAAAC");
+  assert_int_equal(nlines, 0);              /* both sides still bursting */
+}
+
+/** The other link's settle finds its own record, not far's, and says the
+ * channel to it while far's side is still bursting. */
+static void a_settle_finds_the_record_of_its_own_link(void **state)
+{
+  two_records_name_the_face();
+  ClearBurst(&other);
+
+  bounce_settle_untold_channels(&other);
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &other, "#sw 1699990000");
+}
+
+/** Two records naming a client behind far (laptop, on a server behind
+ * it): far's settle says the channel to far as for any client behind it,
+ * naming laptop from our device, and is not put off by the other link's
+ * record, which is that link's settle's. */
+static void a_settle_of_the_link_a_client_is_behind_is_not_put_off_by_another_record(void **state)
+{
+  followed_world(CHFL_CHANOP);
+  user_init(&laptop, &beyond, "dave");
+  strcpy(cli_yxx(&laptop.cli), "AAE");
+  taken_over_by(2, &laptop);
+  assert_true(followed[2].status & CHFL_UNTOLD);
+  untold_marks = 1;
+  relay_ask_record_swap(&far, &laptop.cli, &phone.cli);
+  relay_ask_record_swap(&other, &laptop.cli, &phone.cli);
+  assert_non_null(relay_asks);
+  assert_non_null(relay_asks->next);
+  nlines = 0;
+
+  bounce_settle_untold_channels(&far);
+
+  assert_int_equal(nlines, 5);
+  assert_line(1, &face.cli, TOK_JOIN, &far, "#sw 1699990000");
+  assert_line(3, &me, TOK_MODE, &far, "#sw +o ADAAE 1699990000");
+}
+
+/** ... and far lost: its record goes, but the marks stay for the record
+ * of the other link, whose settle still says the channel. */
+static void a_lost_link_keeps_the_marks_another_record_still_needs(void **state)
+{
+  two_records_name_the_face();
+  ClearBurst(&other);
+  ClearBurst(&far);
+
+  bxv_device = &face.cli;                         /* findNUser(): it */
+  bounce_prepare_squit_promotions(&far);
+  bxv_device = NULL;
+  assert_true(followed[1].status & CHFL_UNTOLD);
+  bounce_settle_untold_channels(&other);
+
+  assert_int_equal(nlines, 4);
+  assert_line(1, &face.cli, TOK_JOIN, &other, "#sw 1699990000");
+  assert_null(relay_asks);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -2546,6 +2885,19 @@ int main(void)
     cmocka_unit_test(an_answer_waits_for_its_sides_end_of_burst),
     cmocka_unit_test(a_swap_that_did_not_run_drops_its_ask),
     cmocka_unit_test(a_split_before_the_sides_end_of_burst_says_what_waited),
+    cmocka_unit_test(a_swap_held_back_from_a_bursting_side_records_its_link),
+    cmocka_unit_test(a_swap_held_back_only_by_our_gate_records_nothing),
+    cmocka_unit_test(a_swap_told_at_once_records_nothing),
+    cmocka_unit_test(a_swap_with_an_ask_makes_no_second_record),
+    cmocka_unit_test(without_an_ask_a_handover_to_ours_is_said_at_the_sides_end_of_burst),
+    cmocka_unit_test(without_an_ask_a_handover_behind_another_link_is_said_to_the_swaps_link),
+    cmocka_unit_test(without_an_ask_a_handover_behind_the_same_link_is_as_before),
+    cmocka_unit_test(without_an_ask_a_split_away_side_is_said_after_the_split),
+    cmocka_unit_test(without_an_ask_a_lost_link_takes_the_record_and_its_marks),
+    cmocka_unit_test(a_handover_moves_every_record_of_the_client),
+    cmocka_unit_test(a_settle_finds_the_record_of_its_own_link),
+    cmocka_unit_test(a_settle_of_the_link_a_client_is_behind_is_not_put_off_by_another_record),
+    cmocka_unit_test(a_lost_link_keeps_the_marks_another_record_still_needs),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
