@@ -6286,6 +6286,48 @@ static void the_declined_copys_attach_leaves_our_record_whole(void **state)
   assert_int_equal(line_starts("v3 BS A xavier " SID " AAB "), 1);
 }
 
+/** The declined client's socket drops before its server read our N for
+ * the client we kept: its server holds its copy and says so (BS D),
+ * naming the client whose N we declined.  Our record keeps the primary
+ * we can see -- live, with its numeric, time and channels -- and the line
+ * is passed on as it came.  Outside the link's burst too.  With nobody
+ * in the slot, as before. */
+static void the_declined_copys_hold_leaves_our_record_whole(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  ircd_strncpy(w.record->hs_channels[0].name, "#kept",
+               sizeof(w.record->hs_channels[0].name));
+  w.record->hs_disconnect_time = 0;
+  nlines = 0;
+
+  deliver_bs(w.third, "D xavier " SID " AAQ %lu :#elsewhere",
+             (unsigned long)(CurrentTime - 5));
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAB");
+  assert_int_equal(w.record->hs_disconnect_time, 0);
+  assert_string_equal(w.record->hs_channels[0].name, "#kept");
+  assert_int_equal(line_starts("v3 BS D xavier " SID " AAQ "), 1);
+
+  /* outside the burst */
+  ClearBurst(w.third);
+  deliver_bs(w.third, "D xavier " SID " AAQ %lu :#elsewhere",
+             (unsigned long)(CurrentTime - 5));
+  assert_ptr_equal(w.record->hs_client, w.old);
+  assert_int_equal(w.record->hs_state, BOUNCE_ACTIVE);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAB");
+
+  /* nobody in the slot: the line is all we know, as before */
+  w.record->hs_client = NULL;
+  deliver_bs(w.third, "D xavier " SID " AAQ %lu :#elsewhere",
+             (unsigned long)(CurrentTime - 5));
+  assert_int_equal(w.record->hs_state, BOUNCE_HOLDING);
+  assert_string_equal(w.record->hs_ghost_numeric, "AAQ");
+  (void)state;
+}
+
 /** The same line while the declined copy's numeric differs from the one
  * our record keeps: the kept one stays. */
 static void the_declined_copys_attach_never_renumbers_a_primary_we_can_see(void **state)
@@ -7058,6 +7100,7 @@ int main(void)
     T(a_burst_states_the_session_id_and_no_mark_for_another_servers_client),
     T(the_server_between_declines_only_for_a_client_its_burst_introduced),
     T(the_declined_copys_attach_leaves_our_record_whole),
+    T(the_declined_copys_hold_leaves_our_record_whole),
     T(the_declined_copys_attach_never_renumbers_a_primary_we_can_see),
     T(an_attach_naming_an_unknown_client_is_otherwise_as_before),
     T(the_yielding_servers_bx_c_files_its_client_as_a_device),

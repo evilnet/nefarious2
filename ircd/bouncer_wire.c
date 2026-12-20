@@ -246,6 +246,11 @@ int bounce_bsa_keeps_seen_primary(int resolved, int in_burst, int slot_seen)
   return !resolved && in_burst && slot_seen;
 }
 
+int bounce_bsd_keeps_seen_primary(int resolved, int slot_seen)
+{
+  return !resolved && slot_seen;
+}
+
 char bounce_record_hold_mark(int record_names_client, int record_holding,
                              int live_aliases)
 {

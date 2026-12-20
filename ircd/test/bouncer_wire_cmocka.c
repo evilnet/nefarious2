@@ -836,6 +836,21 @@ static void bsa_every_input(void **s)
  * lost to a collision -- while another server's primary we can see holds
  * the slot. */
 
+/* bounce_bsd_keeps_seen_primary(resolved, slot_seen): a BS D that names a
+ * client we do not have -- a declined client whose socket dropped before
+ * its server read our N for the client we kept -- while another server's
+ * primary we can see holds the slot.  In a burst or not: a hold is never
+ * a connection attaching. */
+
+static void bsd_naming_an_unknown_client_never_holds_a_primary_we_can_see(void **s)
+{
+  int r, v;
+  (void)s;
+  for (r = 0; r < 2; r++)
+    for (v = 0; v < 2; v++)
+      assert_int_equal(bounce_bsd_keeps_seen_primary(r, v), !r && v);
+}
+
 static void bsa_in_a_burst_never_renumbers_a_primary_we_can_see(void **s)
 {
   (void)s;
@@ -5406,6 +5421,7 @@ int main(void)
     cmocka_unit_test(bsa_never_installs_a_client_of_ours),
     cmocka_unit_test(bsa_keeps_the_numeric_of_a_client_not_known_here),
     cmocka_unit_test(bsa_every_input),
+    cmocka_unit_test(bsd_naming_an_unknown_client_never_holds_a_primary_we_can_see),
     cmocka_unit_test(bsa_in_a_burst_never_renumbers_a_primary_we_can_see),
     cmocka_unit_test(bsa_seen_primary_rule_needs_every_fact),
     cmocka_unit_test(record_mark_is_the_homes_own_computation),

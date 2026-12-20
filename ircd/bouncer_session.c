@@ -9401,6 +9401,20 @@ bsc_forward:
                     cli_yxx(sptr), ghost_numeric);
       ghost = findNUser(full_numeric);
       resolved = ghost && IsUser(ghost);
+      /* A ghost we never had -- its N was declined here, its socket
+       * dropped before its server read our N for the client we kept --
+       * while another server's primary we can see holds the slot: our
+       * record stays as it is (bounce_bsd_keeps_seen_primary()). */
+      if (bounce_bsd_keeps_seen_primary(resolved,
+                                        slot && IsUser(slot)
+                                        && !MyConnect(slot)
+                                        && !IsBouncerAlias(slot))) {
+        log_write(LS_USER, L_INFO, 0, "BS D: %s holds %s's session %s as %s, "
+                  "a client not known here; %s holds the primary slot: not "
+                  "changed", cli_name(sptr), session->hs_account,
+                  session->hs_sessid, full_numeric, cli_name(slot));
+        goto bsd_forward;
+      }
       switch (bounce_bsd_action(resolved && cli_user(ghost)
                                   && bounce_rebind_kc_conflict(session->hs_kc_id,
                                                                cli_user(ghost)->kc_id),

@@ -576,6 +576,27 @@ extern enum bounce_bsa_action bounce_bsa_action(int resolved, int cand_alias,
 extern int bounce_bsa_keeps_seen_primary(int resolved, int in_burst,
                                          int slot_seen);
 
+/** Does a BS D leave our record of its session as it is, because the
+ * ghost it names is no client of ours to see and another server's
+ * primary we can see holds the slot?  (The twin of
+ * bounce_bsa_keeps_seen_primary(), ship 2b.)
+ *
+ * A server between declined the N of a client (bounce_relay_keeps()), and
+ * that client's socket dropped before its server read our N for the
+ * client we kept: its server holds its copy and says so, naming the
+ * client whose N we declined.  Applied, the line would hold our record
+ * over a primary every server can see, empty the slot and replace the
+ * channel list.  The line is passed on all the same: every server
+ * decides for its own copy.  In a burst or not -- a hold is never a
+ * connection attaching.
+ *
+ * @param[in] resolved  Nonzero if the named ghost is a user here.
+ * @param[in] slot_seen Nonzero if our record's primary is a user we have
+ *                      of another server (ours: bounce_bsd_action()).
+ * @return 1 to change nothing of our record, else 0.
+ */
+extern int bounce_bsd_keeps_seen_primary(int resolved, int slot_seen);
+
 /** Does a BS A our held copy of a session ignored make that copy yield?
  *
  * Outside a burst a BS A announces that a connection attached to the
