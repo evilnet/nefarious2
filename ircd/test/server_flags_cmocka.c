@@ -20,7 +20,7 @@ static void every_letter_with_every_feature_on(void **state)
 
   (void)state;
   assert_string_equal(server_own_flags(buf, sizeof(buf), 1, 1, 1),
-                      "+h6ovFHNSK");
+                      "+h6ovFHNSKY");
 }
 
 /** A leaf without oplevels announces neither letter; the rest stays. */
@@ -30,11 +30,11 @@ static void hub_and_oplevels_follow_their_features(void **state)
 
   (void)state;
   assert_string_equal(server_own_flags(buf, sizeof(buf), 0, 0, 1),
-                      "+6vFHNSK");
+                      "+6vFHNSKY");
   assert_string_equal(server_own_flags(buf, sizeof(buf), 1, 0, 1),
-                      "+h6vFHNSK");
+                      "+h6vFHNSKY");
   assert_string_equal(server_own_flags(buf, sizeof(buf), 0, 1, 1),
-                      "+6ovFHNSK");
+                      "+6ovFHNSKY");
 }
 
 /** With the compact tags off this server stamps and relays no hold mark
@@ -53,6 +53,24 @@ static void tags_off_announces_neither_the_mark_nor_the_relay_rules(void **state
   assert_null(strchr(buf, 'H'));
   assert_null(strchr(buf, 'K'));
   assert_non_null(strchr(buf, 'F'));
+}
+
+/** The linking side's yield rule (Y) is announced exactly when the relay
+ * rules are: a server between declines for it, and the linking server
+ * yields to a relayed N, only over a link both of whose ends announced
+ * it, and the relayed N it yields to is one the servers behind it follow
+ * by the session id the tags carry. */
+static void the_yield_letter_follows_the_tags_like_the_relay_rules(void **state)
+{
+  char buf[SERVER_OWN_FLAGS_LEN];
+
+  (void)state;
+  server_own_flags(buf, sizeof(buf), 0, 0, 1);
+  assert_non_null(strchr(buf, 'Y'));
+  assert_non_null(strchr(buf, 'K'));
+  server_own_flags(buf, sizeof(buf), 1, 1, 0);
+  assert_null(strchr(buf, 'Y'));
+  assert_null(strchr(buf, 'K'));
 }
 
 /** The declared length holds every letter; a shorter buffer is cut, and
@@ -79,6 +97,7 @@ int main(void)
     cmocka_unit_test(every_letter_with_every_feature_on),
     cmocka_unit_test(hub_and_oplevels_follow_their_features),
     cmocka_unit_test(tags_off_announces_neither_the_mark_nor_the_relay_rules),
+    cmocka_unit_test(the_yield_letter_follows_the_tags_like_the_relay_rules),
     cmocka_unit_test(the_buffer_is_never_overrun),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

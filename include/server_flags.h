@@ -41,11 +41,23 @@
  *      of announces 'K' (bounce_relay_meets()), so a server that cannot
  *      pass the id on must not announce it (stricter than needed for one
  *      with no server behind it).
+ *   Y  the yield rule across a server between (ship 2b) -- only while
+ *      P10_MESSAGE_TAGS is on, as K.  A per-link letter: a server acts
+ *      on it over a link only when it announced it there itself and read
+ *      it from the far end (IsRelayYieldLink()), and passes on nobody's.
+ *      Over such a link the server between declines the linking server's
+ *      N of a session member at one nick time whatever the two numerics
+ *      and states, and the linking server's live session primary yields
+ *      to a relayed N with no trusted hold mark, then asks the kept
+ *      client's server (a PING) before it says what the swap handed over
+ *      toward that link (bounce_relay_keeps(), bounce_nick_verdict()).
  *
  * A stock server ignores the letters it does not know
  * (set_server_flags() has no default in its switch).  The letters are
  * read once, at the link: after a runtime change of P10_MESSAGE_TAGS the
- * link has to be made again for 'H' and 'K' to follow it.
+ * link has to be made again for 'H', 'K' and 'Y' to follow it.  'Y' and
+ * 'K' go when no build before them is left; the rules then hold
+ * unconditionally.
  *
  * @param[out] buf          Where to write; always NUL-terminated.
  * @param[in]  size         Room at @a buf (SERVER_OWN_FLAGS_LEN holds all).

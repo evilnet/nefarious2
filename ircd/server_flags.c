@@ -53,6 +53,11 @@ const char *server_own_flags(char *buf, size_t size, int hub, int oplevels,
    * and we send that only with the compact tags, as the hold mark. */
   if (message_tags)
     put(buf, size, &len, 'K');
+  /* The linking side's yield rule: it yields to a relayed N, which the
+   * servers behind it follow by the same tags (K), and its PING after the
+   * swap asks across the server between. */
+  if (message_tags)
+    put(buf, size, &len, 'Y');
   buf[len] = '\0';
   return buf;
 }

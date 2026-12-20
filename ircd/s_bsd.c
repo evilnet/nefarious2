@@ -750,8 +750,11 @@ static int completed_connection(struct Client* cptr)
 				 feature_bool(FEAT_OPLEVELS),
 				 feature_bool(FEAT_P10_MESSAGE_TAGS)),
                 cli_info(&me));
-  if (feature_bool(FEAT_P10_MESSAGE_TAGS))
+  if (feature_bool(FEAT_P10_MESSAGE_TAGS)) {
     SetHoldMarkSent(cptr);
+    /* 'Y' goes with the same tags (server_own_flags()). */
+    SetRelayYieldSent(cptr);
+  }
 
   return (IsDead(cptr)) ? 0 : 1;
 }

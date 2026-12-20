@@ -276,6 +276,21 @@ enum Flag
                                          'F' announces it too
                                          (bounce_relay_meets()).  To go
                                          when no build before it is left. */
+    FLAG_RELAY_YIELD,               /**< on a server link: the far end
+                                         announced 'Y', the yield rule
+                                         across a server between (ship
+                                         2b).  Per link: never relayed,
+                                         and acted on only together with
+                                         FLAG_RELAY_YIELD_SENT
+                                         (IsRelayYieldLink()).  To go with
+                                         'K'. */
+    FLAG_RELAY_YIELD_SENT,          /**< on a server link: OUR SERVER line
+                                         to it announced 'Y'.  Both ends
+                                         act on the letter only when both
+                                         announced it: with one end's off,
+                                         the other would decline or yield
+                                         alone and both clients would
+                                         keep. */
     FLAG_GOTID,                     /**< successful ident lookup achieved */
     FLAG_DOID,                      /**< I-lines say must use ident return */
     FLAG_NONL,                      /**< No \n in buffer */
@@ -1752,6 +1767,13 @@ struct Client {
 /** Return non-zero if the server follows the relay rules for two
  * same-nick clients of one bouncer session ('K'). */
 #define IsRelayRules(x)         HasFlag(x, FLAG_RELAY_RULES)
+/** Return non-zero if the far end of this link announced 'Y'. */
+#define IsRelayYield(x)         HasFlag(x, FLAG_RELAY_YIELD)
+/** Return non-zero if our SERVER line to this link announced 'Y'. */
+#define IsRelayYieldSent(x)     HasFlag(x, FLAG_RELAY_YIELD_SENT)
+/** Return non-zero if both ends of this server link announced 'Y': the
+ * yield rule across a server between holds over it. */
+#define IsRelayYieldLink(x)     (IsRelayYield(x) && IsRelayYieldSent(x))
 /** Return non-zero if the client has an account stamp. */
 #define IsAccount(x)            HasFlag(x, FLAG_ACCOUNT)
 /** Return non-zero if the client has set mode +x (hidden host). */
@@ -1941,6 +1963,10 @@ struct Client {
 #define SetStatusMsgAware(x)    SetFlag(x, FLAG_STATUSMSG_AWARE)
 /** Mark a server as following the relay rules ('K'). */
 #define SetRelayRules(x)        SetFlag(x, FLAG_RELAY_RULES)
+/** Record that the far end of this link announced 'Y'. */
+#define SetRelayYield(x)        SetFlag(x, FLAG_RELAY_YIELD)
+/** Record that our SERVER line to this link announced 'Y'. */
+#define SetRelayYieldSent(x)    SetFlag(x, FLAG_RELAY_YIELD_SENT)
 /** Mark a client as having an account stamp. */
 #define SetAccount(x)           SetFlag(x, FLAG_ACCOUNT)
 /** Mark a client as having mode +x (hidden host). */

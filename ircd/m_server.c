@@ -504,6 +504,9 @@ void set_server_flags(struct Client *cptr, const char *flags)
     case 'N': SetNickWriter(cptr); break;
     case 'S': SetStatusMsgAware(cptr); break;
     case 'K': SetRelayRules(cptr); break;
+    /* Per link: read here, acted on only over a link of ours whose SERVER
+     * line from us announced it too, and never relayed (s_serv.c). */
+    case 'Y': SetRelayYield(cptr); break;
     }
 }
 

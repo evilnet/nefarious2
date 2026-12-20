@@ -162,8 +162,11 @@ int server_estab(struct Client *cptr, struct ConfItem *aconf)
 				   feature_bool(FEAT_HUB),
 				   feature_bool(FEAT_OPLEVELS), holdmark),
 		  *(cli_info(&me)) ? cli_info(&me) : "IRCers United");
-    if (holdmark)
+    if (holdmark) {
       SetHoldMarkSent(cptr);
+      /* 'Y' goes with the same tags (server_own_flags()). */
+      SetRelayYieldSent(cptr);
+    }
   }
 
   det_confs_butmask(cptr, CONF_SERVER | CONF_UWORLD);
