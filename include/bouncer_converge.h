@@ -238,6 +238,18 @@ struct bounce_nick_side {
   time_t lastnick;       /**< its nick timestamp */
   const char *sessid;    /**< its session id; NULL reads as "" */
   const char *numeric;   /**< its full YYXXX numeric; NULL reads as "" */
+  int relayed_yield;     /**< incoming side: its N is relayed (its
+                          *   client's server is not the link's) over a
+                          *   link both of whose ends announce 'Y'
+                          *   (IsRelayYieldLink()): with no trusted mark,
+                          *   at one nick time, a live session primary of
+                          *   ours yields to it whatever the two numerics
+                          *   (ship 2b) */
+  int relayed_unfollowed; /**< incoming side: its N is relayed, and a
+                          *   fork server at or behind one of our other
+                          *   links does not announce the relay rules
+                          *   ('K'): a demote of ours becomes the classic
+                          *   rules (2026-12-20, call 4) */
 };
 
 /** What a same-nick meeting does on the side that receives the N. */
@@ -306,7 +318,15 @@ enum bounce_nick_verdict {
  *       ghost or a login in no session ours keeps or demotes while the
  *       other side runs the classic rules (the residue);
  *     - else the older nick timestamp keeps; equal, the lower numeric;
- *       the newer is demoted to the other's alias.
+ *       the newer is demoted to the other's alias.  Except an N with no
+ *       trusted mark relayed over a link both of whose ends announce
+ *       'Y' (@a incoming->relayed_yield, ship 2b): at an equal timestamp
+ *       ours is demoted whatever the numerics, since the server between
+ *       declined our own N;
+ *     - a demote against a relayed N (@a incoming->relayed_unfollowed)
+ *       is classic while a fork server at or behind one of our other
+ *       links does not announce 'K' (2026-12-20, call 4): it would
+ *       answer with a KILL the N we relay of the client we yield to.
  *
  * Held against live and held against held agree with BS C's session
  * convergence (bounce_converge_peer_wins): live beats held, and between
@@ -547,6 +567,10 @@ struct bounce_relay_facts {
                           *   ('K'): none of them answers the N a
                           *   yielding server relays with the classic
                           *   rules */
+  int yield_link;        /**< both ends of the N's link announce 'Y'
+                          *   (IsRelayYieldLink()): the linking server
+                          *   yields whatever the order, and asks before
+                          *   it says what follows (ship 2b) */
 };
 
 /** The relay rule: does the client we have keep its nick against an
@@ -598,6 +622,15 @@ struct bounce_relay_facts {
  * decides for itself), about a client our burst to that link introduced
  * (one that reached us later it met by a relayed N, and read its own
  * client as it was by then), with a hold mark we trust on it.
+ *
+ * Over a link both of whose ends announce the yield rule ('Y', ship 2b;
+ * @a f->yield_link) neither the numeric order nor either client's state
+ * is read: a session member's N at one nick time is declined, and the
+ * linking server yields to our N whatever it is -- its live primary goes
+ * under the client we have (bounce_nick_verdict(), relayed_yield) and
+ * asks that client's server before it says what the swap handed over,
+ * its held ghost is rebound to it.  Every other condition above holds
+ * as without the letter, and a login in no session is never declined.
  *
  * On keep the incoming N is declined here and goes no further: the
  * incoming client's server yields on reading our N, and the line it

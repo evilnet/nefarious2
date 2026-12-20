@@ -87,6 +87,7 @@ enum bounce_nick_verdict bounce_nick_verdict_ex(const struct bounce_nick_side *l
                                                 int live_login_wins)
 {
   int in_live, in_held, in_unknown, c;
+  enum bounce_nick_verdict v;
 
   if (!local || !incoming)
     return BNV_CLASSIC;
@@ -152,12 +153,24 @@ enum bounce_nick_verdict bounce_nick_verdict_ex(const struct bounce_nick_side *l
   if (!incoming->state_known && local->lastnick != incoming->lastnick)
     return BNV_CLASSIC;
   /* The established connection stays primary: the older nick timestamp,
-   * then the lower numeric, which both ends compare the same way. */
+   * then the lower numeric, which both ends compare the same way --
+   * except for an N relayed with no mark over a link whose two ends
+   * announce the yield rule ('Y', ship 2b): the server between declined
+   * our own N, so ours yields whatever the order. */
   if (local->lastnick != incoming->lastnick)
-    return local->lastnick < incoming->lastnick ? BNV_KEEP_LOCAL
-                                                : BNV_DEMOTE_LOCAL;
-  return strcmp(or_empty(local->numeric), or_empty(incoming->numeric)) <= 0
-         ? BNV_KEEP_LOCAL : BNV_DEMOTE_LOCAL;
+    v = local->lastnick < incoming->lastnick ? BNV_KEEP_LOCAL
+                                             : BNV_DEMOTE_LOCAL;
+  else if (!incoming->state_known && incoming->relayed_yield)
+    v = BNV_DEMOTE_LOCAL;
+  else
+    v = strcmp(or_empty(local->numeric), or_empty(incoming->numeric)) <= 0
+        ? BNV_KEEP_LOCAL : BNV_DEMOTE_LOCAL;
+  /* We yield to a relayed N only while every fork server at or behind
+   * our other links follows the N we relay of the client we yield to
+   * (2026-12-20, call 4): one on older rules answers it with a KILL. */
+  if (v == BNV_DEMOTE_LOCAL && incoming->relayed_unfollowed)
+    return BNV_CLASSIC;
+  return v;
 }
 
 void bounce_nick_side_from_mark(struct bounce_nick_side *side, int trusted,
@@ -408,6 +421,14 @@ int bounce_relay_keeps(const struct bounce_relay_facts *f,
    * numeric, a held ghost of its own never keeps. */
   if (existing->lastnick != incoming->lastnick)
     return 0;
+  /* Over a link both of whose ends announce the yield rule ('Y', ship
+   * 2b), the linking server yields to our N whatever the two numerics
+   * and whatever either client is: a live primary of its own goes under
+   * the client we have (and asks that client's server before it says
+   * what follows), a held ghost of its own is rebound to it.  A login in
+   * no session is never a session's to settle. */
+  if (f->yield_link)
+    return !incoming->non_member;
   /* Only for the lower numeric.  The hold mark this N carries is what
    * that server's burst stated, and not always what it decided from: a
    * server one release older, its burst held back by a gate, reads its

@@ -6146,6 +6146,120 @@ static void the_server_between_declines_only_while_every_fork_server_follows(voi
   (void)state;
 }
 
+/** Over a link both of whose ends announce the yield rule ('Y', ship 2b)
+ * the N of a session member at one nick time is declined where the
+ * shipped order leaves it to the classic rules: the incoming client with
+ * the lower numeric, a held ghost of ours against a live one.  Only with
+ * the letter at both ends of that link; a login in no session never. */
+static void the_server_between_declines_whatever_the_order_over_a_yield_link(void **state)
+{
+  struct two_copies w;
+
+  between_two_copies(&w, KC_X);
+  w.theirs.numeric = "AAAAB";   /* the incoming client the lower */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayYield(w.third);       /* its letter, not ours */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayYieldSent(w.third);   /* both ends */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  ClrFlag(w.third, FLAG_RELAY_YIELD);   /* ours, not its */
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  SetRelayYield(w.third);
+  /* our copy a held ghost, the incoming one live */
+  w.record->hs_state = BOUNCE_HOLDING;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  /* a login in no session */
+  w.theirs.non_member = 1;
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 0);
+  assert_int_equal(nlines, 0);
+  assert_int_equal(nexits, 0);
+  (void)state;
+}
+
+/** The linking server's side (ship 2b): an N its own link's server
+ * relays -- its client's server is another -- over a link both of whose
+ * ends announce 'Y' is one its live session primary yields to; one the
+ * link's own server sends is not relayed.  And it yields to a relayed N
+ * only while every fork server at or behind its OTHER links announces
+ * the relay rules ('K'): those meet the kept client by the N it relays.
+ * The N's own side is the server between's to judge. */
+static void the_linking_server_reads_a_relayed_n_and_its_own_side(void **state)
+{
+  struct Client *between, *edge, *other, *behind, *far_side;
+  struct bounce_nick_side t;
+
+  ntree = 0;
+  between = server_link("between.test", "AE]]]");
+  on_the_tree(&me, between);
+  SetIRCv3Aware(between);
+  SetBxfAware(between);
+  SetRelayRules(between);
+  edge = server_behind(between, "edge.test", "AH]]]");
+  on_the_tree(between, edge);
+  SetIRCv3Aware(edge);
+
+  /* the link's own server: not relayed */
+  SetRelayYield(between);
+  SetRelayYieldSent(between);
+  memset(&t, 0, sizeof t);
+  bounce_relay_incoming_side(between, between, &t);
+  assert_int_equal(t.relayed_yield, 0);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  /* relayed, both letters */
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_yield, 1);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  /* one end's letter only */
+  ClrFlag(between, FLAG_RELAY_YIELD_SENT);
+  memset(&t, 0, sizeof t);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_yield, 0);
+  SetRelayYieldSent(between);
+  ClrFlag(between, FLAG_RELAY_YIELD);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_yield, 0);
+  SetRelayYield(between);
+
+  /* a fork server on our other side without the relay rules */
+  other = server_link("other.test", "AK]]]");
+  on_the_tree(&me, other);
+  SetBxfAware(other);
+  memset(&t, 0, sizeof t);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_unfollowed, 1);
+  SetRelayRules(other);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  /* ... or behind it */
+  behind = server_behind(other, "behind.test", "AL]]]");
+  on_the_tree(other, behind);
+  SetBxfAware(behind);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_unfollowed, 1);
+  SetRelayRules(behind);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  /* a fork server behind the N's own link is not ours to ask */
+  far_side = server_behind(between, "farside.test", "AM]]]");
+  on_the_tree(between, far_side);
+  SetBxfAware(far_side);
+  bounce_relay_incoming_side(between, edge, &t);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  /* an N the link's own server sent reads nothing of either */
+  memset(&t, 0, sizeof t);
+  ClrFlag(behind, FLAG_RELAY_RULES);
+  bounce_relay_incoming_side(between, between, &t);
+  assert_int_equal(t.relayed_yield, 0);
+  assert_int_equal(t.relayed_unfollowed, 0);
+  (void)state;
+}
+
 /** The declined copy's server still announces its copy of the session in
  * its burst.  Its BS A names the client whose N we declined: our record
  * keeps the primary we can see and that primary's numeric -- the
@@ -6939,6 +7053,8 @@ int main(void)
     T(the_server_between_declines_only_with_the_lower_numeric),
     T(the_server_between_needs_every_fact),
     T(the_server_between_declines_only_while_every_fork_server_follows),
+    T(the_server_between_declines_whatever_the_order_over_a_yield_link),
+    T(the_linking_server_reads_a_relayed_n_and_its_own_side),
     T(a_burst_states_the_session_id_and_no_mark_for_another_servers_client),
     T(the_server_between_declines_only_for_a_client_its_burst_introduced),
     T(the_declined_copys_attach_leaves_our_record_whole),

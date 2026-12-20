@@ -707,6 +707,10 @@ int ms_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
     theirs.lastnick = lastnick;
     theirs.sessid   = stash ? cli_s2s_sessid(cptr) : NULL;
     theirs.numeric  = parv[parc - 2];
+    /* Relayed through a server between: whether it declined our own N
+     * (both ends of the link announce 'Y'), and whether our other side
+     * follows the N we would relay (ship 2b). */
+    bounce_relay_incoming_side(cptr, sptr, &theirs);
   }
 
   /* Bouncer ghost rebind: incoming primary takes the place of our

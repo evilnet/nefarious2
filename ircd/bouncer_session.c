@@ -4981,6 +4981,30 @@ static int relay_rules_everywhere(void)
 }
 
 /** See include/bouncer_session.h. */
+void bounce_relay_incoming_side(struct Client *cptr, struct Client *sptr,
+                                struct bounce_nick_side *theirs)
+{
+  struct DLink *dl;
+
+  if (!cptr || !sptr || !theirs || sptr == cptr || !IsServer(sptr)
+      || !IsServer(cptr))
+    return;
+  /* The server between declined our own N, if both ends of this link
+   * announce the yield rule. */
+  theirs->relayed_yield = IsRelayYieldLink(cptr) ? 1 : 0;
+  /* Every fork server at or behind our other links meets the kept client
+   * by the N we relay if we yield: one on older rules answers it with a
+   * KILL (call 4).  The N's own side is the server between's to judge
+   * (bounce_relay_meets()). */
+  theirs->relayed_unfollowed = 0;
+  for (dl = cli_serv(&me)->down; dl; dl = dl->next)
+    if (dl->value.cptr != cptr && !relay_rules_at_and_behind(dl->value.cptr)) {
+      theirs->relayed_unfollowed = 1;
+      break;
+    }
+}
+
+/** See include/bouncer_session.h. */
 int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
                        struct Client *acptr,
                        const struct bounce_nick_side *theirs,
@@ -5023,6 +5047,9 @@ int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
   /* No fork server we know of answers a relayed N of the kept client
    * with the classic rules. */
   f.all_follow = relay_rules_everywhere();
+  /* Both ends of the N's link announce the yield rule: its server yields
+   * whatever the order, and asks before it says what follows (ship 2b). */
+  f.yield_link = IsRelayYieldLink(cptr) ? 1 : 0;
   /* The client we have, from our record of its session as it is now: a
    * held ghost, or a live primary.  Its server's own lines keep the
    * record up; the incoming client's server reads nothing of it (our

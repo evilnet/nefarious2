@@ -2631,6 +2631,20 @@ extern int bounce_successor_meets(struct Client *cptr, struct Client *sptr,
  * @param[in] incoming_acct  The account the N carries; NULL if none.
  * @param[in] incoming_kc_id The Keycloak id the N carries; "" if none.
  */
+/** The linking server's reading of an N for the same-nick verdict (ship
+ * 2b): when @a sptr, the N's client's server, is not @a cptr, the link
+ * it came over (the N is relayed), sets @a theirs->relayed_yield when
+ * both ends of @a cptr announce 'Y' (IsRelayYieldLink()), and
+ * @a theirs->relayed_unfollowed when a fork server ('F') at or behind
+ * one of our links other than @a cptr does not announce the relay rules
+ * ('K').  Nothing for an N its link's own server sent.
+ * @param[in] cptr The link the N came over.
+ * @param[in] sptr The server that introduces the N's client.
+ * @param[in,out] theirs The incoming side. */
+extern void bounce_relay_incoming_side(struct Client *cptr,
+                                       struct Client *sptr,
+                                       struct bounce_nick_side *theirs);
+
 extern int bounce_relay_meets(struct Client *cptr, struct Client *sptr,
                               struct Client *acptr,
                               const struct bounce_nick_side *theirs,

@@ -2263,6 +2263,158 @@ static void test_relay_leaves_a_relayed_n_to_the_classic_rules(void **state)
   assert_int_equal(bounce_relay_keeps(&f, &lo, &ghost), 0);
 }
 
+/** Over a link both of whose ends announce the yield rule ('Y', ship 2b)
+ * the linking server yields a live session primary to a relayed N of its
+ * session whatever the two numerics, and asks the kept client's server
+ * before it says what follows: the server between declines the N of a
+ * session member at one nick time whatever the two numerics and whatever
+ * either client is.  Without the letter, the shipped order (above). */
+static void test_relay_over_a_yield_link_declines_whatever_the_order(void **state)
+{
+  struct bounce_relay_facts f = between_two_copies();
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side ghost = known(1, 100, OLDER, "AGAAB");
+  struct bounce_nick_side ghost_lo = known(1, 100, OLDER, "AEAAB");
+  struct bounce_nick_side nobody = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side later = known(0, 200, OLDER, "AGAAB");
+
+  (void)state;
+  f.yield_link = 1;
+  /* two live primaries, either order */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &hi), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &lo), 1);
+  /* a live one against a held ghost, either side, either order */
+  assert_int_equal(bounce_relay_keeps(&f, &lo, &ghost), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &ghost_lo), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost, &lo), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost_lo, &hi), 1);
+  /* two held ghosts of the session */
+  assert_int_equal(bounce_relay_keeps(&f, &ghost_lo, &ghost), 1);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost, &ghost_lo), 1);
+  /* Still never: a state nobody vouches for, a login in no session,
+   * differing nick times. */
+  nobody.state_known = 0;
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &nobody), 0);
+  nobody.state_known = 1;
+  nobody.non_member = 1;
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &nobody), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &later), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &later, &lo), 0);
+  /* without the letter: the shipped order */
+  f.yield_link = 0;
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &lo), 0);
+  assert_int_equal(bounce_relay_keeps(&f, &ghost, &lo), 0);
+}
+
+/** The letter drops only the order and the state: every other fact still
+ * has to hold, each alone missing leaves the meeting to the classic
+ * rules. */
+static void test_relay_over_a_yield_link_needs_every_other_fact(void **state)
+{
+  struct bounce_relay_facts f;
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+
+  (void)state;
+#define YF(stmt) do { f = between_two_copies(); f.yield_link = 1; stmt; \
+    assert_int_equal(bounce_relay_keeps(&f, &hi, &lo), 0); } while (0)
+  f = between_two_copies(); f.yield_link = 1;
+  assert_int_equal(bounce_relay_keeps(&f, &hi, &lo), 1);
+  YF(f.from_server = 0);
+  YF(f.aware = 0);
+  YF(f.sessid_current = 0);
+  YF(f.existing_remote_user = 0);
+  YF(f.same_account = 0);
+  YF(f.other_link = 0);
+  YF(f.same_sessid = 0);
+  YF(f.record_names_existing = 0);
+  YF(f.kc_conflict = 1);
+  YF(f.in_burst = 0);
+  YF(f.introduced = 0);
+  YF(f.adjacent = 0);
+  YF(f.all_follow = 0);
+#undef YF
+}
+
+/* The linking server's side of the relay case (ship 2b) */
+
+/** The linking server reads, over a link both of whose ends announce
+ * 'Y', an N relayed through the server between (its client's server is
+ * not the link's), with no hold mark it trusts, at its own primary's
+ * nick time: its live primary yields whatever the two numerics -- the
+ * server between has declined its own N.  Not for a marked N, not at
+ * differing nick times, not for a login in no session, not for a client
+ * that is no session's primary; a held ghost of ours is the rebind's. */
+static void test_verdict_yields_to_a_relayed_unmarked_n_over_a_yield_link(void **state)
+{
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side relayed_hi = unknown(100, OLDER, "AGAAB");
+  struct bounce_nick_side relayed_lo = unknown(100, OLDER, "AEAAB");
+  struct bounce_nick_side marked_hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side later = unknown(200, OLDER, "AGAAB");
+  struct bounce_nick_side ghost = known(1, 100, OLDER, "AEAAB");
+
+  (void)state;
+  /* shipped: the lower numeric keeps */
+  assert_int_equal(V(lo, relayed_hi, 1, 0), BNV_KEEP_LOCAL);
+  relayed_hi.relayed_yield = 1;
+  relayed_lo.relayed_yield = 1;
+  assert_int_equal(V(lo, relayed_hi, 1, 0), BNV_DEMOTE_LOCAL);
+  assert_int_equal(V(hi, relayed_lo, 1, 0), BNV_DEMOTE_LOCAL);
+  /* a marked N is decided by its mark, as before */
+  marked_hi.relayed_yield = 1;
+  assert_int_equal(V(lo, marked_hi, 1, 0), BNV_KEEP_LOCAL);
+  /* differing nick times: the classic rules */
+  later.relayed_yield = 1;
+  assert_int_equal(V(lo, later, 1, 0), BNV_CLASSIC);
+  /* no session's primary: the classic rules */
+  assert_int_equal(V(lo, relayed_hi, 0, 0), BNV_CLASSIC);
+  /* a held ghost of ours: not this rule (the rebind comes first); the
+   * verdict is the one it was without the letter, gated or not */
+  {
+    struct bounce_nick_side plain = unknown(100, OLDER, "AGAAB");
+    int gated;
+
+    for (gated = 0; gated < 2; gated++)
+      assert_int_equal(V(ghost, relayed_hi, 1, gated),
+                       V(ghost, plain, 1, gated));
+  }
+}
+
+/** Call 4 (2026-12-20): the linking server yields to a relayed N -- by
+ * the numeric order or by the yield rule -- only while every fork server
+ * at or behind its other links announces the relay rules ('K'): those
+ * servers meet the kept client by the N it relays, and one on older
+ * rules answers it with a KILL.  Otherwise the classic rules, and both
+ * end where everyone can see it.  A keep stays a keep. */
+static void test_verdict_yields_to_a_relayed_n_only_while_our_side_follows(void **state)
+{
+  struct bounce_nick_side lo = known(0, 100, OLDER, "AEAAB");
+  struct bounce_nick_side hi = known(0, 100, OLDER, "AGAAB");
+  struct bounce_nick_side relayed_lo = unknown(100, OLDER, "AEAAB");
+  struct bounce_nick_side relayed_hi = unknown(100, OLDER, "AGAAB");
+  struct bounce_nick_side marked_lo = known(0, 100, OLDER, "AEAAB");
+
+  (void)state;
+  assert_int_equal(V(hi, relayed_lo, 1, 0), BNV_DEMOTE_LOCAL);
+  relayed_lo.relayed_unfollowed = 1;
+  assert_int_equal(V(hi, relayed_lo, 1, 0), BNV_CLASSIC);
+  relayed_lo.relayed_yield = 1;
+  assert_int_equal(V(hi, relayed_lo, 1, 0), BNV_CLASSIC);
+  relayed_hi.relayed_yield = 1;
+  relayed_hi.relayed_unfollowed = 1;
+  assert_int_equal(V(lo, relayed_hi, 1, 0), BNV_CLASSIC);
+  /* any relayed N, marked too */
+  assert_int_equal(V(hi, marked_lo, 1, 0), BNV_DEMOTE_LOCAL);
+  marked_lo.relayed_unfollowed = 1;
+  assert_int_equal(V(hi, marked_lo, 1, 0), BNV_CLASSIC);
+  /* a keep stays a keep */
+  relayed_hi.relayed_yield = 0;
+  assert_int_equal(V(lo, relayed_hi, 1, 0), BNV_KEEP_LOCAL);
+}
+
 /* A declined N whose kept client leaves first (bounce_declined_ends) */
 
 /** The server between declined an N because the client it has keeps.
@@ -2419,6 +2571,10 @@ int main(void)
     cmocka_unit_test(test_relay_keeps_only_at_one_nick_time),
     cmocka_unit_test(test_relay_leaves_a_relayed_n_to_the_classic_rules),
     cmocka_unit_test(test_relay_keeps_by_the_homes_own_order),
+    cmocka_unit_test(test_relay_over_a_yield_link_declines_whatever_the_order),
+    cmocka_unit_test(test_relay_over_a_yield_link_needs_every_other_fact),
+    cmocka_unit_test(test_verdict_yields_to_a_relayed_unmarked_n_over_a_yield_link),
+    cmocka_unit_test(test_verdict_yields_to_a_relayed_n_only_while_our_side_follows),
     cmocka_unit_test(test_relay_needs_every_fact),
     cmocka_unit_test(test_declined_client_ends_only_while_unanswered_and_unknown),
     cmocka_unit_test(test_a_kept_clients_leaving_is_remembered_while_unanswered),
