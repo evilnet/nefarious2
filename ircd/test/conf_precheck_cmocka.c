@@ -384,7 +384,7 @@ static void long_output_is_cut(void **state)
  * open without close-on-exec as most of them are.  Where the spawn
  * closes descriptors they are gone before that statement, too.  (A shell
  * script cannot tell this: it never runs child_after_exec(), which closes
- * them where the spawn cannot.) */
+ * them in every child.) */
 static void precheck_child_holds_only_its_fds(void **state)
 {
   enum conf_precheck_result res;
@@ -398,7 +398,7 @@ static void precheck_child_holds_only_its_fds(void **state)
   close(decoy);
   assert_int_equal(res, CONF_PRECHECK_OK);
   assert_string_equal(field(out, "end"), "");
-  if (child_spawn_closes_fds)
+  if (child_spawn_closes_fds())
     assert_string_equal(field(out, "fds_at_start"), "0 1 2");
   assert_string_equal(field(out, "fds"), "0 1 2");
 }

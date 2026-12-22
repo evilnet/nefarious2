@@ -32,16 +32,18 @@ extern char **environ;
 /* How the spawn keeps the server's other descriptors out of the child,
  * chosen at compile time (no configure check): a closefrom action where
  * the C library has one (glibc 2.34, FreeBSD 13.1), POSIX_SPAWN_CLOEXEC_
- * DEFAULT on macOS (only what the file actions name is inherited).
- * Elsewhere child_after_exec() closes them, a dynamic loader's time after
- * the exec.  CHILD_SPAWN_TEST_NO_CLOSEFROM forces that last case for a
- * test build. */
+ * DEFAULT on macOS (only what the file actions name is inherited).  Each
+ * child closes them as well, in child_after_exec(): elsewhere, and where
+ * glibc's action cannot run (closefrom_action_runs()), that is the only
+ * close, a dynamic loader's time after the exec.  CHILD_SPAWN_TEST_NO_
+ * CLOSEFROM forces that case for a test build. */
 #if !defined(CHILD_SPAWN_TEST_NO_CLOSEFROM)
 # if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
 #  define SPAWN_CLOEXEC_DEFAULT 1
 # elif defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #  if __GLIBC_PREREQ(2, 34)
 #   define SPAWN_CLOSEFROM 1
+#   define SPAWN_CLOSEFROM_GLIBC 1
 #  endif
 # elif defined(__FreeBSD__) && defined(__FreeBSD_version)
 #  if __FreeBSD_version >= 1301000
@@ -49,24 +51,53 @@ extern char **environ;
 #  endif
 # endif
 #endif
-#if !defined(SPAWN_CLOSEFROM) && !defined(SPAWN_CLOEXEC_DEFAULT)
-# define CHILD_CLOSES_FDS 1
-const int child_spawn_closes_fds = 0;
-#else
-const int child_spawn_closes_fds = 1;
+
+#ifdef SPAWN_CLOSEFROM_GLIBC
+/** Whether glibc's closefrom action can run in this process.  glibc runs
+ * it as close_range(); where that fails (a kernel before 5.9, a seccomp
+ * filter without it) it lists /proc/self/fd and closes what it finds;
+ * and where that cannot be opened either (no /proc, as in a chroot) the
+ * whole spawn fails with ENOENT.  The spawned process has this one's
+ * kernel, filter, root, mounts and user, so what works here works there.
+ * Asked at each spawn, not once: the server may chroot after it starts.
+ * A close_range() above every descriptor closes nothing. */
+static int closefrom_action_runs(void)
+{
+  int fd;
+
+#ifdef SYS_close_range
+  if (syscall(SYS_close_range, ~0U, ~0U, 0U) == 0)
+    return 1;
+#endif
+  if ((fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+    return 0;
+  close(fd);
+  return 1;
+}
 #endif
 
-#ifdef CHILD_CLOSES_FDS
-/* Close every descriptor from \a from up, where the spawn could not.  One
- * close() per number up to the hard limit costs a blocked loop in
- * proportion to it (300 ms and more at 524288); closefrom() or Linux's
- * close_range() is one call.  The BSDs and Solaris are named here as well
- * as tested for: a configure that was not regenerated does not define
- * HAVE_CLOSEFROM. */
+int child_spawn_closes_fds(void)
+{
+#if defined(SPAWN_CLOEXEC_DEFAULT)
+  return 1;
+#elif defined(SPAWN_CLOSEFROM_GLIBC)
+  return closefrom_action_runs();
+#elif defined(SPAWN_CLOSEFROM)
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+/** Close every descriptor from \a from up.  One close() per number up to
+ * the limit costs a blocked loop in proportion to it (300 ms and more at
+ * 524288); Linux's close_range(), or closefrom() on the BSDs and Solaris,
+ * is one call.  Never glibc's closefrom(): where close_range() fails and
+ * /proc/self/fd cannot be opened, it aborts the process. */
 static void child_close_from(int from)
 {
-#if defined(HAVE_CLOSEFROM) || defined(__FreeBSD__) || defined(__OpenBSD__) \
-    || defined(__NetBSD__) || defined(__DragonFly__) || defined(__sun)
+#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+    || defined(__DragonFly__) || defined(__sun)
   closefrom(from);
 #else
   int fd, max;
@@ -82,7 +113,6 @@ static void child_close_from(int from)
     close(fd);
 #endif
 }
-#endif /* CHILD_CLOSES_FDS */
 
 /** The server's environment without any CHILD_SPAWN_ENV entry (the
  * server may have been started by one), and \a entry at its end.  The
@@ -159,8 +189,10 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
       goto out;
   }
 #ifdef SPAWN_CLOSEFROM
-  /* After the dup2s, which read some of what it closes. */
-  if ((err = posix_spawn_file_actions_addclosefrom_np(&fa, 3)) != 0)
+  /* After the dup2s, which read some of what it closes.  Left out where
+   * it would fail the spawn: the child closes them itself. */
+  if (child_spawn_closes_fds()
+      && (err = posix_spawn_file_actions_addclosefrom_np(&fa, 3)) != 0)
     goto out;
 #endif
 
@@ -202,10 +234,10 @@ void child_after_exec(void)
    * would leave one at every try.  The hard limit too, so the child's
    * own set_core_limit() cannot raise it again. */
   setrlimit(RLIMIT_CORE, &no_core);
-#ifdef CHILD_CLOSES_FDS
-  /* The spawn could not: every descriptor of the server's goes. */
+  /* Every descriptor of the server's goes, in every child: where the
+   * spawn closed them this finds none, where it could not this is the
+   * only close. */
   child_close_from(3);
-#endif
 #ifdef __linux__
   /* The server gone, the child goes: nothing is left to read its
    * output or to kill it at its deadline.  Set here, after the exec: an

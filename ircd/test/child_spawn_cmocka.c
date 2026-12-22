@@ -14,8 +14,10 @@
  * parent it exits CHILD_EXIT_ORPHANED at once; killed with its server
  * (Linux); a missing binary fails without leaking a descriptor; built
  * with CHILD_SPAWN_TEST_NO_CLOSEFROM, child_after_exec() closes what the
- * spawn left; and the spawn's cost does not grow with the server's
- * memory.
+ * spawn left; where glibc's closefrom action would fail the spawn (no
+ * close_range(), no /proc), the spawn leaves it out, starts the child,
+ * and child_after_exec() closes them (Linux); and the spawn's cost does
+ * not grow with the server's memory.
  *
  * The probes must be built first (the suite's make target builds them):
  * the suite fails, not skips, when one is missing.
@@ -42,16 +44,26 @@
 #include <cmocka.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #endif
 
 #include "child_spawn.h"
+
+/* A seccomp filter stands in for a kernel without close_range() and a
+ * system without /proc (spawn_where_closefrom_would_fail). */
+#if defined(__linux__) && defined(SECCOMP_MODE_FILTER) \
+    && defined(__NR_close_range) && defined(__NR_openat)
+# define HAVE_FD_FILTER 1
+#endif
 
 /* ../child_spawn.c built with CHILD_SPAWN_TEST_NO_CLOSEFROM, its names
  * suffixed _noclose (the Makefile's child_spawn_noclose_test.o): the spawn
  * closes nothing, child_after_exec() does. */
 extern int child_spawn_noclose(pid_t *pid, const char *exe,
                                char *const argv[], int fd0, int fd1, int fd2);
-extern const int child_spawn_closes_fds_noclose;
+extern int child_spawn_closes_fds_noclose(void);
 
 typedef int (*spawn_fn)(pid_t *, const char *, char *const [], int, int, int);
 
@@ -386,7 +398,7 @@ static void only_fds_0_to_2(void **state)
   (void)state;
   assert_int_equal(0, run_spawned(child_spawn, probe, NULL, out, sizeof(out), &st));
   expect_report(out, st);
-  if (child_spawn_closes_fds)
+  if (child_spawn_closes_fds())
     assert_string_equal("0 1 2", field(out, "fds_at_start"));
   else
     print_message("    this build's spawn closes no descriptor: "
@@ -529,8 +541,8 @@ static void stale_variable_replaced(void **state)
   assert_string_equal("1", getenv(CHILD_SPAWN_ENV));
 }
 
-/* With no variable, child_after_exec() changes nothing: the fallback
- * build's too (it would close descriptors). */
+/* With no variable, child_after_exec() changes nothing (with it, it
+ * closes descriptors), the fallback build's neither. */
 static void by_hand_changes_nothing(void **state)
 {
   const char *exes[2];
@@ -692,13 +704,195 @@ static void fallback_closes_fds(void **state)
   int st;
 
   (void)state;
-  assert_int_equal(0, child_spawn_closes_fds_noclose);
+  assert_int_equal(0, child_spawn_closes_fds_noclose());
   assert_int_equal(0, run_spawned(child_spawn_noclose, probe_noclose, NULL,
                                   out, sizeof(out), &st));
   expect_report(out, st);
   assert_true(list_has(field(out, "fds_at_start"), decoy));
   assert_string_equal("0 1 2", field(out, "fds"));
   assert_string_equal("unset", field(out, "child_of"));
+}
+
+#ifdef HAVE_FD_FILTER
+/* The low 32 bits of the system call's argument \a i, where BPF reads. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+# define ARG_LO(i) (offsetof(struct seccomp_data, args[i]) + 4)
+#else
+# define ARG_LO(i) (offsetof(struct seccomp_data, args[i]))
+#endif
+
+/** Put one BPF instruction at \a f[*n]. */
+static void bpf_put(struct sock_filter *f, unsigned short *n,
+                    unsigned short code, unsigned char jt, unsigned char jf,
+                    unsigned int k)
+{
+  f[*n].code = code;
+  f[*n].jt = jt;
+  f[*n].jf = jf;
+  f[*n].k = k;
+  (*n)++;
+}
+
+/** System call \a nr, whose flags are its argument \a arg, fails with
+ * ENOENT when they hold O_DIRECTORY, and is allowed otherwise.  Another
+ * call goes on to the next instruction with its number still loaded. */
+static void deny_directory_open(struct sock_filter *f, unsigned short *n,
+                                unsigned int nr, int arg)
+{
+  bpf_put(f, n, BPF_JMP | BPF_JEQ | BPF_K, 0, 4, nr);
+  bpf_put(f, n, BPF_LD | BPF_W | BPF_ABS, 0, 0, ARG_LO(arg));
+  bpf_put(f, n, BPF_JMP | BPF_JSET | BPF_K, 0, 1, O_DIRECTORY);
+  bpf_put(f, n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | ENOENT);
+  bpf_put(f, n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+}
+
+/** In this process and whatever it starts: close_range() fails with
+ * \a close_range_err (0: it works), and, with \a no_proc, opening any
+ * directory fails with ENOENT, as opening /proc/self/fd does where /proc
+ * is not mounted.  Only the process's own system calls are seen, so the
+ * architecture is not checked.  @return 0, or -1 when the kernel takes
+ * no filter here */
+static int filter_fd_aids(int close_range_err, int no_proc)
+{
+  struct sock_filter f[16];
+  struct sock_fprog prog;
+  unsigned short n = 0;
+
+  bpf_put(f, &n, BPF_LD | BPF_W | BPF_ABS, 0, 0,
+          offsetof(struct seccomp_data, nr));
+  if (close_range_err) {
+    bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, __NR_close_range);
+    bpf_put(f, &n, BPF_RET | BPF_K, 0, 0,
+            SECCOMP_RET_ERRNO | (unsigned int)close_range_err);
+  }
+  if (no_proc) {
+    deny_directory_open(f, &n, __NR_openat, 2);
+#ifdef __NR_open
+    deny_directory_open(f, &n, __NR_open, 1);
+#endif
+  }
+  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+  prog.len = n;
+  prog.filter = f;
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+    return -1;
+  return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0 ? 0 : -1;
+}
+
+/* What the process between (the server) tells the case. */
+struct between {
+  int filtered;                 /* the filter is in place */
+  int closes;                   /* child_spawn_closes_fds() there */
+  int r, err;                   /* child_spawn() */
+  int st;                       /* the probe's status */
+};
+#endif /* HAVE_FD_FILTER */
+
+/* glibc runs its closefrom action as close_range(), else by listing
+ * /proc/self/fd, and fails the whole spawn (ENOENT) when neither works: a
+ * kernel before 5.9 or a seccomp filter without close_range(), in a
+ * chroot without /proc.  There the spawn leaves the action out and still
+ * starts the child, which holds only 0, 1 and 2 once child_after_exec()
+ * has run.  Where one of the two works, the spawn closes as it does with
+ * no filter.  A filter in a process between (the server here) stands in
+ * for the system.  The descriptor limit is lowered there: where
+ * close_range() fails, the child closes one number at a time up to it. */
+static void spawn_where_closefrom_would_fail(void **state)
+{
+#ifdef HAVE_FD_FILTER
+  static const struct {
+    int close_range_err, no_proc;
+    const char *what;
+  } cases[] = {
+    { ENOSYS, 1, "close_range() ENOSYS, no /proc" },
+    { EPERM, 1, "close_range() EPERM, no /proc" },
+    { ENOSYS, 0, "close_range() ENOSYS, /proc" },
+    { 0, 1, "close_range() works, no /proc" },
+  };
+  int closes_here = child_spawn_closes_fds();
+  size_t i;
+
+  (void)state;
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct between rep;
+    struct pollfd pfd;
+    char out[4096];
+    int outp[2], resp[2], st;
+
+    assert_int_equal(0, pipe(outp));
+    assert_int_equal(0, pipe(resp));
+    middle = fork();
+    assert_true(middle >= 0);
+    if (middle == 0) {
+      struct rlimit rl;
+      char *argv[2];
+      pid_t pid;
+      int nul = open("/dev/null", O_RDWR);
+
+      memset(&rep, 0, sizeof(rep));
+      argv[0] = probe;
+      argv[1] = NULL;
+      close(outp[0]);
+      close(resp[0]);
+      if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 1024) {
+        rl.rlim_cur = 1024;
+        setrlimit(RLIMIT_NOFILE, &rl);
+      }
+      if (nul >= 0
+          && filter_fd_aids(cases[i].close_range_err, cases[i].no_proc) == 0) {
+        rep.filtered = 1;
+        rep.closes = child_spawn_closes_fds();
+        rep.r = child_spawn(&pid, probe, argv, nul, outp[1], 2);
+        rep.err = errno;
+        if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
+          rep.st = -1;
+      }
+      close(outp[1]);
+      if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+        _exit(1);
+      _exit(0);
+    }
+    close(outp[1]);
+    close(resp[1]);
+    assert_true(read_report(outp[0], out, sizeof(out), NULL, 10000) >= 0);
+    close(outp[0]);
+    pfd.fd = resp[0];
+    pfd.events = POLLIN;
+    assert_true(poll(&pfd, 1, 10000) > 0);
+    assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+    close(resp[0]);
+    assert_int_equal(1, reap(middle, 10000, &st));
+    middle = 0;
+    if (!rep.filtered) {
+      print_message("    the kernel takes no seccomp filter here: "
+                    "nothing to stand in for the system\n");
+      skip();
+    }
+    if (rep.r < 0)
+      print_message("    %s: child_spawn() failed: %s\n", cases[i].what,
+                    strerror(rep.err));
+    else
+      print_message("    %s: started; the spawn closed %s\n",
+                    cases[i].what, rep.closes ? "them" : "nothing");
+    assert_int_equal(0, rep.r);
+    expect_report(out, rep.st);
+    assert_string_equal("0 1 2", field(out, "fds"));
+    if (cases[i].close_range_err && cases[i].no_proc)
+      assert_int_equal(0, rep.closes);
+    else
+      assert_int_equal(closes_here, rep.closes);
+    if (rep.closes)
+      assert_string_equal("0 1 2", field(out, "fds_at_start"));
+    else
+      assert_true(list_has(field(out, "fds_at_start"), decoy));
+  }
+#else
+  (void)state;
+  print_message("    no seccomp filter on this system: nothing to stand in "
+                "for a kernel without close_range() and a system without "
+                "/proc\n");
+  skip();
+#endif
 }
 
 static int cmp_long(const void *a, const void *b)
@@ -767,6 +961,7 @@ int main(int argc, char **argv)
     cmocka_unit_test_setup_teardown(dies_with_its_server, setup, teardown),
     cmocka_unit_test_setup_teardown(missing_binary_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(fallback_closes_fds, setup, teardown),
+    cmocka_unit_test_setup_teardown(spawn_where_closefrom_would_fail, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_cost_flat, setup, teardown),
   };
   const char *slash = argc > 0 ? strrchr(argv[0], '/') : NULL;
