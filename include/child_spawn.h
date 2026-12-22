@@ -38,15 +38,15 @@
  * and the spawn leaves the closing of the server's descriptors to the
  * child.  The server calls prctl() for this at each spawn: a seccomp
  * policy that kills a process at prctl(), or at some of its options,
- * kills the server at each spawn.  Call it
- * from the server's main thread: on Linux the child is killed when the
- * thread that started it exits (PR_SET_PDEATHSIG is per thread), not only
- * the process.  The child is not reaped here.  A C library that cannot
- * report an exec failure here shows it as exit status 127.
+ * kills the server at each spawn.  Call it from the server's main
+ * thread: on Linux the child is killed when the thread that started it
+ * exits (PR_SET_PDEATHSIG is per thread), not only the process.  The
+ * child is not reaped here.  A C library that cannot report an exec
+ * failure here shows it as exit status 127.
  * @return 0 with \a *pid set, or -1 with errno: posix_spawn()'s error
  * (ENOENT for a missing \a exe on glibc), or a failure building the
- * attributes, the file actions (EBADF for a descriptor that can be none)
- * or the environment.  Nothing is left open either way. */
+ * attributes, the file actions (EBADF for a value that is no
+ * descriptor) or the environment.  Nothing is left open either way. */
 extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
                        int fd0, int fd1, int fd2);
 
@@ -63,8 +63,7 @@ extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
  * without /proc or where the dumpability is 2 or cannot be read.  This
  * reads the dumpability and does not set it, so it cannot know of a set
  * to 0 that fails: child_spawn() decides at each spawn by its own set,
- * and leaves the action out where that fails, also where this answered
- * 1. */
+ * and leaves the action out where that fails, also where this answered 1. */
 extern int child_spawn_closes_fds(void);
 
 /** The first statement of each of the server's child modes.  With

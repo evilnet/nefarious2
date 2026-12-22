@@ -69,9 +69,10 @@ extern char **environ;
  * kills a process at a call it does not allow, without close_range(),
  * would kill the server at every spawn.  There the action is left out
  * and the child closes the descriptors itself after its exec.  Asked at
- * each spawn, not once: the server may chroot after it starts.  Asked
- * while the server is not dumpable (spawn_not_dumpable()): a process
- * opens its own /proc/self/fd whatever its dumpability. */
+ * each spawn, not once: the server may chroot after it starts.  In
+ * child_spawn() it is asked while the server is not dumpable
+ * (spawn_not_dumpable()): a process opens its own /proc/self/fd whatever
+ * its dumpability. */
 static int closefrom_action_runs(void)
 {
   int fd;
@@ -112,12 +113,12 @@ static int spawn_saved_dumpable(void)
  * not dumpable from before child_spawn() builds the spawn's attributes,
  * file actions and environment copy until posix_spawn() has returned:
  * microseconds, in the server's main thread, one spawn at a time
- * (include/child_spawn.h); not for the child's life.  The value read is
- * the one decision: the closefrom action is added only where it was set
- * (spawn_closes()), so the action never runs in a child of a dumpable
- * server.  Read and set at each spawn: a seccomp policy that kills a
- * process at prctl(), or at these options of it, kills the server at each
- * spawn.
+ * (include/child_spawn.h); not for the child's life.  The value this
+ * returns is the one decision: the closefrom action is added only where
+ * the set to 0 succeeded (spawn_closes()), so the action never runs in a
+ * child of a dumpable server.  Read and set at each spawn: a seccomp
+ * policy that kills a process at prctl(), or at these options of it,
+ * kills the server at each spawn.
  * @return the value to put back, 0 or 1, or -1 where the dumpability is
  * left as it is and nothing is to be put back: spawn_saved_dumpable()
  * gave -1, or the set to 0 failed */
