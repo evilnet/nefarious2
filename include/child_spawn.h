@@ -24,10 +24,13 @@
  * child_spawn_closes_fds(), and by child_after_exec() in every child).
  * Every signal is at its default and none is blocked; the child leads a
  * process group of its own; its environment is the server's with
- * CHILD_SPAWN_ENV set to the server's pid.  The cost does not depend on
- * the server's memory (no fork()).  The child is not reaped here.  A C
- * library that cannot report an exec failure here shows it as exit
- * status 127.
+ * CHILD_SPAWN_ENV set to the server's pid.  Its cost does not grow with
+ * the server's memory, except where posix_spawn() runs as a fork():
+ * glibc before 2.24, and under valgrind.  Call it from the server's main
+ * thread: on Linux the child is killed when the thread that started it
+ * exits (PR_SET_PDEATHSIG is per thread), not only the process.  The
+ * child is not reaped here.  A C library that cannot report an exec
+ * failure here shows it as exit status 127.
  * @return 0 with \a *pid set, or -1 with errno: posix_spawn()'s error
  * (ENOENT for a missing \a exe on glibc), or a failure building the
  * attributes or the environment.  Nothing is left open either way. */

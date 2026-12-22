@@ -958,15 +958,25 @@ answers "--gitsync-sync" with its usage text and exit status 1, and the
 status says "the sync process exited with status 1".  RESTART fixes
 either.  The process is started with posix_spawn(), not fork(): it costs
 the main loop about 0.5 ms whatever the server's size (measured on a
-native run, not under valgrind; a fork cost about 27 ms at 1 GB and 57 ms
-at 2 GB), and it starts under strict memory overcommit, where a fork of a
-large server can fail.  The process holds no descriptor of the server's
-but 0, 1 and 2, leads a process group of its own and is killed when the
-server dies (on Linux, also when the binary has file capabilities).  The
-server sets the environment variable IRCD_CHILD_OF in it for this; the
-variable is internal, set by the server for its own children and not
-something an operator sets.  The REHASH configuration check is started the
-same way.
+native run; a fork cost about 27 ms at 1 GB and 57 ms at 2 GB), and it
+starts under strict memory overcommit, where a fork of a large server can
+fail.  Neither holds under valgrind, which runs posix_spawn() as a fork,
+or with glibc before 2.24, whose posix_spawn() is one.  The process holds
+no descriptor of the server's but 0, 1 and 2 (the spawn closes them where
+the C library can, and the process closes them itself as its first act,
+also in a chroot without /proc on a kernel without close_range()), and
+leads a process group of its own.  On Linux it is killed when the server
+dies (also when the binary has file capabilities); elsewhere it only
+exits at once if its server is already gone when it starts.  The server
+sets the environment variable IRCD_CHILD_OF in it for this; the variable
+is internal, set by the server for its own children and not something an
+operator sets.  The REHASH configuration check is started the same way.
+That first act is done by the binary the process runs: an ircd file on
+disk built before the children were started with posix_spawn(), started
+by a newer server under valgrind or without /proc, does none of it, so
+its process keeps the server's core file limit, does not die with the
+server, and, where the spawn could not close the server's descriptors,
+its sync process holds them until it ends.
 
 On the kqueue engine (the BSDs, macOS) SIGCHLD is ignored, so the kernel
 reaps every sync process and the server never learns its exit status.  A
