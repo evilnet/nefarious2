@@ -37,9 +37,10 @@ extern char **environ;
  * the C library has one (glibc 2.34, FreeBSD 13.1), POSIX_SPAWN_CLOEXEC_
  * DEFAULT on macOS (only what the file actions name is inherited).  Each
  * child closes them as well, in child_after_exec(): elsewhere, and where
- * glibc's action is left out (no /proc, closefrom_action_runs()), that
- * is the only close, a dynamic loader's time after the exec.  CHILD_
- * SPAWN_TEST_NO_CLOSEFROM forces that case for a test build. */
+ * glibc's action is left out (no /proc, or a dumpability the spawn cannot
+ * set and put back: spawn_closes()), that is the only close, a dynamic
+ * loader's time after the exec.  CHILD_SPAWN_TEST_NO_CLOSEFROM forces
+ * that case for a test build. */
 #if !defined(CHILD_SPAWN_TEST_NO_CLOSEFROM)
 # if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
 #  define SPAWN_CLOEXEC_DEFAULT 1
@@ -80,17 +81,53 @@ static int closefrom_action_runs(void)
 }
 #endif
 
+/** The server's dumpability, read once for each spawn: 0 or 1, which
+ * spawn_not_dumpable() sets to 0 for the length of posix_spawn() and puts
+ * back, or -1 where the spawn leaves it alone: where prctl() cannot read
+ * it, where it is 2 (a set-user-ID ircd, or one with file capabilities,
+ * where fs.suid_dumpable is 2), which prctl() cannot set back, and off
+ * Linux.  That one value decides both whether the server is made not
+ * dumpable and whether glibc's closefrom action is added (spawn_closes()),
+ * so the two cannot disagree.  Read at each spawn, and set and put back
+ * at each one that can: a seccomp policy that kills a process at prctl(),
+ * or at these options of it, kills the server at each spawn. */
+static int spawn_saved_dumpable(void)
+{
+#if defined(__linux__) && defined(PR_SET_DUMPABLE)
+  int was = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+
+  if (was == 0 || was == 1)
+    return was;
+#endif
+  return -1;
+}
+
+/** Whether a spawn whose dumpability read \a was (spawn_saved_dumpable())
+ * has the C library close the server's other descriptors.  With glibc's
+ * closefrom action only where it is sure to run (closefrom_action_runs())
+ * and the server is not dumpable while it runs (\a was 0 or 1): glibc
+ * runs the action in a child that shares the server's memory until the
+ * exec, and a child killed there (by a seccomp policy, at its
+ * close_range()) dumps that memory where it is dumpable, which before
+ * Linux 5.16 killed the server with it.  Elsewhere the spawn's dumpability
+ * plays no part. */
+static int spawn_closes(int was)
+{
+#if defined(SPAWN_CLOSEFROM_GLIBC)
+  return was >= 0 && closefrom_action_runs();
+#else
+  (void)was;
+# if defined(SPAWN_CLOEXEC_DEFAULT) || defined(SPAWN_CLOSEFROM)
+  return 1;
+# else
+  return 0;
+# endif
+#endif
+}
+
 int child_spawn_closes_fds(void)
 {
-#if defined(SPAWN_CLOEXEC_DEFAULT)
-  return 1;
-#elif defined(SPAWN_CLOSEFROM_GLIBC)
-  return closefrom_action_runs();
-#elif defined(SPAWN_CLOSEFROM)
-  return 1;
-#else
-  return 0;
-#endif
+  return spawn_closes(spawn_saved_dumpable());
 }
 
 #if defined(__linux__) && defined(SYS_getdents64)
@@ -247,26 +284,27 @@ static char **child_environ(char *entry)
   return env;
 }
 
-/** posix_spawn(), with this process not dumpable while it runs (Linux).
- * posix_spawn() on Linux (glibc, musl) runs its child in this process's
- * memory until the exec (CLONE_VM | CLONE_VFORK).  A child killed there
- * by a signal that dumps core dumps that memory where it is dumpable, and
- * before Linux 5.16 the dump killed every process that shared it: the
- * server.  Such a kill is a seccomp policy's at a call it does not allow
- * (dumping core since Linux 4.11), such as the close_range() of glibc's
- * closefrom action.  Memory that is not dumpable is not dumped, on any
- * kernel, so the child ends alone; its exec gives it a dumpability of its
- * own.  Where the dumpability cannot be read, or is a value prctl()
- * cannot set back (2: a set-user-ID ircd, or one with file capabilities,
- * where fs.suid_dumpable is 2), it is left as it is.  One spawn at a
- * time: from the server's main thread (include/child_spawn.h). */
-static int spawn_not_dumpable(pid_t *pid, const char *exe,
+/** posix_spawn(), with this process not dumpable while it runs (Linux),
+ * where its dumpability read \a was, 0 or 1 (spawn_saved_dumpable()), the
+ * value put back after.  posix_spawn() on Linux (glibc, musl) runs its
+ * child in this process's memory until the exec (CLONE_VM | CLONE_VFORK).
+ * A child killed there by a signal that dumps core dumps that memory
+ * where it is dumpable, and before Linux 5.16 the dump killed every
+ * process that shared it: the server.  Such a kill is a seccomp policy's
+ * at a call it does not allow (dumping core since Linux 4.11), such as
+ * the close_range() of glibc's closefrom action.  Memory that is not
+ * dumpable is not dumped, on any kernel, so the child ends alone; its
+ * exec gives it a dumpability of its own.  With \a was -1 (it cannot be
+ * read, or is 2, which prctl() cannot set back) it is left as it is, and
+ * the spawn has added no closefrom action (spawn_closes()).  One spawn at
+ * a time: from the server's main thread (include/child_spawn.h). */
+static int spawn_not_dumpable(int was, pid_t *pid, const char *exe,
                               const posix_spawn_file_actions_t *fa,
                               const posix_spawnattr_t *attr,
                               char *const argv[], char *const env[])
 {
 #if defined(__linux__) && defined(PR_SET_DUMPABLE)
-  int was = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), err, e;
+  int err, e;
 
   if (was == 0 || was == 1) {
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -277,6 +315,7 @@ static int spawn_not_dumpable(pid_t *pid, const char *exe,
     return err;
   }
 #endif
+  (void)was;
   return posix_spawn(pid, exe, fa, attr, argv, env);
 }
 
@@ -291,7 +330,7 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
   char entry[sizeof(CHILD_SPAWN_ENV) + 24];
   char **env = NULL;
   int src[3], copy[3] = { -1, -1, -1 };
-  int err, i, have_attr = 0, have_fa = 0;
+  int err, i, was, have_attr = 0, have_fa = 0;
 
 #ifdef SPAWN_CLOEXEC_DEFAULT
   flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
@@ -299,6 +338,8 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
   src[0] = fd0;
   src[1] = fd1;
   src[2] = fd2;
+  /* Read once: the closefrom action and the dumpability both go by it. */
+  was = spawn_saved_dumpable();
 
   /* Every signal to its default: one the server ignores (SIGPIPE) would
    * survive the exec.  sigfillset() names SIGKILL and SIGSTOP as well,
@@ -335,8 +376,9 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
   }
 #ifdef SPAWN_CLOSEFROM
   /* After the dup2s, which read some of what it closes.  Left out where
-   * it might fail the spawn: the child closes them itself. */
-  if (child_spawn_closes_fds()
+   * it might fail the spawn, or run in a child sharing the server's
+   * memory while that is dumpable: the child closes them itself. */
+  if (spawn_closes(was)
       && (err = posix_spawn_file_actions_addclosefrom_np(&fa, 3)) != 0)
     goto out;
 #endif
@@ -346,7 +388,7 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
     err = ENOMEM;
     goto out;
   }
-  err = spawn_not_dumpable(pid, exe, &fa, &attr, argv, env);
+  err = spawn_not_dumpable(was, pid, exe, &fa, &attr, argv, env);
 
 out:
   free(env);
