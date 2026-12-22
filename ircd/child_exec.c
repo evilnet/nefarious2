@@ -7,6 +7,7 @@
 #include "config.h"
 
 #include "child_exec.h"
+#include "child_spawn.h"
 
 #include <signal.h>
 #include <string.h>
@@ -22,29 +23,10 @@
 #define NSIG 65
 #endif
 
-/* Close every descriptor from \a from up.  One close() per number up to
- * the hard limit costs the server a blocked loop in proportion to it (300
- * ms and more at 524288); closefrom() or Linux's close_range() is one
- * call.  The BSDs and Solaris are named here as well as tested for: a
- * configure that was not regenerated does not define HAVE_CLOSEFROM. */
+/* Close every descriptor from \a from up (child_spawn.c). */
 static void close_from(int from)
 {
-#if defined(HAVE_CLOSEFROM) || defined(__FreeBSD__) || defined(__OpenBSD__) \
-    || defined(__NetBSD__) || defined(__DragonFly__) || defined(__sun)
-  closefrom(from);
-#else
-  int fd, max;
-
-#if defined(__linux__) && defined(SYS_close_range)
-  if (syscall(SYS_close_range, (unsigned)from, ~0U, 0U) == 0)
-    return;
-#endif
-  max = (int)sysconf(_SC_OPEN_MAX);
-  if (max < 0 || max > 1048576)
-    max = 1048576;
-  for (fd = from; fd < max; fd++)
-    close(fd);
-#endif
+  child_close_from(from);
 }
 
 void child_exec_prepare(int keep_upto_fd)

@@ -169,6 +169,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_git_cmocka \
 	gitsync_proto_cmocka \
 	gitsync_child_cmocka \
+	child_spawn_cmocka \
 	gitsync_sched_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
@@ -341,6 +342,8 @@ DEP_SRC = \
 	gitsync_git_cmocka.c \
 	gitsync_proto_cmocka.c \
 	gitsync_child_cmocka.c \
+	child_spawn_cmocka.c \
+	child_probe.c \
 	gitsync_origin.c \
 	gitsync_sched_cmocka.c \
 	send_label_cmocka.c \
@@ -844,12 +847,45 @@ sasl_turn_cmocka: $(SASL_TURN_CMOCKA_OBJS)
 # conf_precheck tests - the REHASH precheck, a fresh "ircd -k" run on the
 # configuration before the running one is discarded; a shell script
 # stands in for the binary.  Standalone.
-CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o child_exec_test.o
-child_exec_test.o: ../child_exec.c ../../include/child_exec.h
+CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o child_exec_test.o child_spawn_test.o
+child_exec_test.o: ../child_exec.c ../../include/child_exec.h ../../include/child_spawn.h
 	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../child_exec.c
 
 conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CONF_PRECHECK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# child_spawn tests - a child of the server started with posix_spawn
+# (../child_spawn.c).  Each case runs child_probe, a test program built
+# here beside the suite and never installed: it calls child_after_exec()
+# and reports what it then holds.  child_spawn_noclose_test.o is the same
+# module built with CHILD_SPAWN_TEST_NO_CLOSEFROM, its names suffixed
+# _noclose so the suite links both: its spawn closes no descriptor and
+# its child_after_exec() closes them, as where the C library has no
+# closefrom action (child_probe_noclose is built with it).  Standalone.
+child_spawn_test.o: ../child_spawn.c ../../include/child_spawn.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../child_spawn.c
+
+CHILD_SPAWN_NOCLOSE = -DCHILD_SPAWN_TEST_NO_CLOSEFROM \
+	-Dchild_spawn=child_spawn_noclose \
+	-Dchild_after_exec=child_after_exec_noclose \
+	-Dchild_close_from=child_close_from_noclose
+
+child_spawn_noclose_test.o: ../child_spawn.c ../../include/child_spawn.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${CHILD_SPAWN_NOCLOSE} -c -o $@ ../child_spawn.c
+
+child_probe_noclose.o: ${srcdir}/child_probe.c ../../include/child_spawn.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${CHILD_SPAWN_NOCLOSE} -c -o $@ ${srcdir}/child_probe.c
+
+CHILD_PROBES = child_probe child_probe_noclose
+
+child_probe: child_probe.o child_spawn_test.o
+	${CC} -o $@ $(LDFLAGS) child_probe.o child_spawn_test.o
+
+child_probe_noclose: child_probe_noclose.o child_spawn_noclose_test.o
+	${CC} -o $@ $(LDFLAGS) child_probe_noclose.o child_spawn_noclose_test.o
+
+CHILD_SPAWN_CMOCKA_OBJS = child_spawn_cmocka.o child_spawn_test.o child_spawn_noclose_test.o
+child_spawn_cmocka: $(CHILD_SPAWN_CMOCKA_OBJS) $(CHILD_PROBES)
+	${CC} -o $@ $(LDFLAGS) $(CHILD_SPAWN_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # cap_offer tests - which capabilities CAP LS offers and which CAP REQ
 # entries are refused (cap_offered(), cap_req_refused(), capab.h; pure)
 CAP_OFFER_CMOCKA_OBJS = cap_offer_cmocka.o
@@ -1727,7 +1763,7 @@ gitsync_spawn_test.o: ../gitsync_spawn.c ../../include/gitsync_spawn.h ../../inc
 gitsync_child_cmocka.o: ${srcdir}/gitsync_child_cmocka.c ${srcdir}/gitsync_origin.h
 	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -DIRCD_BINARY='"../ircd"' -c -o $@ ${srcdir}/gitsync_child_cmocka.c
 
-GITSYNC_CHILD_CMOCKA_OBJS = gitsync_child_cmocka.o gitsync_origin.o gitsync_spawn_test.o child_exec_test.o gitsync_proto_test.o gitsync_git_test.o gitsync_content_test.o
+GITSYNC_CHILD_CMOCKA_OBJS = gitsync_child_cmocka.o gitsync_origin.o gitsync_spawn_test.o child_exec_test.o child_spawn_test.o gitsync_proto_test.o gitsync_git_test.o gitsync_content_test.o
 gitsync_child_cmocka: $(GITSYNC_CHILD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_CHILD_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
 
@@ -1905,7 +1941,7 @@ distclean: clean
 	rm -f Makefile
 
 clean:
-	rm -f core *.o *.d *.log ${TESTPROGS} ${CMOCKA_TESTPROGS}
+	rm -f core *.o *.d *.log ${TESTPROGS} ${CMOCKA_TESTPROGS} ${CHILD_PROBES}
 
 -include *.d
 

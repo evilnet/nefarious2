@@ -21,6 +21,10 @@ history_cmocka
 dnsbl_cmocka
 ircd_match_cmocka
 
+# Test helper programs (child_spawn_cmocka runs them)
+child_probe
+child_probe_noclose
+
 *.log
 *.o
 *.d
