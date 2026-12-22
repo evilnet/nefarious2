@@ -449,24 +449,88 @@ static void waiters_queued_become_running(void **state)
 
 /* ---- a result whose configuration changed while it ran ---- */
 
+#define URL "git@git.example:net/lines.git"
+#define FP "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8"
+
 static void result_dropped_on_config_change(void **state)
 {
-  const char *url = "git@git.example:net/lines.git";
+  const struct gss_conf was = { URL, "main", "", "", "" };
+  struct gss_conf now = was;
 
   (void)state;
-  assert_null(gss_config_changed(url, "main", url, "main"));
-  assert_string_equal(gss_config_changed(url, "main",
-                                         "git@git.example:net/other.git",
-                                         "main"),
+  assert_null(gss_config_changed(&was, &now));
+  now.url = "git@git.example:net/other.git";
+  assert_string_equal(gss_config_changed(&was, &now),
                       "the configuration changed during the sync; not "
                       "applied");
-  assert_string_equal(gss_config_changed(url, "main", url, "test"),
-                      GSS_CONFIG_CHANGED);
+  now = was;
+  now.branch = "test";
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
   /* Emptied since: changed too. */
-  assert_string_equal(gss_config_changed(url, "main", "", "main"),
-                      GSS_CONFIG_CHANGED);
-  assert_string_equal(gss_config_changed(url, "main", NULL, "main"),
-                      GSS_CONFIG_CHANGED);
+  now = was;
+  now.url = "";
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
+  now.url = NULL;
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
+  /* NULL reads as "". */
+  now = was;
+  now.host_fp = now.ca_file = now.cert_tag = NULL;
+  assert_null(gss_config_changed(&was, &now));
+}
+
+/* What the remote is trusted by changed while the sync ran: what it
+ * fetched (and the host key it trusted on first use) is not applied. */
+static void result_dropped_on_trust_change(void **state)
+{
+  const struct gss_conf was = { URL, "main", "", "", "" };
+  const struct gss_conf pinned = { URL, "main", FP, "", "" };
+  struct gss_conf now = was;
+
+  (void)state;
+  /* No pin when it started; pinned since (the key it was shown may not
+   * be that one). */
+  now.host_fp = FP;
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
+  /* Pinned when it started; another pin, or none, since. */
+  now = pinned;
+  assert_null(gss_config_changed(&pinned, &now));
+  now.host_fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  assert_string_equal(gss_config_changed(&pinned, &now), GSS_CONFIG_CHANGED);
+  now.host_fp = "";
+  assert_string_equal(gss_config_changed(&pinned, &now), GSS_CONFIG_CHANGED);
+  /* GITSYNC_CA_FILE set or changed since. */
+  now = was;
+  now.ca_file = "ssl/ca.pem";
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
+  /* GITSYNC_CERT_TAG set or changed since. */
+  now = was;
+  now.cert_tag = "ircd-cert";
+  assert_string_equal(gss_config_changed(&was, &now), GSS_CONFIG_CHANGED);
+}
+
+/* ---- text from the sync process ---- */
+
+/* Everything the process says is partly the remote's: a CR, a LF or any
+ * other control byte in it would end an IRC line and start another. */
+static void untrusted_text_is_sanitized(void **state)
+{
+  char s[64];
+  char hi[] = "caf\xc3\xa9 \xe2\x9c\x93";
+
+  (void)state;
+  strcpy(s, "bad\r\nPRIVMSG #x :hi");
+  gss_sanitize(s);
+  assert_string_equal(s, "bad  PRIVMSG #x :hi");
+  strcpy(s, "\x01\x02\t\x1b[1m\x1f\x7f!");
+  gss_sanitize(s);
+  assert_string_equal(s, "    [1m  !");
+  /* Bytes of 0x80 and above (UTF-8) and printable ASCII are kept. */
+  gss_sanitize(hi);
+  assert_string_equal(hi, "caf\xc3\xa9 \xe2\x9c\x93");
+  strcpy(s, "");
+  gss_sanitize(s);
+  assert_string_equal(s, "");
+  gss_sanitize(NULL);
 }
 
 /* ---- where a sync was ---- */
@@ -527,6 +591,8 @@ int main(void)
     cmocka_unit_test(waiter_list_holds_eight),
     cmocka_unit_test(waiters_queued_become_running),
     cmocka_unit_test(result_dropped_on_config_change),
+    cmocka_unit_test(result_dropped_on_trust_change),
+    cmocka_unit_test(untrusted_text_is_sanitized),
     cmocka_unit_test(timeout_text_names_the_phase),
   };
 

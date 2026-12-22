@@ -160,14 +160,30 @@ gss_waiters_take(struct gss_waiters *to, struct gss_waiters *from)
   from->count = 0;
 }
 
+#define GSS_STR(s) ((s) ? (s) : "")
+
 const char *
-gss_config_changed(const char *req_url, const char *req_branch,
-                   const char *url, const char *branch)
+gss_config_changed(const struct gss_conf *was, const struct gss_conf *now)
 {
-  if (strcmp(req_url ? req_url : "", url ? url : "")
-      || strcmp(req_branch ? req_branch : "", branch ? branch : ""))
+  if (strcmp(GSS_STR(was->url), GSS_STR(now->url))
+      || strcmp(GSS_STR(was->branch), GSS_STR(now->branch))
+      || strcmp(GSS_STR(was->host_fp), GSS_STR(now->host_fp))
+      || strcmp(GSS_STR(was->ca_file), GSS_STR(now->ca_file))
+      || strcmp(GSS_STR(was->cert_tag), GSS_STR(now->cert_tag)))
     return GSS_CONFIG_CHANGED;
   return NULL;
+}
+
+void
+gss_sanitize(char *s)
+{
+  unsigned char *p;
+
+  if (!s)
+    return;
+  for (p = (unsigned char *) s; *p; p++)
+    if (*p < 0x20 || *p == 0x7f)
+      *p = ' ';
 }
 
 void

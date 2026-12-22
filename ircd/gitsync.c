@@ -1329,6 +1329,32 @@ gitsync_req_set(char *field, size_t size, const char *value,
   return 0;
 }
 
+/** What a sync started now would be fetched under: the remote, the
+ * branch, and what the remote is trusted by.  The request is filled from
+ * it (gitsync_fill_req()), and a result is applied only while it is still
+ * what its request carried (gitsync_apply_result()): the server serves
+ * while a sync runs, so any of it can be SET meanwhile. */
+static void
+gitsync_conf_now(struct gss_conf *c)
+{
+  const char *branch = feature_str(FEAT_GITSYNC_BRANCH);
+  const char *fp = gitsync_get_host_fingerprint(NULL, 0);
+  const char *ca = feature_str(FEAT_GITSYNC_CA_FILE);
+#ifdef USE_SSL
+  const char *cert_tag = feature_str(FEAT_GITSYNC_CERT_TAG);
+#endif
+
+  c->url = feature_str(FEAT_GITSYNC_REPOSITORY);
+  c->branch = (branch && *branch) ? branch : "master";
+  c->host_fp = fp ? fp : "";
+  c->ca_file = ca ? ca : "";
+#ifdef USE_SSL
+  c->cert_tag = cert_tag ? cert_tag : "";
+#else
+  c->cert_tag = "";
+#endif
+}
+
 /** The request for the git half, from the configuration as it is now.
  * @param[out] req The request.
  * @param repo_url GITSYNC_REPOSITORY.
@@ -1339,12 +1365,9 @@ static int
 gitsync_fill_req(struct gitsync_req *req, const char *repo_url,
                  const char *branch, const char *repo_path)
 {
-  const char *trusted_fp = gitsync_get_host_fingerprint(NULL, 0);
-  const char *ca = feature_str(FEAT_GITSYNC_CA_FILE);
-#ifdef USE_SSL
-  const char *cert_tag = feature_str(FEAT_GITSYNC_CERT_TAG);
-#endif
+  struct gss_conf now;
 
+  gitsync_conf_now(&now);
   memset(req, 0, sizeof(*req));
   if (gitsync_req_set(req->repo_url, sizeof(req->repo_url), repo_url,
                       "GITSYNC_REPOSITORY")
@@ -1354,17 +1377,13 @@ gitsync_fill_req(struct gitsync_req *req, const char *repo_url,
                          "GITSYNC_LOCAL_PATH")
       || gitsync_req_set(req->ssh_key, sizeof(req->ssh_key),
                          gitsync_ssh_key(repo_url), "The SSH key's path")
-      || gitsync_req_set(req->host_fp, sizeof(req->host_fp),
-                         trusted_fp ? trusted_fp : "",
+      || gitsync_req_set(req->host_fp, sizeof(req->host_fp), now.host_fp,
                          "GITSYNC_HOST_FINGERPRINT")
-      || gitsync_req_set(req->ca_file, sizeof(req->ca_file),
-                         ca ? ca : "", "GITSYNC_CA_FILE"))
+      || gitsync_req_set(req->ca_file, sizeof(req->ca_file), now.ca_file,
+                         "GITSYNC_CA_FILE")
+      || gitsync_req_set(req->cert_tag, sizeof(req->cert_tag), now.cert_tag,
+                         "GITSYNC_CERT_TAG"))
     return -1;
-#ifdef USE_SSL
-  if (gitsync_req_set(req->cert_tag, sizeof(req->cert_tag),
-                      cert_tag ? cert_tag : "", "GITSYNC_CERT_TAG"))
-    return -1;
-#endif
   req->connect_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_CONNECT_TIMEOUT);
   req->io_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_TIMEOUT);
   req->deadline_s = gss_deadline_clamp(feature_int(FEAT_GITSYNC_DEADLINE));
@@ -1637,6 +1656,34 @@ gitsync_rec_phase(void *ctx, const char *phase, const char *where)
   (void)ctx;
   ircd_strncpy(gitsync_cur_phase, phase, sizeof(gitsync_cur_phase));
   ircd_strncpy(gitsync_cur_where, where, sizeof(gitsync_cur_where));
+  gss_sanitize(gitsync_cur_phase);    /* the sync process's: untrusted */
+  gss_sanitize(gitsync_cur_where);
+}
+
+/** A "note" record: said as the git half said it inline, once every
+ * control byte in it is a space -- the text is partly the remote's (an
+ * error it sent), and a CR or LF in it would start a line of its own on
+ * IRC and in the log. */
+static void
+gitsync_rec_note(void *ctx, enum gitsync_note_level level, int tell_opers,
+                 const char *text)
+{
+  static char buf[GITSYNC_LINE_MAX + 1];
+
+  ircd_strncpy(buf, text, sizeof(buf));
+  gss_sanitize(buf);
+  gitsync_replay_note(ctx, level, tell_opers, buf);
+}
+
+/** The result's texts, sanitized as a note's are: the error, the host
+ * and fingerprint seen, the commit (written into GitSync's file too). */
+static void
+gitsync_res_sanitize(struct gitsync_res *res)
+{
+  gss_sanitize(res->error);
+  gss_sanitize(res->commit);
+  gss_sanitize(res->seen_host);
+  gss_sanitize(res->seen_fp);
 }
 
 /** A "proto" record: the binary speaks another protocol. */
@@ -1657,7 +1704,7 @@ static void
 gitsync_rec_read(int to_end)
 {
   static const struct gitsync_sink sink = {
-    gitsync_rec_phase, gitsync_replay_note, gitsync_rec_proto, NULL
+    gitsync_rec_phase, gitsync_rec_note, gitsync_rec_proto, NULL
   };
   static char buf[4096];
   int i, limit = to_end ? 1024 : 16;
@@ -1786,18 +1833,25 @@ gitsync_child_error(char *buf, size_t len)
 static enum GitsyncStatus
 gitsync_apply_result(const struct gitsync_req *req, struct gitsync_res *res)
 {
-  const char *branch = feature_str(FEAT_GITSYNC_BRANCH);
+  struct gss_conf was, now;
   const char *changed;
   enum GitsyncStatus status = (enum GitsyncStatus) res->status;
   char *content = NULL;
   size_t len = 0;
 
-  /* Fetched from a repository or branch no longer configured: nothing of
-   * it is applied.  A host key it trusted on first use is not kept (it is
-   * a remote the server no longer syncs from); a mismatch is still said. */
-  changed = gss_config_changed(req->repo_url, req->branch,
-                               feature_str(FEAT_GITSYNC_REPOSITORY),
-                               (branch && *branch) ? branch : "master");
+  /* Fetched under a configuration that has changed since -- another
+   * repository or branch, or another trust in the remote: a fingerprint
+   * pinned, changed or reset, another GITSYNC_CA_FILE or GITSYNC_CERT_TAG
+   * -- nothing of it is applied, and a host key it trusted on first use
+   * is not kept (the key it was shown was judged by what no longer
+   * holds).  A mismatch is still said. */
+  was.url = req->repo_url;
+  was.branch = req->branch;
+  was.host_fp = req->host_fp;
+  was.ca_file = req->ca_file;
+  was.cert_tag = req->cert_tag;
+  gitsync_conf_now(&now);
+  changed = gss_config_changed(&was, &now);
   if (!changed || res->hostkey != GSH_TRUSTED_NEW)
     gitsync_host_key_seen(res, req->host_fp);
   if (changed) {
@@ -1921,8 +1975,10 @@ gitsync_done_callback(struct Event *ev)
                  "ended without a result", sizeof(gitsync_stats.last_error));
     gitsync_failed(GITSYNC_CHILD_ERROR);
     status = GITSYNC_CHILD_ERROR;
-  } else
+  } else {
+    gitsync_res_sanitize(&res);
     status = gitsync_apply_result(&gitsync_cur_req, &res);
+  }
   gitsync_git_res_free(&res);
   gitsync_parser_free(gitsync_parser);
   gitsync_parser = NULL;

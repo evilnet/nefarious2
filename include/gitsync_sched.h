@@ -105,14 +105,32 @@ extern void gss_waiters_tell(struct gss_waiters *l,
  * \a from is empty after. */
 extern void gss_waiters_take(struct gss_waiters *to, struct gss_waiters *from);
 
-/** Why a result is dropped when its repository or branch changed while
+/** Why a result is dropped when what it was fetched under changed while
  * the sync ran. */
 #define GSS_CONFIG_CHANGED "the configuration changed during the sync; not applied"
-/** A result fetched for \a req_url / \a req_branch, the configuration
- * now \a url / \a branch (NULL as ""): NULL when they are the same, else
- * GSS_CONFIG_CHANGED. */
-extern const char *gss_config_changed(const char *req_url, const char *req_branch,
-                                      const char *url, const char *branch);
+/** What a sync was fetched under, or what the configuration says now:
+ * the remote and the branch, and what the remote is trusted by -- the
+ * host fingerprint a request carries (GITSYNC_HOST_FINGERPRINT, else the
+ * one trusted on first use this run), GITSYNC_CA_FILE and
+ * GITSYNC_CERT_TAG.  NULL reads as "". */
+struct gss_conf {
+  const char *url;
+  const char *branch;
+  const char *host_fp;
+  const char *ca_file;
+  const char *cert_tag;
+};
+/** A result fetched under \a was, the configuration now \a now: NULL
+ * when every field is the same, else GSS_CONFIG_CHANGED (nothing of it is
+ * applied, and no host key it trusted on first use is kept). */
+extern const char *gss_config_changed(const struct gss_conf *was,
+                                      const struct gss_conf *now);
+
+/** Text from the sync process -- partly the remote's: libgit2's and the
+ * remote's errors, the host name -- made safe for an IRC line and a log
+ * line: every byte below 0x20, and 0x7f, replaced by a space, in place.
+ * NULL is left alone. */
+extern void gss_sanitize(char *s);
 
 /** Where a sync is, from the last phase its process reported (NULL or
  * "" before the first) and the remote's "host:port" (\a where; "" when
