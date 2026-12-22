@@ -334,17 +334,6 @@ gitsync_get_repo_path(char *buf, size_t bufsize)
   return buf;
 }
 
-/** Check if directory exists
- * @param path Path to check
- * @return 1 if exists and is directory, 0 otherwise
- */
-static int
-dir_exists(const char *path)
-{
-  struct stat st;
-  return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
-}
-
 /** Open the regular file \a rel of the checkout \a checkout (resolved)
  * for reading: it must resolve (realpath()) to a path inside the checkout
  * -- an untracked symbolic link put in place of a file or directory on the
@@ -2297,14 +2286,6 @@ void
 gitsync_forget_applied(void)
 {
   gitsync_last_content_hash[0] = '\0';
-}
-
-/** @return Non-zero while a sync runs: its process, or its result being
- * applied (its rehash among it). */
-int
-gitsync_busy(void)
-{
-  return gitsync_sched.state != GSS_IDLE;
 }
 
 /** @return Non-zero while a sync's result is being applied: from the end

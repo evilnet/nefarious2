@@ -121,11 +121,6 @@ void gitsync_forget_applied(void)
   nforgets++;
 }
 
-int gitsync_busy(void)
-{
-  return s_running || s_applying;
-}
-
 int gitsync_applying(void)
 {
   return s_applying;

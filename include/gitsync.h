@@ -75,10 +75,6 @@ extern const char *gitsync_conf_file(void);
 /** Forget the hash of the content applied last: the next sync writes. */
 extern void gitsync_forget_applied(void);
 
-/** Non-zero while a sync runs: its process, or its result being applied
- * (its rehash among it). */
-extern int gitsync_busy(void);
-
 /** Non-zero while a sync's result is being applied: from the end of its
  * process until its completion has run (its rehash among it). */
 extern int gitsync_applying(void);
