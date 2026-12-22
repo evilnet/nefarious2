@@ -51,6 +51,7 @@
  * closes nothing, child_after_exec() does. */
 extern int child_spawn_noclose(pid_t *pid, const char *exe,
                                char *const argv[], int fd0, int fd1, int fd2);
+extern const int child_spawn_closes_fds_noclose;
 
 typedef int (*spawn_fn)(pid_t *, const char *, char *const [], int, int, int);
 
@@ -219,8 +220,8 @@ static int raise_core(struct rlimit *rl)
   rl->rlim_cur = rl->rlim_max;
   assert_int_equal(0, setrlimit(RLIMIT_CORE, rl));
   if (rl->rlim_cur == 0) {
-    print_message("    the hard core limit is 0 here: this case cannot "
-                  "tell a child that sets 0 from one that keeps it\n");
+    print_message("    the hard core limit is 0 here: a child that sets 0 "
+                  "cannot be told from one that keeps it\n");
     return -1;
   }
   return 0;
@@ -374,8 +375,9 @@ static int teardown(void **state)
 /* Tests                                                               */
 /* ------------------------------------------------------------------ */
 
-/* The decoy (setup) is open without close-on-exec: the spawn itself
- * closes it, before the probe's first statement. */
+/* The decoy (setup) is open without close-on-exec.  Where the spawn
+ * closes descriptors, it is gone before the probe's first statement;
+ * everywhere, it is gone once child_after_exec() returns. */
 static void only_fds_0_to_2(void **state)
 {
   char out[4096];
@@ -384,7 +386,11 @@ static void only_fds_0_to_2(void **state)
   (void)state;
   assert_int_equal(0, run_spawned(child_spawn, probe, NULL, out, sizeof(out), &st));
   expect_report(out, st);
-  assert_string_equal("0 1 2", field(out, "fds_at_start"));
+  if (child_spawn_closes_fds)
+    assert_string_equal("0 1 2", field(out, "fds_at_start"));
+  else
+    print_message("    this build's spawn closes no descriptor: "
+                  "child_after_exec() closes them (the fallback)\n");
   assert_string_equal("0 1 2", field(out, "fds"));
 }
 
@@ -472,7 +478,8 @@ static void no_core_file(void **state)
   int st;
 
   (void)state;
-  raise_core(&rl);
+  if (raise_core(&rl) < 0)
+    skip();
   assert_int_equal(0, run_spawned(child_spawn, probe, NULL, out, sizeof(out), &st));
   expect_report(out, st);
   assert_string_equal("0", field(out, "core_soft"));
@@ -529,19 +536,23 @@ static void by_hand_changes_nothing(void **state)
   const char *exes[2];
   struct rlimit rl;
   char out[4096], soft[32], hard[32];
-  int st, i;
+  int st, i, core_told;
 
   (void)state;
   exes[0] = probe;
   exes[1] = probe_noclose;
-  raise_core(&rl);
+  /* With a hard limit of 0 an unchanged limit cannot be told from a
+   * child that set 0: the core lines are not checked then. */
+  core_told = raise_core(&rl) == 0;
   rlim_text(rl.rlim_cur, soft, sizeof(soft));
   rlim_text(rl.rlim_max, hard, sizeof(hard));
   for (i = 0; i < 2; i++) {
     run_by_hand(exes[i], NULL, out, sizeof(out), &st);
     expect_report(out, st);
-    assert_string_equal(soft, field(out, "core_soft"));
-    assert_string_equal(hard, field(out, "core_hard"));
+    if (core_told) {
+      assert_string_equal(soft, field(out, "core_soft"));
+      assert_string_equal(hard, field(out, "core_hard"));
+    }
     assert_string_equal(field(out, "fds_at_start"), field(out, "fds"));
     assert_true(list_has(field(out, "fds"), decoy));
 #ifdef __linux__
@@ -681,6 +692,7 @@ static void fallback_closes_fds(void **state)
   int st;
 
   (void)state;
+  assert_int_equal(0, child_spawn_closes_fds_noclose);
   assert_int_equal(0, run_spawned(child_spawn_noclose, probe_noclose, NULL,
                                   out, sizeof(out), &st));
   expect_report(out, st);

@@ -33,6 +33,12 @@
 extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
                        int fd0, int fd1, int fd2);
 
+/** How this build keeps the server's descriptors out of a child: 1 when
+ * child_spawn() closes them itself, so the child holds only 0, 1 and 2
+ * from its first statement; 0 when the C library cannot and
+ * child_after_exec() closes them. */
+extern const int child_spawn_closes_fds;
+
 /** The first statement of each of the server's child modes.  With
  * CHILD_SPAWN_ENV set (a child_spawn() child): no core file (both
  * RLIMIT_CORE limits 0), every descriptor above 2 closed where the spawn

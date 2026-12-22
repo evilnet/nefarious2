@@ -51,6 +51,9 @@ extern char **environ;
 #endif
 #if !defined(SPAWN_CLOSEFROM) && !defined(SPAWN_CLOEXEC_DEFAULT)
 # define CHILD_CLOSES_FDS 1
+const int child_spawn_closes_fds = 0;
+#else
+const int child_spawn_closes_fds = 1;
 #endif
 
 /* One close() per number up to the hard limit costs a blocked loop in

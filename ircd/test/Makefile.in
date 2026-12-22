@@ -867,7 +867,8 @@ child_spawn_test.o: ../child_spawn.c ../../include/child_spawn.h
 CHILD_SPAWN_NOCLOSE = -DCHILD_SPAWN_TEST_NO_CLOSEFROM \
 	-Dchild_spawn=child_spawn_noclose \
 	-Dchild_after_exec=child_after_exec_noclose \
-	-Dchild_close_from=child_close_from_noclose
+	-Dchild_close_from=child_close_from_noclose \
+	-Dchild_spawn_closes_fds=child_spawn_closes_fds_noclose
 
 child_spawn_noclose_test.o: ../child_spawn.c ../../include/child_spawn.h
 	${CC} ${CFLAGS} ${CPPFLAGS} ${CHILD_SPAWN_NOCLOSE} -c -o $@ ../child_spawn.c
