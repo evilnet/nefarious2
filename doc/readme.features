@@ -935,9 +935,16 @@ removes the "*.lock" files under <checkout>/.git (a regular file or a
 symbolic link, the link itself) and the "<checkout>.clone-*" directories
 the server's user owns, and nothing else.  It follows no symbolic link, at
 any depth, and leaves alone a "<checkout>.clone-*" entry that is not a
-directory or that another user owns.  A repair that cannot remove
-something fails that sync ("cannot repair <checkout> after a sync that did
-not finish"; the log says what stayed), and the next sync repairs again.
+directory or that another user owns.  The log says what it removed ("the
+repair removed the lock file <path>", "... the clone directory <path>").
+A lock file it cannot remove or look at, or a directory under .git it
+cannot read, fails that sync before the fetch ("cannot repair <checkout>:
+a lock file under its .git may stay"; the log says which, and tells the
+operators), and the next sync repairs again: the fetch would fail on such
+a lock anyway.  A clone directory it cannot remove, or a parent of the
+checkout it cannot open or list (one the server's user can only search),
+does not fail the sync: it is a WARNING in the log only, naming the path
+and the error, and the sync goes on (a first clone picks a fresh name).
 
 Natively on Linux the sync process runs the server's own running image
 (/proc/self/exe), so it is always the server's build, whatever happened to
