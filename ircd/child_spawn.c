@@ -69,7 +69,9 @@ extern char **environ;
  * kills a process at a call it does not allow, without close_range(),
  * would kill the server at every spawn.  There the action is left out
  * and the child closes the descriptors itself after its exec.  Asked at
- * each spawn, not once: the server may chroot after it starts. */
+ * each spawn, not once: the server may chroot after it starts.  Asked
+ * while the server is not dumpable (spawn_not_dumpable()): a process
+ * opens its own /proc/self/fd whatever its dumpability. */
 static int closefrom_action_runs(void)
 {
   int fd;
@@ -81,16 +83,11 @@ static int closefrom_action_runs(void)
 }
 #endif
 
-/** The server's dumpability, read once for each spawn: 0 or 1, which
- * spawn_not_dumpable() sets to 0 for the length of posix_spawn() and puts
- * back, or -1 where the spawn leaves it alone: where prctl() cannot read
- * it, where it is 2 (a set-user-ID ircd, or one with file capabilities,
- * where fs.suid_dumpable is 2), which prctl() cannot set back, and off
- * Linux.  That one value decides both whether the server is made not
- * dumpable and whether glibc's closefrom action is added (spawn_closes()),
- * so the two cannot disagree.  Read at each spawn, and set and put back
- * at each one that can: a seccomp policy that kills a process at prctl(),
- * or at these options of it, kills the server at each spawn. */
+/** The server's dumpability as read now: 0 or 1, the values prctl() can
+ * set back, or -1: where prctl() cannot read it, where it is 2 (a
+ * set-user-ID ircd, or one with file capabilities, where
+ * fs.suid_dumpable is 2), which prctl() cannot set back, and off
+ * Linux. */
 static int spawn_saved_dumpable(void)
 {
 #if defined(__linux__) && defined(PR_SET_DUMPABLE)
@@ -102,15 +99,63 @@ static int spawn_saved_dumpable(void)
   return -1;
 }
 
-/** Whether a spawn whose dumpability read \a was (spawn_saved_dumpable())
- * has the C library close the server's other descriptors.  With glibc's
- * closefrom action only where it is sure to run (closefrom_action_runs())
- * and the server is not dumpable while it runs (\a was 0 or 1): glibc
- * runs the action in a child that shares the server's memory until the
- * exec, and a child killed there (by a seccomp policy, at its
+/** Make the server not dumpable for a spawn (Linux), until
+ * spawn_dumpable_again() puts the value back.  posix_spawn() on Linux
+ * (glibc, musl) runs its child in this process's memory until the exec
+ * (CLONE_VM | CLONE_VFORK).  A child killed there by a signal that dumps
+ * core dumps that memory where it is dumpable, and before Linux 5.16 the
+ * dump killed every process that shared it: the server.  Such a kill is
+ * a seccomp policy's at a call it does not allow (dumping core since
+ * Linux 4.11), such as the close_range() of glibc's closefrom action.
+ * Memory that is not dumpable is not dumped, on any kernel, so the child
+ * ends alone; its exec gives it a dumpability of its own.  The server is
+ * not dumpable from before child_spawn() builds the spawn's attributes,
+ * file actions and environment copy until posix_spawn() has returned:
+ * microseconds, in the server's main thread, one spawn at a time
+ * (include/child_spawn.h); not for the child's life.  The value read is
+ * the one decision: the closefrom action is added only where it was set
+ * (spawn_closes()), so the action never runs in a child of a dumpable
+ * server.  Read and set at each spawn: a seccomp policy that kills a
+ * process at prctl(), or at these options of it, kills the server at each
+ * spawn.
+ * @return the value to put back, 0 or 1, or -1 where the dumpability is
+ * left as it is and nothing is to be put back: spawn_saved_dumpable()
+ * gave -1, or the set to 0 failed */
+static int spawn_not_dumpable(void)
+{
+  int was = spawn_saved_dumpable();
+
+#if defined(__linux__) && defined(PR_SET_DUMPABLE)
+  if (was >= 0 && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+    was = -1;
+#endif
+  return was;
+}
+
+/** Put back the dumpability spawn_not_dumpable() saved in \a was (-1:
+ * nothing to put back).  errno is kept. */
+static void spawn_dumpable_again(int was)
+{
+#if defined(__linux__) && defined(PR_SET_DUMPABLE)
+  int e = errno;
+
+  if (was >= 0)
+    prctl(PR_SET_DUMPABLE, was, 0, 0, 0);
+  errno = e;
+#else
+  (void)was;
+#endif
+}
+
+/** Whether a spawn whose server is not dumpable where \a was is 0 or 1
+ * (spawn_not_dumpable()) has the C library close the server's other
+ * descriptors.  With glibc's closefrom action only where it is sure to
+ * run (closefrom_action_runs()) and the server is not dumpable while it
+ * runs: glibc runs the action in a child that shares the server's memory
+ * until the exec, and a child killed there (by a seccomp policy, at its
  * close_range()) dumps that memory where it is dumpable, which before
- * Linux 5.16 killed the server with it.  Elsewhere the spawn's dumpability
- * plays no part. */
+ * Linux 5.16 killed the server with it.  Elsewhere the spawn's
+ * dumpability plays no part. */
 static int spawn_closes(int was)
 {
 #if defined(SPAWN_CLOSEFROM_GLIBC)
@@ -125,6 +170,8 @@ static int spawn_closes(int was)
 #endif
 }
 
+/* From a read of the dumpability alone: whether a spawn will be able to
+ * set it to 0 is known only when it tries. */
 int child_spawn_closes_fds(void)
 {
   return spawn_closes(spawn_saved_dumpable());
@@ -284,41 +331,6 @@ static char **child_environ(char *entry)
   return env;
 }
 
-/** posix_spawn(), with this process not dumpable while it runs (Linux),
- * where its dumpability read \a was, 0 or 1 (spawn_saved_dumpable()), the
- * value put back after.  posix_spawn() on Linux (glibc, musl) runs its
- * child in this process's memory until the exec (CLONE_VM | CLONE_VFORK).
- * A child killed there by a signal that dumps core dumps that memory
- * where it is dumpable, and before Linux 5.16 the dump killed every
- * process that shared it: the server.  Such a kill is a seccomp policy's
- * at a call it does not allow (dumping core since Linux 4.11), such as
- * the close_range() of glibc's closefrom action.  Memory that is not
- * dumpable is not dumped, on any kernel, so the child ends alone; its
- * exec gives it a dumpability of its own.  With \a was -1 (it cannot be
- * read, or is 2, which prctl() cannot set back) it is left as it is, and
- * the spawn has added no closefrom action (spawn_closes()).  One spawn at
- * a time: from the server's main thread (include/child_spawn.h). */
-static int spawn_not_dumpable(int was, pid_t *pid, const char *exe,
-                              const posix_spawn_file_actions_t *fa,
-                              const posix_spawnattr_t *attr,
-                              char *const argv[], char *const env[])
-{
-#if defined(__linux__) && defined(PR_SET_DUMPABLE)
-  int err, e;
-
-  if (was == 0 || was == 1) {
-    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-    err = posix_spawn(pid, exe, fa, attr, argv, env);
-    e = errno;
-    prctl(PR_SET_DUMPABLE, was, 0, 0, 0);
-    errno = e;
-    return err;
-  }
-#endif
-  (void)was;
-  return posix_spawn(pid, exe, fa, attr, argv, env);
-}
-
 int child_spawn(pid_t *pid, const char *exe, char *const argv[],
                 int fd0, int fd1, int fd2)
 {
@@ -338,8 +350,10 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
   src[0] = fd0;
   src[1] = fd1;
   src[2] = fd2;
-  /* Read once: the closefrom action and the dumpability both go by it. */
-  was = spawn_saved_dumpable();
+  /* Not dumpable from here until it is put back below out: (Linux),
+   * where its value can be set and put back; the closefrom action goes
+   * by whether it was set.  Every way out passes there. */
+  was = spawn_not_dumpable();
 
   /* Every signal to its default: one the server ignores (SIGPIPE) would
    * survive the exec.  sigfillset() names SIGKILL and SIGSTOP as well,
@@ -388,9 +402,10 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
     err = ENOMEM;
     goto out;
   }
-  err = spawn_not_dumpable(was, pid, exe, &fa, &attr, argv, env);
+  err = posix_spawn(pid, exe, &fa, &attr, argv, env);
 
 out:
+  spawn_dumpable_again(was);
   free(env);
   for (i = 0; i < 3; i++)
     if (copy[i] >= 0)

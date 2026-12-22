@@ -27,23 +27,26 @@
  * CHILD_SPAWN_ENV set to the server's pid.  Its cost does not grow with
  * the server's memory, except where posix_spawn() runs as a fork():
  * glibc before 2.24, and under valgrind.  On Linux the server is not
- * dumpable for the length of the posix_spawn() call (not for the child's
- * life), so that a child killed before its exec (by a seccomp policy,
- * say) ends alone, on every kernel: glibc runs it in the server's memory
- * until then, and before Linux 5.16 its core dump killed the server with
- * it.  The server's dumpability is as it was once this returns.  Where it
- * cannot be read, or is 2, which prctl() cannot set back, it is left
- * alone, and the spawn leaves the closing of the server's descriptors to
- * the child (child_spawn_closes_fds() 0).  The server calls prctl() for
- * this at each spawn: a seccomp policy that kills a process at prctl(),
- * or at some of its options, kills the server at each spawn.  Call it
+ * dumpable while this builds the spawn's attributes, file actions and
+ * environment copy and runs posix_spawn() (microseconds, in the main
+ * thread; not for the child's life), so that a child killed before its
+ * exec (by a seccomp policy, say) ends alone, on every kernel: glibc runs
+ * it in the server's memory until then, and before Linux 5.16 its core
+ * dump killed the server with it.  The server's dumpability is as it was
+ * once this returns, on every way out.  Where it cannot be read, is 2,
+ * which prctl() cannot set back, or cannot be set to 0, it is left alone,
+ * and the spawn leaves the closing of the server's descriptors to the
+ * child.  The server calls prctl() for this at each spawn: a seccomp
+ * policy that kills a process at prctl(), or at some of its options,
+ * kills the server at each spawn.  Call it
  * from the server's main thread: on Linux the child is killed when the
  * thread that started it exits (PR_SET_PDEATHSIG is per thread), not only
  * the process.  The child is not reaped here.  A C library that cannot
  * report an exec failure here shows it as exit status 127.
  * @return 0 with \a *pid set, or -1 with errno: posix_spawn()'s error
  * (ENOENT for a missing \a exe on glibc), or a failure building the
- * attributes or the environment.  Nothing is left open either way. */
+ * attributes, the file actions (EBADF for a descriptor that can be none)
+ * or the environment.  Nothing is left open either way. */
 extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
                        int fd0, int fd1, int fd2);
 
@@ -55,12 +58,13 @@ extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
  * glibc lists where its close_range() fails, never asked by a
  * close_range() of the server's own; and the server's dumpability is 0
  * or 1, which the spawn sets to 0 while the action runs in a child
- * sharing its memory, and puts back).  child_spawn() decides it the same
- * way at each spawn, from the one read of the dumpability that also
- * decides whether the server is made not dumpable.  0 where
- * child_after_exec() is the first to close them: where the C library has
- * no way to, and on glibc without /proc or where the dumpability is 2 or
- * cannot be read. */
+ * sharing its memory, and puts back).  0 where child_after_exec() is the
+ * first to close them: where the C library has no way to, and on glibc
+ * without /proc or where the dumpability is 2 or cannot be read.  This
+ * reads the dumpability and does not set it, so it cannot know of a set
+ * to 0 that fails: child_spawn() decides at each spawn by its own set,
+ * and leaves the action out where that fails, also where this answered
+ * 1. */
 extern int child_spawn_closes_fds(void);
 
 /** The first statement of each of the server's child modes.  With

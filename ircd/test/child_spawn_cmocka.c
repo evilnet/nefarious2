@@ -23,12 +23,13 @@
  * seccomp policy that kills a process at close_range() does not kill the
  * server at a spawn, with /proc mounted or not, and kills the child
  * before the probe's report (Linux); the server is not dumpable while
- * posix_spawn() runs, so a child killed before its exec dumps no core,
- * and the server is as dumpable as before once the spawn returns, also
- * after a failed one; where its dumpability cannot be read, or is a
- * value prctl() cannot set back, the spawn leaves it alone and adds no
- * closefrom action, and the child closes the server's descriptors itself
- * (Linux); and the spawn's cost does not grow with the server's memory.
+ * the spawn runs, so a child killed before its exec dumps no core, and
+ * the server is as dumpable as before once the spawn returns, also after
+ * one that failed in posix_spawn() or before it; where its dumpability
+ * cannot be read, is a value prctl() cannot set back, or cannot be set,
+ * the spawn leaves it alone and adds no closefrom action, and the child
+ * closes the server's descriptors itself (Linux); and the spawn's cost
+ * does not grow with the server's memory.
  *
  * The probes must be built first (the suite's make target builds them):
  * the suite fails, not skips, when one is missing.
@@ -746,20 +747,22 @@ static void missing_binary_fails(void **state)
 }
 
 /* What dumpable_kept_across_spawn's process between tells it, per spawn
- * (the probe, a missing binary). */
+ * (the probe, a missing binary, a descriptor that is none). */
 struct kept {
   int set;                      /* it holds the value the case gave */
-  int r[2], err[2];             /* child_spawn() */
-  int st[2];                    /* the child's status, where one started */
-  int after[2];                 /* PR_GET_DUMPABLE once child_spawn() returned */
+  int r[3], err[3];             /* child_spawn() */
+  int st[3];                    /* the child's status, where one started */
+  int after[3];                 /* PR_GET_DUMPABLE once child_spawn() returned */
 };
 
 /* Once child_spawn() returns, the server is as dumpable as it was before
- * (Linux; that it is not while posix_spawn() runs is
+ * (Linux; that it is not during the spawn is
  * killed_before_exec_dumps_no_core's): after a spawn that started its
- * child and after one that failed, from 1 (a server started by hand) and
- * from 0, and the failure is still posix_spawn()'s.  A process between
- * (the server here) is given each value first. */
+ * child, after one that posix_spawn() failed, and after one that failed
+ * before it, building its file actions (a descriptor -1 for 2: EBADF),
+ * from 1 (a server started by hand) and from 0, and each failure is still
+ * its own.  A process between (the server here) is given each value
+ * first. */
 static void dumpable_kept_across_spawn(void **state)
 {
 #ifdef __linux__
@@ -784,10 +787,11 @@ static void dumpable_kept_across_spawn(void **state)
       snprintf(nope, sizeof(nope), "%s/no-such-binary", probe_dir);
       rep.set = nul >= 0 && prctl(PR_SET_DUMPABLE, from, 0, 0, 0) == 0
         && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == from;
-      for (i = 0; i < 2 && rep.set; i++) {
-        argv[0] = i ? nope : probe;
+      for (i = 0; i < 3 && rep.set; i++) {
+        argv[0] = i == 1 ? nope : probe;
         argv[1] = NULL;
-        rep.r[i] = child_spawn(&pid, argv[0], argv, nul, nul, 2);
+        rep.r[i] = child_spawn(&pid, argv[0], argv, nul, nul,
+                               i == 2 ? -1 : 2);
         rep.err[i] = errno;
         rep.after[i] = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
         rep.st[i] = -1;
@@ -810,7 +814,9 @@ static void dumpable_kept_across_spawn(void **state)
     close(resp[0]);
     assert_true(rep.set);
     print_message("    from %d: dumpable %d after a spawn, %d after a failed "
-                  "one\n", from, rep.after[0], rep.after[1]);
+                  "one, %d after one failed before posix_spawn() (%s)\n",
+                  from, rep.after[0], rep.after[1], rep.after[2],
+                  rep.r[2] < 0 ? strerror(rep.err[2]) : "it started");
     assert_int_equal(0, rep.r[0]);
     assert_true(WIFEXITED(rep.st[0]));
     assert_int_equal(0, WEXITSTATUS(rep.st[0]));
@@ -825,6 +831,9 @@ static void dumpable_kept_across_spawn(void **state)
       assert_int_equal(127, WEXITSTATUS(rep.st[1]));
     }
     assert_int_equal(from, rep.after[1]);
+    assert_int_equal(-1, rep.r[2]);
+    assert_int_equal(EBADF, rep.err[2]);
+    assert_int_equal(from, rep.after[2]);
   }
 #else
   (void)state;
@@ -940,11 +949,12 @@ static int filter_fd_aids(unsigned int close_range_ret, int no_proc)
 
 #ifdef HAVE_PRCTL_FILTER
 /** In this process and whatever it starts: prctl(PR_GET_DUMPABLE) gets
- * \a get_ret, and prctl(PR_SET_DUMPABLE) kills the process.  With
- * SECCOMP_RET_USER_NOTIF the filter has a listener, and whatever holds
- * it answers each PR_GET_DUMPABLE (answer_dumpable()).  @return the
- * listener, 0 without one, or -1 when the kernel takes no such filter */
-static int filter_dumpable(unsigned int get_ret)
+ * \a get_ret, and prctl(PR_SET_DUMPABLE) \a set_ret (FILTER_KILLS: it
+ * kills the process).  With SECCOMP_RET_USER_NOTIF for \a get_ret the
+ * filter has a listener, and whatever holds it answers each
+ * PR_GET_DUMPABLE (answer_dumpable()).  @return the listener, 0 without
+ * one, or -1 when the kernel takes no such filter */
+static int filter_dumpable(unsigned int get_ret, unsigned int set_ret)
 {
   struct sock_filter f[8];
   struct sock_fprog prog;
@@ -959,7 +969,7 @@ static int filter_dumpable(unsigned int get_ret)
   bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, PR_GET_DUMPABLE);
   bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, get_ret);
   bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, PR_SET_DUMPABLE);
-  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, FILTER_KILLS);
+  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, set_ret);
   bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
   prog.len = n;
   prog.filter = f;
@@ -1029,6 +1039,10 @@ static int drain_count(int fd)
 struct untouched {
   int filtered;                 /* the filter is in place */
   int got, got_err;             /* its own PR_GET_DUMPABLE under it */
+  int set, set_err;             /* its own PR_SET_DUMPABLE, where that
+                                 * fails and does not kill */
+  int after;                    /* PR_GET_DUMPABLE once child_spawn()
+                                 * returned */
   int closes;                   /* child_spawn_closes_fds() there */
   int reads;                    /* PR_GET_DUMPABLE calls child_spawn()
                                  * made, -1 where no listener counts */
@@ -1643,32 +1657,42 @@ static void spawn_where_close_range_kills(void **state)
 #endif
 }
 
-/* Where the server cannot learn its dumpability (prctl() fails), or
- * holds a value prctl() cannot set back (2: a set-user-ID ircd, or one
- * with file capabilities, where fs.suid_dumpable is 2), the spawn leaves
- * its dumpability as it is and never sets it, and adds no closefrom
- * action (child_spawn_closes_fds() answers 0): glibc would run it in a
- * child that shares the server's memory, dumpable, so that a policy
- * killing the child there would dump it.  The child closes the server's
- * descriptors itself after its exec, and holds only 0, 1 and 2 once
- * child_after_exec() has run.  The spawn reads the value once, for both
- * the action and the dumpability (counted where another process answers
- * the reads).  A filter in a process between (the server here) fails
- * PR_GET_DUMPABLE, or has another process answer it with 2, and kills at
- * PR_SET_DUMPABLE: the process between lives, and its child runs. */
+/* Where the server cannot learn its dumpability (prctl() fails), holds a
+ * value prctl() cannot set back (2: a set-user-ID ircd, or one with file
+ * capabilities, where fs.suid_dumpable is 2), or cannot set it to 0, the
+ * spawn leaves its dumpability as it is, and adds no closefrom action:
+ * glibc would run it in a child that shares the server's memory,
+ * dumpable, so that a policy killing the child there would dump it.  The
+ * child closes the server's descriptors itself after its exec, and holds
+ * only 0, 1 and 2 once child_after_exec() has run; the server's
+ * dumpability is what it was once the spawn returns.  The spawn reads the
+ * value once (counted where another process answers the reads).
+ * child_spawn_closes_fds() answers 0 for the first two, from a read of
+ * its own, and cannot know of the set that will fail.  A filter in a
+ * process between (the server here, dumpable) fails PR_GET_DUMPABLE, or
+ * has another process answer it with 2, and kills at PR_SET_DUMPABLE; or
+ * it allows PR_GET_DUMPABLE and fails PR_SET_DUMPABLE: the process
+ * between lives, and its child runs. */
 static void dumpable_left_where_it_cannot_be_put_back(void **state)
 {
 #if defined(HAVE_FD_FILTER) && defined(HAVE_PRCTL_FILTER)
   static const struct {
-    unsigned int get_ret;
-    int got;
+    unsigned int get_ret, set_ret;
+    int got;                    /* its own PR_GET_DUMPABLE under it */
+    int predicts;               /* child_spawn_closes_fds() answers as
+                                 * without the filter */
     const char *what;
   } cases[] = {
-    { SECCOMP_RET_ERRNO | EPERM, -1, "PR_GET_DUMPABLE fails" },
+    { SECCOMP_RET_ERRNO | EPERM, FILTER_KILLS, -1, 0,
+      "PR_GET_DUMPABLE fails" },
 #ifdef HAVE_NOTIF_FILTER
-    { SECCOMP_RET_USER_NOTIF, 2, "PR_GET_DUMPABLE answers 2" },
+    { SECCOMP_RET_USER_NOTIF, FILTER_KILLS, 2, 0,
+      "PR_GET_DUMPABLE answers 2" },
 #endif
+    { SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO | EPERM, 1, 1,
+      "PR_SET_DUMPABLE fails" },
   };
+  int closes_here = child_spawn_closes_fds();
   size_t i;
 
   (void)state;
@@ -1694,10 +1718,12 @@ static void dumpable_left_where_it_cannot_be_put_back(void **state)
       close(outp[0]);
       close(resp[0]);
       rep.reads = -1;
-      /* A kill at PR_SET_DUMPABLE leaves no core file. */
-      if (nul >= 0 && setrlimit(RLIMIT_CORE, &no_core) == 0
+      /* Dumpable, as a server is; a kill at PR_SET_DUMPABLE leaves no
+       * core file. */
+      if (nul >= 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
+          && setrlimit(RLIMIT_CORE, &no_core) == 0
           && pipe(tally) == 0 && fcntl(tally[0], F_SETFL, O_NONBLOCK) == 0)
-        lfd = filter_dumpable(cases[i].get_ret);
+        lfd = filter_dumpable(cases[i].get_ret, cases[i].set_ret);
 #ifdef HAVE_NOTIF_FILTER
       if (lfd > 0) {
         pid_t self = getpid();
@@ -1713,6 +1739,11 @@ static void dumpable_left_where_it_cannot_be_put_back(void **state)
         errno = 0;
         rep.got = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
         rep.got_err = errno;
+        if (cases[i].set_ret != FILTER_KILLS) {
+          errno = 0;
+          rep.set = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+          rep.set_err = errno;
+        }
         rep.closes = child_spawn_closes_fds();
 #ifdef HAVE_NOTIF_FILTER
         drain_count(tally[0]);
@@ -1723,6 +1754,7 @@ static void dumpable_left_where_it_cannot_be_put_back(void **state)
         if (sup > 0)
           rep.reads = drain_count(tally[0]);
 #endif
+        rep.after = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
         rep.st = -1;
         if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
           rep.st = -1;
@@ -1760,25 +1792,32 @@ static void dumpable_left_where_it_cannot_be_put_back(void **state)
         skip();
       continue;
     }
-    print_message("    %s: its own PR_GET_DUMPABLE %d; the spawn %s, "
-                  "closed %s", cases[i].what, rep.got,
-                  rep.r == 0 ? "started its child" : strerror(rep.err),
-                  rep.closes ? "them" : "nothing");
+    print_message("    %s: its own PR_GET_DUMPABLE %d; "
+                  "child_spawn_closes_fds() %d; the spawn %s",
+                  cases[i].what, rep.got, rep.closes,
+                  rep.r == 0 ? "started its child" : strerror(rep.err));
     if (rep.reads >= 0)
       print_message(", read the value %d time(s)", rep.reads);
     print_message("; the child held \"%s\" at its start, \"%s\" after "
-                  "child_after_exec()\n", field(out, "fds_at_start"),
-                  field(out, "fds"));
+                  "child_after_exec(); PR_GET_DUMPABLE %d after\n",
+                  field(out, "fds_at_start"), field(out, "fds"), rep.after);
     assert_int_equal(cases[i].got, rep.got);
     if (cases[i].got < 0)
       assert_int_equal(EPERM, rep.got_err);
+    if (cases[i].set_ret != FILTER_KILLS) {
+      assert_int_equal(-1, rep.set);
+      assert_int_equal(EPERM, rep.set_err);
+    }
     assert_int_equal(0, rep.r);
     expect_report(out, rep.st);
-    assert_int_equal(0, rep.closes);
+    /* It answers from a read of its own: a set that will fail it cannot
+     * know. */
+    assert_int_equal(cases[i].predicts ? closes_here : 0, rep.closes);
     assert_true(list_has(field(out, "fds_at_start"), decoy));
     assert_string_equal("0 1 2", field(out, "fds"));
     if (rep.reads >= 0)
       assert_int_equal(1, rep.reads);
+    assert_int_equal(cases[i].got, rep.after);
   }
 #else
   (void)state;
