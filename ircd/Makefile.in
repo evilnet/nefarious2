@@ -123,6 +123,7 @@ IRCD_SRC = \
 	gitsync_child.c \
 	gitsync_git.c \
 	gitsync_proto.c \
+	gitsync_sched.c \
 	gitsync_spawn.c \
 	gitsync_timer.c \
 	hash.c \

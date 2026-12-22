@@ -471,9 +471,10 @@ int mo_gitsync(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
 
     sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :Triggering GitSync...", sptr);
-    /* gitsync_trigger sends its own success/failure messages.  The new
-     * configuration can K-line the oper who asked: CPTR_KILLED then. */
-    return gitsync_trigger(cptr, sptr, 1);
+    /* The sync runs in a process of its own; the oper is told its result
+     * once it is applied, from the event loop (gitsync.c). */
+    gitsync_trigger(cptr, sptr, 1);
+    return 0;
   } else if (is_status) {
     const struct GitsyncStats *stats = gitsync_get_stats();
     char timebuf[64];
@@ -498,6 +499,16 @@ int mo_gitsync(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       } else {
         sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :  Host key: (not established)",
                       sptr);
+      }
+
+      /* A sync's process running now: for how long, and where it is */
+      {
+        char phase[300];
+        int secs = gitsync_running_for(phase, sizeof(phase));
+
+        if (secs >= 0)
+          sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :  Running: %d s, %s",
+                        sptr, secs, phase);
       }
     } else {
       sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync Status: Disabled", sptr);
@@ -781,17 +792,10 @@ int ms_gitsync(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       return 0;
     }
 
-    /* cptr is the server link, which a K-line never matches; handed to
-     * the rehash as ms_rehash does. */
-    if (gitsync_trigger(cptr, sptr, 1) == CPTR_KILLED)
-      return CPTR_KILLED;
-
-    if (IsOper(sptr)) {
-      const struct GitsyncStats *stats = gitsync_get_stats();
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync on %s: %s (commit %.8s)",
-                    sptr, cli_name(&me), gitsync_status_str(stats->last_status),
-                    stats->last_commit);
-    }
+    /* The sync runs in a process of its own.  The oper is told its
+     * result, and "GitSync on <server>: <status> (commit <id>)", once it
+     * is applied (gitsync.c). */
+    gitsync_trigger(cptr, sptr, 1);
   } else if (ircd_strcmp(action, "status") == 0) {
     if (IsOper(sptr)) {
       const struct GitsyncStats *stats = gitsync_get_stats();

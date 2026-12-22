@@ -26,17 +26,23 @@
 #include "gitsync.h"
 #include "gitsync_content.h"
 #include "gitsync_git.h"
+#include "gitsync_proto.h"
+#include "gitsync_sched.h"
+#include "gitsync_spawn.h"
 #include "client.h"
+#include "conf_precheck.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
+#include "ircd_signal.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "msg.h"
 #include "numeric.h"
+#include "numnicks.h"
 #include "s_conf.h"
 #include "s_debug.h"
 #include "s_misc.h"
@@ -46,13 +52,14 @@
 #include "ssl.h"
 #endif
 
-#include <git2.h>
 #include <openssl/err.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -75,9 +82,6 @@ GITSYNC_GSR_CHECK(GSR_SSH_ERROR, GITSYNC_SSH_ERROR);
 /** Global gitsync statistics */
 static struct GitsyncStats gitsync_stats;
 
-/** libgit2 initialized flag */
-static int git_initialized = 0;
-
 /** Runtime storage for TOFU host fingerprint */
 static char gitsync_runtime_fingerprint[128];
 static char gitsync_runtime_host[256];
@@ -93,7 +97,9 @@ static const char *status_strings[] = {
   "SSH authentication error",
   "Validation error",
   "Apply error",
-  "Content refused, waiting for a change"
+  "Content refused, waiting for a change",
+  "Timeout",
+  "Sync process error"
 };
 
 /** Validate a file path contains only safe characters.
@@ -524,8 +530,85 @@ static char gitsync_last_content_file[512];
  * and rehashed with it. */
 static int gitsync_applied;
 
-/** Non-zero while gitsync_trigger() runs a sync. */
-static int gitsync_running;
+/** The one sync that can run at a time, as gitsync_sched.c sees it:
+ * IDLE, RUNNING (its process is alive), APPLYING (the result is applied,
+ * inline). */
+static struct gss gitsync_sched;
+
+/** The sync's process and the server's ends of its pipes; pid 0 when
+ * there is none, or once it is reaped (gitsync_kill() is never aimed at
+ * a number the kernel may have given to another process), and -1 for a
+ * descriptor that is closed. */
+static struct gitsync_proc gitsync_proc = { 0, -1, -1 };
+
+/** The binary a sync runs (conf_precheck_binary(), chosen at startup as
+ * for the REHASH check). */
+static const char *gitsync_exe;
+
+/** The process's record pipe in the event engine, and whether it is
+ * registered there. */
+static struct Socket gitsync_rec_sock;
+static int gitsync_rec_on;
+
+/** The records read so far; gitsync_rec_state is 0 while more are
+ * wanted, 1 once the stream is over ("end" or "proto"), -1 when it was
+ * malformed (what follows is ignored). */
+static struct gitsync_parser *gitsync_parser;
+static int gitsync_rec_state;
+
+/** What a "proto" record said: the binary is another protocol's. */
+static int gitsync_their_proto;
+
+/** The process's wait status once reaped; gitsync_status_lost when it
+ * could not be had (reaped by another waitpid()). */
+static int gitsync_exit_status;
+static int gitsync_status_lost;
+
+/** The request could not be written whole (the child then refuses the
+ * cut request). */
+static int gitsync_req_short;
+
+/** The running sync's request (for the result: the host key judged,
+ * the configuration it was made for), whether it was forced, whether an
+ * oper asked for it, when it started, and the last phase it reported. */
+static struct gitsync_req gitsync_cur_req;
+static int gitsync_cur_force;
+static int gitsync_cur_asked;
+static time_t gitsync_cur_start;
+static char gitsync_cur_phase[32];
+static char gitsync_cur_where[256];
+
+/** Whether an oper asked for the queued sync. */
+static int gitsync_q_asked;
+
+/** Why the server killed the running sync, and what it is told as. */
+static enum {
+  GITSYNC_KILL_DEADLINE,        /**< GITSYNC_DEADLINE passed */
+  GITSYNC_KILL_OFF,             /**< GITSYNC_ENABLE turned off */
+  GITSYNC_KILL_UNWATCHED        /**< its pipe could not be watched */
+} gitsync_kill_why;
+static char gitsync_kill_text[300];
+
+/** The deadline; the reap that is polled for while the pipe has ended
+ * and no SIGCHLD has come; the completion, run from the event loop. */
+static struct Timer gitsync_deadline_timer;
+static struct Timer gitsync_reap_timer;
+static struct Timer gitsync_done_timer;
+
+/** APPLY or DROP: how the running sync ended (gitsync_sched.c). */
+static enum gss_act gitsync_outcome;
+
+/** The opers told the running sync's result, and those waiting for the
+ * queued one's. */
+static struct gss_waiters gitsync_waiters;
+static struct gss_waiters gitsync_q_waiters;
+
+/** What the running sync's opers are told when it ends ("" for
+ * nothing), as the oper who asked was told when the sync ran inline. */
+static char gitsync_told[512];
+
+/** Set by gitsync_shutdown(): the server is going down. */
+static int gitsync_dying;
 
 /** Open \a path for writing a file only the server's user may read:
  * created 0600, and an existing one truncated and made 0600 (fchmod, so
@@ -558,17 +641,15 @@ gitsync_open_private(const char *path)
  * @param content Configuration content
  * @param len Content length
  * @param force Non-zero to apply content refused before as well.
- * @param cptr The connection whose line asked for the sync (&me for the
- *   timer), handed to rehash() as m_rehash does: the new configuration
- *   can K-line it.
- * @param[out] killed Set to CPTR_KILLED when a rehash exited \a cptr;
- *   nothing may touch it then.
+ * The rehash runs from the event loop (the sync's completion), with no
+ * connection on its stack: it is handed &me, as a SIGHUP's is.  Its
+ * K-line pass can exit the oper who asked for the sync, who is then not
+ * told the result (gitsync_waiter_tell()).
  * @return GITSYNC_OK on success (or unchanged content), GITSYNC_REFUSED
  *   for content refused before and not forced, an error code otherwise
  */
 static enum GitsyncStatus
-gitsync_apply(const char *content, size_t len, int force,
-              struct Client *cptr, int *killed)
+gitsync_apply(const char *content, size_t len, int force)
 {
   const char *conf_file;
   FILE *fp;
@@ -660,11 +741,8 @@ gitsync_apply(const char *content, size_t len, int force,
                        "GitSync: Wrote %zu bytes to %s (commit %.8s), rehashing",
                        len, conf_file, gitsync_stats.last_commit);
 
-  /* Trigger a rehash to load the new configuration.  Its K-line pass can
-   * exit the oper who asked (cptr): it says so only when told which
-   * connection that is. */
-  if (rehash(cptr, 0) == CPTR_KILLED)
-    *killed = CPTR_KILLED;
+  /* Trigger a rehash to load the new configuration. */
+  rehash(&me, 0);
 
   /* The rehash was abandoned before it discarded anything: the running
    * configuration is the one from before it.  Put the file back; the next
@@ -710,10 +788,8 @@ gitsync_apply(const char *content, size_t len, int force,
      * when there was none (an include of it then reads as empty). */
     if (had_backup ? 0 == rename(bak_file, conf_file)
                    : 0 == unlink(conf_file)) {
-      /* Rehash again with restored config (never handing it a cptr the
-       * first one exited) */
-      if (rehash(*killed ? &me : cptr, 0) == CPTR_KILLED)
-        *killed = CPTR_KILLED;
+      /* Rehash again with restored config */
+      rehash(&me, 0);
       if (!conf_get_error_flag()) {
         /* Clean without the content: the content is what failed.  Not
          * written and rehashed again by every periodic sync. */
@@ -1107,10 +1183,12 @@ gitsync_init(void)
 {
   memset(&gitsync_stats, 0, sizeof(gitsync_stats));
 
-  if (!git_initialized) {
-    git_libgit2_init();
-    git_initialized = 1;
-  }
+  /* The server never runs libgit2 itself: every sync runs in a process
+   * of its own (gitsync_child.c), the binary chosen as the REHASH check
+   * chooses its own -- the running image, or the file the server was
+   * started as when that is another (under valgrind) -- and a request of
+   * another protocol refused by a binary replaced on disk since. */
+  gitsync_exe = conf_precheck_binary("/proc/self/exe", SPATH);
 }
 
 /** Feature \a feat, in seconds, as libgit2's milliseconds: 0 (the system
@@ -1289,209 +1367,80 @@ gitsync_fill_req(struct gitsync_req *req, const char *repo_url,
 #endif
   req->connect_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_CONNECT_TIMEOUT);
   req->io_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_TIMEOUT);
-  req->deadline_s = 0;          /* in-process: no backstop of its own */
-  req->repair = 0;
+  req->deadline_s = gss_deadline_clamp(feature_int(FEAT_GITSYNC_DEADLINE));
+  req->repair = gitsync_sched.repair_next;   /* the last sync was killed */
   return 0;
 }
 
-/** Run a sync.
- * @param cptr The connection whose line asked for it (&me for the timer).
- * @param sptr The oper who asked (NULL for the timer), told how it went.
- * @param force Sync even if the interval has not elapsed.
- * @param[out] killed Set to CPTR_KILLED when the sync's rehash exited
- *   \a cptr; nothing may touch it (or \a sptr, the same client then).
- * @return The sync's status.
- */
-static enum GitsyncStatus
-gitsync_run(struct Client *cptr, struct Client *sptr, int force, int *killed)
+/** Say \a fmt to the running sync's opers when it ends (the last thing
+ * said wins), as the oper who asked was told when the sync ran inline. */
+static void
+gitsync_say(const char *fmt, ...)
 {
-  const char *repo_url;
-  const char *branch;
-  char repo_path[1024];
-  struct gitsync_req req;
-  struct gitsync_res res;
-  const struct gitsync_hooks hooks = { NULL, gitsync_replay_note, NULL };
-  char *content = NULL;
-  size_t len = 0;
-  enum GitsyncStatus status = GITSYNC_OK;
-  time_t now = CurrentTime;
-  char local_path[512];
-  const char *why;
-  int interval;
+  va_list vl;
 
-  gitsync_stats.last_attempt = now;
-  gitsync_applied = 0;
-
-  /* Check if enabled */
-  if (!feature_bool(FEAT_GITSYNC_ENABLE)) {
-    gitsync_stats.last_status = GITSYNC_DISABLED;
-    return GITSYNC_DISABLED;
-  }
-
-  /* Check if repository is configured */
-  repo_url = feature_str(FEAT_GITSYNC_REPOSITORY);
-  if (!repo_url || !*repo_url) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "No repository configured");
-    gitsync_stats.last_status = GITSYNC_NO_REPO;
-    return GITSYNC_NO_REPO;
-  }
-
-  /* Check interval (unless forced) */
-  if (!force) {
-    interval = feature_int(FEAT_GITSYNC_INTERVAL);
-    if (gitsync_stats.last_sync > 0 &&
-        (now - gitsync_stats.last_sync) < interval) {
-      /* Not time yet */
-      return GITSYNC_OK;
-    }
-  }
-
-  /* Notify if triggered by oper */
-  if (sptr) {
-    sendto_opmask_butone(0, SNO_OLDSNO,
-                         "GitSync triggered by %s", cli_name(sptr));
-  }
-
-  /* Get paths: the checkout directory, resolved (symbolic links
-   * followed) and judged before anything touches it; everything below
-   * uses the resolved path.  (Between this check and libgit2's use of the
-   * path, a component an attacker could write to could still be swapped
-   * for a link: the parents of GITSYNC_LOCAL_PATH must be the server's.) */
-  gitsync_get_repo_path(local_path, sizeof(local_path));
-  if ((why = gitsync_local_path_check(local_path, repo_path,
-                                      sizeof(repo_path)))) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "GITSYNC_LOCAL_PATH %s %s: refused", local_path, why);
-    gitsync_stats.failures++;
-    gitsync_stats.last_status = GITSYNC_CLONE_ERROR;
-    if (sptr)
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                    sptr, gitsync_stats.last_error);
-    return GITSYNC_CLONE_ERROR;
-  }
-  branch = feature_str(FEAT_GITSYNC_BRANCH);
-  if (!branch || !*branch)
-    branch = "master";
-
-  /* Initialize libgit2 if needed */
-  if (!git_initialized) {
-    git_libgit2_init();
-    git_initialized = 1;
-  }
-
-  /* The git half (gitsync_git.c): the checkout cloned, or fetched into
-   * and reset, the certificate tag's blob read.  Everything it would read
-   * from the configuration goes in the request. */
-  if (gitsync_fill_req(&req, repo_url, branch, repo_path) != 0) {
-    gitsync_stats.failures++;
-    gitsync_stats.last_status = GITSYNC_CLONE_ERROR;
-    if (sptr)
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                    sptr, gitsync_stats.last_error);
-    return GITSYNC_CLONE_ERROR;
-  }
-  status = (enum GitsyncStatus) gitsync_git_sync(&req, &hooks, &res);
-  gitsync_host_key_seen(&res, req.host_fp);
-  if (status != GITSYNC_OK) {
-    ircd_strncpy(gitsync_stats.last_error, res.error,
-                 sizeof(gitsync_stats.last_error));
-    gitsync_git_res_free(&res);
-    gitsync_stats.failures++;
-    gitsync_stats.last_status = status;
-    if (sptr) {
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                    sptr, gitsync_stats.last_error);
-    }
-    return status;
-  }
-  if (res.commit[0])
-    ircd_strncpy(gitsync_stats.last_commit, res.commit,
-                 sizeof(gitsync_stats.last_commit));
-  gitsync_stats.stash_entries = res.stash_entries;
-
-  /* Check for certificate update */
-#ifdef USE_SSL
-  {
-    const char *cert_path = feature_str(FEAT_GITSYNC_CERT_PATH);
-    if (req.cert_tag[0]) {
-      gitsync_update_cert(&res, req.cert_tag, force);    /* Legacy blob-tag mode */
-    } else if (cert_path && *cert_path) {
-      gitsync_update_cert_from_file(repo_path, cert_path, force); /* File-based */
-    }
-  }
-#endif
-  gitsync_git_res_free(&res);
-
-  /* Read linesync.data */
-  status = gitsync_read_data(repo_path, &content, &len);
-
-  if (status != GITSYNC_OK) {
-    gitsync_stats.failures++;
-    gitsync_stats.last_status = status;
-    if (sptr) {
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                    sptr, gitsync_stats.last_error);
-    }
-    return status;
-  }
-
-  /* Validate content */
-  if (!gitsync_validate_content(content, len)) {
-    MyFree(content);
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Content validation failed");
-    gitsync_stats.failures++;
-    gitsync_stats.last_status = GITSYNC_VALIDATION_ERROR;
-    if (sptr) {
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: validation error",
-                    sptr);
-    }
-    return GITSYNC_VALIDATION_ERROR;
-  }
-
-  /* Apply configuration */
-  status = gitsync_apply(content, len, force, cptr, killed);
-  MyFree(content);
-  if (*killed && sptr == cptr)
-    sptr = NULL;   /* its own ban exited it: nobody to tell */
-
-  if (status == GITSYNC_REFUSED) {
-    /* The content refused before, unchanged: not a new failure.  The
-     * error that refused it stands in GITSYNC status. */
-    if (sptr)
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: %s", sptr,
-                    gitsync_stats.last_error);
-  } else if (status == GITSYNC_OK) {
-    gitsync_stats.last_sync = now;
-    gitsync_stats.syncs++;
-    gitsync_stats.last_error[0] = '\0';
-    if (sptr) {
-      sendcmdto_one(&me, CMD_NOTICE, sptr,
-                    "%C :GitSync completed successfully (commit %.8s)",
-                    sptr, gitsync_stats.last_commit);
-    }
-  } else {
-    gitsync_stats.failures++;
-    if (sptr) {
-      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                    sptr, gitsync_stats.last_error);
-    }
-  }
-
-  gitsync_stats.last_status = status;
-  return status;
+  va_start(vl, fmt);
+  ircd_vsnprintf(0, gitsync_told, sizeof(gitsync_told), fmt, vl);
+  va_end(vl);
 }
 
-int
-gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
-{
-  int killed = 0;
-  enum GitsyncStatus status;
+/** What a waiter is told: \a text, and for a force routed from another
+ * server the line its handler said after an inline sync. */
+struct gitsync_telling {
+  const char *text;
+  int with_status;
+};
 
-  gitsync_running = 1;
-  status = gitsync_run(cptr, sptr, force, &killed);
-  gitsync_running = 0;
+static void *
+gitsync_waiter_find(void *ctx, const char *numeric)
+{
+  (void)ctx;
+  return findNUser(numeric);
+}
+
+/** Tell \a who (a waiter found again by numeric) a sync's outcome.  The
+ * number may have been given to another client since: only an oper hears
+ * it -- one with the privilege that asked here, any oper for a force
+ * routed from another server (as its handler checked). */
+static void
+gitsync_waiter_tell(void *ctx, void *who, int remote)
+{
+  const struct gitsync_telling *t = ctx;
+  struct Client *acptr = who;
+
+  if (!IsUser(acptr)
+      || (remote ? !IsOper(acptr)
+          : !(MyUser(acptr) && HasPriv(acptr, PRIV_GITSYNC))))
+    return;
+  if (t->text[0])
+    sendcmdto_one(&me, CMD_NOTICE, acptr, "%C :%s", acptr, t->text);
+  if (remote && t->with_status)
+    sendcmdto_one(&me, CMD_NOTICE, acptr, "%C :GitSync on %s: %s (commit %.8s)",
+                  acptr, cli_name(&me),
+                  gitsync_status_str(gitsync_stats.last_status),
+                  gitsync_stats.last_commit);
+}
+
+/** Keep \a sptr, who forced a sync, in \a l to be told its result.
+ * @return As gss_waiter_add(): -1 when it is not kept. */
+static int
+gitsync_wait(struct gss_waiters *l, struct Client *sptr)
+{
+  char numeric[6];
+
+  if (!IsUser(sptr))
+    return -1;
+  ircd_snprintf(0, numeric, sizeof(numeric), "%s%s", NumNick(sptr));
+  return gss_waiter_add(l, numeric, !MyConnect(sptr));
+}
+
+/** A sync has ended with \a status (gitsync_stats holds the rest): its
+ * opers are told, and one nobody asked for says what it did in the log.
+ */
+static void
+gitsync_ended(enum GitsyncStatus status)
+{
+  struct gitsync_telling t;
 
   /* A sync nobody asked for -- the immediate one when GitSync starts or
    * its file was replaced by a placeholder, or a periodic one -- says
@@ -1500,8 +1449,8 @@ gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
    * (operators are told too, as the oper who asks for one is).  Nothing
    * for unchanged content, for content refused before, or when it was
    * not yet time. */
-  if (!sptr) {
-    const char *kind = force ? "Immediate sync" : "Periodic sync";
+  if (!gitsync_cur_asked) {
+    const char *kind = gitsync_cur_force ? "Immediate sync" : "Periodic sync";
 
     if (status == GITSYNC_OK) {
       if (gitsync_applied)
@@ -1517,15 +1466,749 @@ gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
     }
   }
 
-  /* libssh2 runs on OpenSSL's libcrypto and leaves errors on this
-   * thread's queue: it reads an OpenSSH-format key through OpenSSL's PEM
-   * decoder first, which fails ("DECODER routines::unsupported").  A TLS
-   * link's next would-block write then read it as its own SSL_ERROR_SSL
-   * and the link dropped; the periodic sync shares its timer second with
-   * the chathistory purge, whose stall makes that backlog
-   * (ssl_clear_errors() in ssl.c).  Leave nothing behind. */
+  /* The certificate check (OpenSSL) can leave errors on this thread's
+   * queue; a TLS link's next would-block write would read them as its own
+   * SSL_ERROR_SSL and the link drop (ssl_clear_errors() in ssl.c).  Leave
+   * nothing behind.  (libssh2, which did the same when the sync ran here,
+   * now runs in the sync process.) */
   ERR_clear_error();
-  return killed;
+
+  /* The opers who forced it, found again by numeric: one who left, or
+   * whom this sync's own rehash exited, is told nothing. */
+  t.text = gitsync_told;
+  t.with_status = 1;
+  gss_waiters_tell(&gitsync_waiters, gitsync_waiter_find, gitsync_waiter_tell,
+                   &t);
+  gitsync_told[0] = '\0';
+}
+
+/** A sync ended in failure \a status, \a gitsync_stats.last_error set:
+ * counted, and told as an inline sync told it. */
+static void
+gitsync_failed(enum GitsyncStatus status)
+{
+  gitsync_stats.failures++;
+  gitsync_stats.last_status = status;
+  gitsync_say("GitSync failed: %s", gitsync_stats.last_error);
+}
+
+static void gitsync_begin(struct Client *sptr, int force);
+
+/** The result has been applied, or dropped: the next sync may start,
+ * and the forced one queued while this one ran does. */
+static void
+gitsync_next(void)
+{
+  if (gss_applied(&gitsync_sched) != GSA_START_QUEUED)
+    return;
+  /* Its opers are the next sync's. */
+  gss_waiters_take(&gitsync_waiters, &gitsync_q_waiters);
+  gitsync_cur_asked = gitsync_q_asked;
+  gitsync_q_asked = 0;
+  gitsync_begin(NULL, 1);
+}
+
+/** Stop reading the record pipe: out of the event engine (while the
+ * descriptor is still open, so the engine forgets this one and not a
+ * later owner of its number), then closed.  Inside the pipe's own
+ * callback the socket's destroy comes after it returns; the next sync's
+ * socket_add() runs from a timer, after that. */
+static void
+gitsync_rec_close(void)
+{
+  if (gitsync_rec_on) {
+    gitsync_rec_on = 0;
+    socket_del(&gitsync_rec_sock);
+  }
+  if (gitsync_proc.rec_fd >= 0) {
+    close(gitsync_proc.rec_fd);
+    gitsync_proc.rec_fd = -1;
+  }
+}
+
+static void gitsync_done_callback(struct Event *ev);
+static void gitsync_reap_callback(struct Event *ev);
+
+/** Act on what gitsync_sched.c answered to the pipe's end or the reap.
+ * APPLY and DROP: the sync is over; it is completed from the event loop
+ * (gitsync_done_callback()), never from here -- a reap is reported from
+ * inside the server's list of child callbacks, which the next sync's
+ * register_child() changes, and the pipe's end from inside its socket's
+ * callback, which the next sync's socket_add() would reuse.  Otherwise,
+ * once the pipe has ended without a reap, the reap is polled for: the
+ * SIGCHLD may have been lost (the REHASH check waits inline with SIGCHLD
+ * at its default). */
+static void
+gitsync_settled(enum gss_act act)
+{
+  if (act == GSA_APPLY || act == GSA_DROP) {
+    if (t_active(&gitsync_deadline_timer))
+      timer_del(&gitsync_deadline_timer);
+    if (t_active(&gitsync_reap_timer))
+      timer_del(&gitsync_reap_timer);
+    gitsync_outcome = act;
+    /* Inside its own expiry (it never is: kept safe all the same) a
+     * timer is added again without timer_init(), and runs again. */
+    if (gitsync_done_timer.t_header.gh_flags & GEN_MARKED)
+      timer_add(&gitsync_done_timer, gitsync_done_callback, NULL,
+                TT_RELATIVE, 0);
+    else if (!t_active(&gitsync_done_timer))
+      timer_add(timer_init(&gitsync_done_timer), gitsync_done_callback,
+                NULL, TT_RELATIVE, 0);
+    return;
+  }
+  if (gitsync_sched.state == GSS_RUNNING && gitsync_sched.eof
+      && !gitsync_sched.reaped && !t_active(&gitsync_reap_timer))
+    timer_add(timer_init(&gitsync_reap_timer), gitsync_reap_callback, NULL,
+              TT_PERIODIC, 1);
+}
+
+/** The child, reaped by the event loop (register_child()).  The number
+ * is forgotten here, so it is never signalled again. */
+static void
+gitsync_child_reaped(pid_t child, void *datum, int status)
+{
+  (void)datum;
+  if (child <= 0 || child != gitsync_proc.pid)
+    return;
+  gitsync_proc.pid = 0;
+  gitsync_exit_status = status;
+  if (gitsync_dying)
+    return;
+  gitsync_settled(gss_reaped(&gitsync_sched, WIFEXITED(status)
+                             && WEXITSTATUS(status) == 0));
+}
+
+/** Reap the child here (WNOHANG), as the event loop would have: at the
+ * pipe's end, and while polling for it after.  Whichever reaps it, the
+ * other does not: the loop's record of it is dropped here, and the
+ * number forgotten there.
+ * @return What gitsync_sched.c answers (NONE while it still runs). */
+static enum gss_act
+gitsync_try_reap(void)
+{
+  pid_t pid = gitsync_proc.pid, r;
+  int st = 0;
+
+  if (pid <= 0)
+    return GSA_NONE;
+  r = waitpid(pid, &st, WNOHANG);
+  if (r == 0 || (r < 0 && errno == EINTR))
+    return GSA_NONE;
+  unregister_child(pid);
+  gitsync_proc.pid = 0;
+  if (r < 0) {
+    /* Reaped by someone else, unreported: its status is gone. */
+    gitsync_status_lost = 1;
+    st = 0;
+  }
+  gitsync_exit_status = st;
+  return gss_reaped(&gitsync_sched, r > 0 && WIFEXITED(st)
+                    && WEXITSTATUS(st) == 0);
+}
+
+/** Poll for the reap of a child whose pipe has ended. */
+static void
+gitsync_reap_callback(struct Event *ev)
+{
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+  gitsync_settled(gitsync_try_reap());
+}
+
+/** The record pipe has ended: closed, and the reap looked for. */
+static void
+gitsync_rec_ended(void)
+{
+  enum gss_act act;
+
+  gitsync_rec_close();
+  act = gss_eof(&gitsync_sched);
+  if (act == GSA_NONE && !gitsync_sched.reaped)
+    act = gitsync_try_reap();
+  gitsync_settled(act);
+}
+
+/** A "phase" record: where the sync is now (GITSYNC status, the
+ * timeout's text). */
+static void
+gitsync_rec_phase(void *ctx, const char *phase, const char *where)
+{
+  (void)ctx;
+  ircd_strncpy(gitsync_cur_phase, phase, sizeof(gitsync_cur_phase));
+  ircd_strncpy(gitsync_cur_where, where, sizeof(gitsync_cur_where));
+}
+
+/** A "proto" record: the binary speaks another protocol. */
+static void
+gitsync_rec_proto(void *ctx, int proto)
+{
+  (void)ctx;
+  gitsync_their_proto = proto;
+}
+
+/** Read what the child wrote: phases kept, notes said as they come (as
+ * the git half said them inline), the result kept for the completion.
+ * @param to_end The pipe has ended or failed: read all that is left
+ *   (bounded: the writer is gone, so at most the pipe's buffer), then
+ *   close it.  Else at most a few reads per event (the engine calls
+ *   again while more is there), and the end when read() says so. */
+static void
+gitsync_rec_read(int to_end)
+{
+  static const struct gitsync_sink sink = {
+    gitsync_rec_phase, gitsync_replay_note, gitsync_rec_proto, NULL
+  };
+  static char buf[4096];
+  int i, limit = to_end ? 1024 : 16;
+  ssize_t n;
+
+  for (i = 0; i < limit; i++) {
+    n = read(gitsync_proc.rec_fd, buf, sizeof(buf));
+    if (n > 0) {
+      if (gitsync_rec_state == 0)
+        gitsync_rec_state = gitsync_parser_feed(gitsync_parser, buf,
+                                                (size_t) n, &sink);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !to_end)
+      return;
+    break;                      /* the end, or an error: either ends it */
+  }
+  if (i == limit && !to_end)
+    return;                     /* more to read: the engine says when */
+  gitsync_rec_ended();
+}
+
+/** The record pipe's events.  A pipe is not a socket (SS_NOTSOCK): every
+ * engine then reads it as it reads the signal pipe.  An engine that sees
+ * the writer gone reports the end alone, whatever is still unread: it is
+ * read then. */
+static void
+gitsync_rec_callback(struct Event *ev)
+{
+  switch (ev_type(ev)) {
+  case ET_READ:
+    if (gitsync_rec_on)
+      gitsync_rec_read(0);
+    break;
+  case ET_EOF:
+  case ET_ERROR:
+    if (gitsync_rec_on)
+      gitsync_rec_read(1);
+    break;
+  default:                      /* ET_DESTROY: gitsync_rec_close() did it */
+    break;
+  }
+}
+
+/** GITSYNC_DEADLINE has passed: the process's group is killed; nothing
+ * of it is applied, and the next sync repairs the checkout first. */
+static void
+gitsync_deadline_callback(struct Event *ev)
+{
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+  if (gss_deadline(&gitsync_sched) != GSA_KILL)
+    return;
+  gitsync_kill_why = GITSYNC_KILL_DEADLINE;
+  gss_timeout_text(gitsync_kill_text, sizeof(gitsync_kill_text),
+                   gitsync_cur_req.deadline_s, gitsync_cur_phase,
+                   gitsync_cur_where);
+  Debug((DEBUG_INFO, "GitSync: the sync process (pid %d) %s: killed",
+         (int) gitsync_proc.pid, gitsync_kill_text));
+  gitsync_kill(&gitsync_proc);
+  /* Already reaped, its pipe still open (something it started holds the
+   * other end): nothing is left to kill; stop reading it. */
+  if (gitsync_sched.reaped && !gitsync_sched.eof)
+    gitsync_rec_ended();
+}
+
+/** Why the sync process failed, from how it ended and what it wrote, or
+ * NULL when it ran to its end.  Precedence: another protocol's binary,
+ * then a death by a signal (ours never reaches here: a killed sync is
+ * dropped), then the exit status, then the records. */
+static const char *
+gitsync_child_error(char *buf, size_t len)
+{
+  int st = gitsync_exit_status;
+
+  if (gitsync_their_proto) {
+    ircd_snprintf(0, buf, len, "the ircd binary on disk speaks GitSync "
+                  "protocol %d; RESTART to sync", gitsync_their_proto);
+    return buf;
+  }
+  if (!gitsync_status_lost) {
+    if (WIFSIGNALED(st)) {
+      ircd_snprintf(0, buf, len, "the sync process died of signal %d",
+                    WTERMSIG(st));
+      return buf;
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+      switch (WEXITSTATUS(st)) {
+      case 127:
+        ircd_snprintf(0, buf, len, "the sync process could not be "
+                      "started (%s did not run)", gitsync_exe);
+        break;
+      case 65:
+        ircd_snprintf(0, buf, len, "the ircd binary on disk speaks another "
+                      "GitSync protocol; RESTART to sync");
+        break;
+      case 66:
+        ircd_snprintf(0, buf, len, gitsync_req_short
+                      ? "the request could not be written to the sync "
+                        "process whole"
+                      : "the sync process refused its request");
+        break;
+      default:
+        ircd_snprintf(0, buf, len, "the sync process exited with status %d",
+                      WEXITSTATUS(st));
+        break;
+      }
+      return buf;
+    }
+  }
+  if (gitsync_rec_state < 0) {
+    ircd_snprintf(0, buf, len, "the sync process wrote a malformed record");
+    return buf;
+  }
+  return NULL;
+}
+
+/** The apply half: what the sync process found, applied as an inline
+ * sync applied it -- the host key's bookkeeping, the certificate, then
+ * linesync.data read, validated, written and rehashed.
+ * @param req The request the sync ran.
+ * @param res Its result.
+ * @return The sync's status. */
+static enum GitsyncStatus
+gitsync_apply_result(const struct gitsync_req *req, struct gitsync_res *res)
+{
+  const char *branch = feature_str(FEAT_GITSYNC_BRANCH);
+  const char *changed;
+  enum GitsyncStatus status = (enum GitsyncStatus) res->status;
+  char *content = NULL;
+  size_t len = 0;
+
+  /* Fetched from a repository or branch no longer configured: nothing of
+   * it is applied.  A host key it trusted on first use is not kept (it is
+   * a remote the server no longer syncs from); a mismatch is still said. */
+  changed = gss_config_changed(req->repo_url, req->branch,
+                               feature_str(FEAT_GITSYNC_REPOSITORY),
+                               (branch && *branch) ? branch : "master");
+  if (!changed || res->hostkey != GSH_TRUSTED_NEW)
+    gitsync_host_key_seen(res, req->host_fp);
+  if (changed) {
+    ircd_strncpy(gitsync_stats.last_error, changed,
+                 sizeof(gitsync_stats.last_error));
+    gitsync_failed(GITSYNC_APPLY_ERROR);
+    return GITSYNC_APPLY_ERROR;
+  }
+
+  if (status != GITSYNC_OK) {
+    ircd_strncpy(gitsync_stats.last_error, res->error,
+                 sizeof(gitsync_stats.last_error));
+    gitsync_failed(status);
+    return status;
+  }
+  if (res->commit[0])
+    ircd_strncpy(gitsync_stats.last_commit, res->commit,
+                 sizeof(gitsync_stats.last_commit));
+  gitsync_stats.stash_entries = res->stash_entries;
+
+  /* Check for certificate update */
+#ifdef USE_SSL
+  {
+    const char *cert_path = feature_str(FEAT_GITSYNC_CERT_PATH);
+    if (req->cert_tag[0]) {
+      gitsync_update_cert(res, req->cert_tag, gitsync_cur_force);  /* Legacy blob-tag mode */
+    } else if (cert_path && *cert_path) {
+      gitsync_update_cert_from_file(req->repo_path, cert_path,
+                                    gitsync_cur_force);  /* File-based */
+    }
+  }
+#endif
+
+  /* Read linesync.data */
+  status = gitsync_read_data(req->repo_path, &content, &len);
+
+  if (status != GITSYNC_OK) {
+    gitsync_failed(status);
+    return status;
+  }
+
+  /* Validate content */
+  if (!gitsync_validate_content(content, len)) {
+    MyFree(content);
+    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
+                  "Content validation failed");
+    gitsync_stats.failures++;
+    gitsync_stats.last_status = GITSYNC_VALIDATION_ERROR;
+    gitsync_say("GitSync failed: validation error");
+    return GITSYNC_VALIDATION_ERROR;
+  }
+
+  /* Apply configuration */
+  status = gitsync_apply(content, len, gitsync_cur_force);
+  MyFree(content);
+
+  if (status == GITSYNC_REFUSED) {
+    /* The content refused before, unchanged: not a new failure.  The
+     * error that refused it stands in GITSYNC status. */
+    gitsync_say("GitSync: %s", gitsync_stats.last_error);
+  } else if (status == GITSYNC_OK) {
+    gitsync_stats.last_sync = gitsync_cur_start;
+    gitsync_stats.syncs++;
+    gitsync_stats.last_error[0] = '\0';
+    gitsync_say("GitSync completed successfully (commit %.8s)",
+                gitsync_stats.last_commit);
+  } else {
+    gitsync_stats.failures++;
+    gitsync_say("GitSync failed: %s", gitsync_stats.last_error);
+  }
+
+  gitsync_stats.last_status = status;
+  return status;
+}
+
+/** A sync the server killed, ended: nothing of it is applied. */
+static enum GitsyncStatus
+gitsync_dropped(void)
+{
+  switch (gitsync_kill_why) {
+  case GITSYNC_KILL_OFF:
+    ircd_strncpy(gitsync_stats.last_error, "GITSYNC_ENABLE was turned off "
+                 "during the sync: its process was stopped, nothing "
+                 "applied", sizeof(gitsync_stats.last_error));
+    gitsync_stats.last_status = GITSYNC_DISABLED;
+    gitsync_say("GitSync: %s", gitsync_stats.last_error);
+    return GITSYNC_DISABLED;
+  case GITSYNC_KILL_UNWATCHED:
+    ircd_strncpy(gitsync_stats.last_error, gitsync_kill_text,
+                 sizeof(gitsync_stats.last_error));
+    gitsync_failed(GITSYNC_CHILD_ERROR);
+    return GITSYNC_CHILD_ERROR;
+  case GITSYNC_KILL_DEADLINE:
+    break;
+  }
+  ircd_strncpy(gitsync_stats.last_error, gitsync_kill_text,
+               sizeof(gitsync_stats.last_error));
+  gitsync_failed(GITSYNC_TIMEOUT);
+  return GITSYNC_TIMEOUT;
+}
+
+/** The running sync is over (APPLYING): its result applied, or why
+ * there is none said; its opers told; then the next sync, if one is
+ * queued.  From the event loop, with no connection on the stack. */
+static void
+gitsync_done_callback(struct Event *ev)
+{
+  struct gitsync_res res;
+  enum GitsyncStatus status;
+  char why[300];
+  const char *err;
+
+  if (ev_type(ev) != ET_EXPIRE || gitsync_sched.state != GSS_APPLYING)
+    return;
+  memset(&res, 0, sizeof(res));
+  if (gitsync_outcome == GSA_DROP)
+    status = gitsync_dropped();
+  else if ((err = gitsync_child_error(why, sizeof(why)))
+           || gitsync_parser_result(gitsync_parser, &res) != 0) {
+    ircd_strncpy(gitsync_stats.last_error, err ? err : "the sync process "
+                 "ended without a result", sizeof(gitsync_stats.last_error));
+    gitsync_failed(GITSYNC_CHILD_ERROR);
+    status = GITSYNC_CHILD_ERROR;
+  } else
+    status = gitsync_apply_result(&gitsync_cur_req, &res);
+  gitsync_git_res_free(&res);
+  gitsync_parser_free(gitsync_parser);
+  gitsync_parser = NULL;
+  gitsync_ended(status);
+  gitsync_next();
+}
+
+/** Start the sync process for \a req: the request written to it, its
+ * records watched, its reap and its deadline waited for.  From the main
+ * thread only (PR_SET_PDEATHSIG follows the thread that forks).
+ * @return 0 when it runs (whatever happens next comes back through the
+ *   event loop), -1 when it could not start (\a why says why). */
+static int
+gitsync_start_child(struct gitsync_req *req, char *why, size_t whylen)
+{
+  static char buf[GITSYNC_REQ_MAX];
+  struct timespec t0, t1;
+  ssize_t n;
+  int len, off;
+
+  if ((len = gitsync_proto_req_encode(req, buf, sizeof(buf))) < 0) {
+    ircd_snprintf(0, why, whylen, "the request does not fit %d bytes",
+                  GITSYNC_REQ_MAX);
+    return -1;
+  }
+  if (!(gitsync_parser = gitsync_parser_new())) {
+    ircd_snprintf(0, why, whylen, "out of memory");
+    return -1;
+  }
+  gitsync_rec_state = 0;
+  gitsync_their_proto = 0;
+  gitsync_exit_status = 0;
+  gitsync_status_lost = 0;
+  gitsync_req_short = 0;
+  gitsync_cur_phase[0] = gitsync_cur_where[0] = '\0';
+
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  if (gitsync_spawn(gitsync_exe, &gitsync_proc) < 0) {
+    ircd_snprintf(0, why, whylen, "cannot start the sync process %s: %s",
+                  gitsync_exe, strerror(errno));
+    gitsync_proc.pid = 0;
+    gitsync_parser_free(gitsync_parser);
+    gitsync_parser = NULL;
+    return -1;
+  }
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  /* The child is reaped through the event loop's reaper; its number is
+   * forgotten when it is (gitsync_child_reaped()). */
+  register_child(gitsync_proc.pid, gitsync_child_reaped, NULL);
+  log_write(LS_SYSTEM, L_DEBUG, 0, "GitSync: started the sync process "
+            "(pid %d, %s) in %ld us", (int) gitsync_proc.pid, gitsync_exe,
+            (long) ((t1.tv_sec - t0.tv_sec) * 1000000L
+                    + (t1.tv_nsec - t0.tv_nsec) / 1000L));
+
+  /* The request: small, it fits the pipe's buffer.  Should it not, or
+   * the child be gone already, the child reads a cut request and refuses
+   * it (or its exit says why); the server does not wait. */
+  for (off = 0; off < len; ) {
+    n = write(gitsync_proc.req_fd, buf + off, len - off);
+    if (n > 0)
+      off += n;
+    else if (!(n < 0 && errno == EINTR)) {
+      gitsync_req_short = 1;
+      break;
+    }
+  }
+  close(gitsync_proc.req_fd);
+  gitsync_proc.req_fd = -1;
+
+  timer_add(timer_init(&gitsync_deadline_timer), gitsync_deadline_callback,
+            NULL, TT_RELATIVE, req->deadline_s);
+
+  if (!socket_add(&gitsync_rec_sock, gitsync_rec_callback, NULL, SS_NOTSOCK,
+                  SOCK_EVENT_READABLE, gitsync_proc.rec_fd)) {
+    /* Nothing could tell its records or its end: it is killed, and
+     * reported once reaped. */
+    ircd_snprintf(0, gitsync_kill_text, sizeof(gitsync_kill_text),
+                  "cannot watch the sync process: %s", strerror(errno));
+    if (gss_deadline(&gitsync_sched) == GSA_KILL) {
+      gitsync_kill_why = GITSYNC_KILL_UNWATCHED;
+      gitsync_kill(&gitsync_proc);
+    }
+    close(gitsync_proc.rec_fd);
+    gitsync_proc.rec_fd = -1;
+    gitsync_settled(gss_eof(&gitsync_sched));
+    return 0;
+  }
+  gitsync_rec_on = 1;
+  return 0;
+}
+
+/** Start a sync: the checks before the git work, as an inline sync made
+ * them, then its process.  The sync's opers (gitsync_waiters) and
+ * whether one asked (gitsync_cur_asked) are the caller's to set.
+ * @param sptr The oper whose force starts it, said to the operators
+ *   (NULL for the timer, and for a queued sync: said when it was asked
+ *   for).
+ * @param force Sync even if the interval has not elapsed (and apply
+ *   content refused before).
+ */
+static void
+gitsync_begin(struct Client *sptr, int force)
+{
+  const char *repo_url;
+  const char *branch;
+  char repo_path[1024];
+  char local_path[512];
+  char why[300];
+  const char *bad;
+  time_t now = CurrentTime;
+  int interval;
+
+  gitsync_stats.last_attempt = now;
+  gitsync_applied = 0;
+  gitsync_cur_force = force;
+  gitsync_cur_start = now;
+
+  /* Check if enabled */
+  if (!feature_bool(FEAT_GITSYNC_ENABLE)) {
+    gitsync_stats.last_status = GITSYNC_DISABLED;
+    gitsync_say("GitSync is disabled");   /* a queued force's opers */
+    gitsync_ended(GITSYNC_DISABLED);
+    return;
+  }
+
+  /* Check if repository is configured */
+  repo_url = feature_str(FEAT_GITSYNC_REPOSITORY);
+  if (!repo_url || !*repo_url) {
+    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
+                  "No repository configured");
+    gitsync_stats.last_status = GITSYNC_NO_REPO;
+    gitsync_ended(GITSYNC_NO_REPO);
+    return;
+  }
+
+  /* Check interval (unless forced) */
+  if (!force) {
+    interval = feature_int(FEAT_GITSYNC_INTERVAL);
+    if (gitsync_stats.last_sync > 0 &&
+        (now - gitsync_stats.last_sync) < interval) {
+      /* Not time yet */
+      return;
+    }
+  }
+
+  /* Notify if triggered by oper */
+  if (sptr) {
+    sendto_opmask_butone(0, SNO_OLDSNO,
+                         "GitSync triggered by %s", cli_name(sptr));
+  }
+
+  /* Get paths: the checkout directory, resolved (symbolic links
+   * followed) and judged before anything touches it; everything below
+   * uses the resolved path.  (Between this check and libgit2's use of the
+   * path, a component an attacker could write to could still be swapped
+   * for a link: the parents of GITSYNC_LOCAL_PATH must be the server's.) */
+  gitsync_get_repo_path(local_path, sizeof(local_path));
+  if ((bad = gitsync_local_path_check(local_path, repo_path,
+                                      sizeof(repo_path)))) {
+    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
+                  "GITSYNC_LOCAL_PATH %s %s: refused", local_path, bad);
+    gitsync_failed(GITSYNC_CLONE_ERROR);
+    gitsync_ended(GITSYNC_CLONE_ERROR);
+    return;
+  }
+  branch = feature_str(FEAT_GITSYNC_BRANCH);
+  if (!branch || !*branch)
+    branch = "master";
+
+  /* The git half runs in the sync process (gitsync_child.c): the
+   * checkout cloned, or fetched into and reset, the certificate tag's
+   * blob read.  Everything it would read from the configuration goes in
+   * the request; the SSH key is generated first when it is missing. */
+  if (gitsync_fill_req(&gitsync_cur_req, repo_url, branch, repo_path) != 0) {
+    gitsync_failed(GITSYNC_CLONE_ERROR);
+    gitsync_ended(GITSYNC_CLONE_ERROR);
+    return;
+  }
+
+  if (gss_request(&gitsync_sched, force) != GSA_START)
+    return;                     /* never: the callers start from IDLE */
+  if (gitsync_start_child(&gitsync_cur_req, why, sizeof(why)) != 0) {
+    /* No process: the sync is over, as one that could not run. */
+    gss_reaped(&gitsync_sched, 0);
+    gss_eof(&gitsync_sched);
+    ircd_strncpy(gitsync_stats.last_error, why,
+                 sizeof(gitsync_stats.last_error));
+    log_write(LS_SYSTEM, L_ERROR, 0, "GitSync: %s", why);
+    gitsync_failed(GITSYNC_CHILD_ERROR);
+    gitsync_ended(GITSYNC_CHILD_ERROR);
+    gitsync_next();
+  }
+}
+
+int
+gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
+{
+  (void)cptr;   /* the rehash runs from the event loop: no connection */
+
+  if (gitsync_dying)
+    return 0;
+
+  if (gitsync_sched.state != GSS_IDLE) {
+    if (gss_request(&gitsync_sched, force) != GSA_JOIN_QUEUED) {
+      Debug((DEBUG_INFO, "GitSync: a sync is running; this periodic sync "
+             "is skipped"));
+      return 0;
+    }
+    /* A force while one runs: one forced sync runs once it has ended, and
+     * every oper who forced meanwhile is told its result. */
+    if (sptr) {
+      gitsync_q_asked = 1;
+      sendto_opmask_butone(0, SNO_OLDSNO,
+                           "GitSync triggered by %s", cli_name(sptr));
+      if (gitsync_wait(&gitsync_q_waiters, sptr) >= 0)
+        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
+                      "running; yours runs when it ends", sptr);
+      else
+        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
+                      "running; yours runs when it ends, but more opers "
+                      "than %d wait for it: its result will not be sent to "
+                      "you", sptr, GSS_WAITERS_MAX);
+    }
+    return 0;
+  }
+
+  gitsync_waiters.count = 0;
+  gitsync_told[0] = '\0';
+  gitsync_cur_asked = (sptr != NULL);
+  if (sptr)
+    gitsync_wait(&gitsync_waiters, sptr);
+  gitsync_begin(sptr, force);
+  return 0;
+}
+
+/** GITSYNC_ENABLE was turned off: a running sync's process is killed
+ * (nothing of it is applied; its opers are told once it is reaped), and
+ * the forced sync queued after it will not run.  A result being applied
+ * is the server's own by now and finishes; a force queued after it finds
+ * GitSync off when it would start. */
+void
+gitsync_stop_sync(void)
+{
+  struct gitsync_telling t;
+
+  if (gitsync_sched.state != GSS_RUNNING)
+    return;
+  if (gss_shutdown(&gitsync_sched) == GSA_KILL) {
+    gitsync_kill_why = GITSYNC_KILL_OFF;
+    log_write(LS_SYSTEM, L_INFO, 0, "GitSync: GITSYNC_ENABLE turned off "
+              "during a sync: its process (pid %d) is stopped",
+              (int) gitsync_proc.pid);
+    gitsync_kill(&gitsync_proc);
+  }
+  t.text = "GitSync: GITSYNC_ENABLE was turned off: the forced sync "
+    "queued will not run";
+  t.with_status = 0;
+  gss_waiters_tell(&gitsync_q_waiters, gitsync_waiter_find,
+                   gitsync_waiter_tell, &t);
+  gitsync_q_asked = 0;
+}
+
+/** The server is going down (DIE, RESTART, a fatal error): the sync's
+ * process group is killed before the server exits or execs -- RESTART
+ * keeps the process, so PR_SET_PDEATHSIG would not fire, and two
+ * processes must never write one checkout.  Nothing is reported. */
+void
+gitsync_shutdown(void)
+{
+  gitsync_dying = 1;
+  gss_shutdown(&gitsync_sched);
+  if (gitsync_proc.pid > 0)
+    gitsync_kill(&gitsync_proc);
+  gitsync_rec_close();
+  if (gitsync_proc.req_fd >= 0) {
+    close(gitsync_proc.req_fd);
+    gitsync_proc.req_fd = -1;
+  }
+  if (t_active(&gitsync_deadline_timer))
+    timer_del(&gitsync_deadline_timer);
+  if (t_active(&gitsync_reap_timer))
+    timer_del(&gitsync_reap_timer);
+  if (t_active(&gitsync_done_timer))
+    timer_del(&gitsync_done_timer);
+  gitsync_parser_free(gitsync_parser);
+  gitsync_parser = NULL;
 }
 
 /** Forget the content applied last: the next sync writes and rehashes
@@ -1537,11 +2220,21 @@ gitsync_forget_applied(void)
   gitsync_last_content_hash[0] = '\0';
 }
 
-/** @return Non-zero while a sync runs (its rehash among it). */
+/** @return Non-zero while a sync runs: its process, or its result being
+ * applied (its rehash among it). */
 int
 gitsync_busy(void)
 {
-  return gitsync_running;
+  return gitsync_sched.state != GSS_IDLE;
+}
+
+int
+gitsync_running_for(char *phase, size_t len)
+{
+  if (gitsync_sched.state != GSS_RUNNING)
+    return -1;
+  gss_phase_text(phase, len, gitsync_cur_phase, gitsync_cur_where);
+  return (int) (CurrentTime - gitsync_cur_start);
 }
 
 const char *
@@ -1571,6 +2264,9 @@ gitsync_report_stats(struct Client *to, const struct StatDesc *sd, char *param)
 
   if (feature_bool(FEAT_GITSYNC_ENABLE)) {
     const char *cert_tag;
+    char phase[300];
+    int secs;
+
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Status: Enabled");
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Repository: %s",
                feature_str(FEAT_GITSYNC_REPOSITORY));
@@ -1588,6 +2284,9 @@ gitsync_report_stats(struct Client *to, const struct StatDesc *sd, char *param)
       send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Cert File: %s",
                  cert_file);
     }
+    if ((secs = gitsync_running_for(phase, sizeof(phase))) >= 0)
+      send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Running: %d s, %s",
+                 secs, phase);
   } else {
     send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG, ":  Status: Disabled");
   }

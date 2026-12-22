@@ -393,6 +393,9 @@ void server_die(const char *message)
 {
   /* log_write will send out message to both log file and as server notice */
   log_write(LS_SYSTEM, L_CRIT, 0, "Server terminating: %s", message);
+#ifdef USE_LIBGIT2
+  gitsync_shutdown();   /* a sync's process never outlives the server */
+#endif
   shutdown_stores();
   flush_connections(0);
   shutdown_writers();
@@ -441,6 +444,11 @@ void server_restart(const char *message)
 
   sendto_opmask_butone(0, SNO_OLDSNO, "Restarting server: %s", message);
   Debug((DEBUG_NOTICE, "Restarting server..."));
+#ifdef USE_LIBGIT2
+  /* Before the exec: the process stays, so PR_SET_PDEATHSIG never fires,
+   * and the new server's sync must not write the checkout beside it. */
+  gitsync_shutdown();
+#endif
   shutdown_stores();
   flush_connections(0);
   shutdown_writers();

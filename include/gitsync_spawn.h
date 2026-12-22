@@ -20,8 +20,10 @@ struct gitsync_proc {
 /** Start \a exe with GITSYNC_CHILD_ARG: stdin and stdout are pipes, stderr
  * is /dev/null, and nothing else of the server's is open in it.  The
  * child is the leader of a process group of its own.  The child is not
- * reaped here: the caller waitpid()s for it.  An exec that fails shows as
- * exit status 127.
+ * reaped here.  The server registers its pid with register_child() at
+ * once (the event loop's reaper reports it) and, at the end of the record
+ * pipe, waitpid()s it itself with WNOHANG, in case the SIGCHLD was lost;
+ * a test waitpid()s it.  An exec that fails shows as exit status 127.
  * @return 0 ok, -1 with errno set (nothing is left open) */
 extern int gitsync_spawn(const char *exe, struct gitsync_proc *proc);
 

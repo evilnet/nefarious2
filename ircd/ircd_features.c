@@ -1076,15 +1076,18 @@ feature_notify_sasl_health_interval(void)
 #ifdef USE_LIBGIT2
 /** Handle FEAT_GITSYNC_ENABLE change — start GitSync (its first sync a
  * second later, from the event loop, then the periodic timer) or stop it
- * to match the new value.  Starting a running GitSync does nothing.
+ * to match the new value: its timers, and the process of a sync running
+ * then.  Starting a running GitSync does nothing.
  */
 static void
 feature_notify_gitsync_enable(void)
 {
   if (feature_bool(FEAT_GITSYNC_ENABLE))
     gitsync_start_timer();
-  else
+  else {
     gitsync_stop_timer();
+    gitsync_stop_sync();
+  }
 }
 
 /** Handle FEAT_GITSYNC_INTERVAL change — re-arm the periodic
@@ -1793,6 +1796,7 @@ static struct FeatureDesc {
 #endif
   F_I(GITSYNC_CONNECT_TIMEOUT, 0, 5, 0),  /* seconds to connect; 0 = system */
   F_I(GITSYNC_TIMEOUT, 0, 10, 0),         /* seconds a read/write may wait */
+  F_I(GITSYNC_DEADLINE, 0, 120, 0),       /* seconds a sync process may run (30..3600) */
   F_S(GITSYNC_CA_FILE, 0, "", 0),         /* CAs an HTTPS remote may use */
   F_S(GITSYNC_REPOSITORY, 0, "", 0),
   F_S(GITSYNC_BRANCH, 0, "master", 0),

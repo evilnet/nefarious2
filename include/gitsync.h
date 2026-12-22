@@ -46,7 +46,10 @@ enum GitsyncStatus {
   GITSYNC_SSH_ERROR,       /**< SSH authentication error */
   GITSYNC_VALIDATION_ERROR,/**< Content validation failed */
   GITSYNC_APPLY_ERROR,     /**< Failed to apply config */
-  GITSYNC_REFUSED          /**< Content refused before, unchanged: skipped */
+  GITSYNC_REFUSED,         /**< Content refused before, unchanged: skipped */
+  GITSYNC_TIMEOUT,         /**< The sync process was killed at GITSYNC_DEADLINE */
+  GITSYNC_CHILD_ERROR      /**< The sync process could not start, crashed,
+                                is another protocol's, or wrote no result */
 };
 
 /** GitSync statistics */
@@ -72,8 +75,21 @@ extern const char *gitsync_conf_file(void);
 /** Forget the hash of the content applied last: the next sync writes. */
 extern void gitsync_forget_applied(void);
 
-/** Non-zero while a sync runs. */
+/** Non-zero while a sync runs: its process, or its result being applied
+ * (its rehash among it). */
 extern int gitsync_busy(void);
+
+/** While a sync's process runs: how long it has run, in seconds, and
+ * where it is (\a phase, cut to \a len); -1 otherwise. */
+extern int gitsync_running_for(char *phase, size_t len);
+
+/** GITSYNC_ENABLE was turned off: a running sync's process is killed and
+ * the forced sync queued after it dropped. */
+extern void gitsync_stop_sync(void);
+
+/** The server is going down: the sync's process group is killed first
+ * (server_die(), server_restart()). */
+extern void gitsync_shutdown(void);
 
 /** GitSync's file was replaced by a placeholder: sync soon. */
 extern void gitsync_conf_file_lost(void);
@@ -104,14 +120,17 @@ extern void gitsync_stop_timer(void);
  * the timer to start regardless should use gitsync_start_timer(). */
 extern void gitsync_restart_timer(void);
 
-/** Trigger a gitsync
+/** Trigger a gitsync.  The sync runs in a process of its own and is
+ * applied from the event loop when it ends: nothing of it runs on the
+ * caller's stack.  While one runs, a force queues one forced sync after
+ * it (its oper is told that one's result) and anything else is skipped.
  * @param cptr Connection whose line asked for the sync (&me for the
- *   timer); the sync's rehash can K-line it, as m_rehash's can
- * @param sptr Client triggering the sync (NULL for timer)
+ *   timer); unused
+ * @param sptr Client triggering the sync (NULL for timer), told the
+ *   result when it is applied -- found again by numeric then, so one who
+ *   left, or whom the sync's own rehash exited, is told nothing
  * @param force Force sync even if interval not elapsed
- * @return CPTR_KILLED when the sync's rehash exited \a cptr (a handler
- *   returns it to its parser and touches nothing more), else 0; the sync's
- *   own status is gitsync_get_stats()->last_status
+ * @return 0
  */
 extern int gitsync_trigger(struct Client *cptr, struct Client *sptr,
                            int force);

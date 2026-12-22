@@ -169,6 +169,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_git_cmocka \
 	gitsync_proto_cmocka \
 	gitsync_child_cmocka \
+	gitsync_sched_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
@@ -341,6 +342,7 @@ DEP_SRC = \
 	gitsync_proto_cmocka.c \
 	gitsync_child_cmocka.c \
 	gitsync_origin.c \
+	gitsync_sched_cmocka.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
 	md_batch_fail_cmocka.c \
@@ -1737,6 +1739,19 @@ gitsync_proto_test.o: ../gitsync_proto.c ../../include/gitsync_proto.h ../../inc
 GITSYNC_PROTO_CMOCKA_OBJS = gitsync_proto_cmocka.o gitsync_proto_test.o
 gitsync_proto_cmocka: $(GITSYNC_PROTO_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_PROTO_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# gitsync_sched tests - when GitSync's sync process starts, ends and is
+# applied: one at a time, a force while one runs queued once, the pipe's
+# end and the reap in either order (the server's own waitpid() among
+# them), nothing of a killed sync applied and the repair owed after it;
+# the waiters, the configuration-change check and the phase texts.  Links
+# the pure ../gitsync_sched.c (libc only).
+gitsync_sched_test.o: ../gitsync_sched.c ../../include/gitsync_sched.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../gitsync_sched.c
+
+GITSYNC_SCHED_CMOCKA_OBJS = gitsync_sched_cmocka.o gitsync_sched_test.o
+gitsync_sched_cmocka: $(GITSYNC_SCHED_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(GITSYNC_SCHED_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # send_label tests - labeled-response (issue #216): a channel event a
 # client's own command caused (its PART, TOPIC, KICK, MODE) carries the

@@ -96,6 +96,7 @@ void geoip_handle_mmdb_file(void) {}
 void gitsync_restart_timer(void) {}
 void gitsync_start_timer(void) {}
 void gitsync_stop_timer(void) {}
+void gitsync_stop_sync(void) {}
 void history_purge_restart_timer(void) {}
 void history_recv_recheck_all(void) {}
 void history_trim_kick(void) {}
