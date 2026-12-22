@@ -2211,14 +2211,19 @@ gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
       gitsync_q_asked = 1;
       sendto_opmask_butone(0, SNO_OLDSNO,
                            "GitSync triggered by %s", cli_name(sptr));
-      if (gitsync_wait(&gitsync_q_waiters, sptr) >= 0)
-        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
-                      "running; yours runs when it ends", sptr);
-      else
-        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
-                      "running; yours runs when it ends, but more opers "
-                      "than %d wait for it: its result will not be sent to "
-                      "you", sptr, GSS_WAITERS_MAX);
+      /* Only an oper is told: a force a server prefixed (a broadcast
+       * from services, say) has no one to tell, and a server is sent no
+       * NOTICE. */
+      if (IsUser(sptr)) {
+        if (gitsync_wait(&gitsync_q_waiters, sptr) >= 0)
+          sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
+                        "running; yours runs when it ends", sptr);
+        else
+          sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync: a sync is "
+                        "running; yours runs when it ends, but more opers "
+                        "than %d wait for it: its result will not be sent "
+                        "to you", sptr, GSS_WAITERS_MAX);
+      }
     }
     return 0;
   }
