@@ -50,6 +50,10 @@ struct gss {
   int repair_next;   /* the next sync repairs first (Q3) */
 };
 
+/** A process's scheduler: IDLE, nothing queued, and repair_next set --
+ * its first sync repairs, since a sync killed before a restart or a
+ * crash may have left its clone directory behind. */
+extern void gss_init(struct gss *s);
 /** IDLE: START (RUNNING, eof, reaped and killed cleared).  RUNNING or
  * APPLYING: a force joins the queued sync (JOIN_QUEUED, queued set,
  * however many force); anything else is SKIP. */

@@ -1182,6 +1182,9 @@ void
 gitsync_init(void)
 {
   memset(&gitsync_stats, 0, sizeof(gitsync_stats));
+  /* Nothing on disk says a sync was killed before this process (a
+   * RESTART execs, a crash leaves no trace): its first sync repairs. */
+  gss_init(&gitsync_sched);
 
   /* The server never runs libgit2 itself: every sync runs in a process
    * of its own (gitsync_child.c), the binary chosen as the REHASH check

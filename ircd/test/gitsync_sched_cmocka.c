@@ -189,6 +189,31 @@ static void sched_killed_never_applies(void **state)
   assert_int_equal(s.repair_next, 1);
 }
 
+/* A process's first sync repairs (R20): the last process can have been
+ * killed mid-sync by RESTART or have crashed, leaving a lock file or a
+ * clone directory, and nothing of it is remembered across the exec.  No
+ * writer is left by then: the old child was killed before the exec, or
+ * by PR_SET_PDEATHSIG. */
+static void sched_init_repairs_first(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  memset(&s, 0x5a, sizeof(s));
+  gss_init(&s);
+  assert_int_equal(s.state, GSS_IDLE);
+  assert_int_equal(s.queued, 0);
+  assert_int_equal(s.killed, 0);
+  assert_int_equal(s.repair_next, 1);
+
+  /* Owed until a repairing sync runs to its end. */
+  assert_int_equal(gss_request(&s, 0), GSA_START);
+  gss_eof(&s);
+  gss_reaped(&s, 1);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 0);
+}
+
 static void sched_repair_cleared_by_a_clean_run(void **state)
 {
   struct gss s;
@@ -582,6 +607,7 @@ int main(void)
     cmocka_unit_test(sched_reap_then_eof_applies),
     cmocka_unit_test(sched_eof_then_own_reap),
     cmocka_unit_test(sched_killed_never_applies),
+    cmocka_unit_test(sched_init_repairs_first),
     cmocka_unit_test(sched_repair_cleared_by_a_clean_run),
     cmocka_unit_test(sched_applied_starts_queued),
     cmocka_unit_test(sched_shutdown_kills),

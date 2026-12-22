@@ -29,6 +29,14 @@
 #include <stdio.h>
 #include <string.h>
 
+void
+gss_init(struct gss *s)
+{
+  memset(s, 0, sizeof(*s));
+  s->state = GSS_IDLE;
+  s->repair_next = 1;
+}
+
 enum gss_act
 gss_request(struct gss *s, int force)
 {
