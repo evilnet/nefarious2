@@ -899,6 +899,42 @@ This is the maximum number of seconds to wait for the ident lookup and
 the DNS query to succeed.  On older (pre 2.10.11.06) servers this was
 hard coded to 60 seconds.
 
+GITSYNC_DEADLINE
+ * Type: integer
+ * Default: 120
+
+Seconds a GitSync sync may run in all, from its start to its result; used
+clamped to 30..3600.  Every sync runs in a second ircd process ("ircd
+--gitsync-sync", started like the REHASH configuration check), so the
+server keeps serving while it waits on the remote.  When the deadline
+passes the server kills the sync process and the status is "Timeout"
+("timed out after 120 s connecting to host:22 (the connection or the SSH
+handshake)").  This is what bounds an SSH server that accepts the
+connection and never answers; GITSYNC_CONNECT_TIMEOUT and GITSYNC_TIMEOUT
+still apply inside the process.
+
+The sync process reads no configuration file and writes no log: it gets
+its request on its standard input and reports on its standard output.  It
+cannot change the running server; the server alone reads and validates the
+result, writes the include file, rehashes and installs the certificate.  A
+result is dropped unapplied ("the configuration changed during the sync;
+not applied") when GITSYNC_REPOSITORY, GITSYNC_BRANCH, the host
+fingerprint, GITSYNC_CA_FILE or GITSYNC_CERT_TAG changed while it ran;
+turning GITSYNC_ENABLE off kills a running sync.  A GITSYNC force while a
+sync runs queues ONE forced sync for when it ends, and every oper who
+forced meanwhile is told its result; a periodic tick meanwhile is skipped.
+GITSYNC status shows "Running: <n> s, <phase>" while a sync runs.  After a
+killed sync, and at the first sync of every server process, the sync
+first removes the "*.lock" files under <checkout>/.git and the
+"<checkout>.clone-*" directories, and nothing else.
+
+The sync process is started from the ircd binary on disk.  After that
+binary is upgraded without a RESTART it can be another build; if it speaks
+another GitSync protocol nothing syncs, and the status says "the ircd
+binary on disk speaks GitSync protocol N; RESTART to sync".  RESTART
+fixes it.  Starting it costs the main loop one fork, in proportion to the
+server's memory (about 6 ms at 256 MB, 22 ms at 1 GB).
+
 BOUNCER_MAX_ALIASES
  * Type: integer
  * Default: 4

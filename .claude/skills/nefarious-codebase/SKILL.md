@@ -64,6 +64,20 @@ Wire, rules, log lines and the three-ship rollout: the `p10-protocol` skill, "Ac
 - `ircd/metadata_sync.c`: `ms_metadata_pull` (`m_metadata.c`) sends an old-form request to `mdsync_answer_pull` (newest 128 by stamp: `mdsync_row_select_cb`, `MDSYNC_MAX_ROWS`, `MDSYNC_MAX_VISIT`) and a new-form one to `mdsync_answer_pull_items` (`mdsync_answer_item`, `mdsync_page_cb`: nothing for an equal fingerprint, else pages of `MDSYNC_PAGE_ROWS` = 128 rows with `MD +` between them). Both pull back in the old form (`mdsync_send_pull`). A refused request of either form goes to `mdsync_refused_pull_notice` (`struct MdSyncLink.refused_log`, one line per link per `MDSYNC_NOTICE_INTERVAL` = 30 s). The asking side (`mdsync_send_pull`, `mdsync_on_attach`, `mdsync_link_eob` / `mdsync_eob_send_next` / `mdsync_on_pull_end`) and the burst (`server_finish_burst`, `s_serv.c`) are as before ship 1: ship 2 changes the first, ship 3 the second.
 - Account rows need the store on the receiver: without one `metadata_account_merge()` fails, and `ms_metadata_stamped()` neither applies nor relays the row (only a row that fails the receive check, `metadata_check_received()`, is relayed unchanged, as on every server).
 
+## GitSync: the sync runs in a second process
+
+Every sync runs in `ircd --gitsync-sync` (started like the REHASH check's `ircd -k`: same binary, new image, own process group); the server kills it at `GITSYNC_DEADLINE` and applies the result itself. Modules:
+
+- `ircd/gitsync_git.c` (`include/gitsync_git.h`): the git work, request in, result out, no server header. **Only the child calls libgit2; the parent never does.**
+- `ircd/gitsync_proto.c`: the request and the line records on stdout; `GITSYNC_PROTO` (1) is bumped when they change.
+- `ircd/gitsync_child.c`: the child mode, dispatched by the first statement of `main()`. It reads no config and writes no log. Exit codes: 0 ran, 64 run by hand, 65 another protocol, 66 malformed request, 127 exec failed.
+- `ircd/gitsync_spawn.c`: spawn and kill. `ircd/child_exec.c`: the between-fork-and-exec setup shared with `conf_precheck.c`.
+- `ircd/gitsync_sched.c`: the pure scheduler (IDLE, RUNNING, APPLYING; the queue-one force, the changed-settings check).
+- `ircd/gitsync.c` keeps everything that changes the running server: reading, validating and writing the include file, the rehash, the certificate install, TOFU, notices, statistics.
+- Each module has a CMocka suite that links it alone (`ircd/test/gitsync_*_cmocka`).
+
+Reaper rule: the child is reaped by the event loop. Register it with `register_child()`; never call a bare `waitpid()` on it (it would steal or lose the exit status other reapers expect).
+
 ## Config File Parsing
 
 ### Block ordering (CRITICAL)

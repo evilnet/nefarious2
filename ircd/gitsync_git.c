@@ -1155,17 +1155,18 @@ gitsync_cert_blob(struct gitsync_git *g, git_repository *repo,
  *
  * Bound what a sync may wait for the remote: GITSYNC_CONNECT_TIMEOUT
  * for a connection, GITSYNC_TIMEOUT for each read or write.  The sync
- * runs in the main loop; without them a remote that accepts and never
- * answers, or drops the connection attempt, holds the server for as long
- * as the system lets it (minutes) or for ever.  libgit2 1.7 and later
- * only; older libraries keep their defaults.
+ * runs in the sync process, so the server keeps serving meanwhile; without
+ * them a remote that accepts and never answers, or drops the connection
+ * attempt, holds the sync for as long as the system lets it (minutes) or
+ * for ever.  libgit2 1.7 and later only; older libraries keep their
+ * defaults.
  *
  * Not bounded: an SSH server that accepts and never answers.  libgit2
  * (1.9, libssh2 transport) hands the I/O timeout to libssh2, whose
  * handshake gives up after it, but calls the handshake again while it
  * reports a timeout, so the sync waits for as long as the server holds
- * the connection.  Only running the sync outside the main loop bounds
- * that.
+ * the connection.  Only the kill at GITSYNC_DEADLINE, which the server
+ * sends to the sync process, bounds that loop.
  *
  * Load GITSYNC_CA_FILE as the certificate authorities an HTTPS remote's
  * certificate may be signed by, when it is set.  libgit2's TLS backend
