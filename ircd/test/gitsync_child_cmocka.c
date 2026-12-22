@@ -561,9 +561,40 @@ static void kill_ends_the_group(void **state)
   assert_int_equal(SIGKILL, WTERMSIG(st));
 }
 
+/** An idle struct (pid 0, or -1 as "no child") must not be killed: kill(0)
+ * takes the caller's own process group, kill(-1) everything the user can
+ * signal.  The pid 0 case runs first and, unguarded, ends the helper before
+ * the -1 case is reached.  Run in a helper of its own process group,
+ * so without the guard only the helper dies. */
+static void kill_refuses_an_idle_proc(void **state)
+{
+  pid_t helper;
+  int st;
+
+  (void)state;
+  helper = fork();
+  assert_true(helper >= 0);
+  if (helper == 0) {
+    struct gitsync_proc idle = { 0, -1, -1 };
+
+    setpgid(0, 0);
+    gitsync_kill(&idle);                /* unguarded: dies here */
+    idle.pid = -1;                      /* only reached with the guard */
+    gitsync_kill(&idle);
+    _exit(0);
+  }
+  setpgid(helper, helper);
+  by_hand_pid = helper;                 /* teardown reaps it if need be */
+  assert_true(reap(helper, 10000, &st));
+  by_hand_pid = 0;
+  assert_true(WIFEXITED(st));
+  assert_int_equal(0, WEXITSTATUS(st));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(kill_refuses_an_idle_proc, setup, teardown),
     cmocka_unit_test_setup_teardown(child_syncs_a_file_repo, setup, teardown),
     cmocka_unit_test_setup_teardown(child_refuses_other_protocol, setup, teardown),
     cmocka_unit_test_setup_teardown(child_malformed_request_exits_66, setup, teardown),

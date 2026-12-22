@@ -26,7 +26,10 @@ struct gitsync_proc {
 extern int gitsync_spawn(const char *exe, struct gitsync_proc *proc);
 
 /** SIGKILL the child's process group.  Call it while the pid is not yet
- * reaped, so the group is still the child's. */
+ * reaped, so the group is still the child's.  A struct whose pid is 0 or
+ * less (idle: zeroed, or -1 for no child) is left alone: kill(0) and
+ * kill(-1) would reach the server's own group and every process it may
+ * signal. */
 extern void gitsync_kill(const struct gitsync_proc *proc);
 
 #endif /* INCLUDED_gitsync_spawn_h */

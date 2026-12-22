@@ -102,6 +102,10 @@ int gitsync_spawn(const char *exe, struct gitsync_proc *proc)
 
 void gitsync_kill(const struct gitsync_proc *proc)
 {
+  /* A pid of 0 is the caller's own group and -1 every process it may
+   * signal: an idle struct (zeroed, or -1 for no child) kills nothing. */
+  if (proc->pid <= 0)
+    return;
   kill(-proc->pid, SIGKILL);
   kill(proc->pid, SIGKILL);
 }
