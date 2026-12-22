@@ -2287,6 +2287,14 @@ gitsync_busy(void)
   return gitsync_sched.state != GSS_IDLE;
 }
 
+/** @return Non-zero while a sync's result is being applied: from the end
+ * of its process until its completion has run (its rehash among it). */
+int
+gitsync_applying(void)
+{
+  return gitsync_sched.state == GSS_APPLYING;
+}
+
 int
 gitsync_running_for(char *phase, size_t len)
 {

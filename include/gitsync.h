@@ -79,6 +79,10 @@ extern void gitsync_forget_applied(void);
  * (its rehash among it). */
 extern int gitsync_busy(void);
 
+/** Non-zero while a sync's result is being applied: from the end of its
+ * process until its completion has run (its rehash among it). */
+extern int gitsync_applying(void);
+
 /** While a sync's process runs: how long it has run, in seconds, and
  * where it is (\a phase, cut to \a len); -1 otherwise. */
 extern int gitsync_running_for(char *phase, size_t len);

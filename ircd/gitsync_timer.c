@@ -31,6 +31,13 @@
  * after it applies content among them -- schedules nothing more.
  * Stopping cancels both; an interval change re-arms the periodic timer
  * only.
+ *
+ * A sync runs in a process of its own, and its result is applied from
+ * gitsync.c's completion timer, seconds after the timer that asked for
+ * it has returned: a sync's own rehash runs there, while
+ * gitsync_applying(), not inside either timer here.  A start then (its
+ * content turned GitSync off and on again) re-arms the periodic timer
+ * only, and a placeholder it writes schedules nothing.
  */
 #include "config.h"
 
@@ -113,11 +120,22 @@ gitsync_start_timer(void)
     return;
 
   /* A sync's rehash turned GitSync off and another (the restore's) on
-   * again, inside one expiry.  The periodic timer's own: timer_del() only
-   * cleared its re-queue; timer_add() without timer_init() sets it again,
-   * and timer_run() re-queues the timer at the interval when the callback
-   * returns.  The first sync's: the stop deleted the periodic timer armed
-   * just before it; arm it again. */
+   * again, while its result is applied: the stop deleted the periodic
+   * timer; arm it again, an interval from now.  Nothing is forgotten and
+   * no first sync is scheduled: that sync is the one that ran, and the
+   * next would fetch and rehash again, every few seconds. */
+  if (gitsync_applying()) {
+    if (!t_active(&gitsync_timer))
+      gitsync_arm_periodic();
+    return;
+  }
+
+  /* The same inside one of the timers' own expiry, should a rehash run
+   * there (no sync's does now, above).  The periodic timer's own:
+   * timer_del() only cleared its re-queue; timer_add() without
+   * timer_init() sets it again, and timer_run() re-queues the timer at
+   * the interval when the callback returns.  The first sync's: the stop
+   * deleted the periodic timer armed just before it; arm it again. */
   if (t_running(&gitsync_timer)) {
     if (!(gitsync_timer.t_header.gh_flags & GEN_READD))
       timer_add(&gitsync_timer, gitsync_timer_callback, NULL, TT_PERIODIC,
@@ -184,13 +202,15 @@ gitsync_restart_timer(void)
  * read it as empty): the content is gone from the live configuration.
  * What was applied is forgotten, and a sync runs a second from now, as
  * when GitSync starts -- unless one is already scheduled, or this is a
- * sync's own rehash (no loop).
+ * sync's own rehash (its result being applied: no loop).  While a sync's
+ * process runs (an operator's REHASH, a SIGHUP) the forced sync a second
+ * later is queued after it.
  */
 void
 gitsync_conf_file_lost(void)
 {
   gitsync_forget_applied();
-  if (!feature_bool(FEAT_GITSYNC_ENABLE) || gitsync_busy() ||
+  if (!feature_bool(FEAT_GITSYNC_ENABLE) || gitsync_applying() ||
       t_active(&gitsync_first_timer))
     return;
   timer_add(timer_init(&gitsync_first_timer), gitsync_first_callback,

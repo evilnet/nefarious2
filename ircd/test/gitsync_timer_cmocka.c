@@ -16,7 +16,11 @@
  * timer_del, timer_run with their GEN_MARKED/GEN_READD handling) and the
  * real gitsync_timer.c, compiled with -ffunction-sections and linked with
  * --gc-sections.  gitsync_trigger() -- the sync itself -- is a stub that
- * records each call and can do what a sync's rehash does.
+ * records each call and runs a sync as the server does: its process runs
+ * (sync_secs seconds), then its result is applied, the rehash among it,
+ * from a completion timer of its own (gitsync.c's), with
+ * gitsync_applying() true -- never inside the timer that asked for the
+ * sync.  While one runs, a force queues one more and a tick is skipped.
  */
 #include "config.h"
 
@@ -89,18 +93,28 @@ int feature_int(enum Feature feat)
   return f_interval;
 }
 
-/** What a sync does besides syncing, as the content it applies would. */
+/** What a sync does besides syncing, as the content it applies would --
+ * when its result is applied. */
 static enum { SYNC_PLAIN, SYNC_REHASH, SYNC_NEW_INTERVAL, SYNC_DISABLES,
               SYNC_OFF_AND_ON, SYNC_LOSES_FILE } sync_does;
 
-/** The syncs run: their force flag, and when. */
+/** How long a sync's process runs before its result is applied. */
+static int sync_secs;
+
+/** The calls of gitsync_trigger(): their force flag, when, and whether a
+ * sync was running or being applied then (the server queued a force and
+ * skipped a tick). */
 static int nsyncs;
 static int sync_force[16];
 static time_t sync_time[16];
+static int sync_busy[16];
 
-/** gitsync.c's: the applied hash dropped, and whether a sync runs. */
+/** gitsync.c's: the applied hash dropped; the state of the sync. */
 static int nforgets;
-static int busy;
+static int s_running;
+static int s_applying;
+static int s_queued;
+static struct Timer done_timer;
 
 void gitsync_forget_applied(void)
 {
@@ -109,18 +123,24 @@ void gitsync_forget_applied(void)
 
 int gitsync_busy(void)
 {
-  return busy;
+  return s_running || s_applying;
 }
 
-int gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
+int gitsync_applying(void)
 {
-  assert_ptr_equal(&me, cptr);
-  assert_null(sptr);
-  assert_true(nsyncs < 16);
-  sync_force[nsyncs] = force;
-  sync_time[nsyncs++] = CurrentTime;
-  busy = 1;
+  return s_applying;
+}
 
+static void sync_start(void);
+
+/** The sync's completion (gitsync.c's done timer): the result applied,
+ * the rehash among it, then the force queued meanwhile. */
+static void done_callback(struct Event *ev)
+{
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+  s_running = 0;
+  s_applying = 1;
   switch (sync_does) {
   case SYNC_PLAIN:
     break;
@@ -146,7 +166,39 @@ int gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
     gitsync_conf_file_lost();   /* previous file, the new one removed) */
     break;
   }
-  busy = 0;
+  s_applying = 0;
+  if (s_queued) {
+    s_queued = 0;
+    sync_start();
+  }
+}
+
+static void sync_start(void)
+{
+  s_running = 1;
+  /* The queued one starts inside the done timer's own expiry: added
+   * again without timer_init(), it is re-queued when that returns. */
+  if (done_timer.t_header.gh_flags & GEN_MARKED)
+    timer_add(&done_timer, done_callback, NULL, TT_RELATIVE, sync_secs);
+  else
+    timer_add(timer_init(&done_timer), done_callback, NULL, TT_RELATIVE,
+              sync_secs);
+}
+
+int gitsync_trigger(struct Client *cptr, struct Client *sptr, int force)
+{
+  assert_ptr_equal(&me, cptr);
+  assert_null(sptr);
+  assert_true(nsyncs < 16);
+  sync_force[nsyncs] = force;
+  sync_busy[nsyncs] = s_running || s_applying;
+  sync_time[nsyncs++] = CurrentTime;
+  if (s_running || s_applying) {
+    if (force)
+      s_queued = 1;
+    return 0;
+  }
+  sync_start();
   return 0;
 }
 
@@ -161,9 +213,10 @@ static int setup(void **state)
   f_enable = 1;
   f_interval = 300;
   sync_does = SYNC_PLAIN;
+  sync_secs = 0;
   nsyncs = 0;
   nforgets = 0;
-  busy = 0;
+  s_running = s_applying = s_queued = 0;
   return 0;
 }
 
@@ -172,6 +225,8 @@ static int teardown(void **state)
   (void)state;
   f_enable = 0;
   gitsync_stop_timer();
+  if (t_active(&done_timer))
+    timer_del(&done_timer);
   assert_false(t_active(&gitsync_timer));
   assert_false(t_active(&gitsync_first_timer));
   assert_null(evInfo.gens.g_timer);
@@ -381,7 +436,9 @@ static void first_sync_disables(void **state)
 
 /** The first sync turns GitSync off and on again (content that disables
  * it and does not parse, then the backup restored): it keeps running --
- * the periodic sync an interval later, no second immediate one. */
+ * the periodic sync an interval later, no second immediate one, and what
+ * it applied is not forgotten (else that sync re-applies and rehashes,
+ * turns GitSync off and on again, and so on every second). */
 static void first_sync_off_and_on(void **state)
 {
   (void)state;
@@ -391,6 +448,8 @@ static void first_sync_off_and_on(void **state)
   assert_int_equal(1, nsyncs);
   sync_does = SYNC_PLAIN;
   assert_true(t_active(&gitsync_timer));
+  assert_false(t_active(&gitsync_first_timer));
+  assert_int_equal(1, nforgets);
   pass(299);
   assert_int_equal(1, nsyncs);
   pass(1);
@@ -400,8 +459,9 @@ static void first_sync_off_and_on(void **state)
   assert_int_equal(3, nsyncs);
 }
 
-/** A periodic sync turns GitSync off and on again: the periodic timer,
- * inside its own expiry, keeps running. */
+/** A periodic sync turns GitSync off and on again: the periodic timer
+ * keeps running, an interval from then; no immediate sync, nothing
+ * forgotten. */
 static void periodic_sync_off_and_on(void **state)
 {
   (void)state;
@@ -412,9 +472,62 @@ static void periodic_sync_off_and_on(void **state)
   assert_int_equal(2, nsyncs);
   sync_does = SYNC_PLAIN;
   assert_true(t_active(&gitsync_timer));
+  assert_false(t_active(&gitsync_first_timer));
+  assert_int_equal(1, nforgets);
   pass(299);
   assert_int_equal(2, nsyncs);
   pass(1);
+  assert_int_equal(3, nsyncs);
+  assert_int_equal(0, sync_force[2]);
+}
+
+/** The same with a sync whose process takes a while: its result is
+ * applied seconds after the timer that asked for it has gone; the
+ * periodic timer is armed again from then. */
+static void slow_sync_off_and_on(void **state)
+{
+  (void)state;
+  sync_secs = 5;
+  sync_does = SYNC_OFF_AND_ON;
+  gitsync_start_timer();
+  pass(1);                      /* 1001: the first sync's process runs */
+  assert_int_equal(1, nsyncs);
+  pass(5);                      /* 1006: applied, off and on again */
+  sync_does = SYNC_PLAIN;
+  assert_true(t_active(&gitsync_timer));
+  assert_false(t_active(&gitsync_first_timer));
+  assert_int_equal(1, nforgets);
+  pass(299);
+  assert_int_equal(1, nsyncs);
+  pass(1);                      /* 1306 */
+  assert_int_equal(2, nsyncs);
+  assert_int_equal(0, sync_force[1]);
+}
+
+/** The file is lost (an operator's REHASH) while a sync's process runs:
+ * a sync a second later still, forced, which the server queues after the
+ * running one -- that one may not apply (its result dropped because that
+ * REHASH changed a SET value, or a failure). */
+static void lost_file_while_running(void **state)
+{
+  (void)state;
+  sync_secs = 10;
+  gitsync_start_timer();
+  pass(1);                      /* 1001: runs until 1011 */
+  pass(4);                      /* 1005 */
+  gitsync_conf_file_lost();
+  assert_int_equal(2, nforgets);
+  assert_true(t_active(&gitsync_first_timer));
+  pass(1);                      /* 1006 */
+  assert_int_equal(2, nsyncs);
+  assert_int_equal(1, sync_force[1]);
+  assert_int_equal(1006, sync_time[1]);
+  assert_int_equal(1, sync_busy[1]);    /* queued after the running one */
+  pass(5);                      /* 1011: that one applied, the queued starts */
+  assert_true(s_running);
+  pass(10);                     /* 1021 */
+  assert_false(s_running);
+  pass(280);                    /* 1301: the periodic one */
   assert_int_equal(3, nsyncs);
   assert_int_equal(0, sync_force[2]);
 }
@@ -525,6 +638,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(interval_at_least_a_minute, setup, teardown),
     cmocka_unit_test_setup_teardown(first_sync_off_and_on, setup, teardown),
     cmocka_unit_test_setup_teardown(periodic_sync_off_and_on, setup, teardown),
+    cmocka_unit_test_setup_teardown(slow_sync_off_and_on, setup, teardown),
+    cmocka_unit_test_setup_teardown(lost_file_while_running, setup, teardown),
     cmocka_unit_test_setup_teardown(start_forgets_applied, setup, teardown),
     cmocka_unit_test_setup_teardown(lost_file_syncs_soon, setup, teardown),
     cmocka_unit_test_setup_teardown(lost_file_in_own_sync, setup, teardown),
