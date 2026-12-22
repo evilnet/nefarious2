@@ -26,7 +26,13 @@
  * process group of its own; its environment is the server's with
  * CHILD_SPAWN_ENV set to the server's pid.  Its cost does not grow with
  * the server's memory, except where posix_spawn() runs as a fork():
- * glibc before 2.24, and under valgrind.  Call it from the server's main
+ * glibc before 2.24, and under valgrind.  On Linux the server is not
+ * dumpable for the length of the spawn, so that a child killed before
+ * its exec (by a seccomp policy, say) ends alone, on every kernel: glibc
+ * runs it in the server's memory until then, and before Linux 5.16 its
+ * core dump killed the server with it.  The server's dumpability is as
+ * it was once this returns; it is left alone where it cannot be read or
+ * is 2, which prctl() cannot set back.  Call it from the server's main
  * thread: on Linux the child is killed when the thread that started it
  * exits (PR_SET_PDEATHSIG is per thread), not only the process.  The
  * child is not reaped here.  A C library that cannot report an exec

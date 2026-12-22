@@ -978,6 +978,10 @@ its process keeps the server's core file limit, does not die with the
 server, and, where the spawn could not close the server's descriptors,
 its sync process holds them until it ends.
 
+On Linux the server is not dumpable for the length of each spawn, of the
+sync process and of the REHASH check, so that a child killed before it
+runs its binary (by a seccomp policy, say) ends alone, on every kernel.
+
 On the kqueue engine (the BSDs, macOS) SIGCHLD is ignored, so the kernel
 reaps every sync process and the server never learns its exit status.  A
 sync that ends with a result works as anywhere (an OK result applies, and

@@ -20,8 +20,12 @@
  * and /proc is mounted, child_after_exec() closes what /proc/self/fd
  * lists, not every number up to a high descriptor limit (Linux); a
  * seccomp policy that kills a process at close_range() does not kill the
- * server at a spawn where /proc is mounted (Linux); and the spawn's cost
- * does not grow with the server's memory.
+ * server at a spawn where /proc is mounted (Linux); the server is not
+ * dumpable while posix_spawn() runs, so a child killed before its exec
+ * dumps no core, and is as dumpable as before once the spawn returns,
+ * also after a failed one; where its dumpability cannot be read, or is a
+ * value prctl() cannot set back, it is left alone (Linux); and the
+ * spawn's cost does not grow with the server's memory.
  *
  * The probes must be built first (the suite's make target builds them):
  * the suite fails, not skips, when one is missing.
@@ -35,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -48,6 +53,7 @@
 #include <unistd.h>
 #include <cmocka.h>
 #ifdef __linux__
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <linux/filter.h>
@@ -728,6 +734,93 @@ static void missing_binary_fails(void **state)
   assert_int_equal(n0, n1);
 }
 
+/* What dumpable_kept_across_spawn's process between tells it, per spawn
+ * (the probe, a missing binary). */
+struct kept {
+  int set;                      /* it holds the value the case gave */
+  int r[2], err[2];             /* child_spawn() */
+  int st[2];                    /* the child's status, where one started */
+  int after[2];                 /* PR_GET_DUMPABLE once child_spawn() returned */
+};
+
+/* Once child_spawn() returns, the server is as dumpable as it was before
+ * (Linux; that it is not while posix_spawn() runs is
+ * killed_before_exec_dumps_no_core's): after a spawn that started its
+ * child and after one that failed, from 1 (a server started by hand) and
+ * from 0, and the failure is still posix_spawn()'s.  A process between
+ * (the server here) is given each value first. */
+static void dumpable_kept_across_spawn(void **state)
+{
+#ifdef __linux__
+  int from;
+
+  (void)state;
+  for (from = 1; from >= 0; from--) {
+    struct kept rep;
+    struct pollfd pfd;
+    int resp[2], st, i;
+
+    assert_int_equal(0, pipe(resp));
+    middle = fork();
+    assert_true(middle >= 0);
+    if (middle == 0) {
+      char nope[1200], *argv[2];
+      pid_t pid;
+      int nul = open("/dev/null", O_RDWR);
+
+      memset(&rep, 0, sizeof(rep));
+      close(resp[0]);
+      snprintf(nope, sizeof(nope), "%s/no-such-binary", probe_dir);
+      rep.set = nul >= 0 && prctl(PR_SET_DUMPABLE, from, 0, 0, 0) == 0
+        && prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == from;
+      for (i = 0; i < 2 && rep.set; i++) {
+        argv[0] = i ? nope : probe;
+        argv[1] = NULL;
+        rep.r[i] = child_spawn(&pid, argv[0], argv, nul, nul, 2);
+        rep.err[i] = errno;
+        rep.after[i] = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        rep.st[i] = -1;
+        if (rep.r[i] == 0 && waitpid(pid, &rep.st[i], 0) != pid)
+          rep.st[i] = -1;
+      }
+      if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+        _exit(1);
+      _exit(0);
+    }
+    close(resp[1]);
+    assert_int_equal(1, reap(middle, 10000, &st));
+    middle = 0;
+    assert_true(WIFEXITED(st));
+    assert_int_equal(0, WEXITSTATUS(st));
+    pfd.fd = resp[0];
+    pfd.events = POLLIN;
+    assert_true(poll(&pfd, 1, 10000) > 0);
+    assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+    close(resp[0]);
+    assert_true(rep.set);
+    print_message("    from %d: dumpable %d after a spawn, %d after a failed "
+                  "one\n", from, rep.after[0], rep.after[1]);
+    assert_int_equal(0, rep.r[0]);
+    assert_true(WIFEXITED(rep.st[0]));
+    assert_int_equal(0, WEXITSTATUS(rep.st[0]));
+    assert_int_equal(from, rep.after[0]);
+#ifdef SPAWN_REPORTS_EXEC_FAILURE
+    assert_int_equal(-1, rep.r[1]);
+#endif
+    if (rep.r[1] < 0)
+      assert_int_equal(ENOENT, rep.err[1]);
+    else {
+      assert_true(WIFEXITED(rep.st[1]));
+      assert_int_equal(127, WEXITSTATUS(rep.st[1]));
+    }
+    assert_int_equal(from, rep.after[1]);
+  }
+#else
+  (void)state;
+  skip();
+#endif
+}
+
 /* The spawn left the decoy (the fallback is what runs), the child closed
  * it. */
 static void fallback_closes_fds(void **state)
@@ -778,12 +871,12 @@ static void deny_directory_open(struct sock_filter *f, unsigned short *n,
   bpf_put(f, n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
 }
 
-/* A filter's answer to close_range(): the process is killed (SIGSYS),
- * as under a policy that kills at a call it does not allow. */
+/* A filter's answer that kills the process (SIGSYS, a core-dumping
+ * signal), as under a policy that kills at a call it does not allow. */
 #ifdef SECCOMP_RET_KILL_PROCESS
-# define CLOSE_RANGE_KILLS SECCOMP_RET_KILL_PROCESS
+# define FILTER_KILLS SECCOMP_RET_KILL_PROCESS
 #else
-# define CLOSE_RANGE_KILLS SECCOMP_RET_KILL
+# define FILTER_KILLS SECCOMP_RET_KILL
 #endif
 
 /** A filter's answer to close_range(): it fails with \a err, or, with 0,
@@ -794,7 +887,7 @@ static unsigned int close_range_fails(int err)
 }
 
 /** In this process and whatever it starts: close_range() gets
- * \a close_range_ret (close_range_fails(), CLOSE_RANGE_KILLS), and, with
+ * \a close_range_ret (close_range_fails(), FILTER_KILLS), and, with
  * \a no_proc, opening any directory fails with ENOENT, as opening
  * /proc/self/fd does where /proc is not mounted.  Only the process's own
  * system calls are seen, so the architecture is not checked.  @return 0,
@@ -824,6 +917,104 @@ static int filter_fd_aids(unsigned int close_range_ret, int no_proc)
     return -1;
   return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) == 0 ? 0 : -1;
 }
+
+#if defined(__NR_prctl) && defined(__NR_seccomp)
+# define HAVE_PRCTL_FILTER 1
+# if defined(SECCOMP_FILTER_FLAG_NEW_LISTENER) \
+     && defined(SECCOMP_RET_USER_NOTIF) && defined(SECCOMP_IOCTL_NOTIF_RECV) \
+     && defined(SECCOMP_GET_NOTIF_SIZES)
+#  define HAVE_NOTIF_FILTER 1
+# endif
+#endif
+
+#ifdef HAVE_PRCTL_FILTER
+/** In this process and whatever it starts: prctl(PR_GET_DUMPABLE) gets
+ * \a get_ret, and prctl(PR_SET_DUMPABLE) kills the process.  With
+ * SECCOMP_RET_USER_NOTIF the filter has a listener, and whatever holds
+ * it answers each PR_GET_DUMPABLE (answer_dumpable()).  @return the
+ * listener, 0 without one, or -1 when the kernel takes no such filter */
+static int filter_dumpable(unsigned int get_ret)
+{
+  struct sock_filter f[8];
+  struct sock_fprog prog;
+  unsigned short n = 0;
+  unsigned long flags = 0;
+  long r;
+
+  bpf_put(f, &n, BPF_LD | BPF_W | BPF_ABS, 0, 0,
+          offsetof(struct seccomp_data, nr));
+  bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 5, __NR_prctl);
+  bpf_put(f, &n, BPF_LD | BPF_W | BPF_ABS, 0, 0, ARG_LO(0));
+  bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, PR_GET_DUMPABLE);
+  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, get_ret);
+  bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, PR_SET_DUMPABLE);
+  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, FILTER_KILLS);
+  bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+  prog.len = n;
+  prog.filter = f;
+#ifdef HAVE_NOTIF_FILTER
+  if (get_ret == SECCOMP_RET_USER_NOTIF)
+    flags = SECCOMP_FILTER_FLAG_NEW_LISTENER;
+#endif
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+    return -1;
+  r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog);
+  return r < 0 ? -1 : (int)r;
+}
+#endif /* HAVE_PRCTL_FILTER */
+
+#ifdef HAVE_NOTIF_FILTER
+/** Answer each PR_GET_DUMPABLE that \a listener is told of with 2, the
+ * kernel's answer for a process whose credentials changed (a set-user-ID
+ * ircd, one with file capabilities) where fs.suid_dumpable is 2.  Runs
+ * until killed, or until its parent goes. */
+static void answer_dumpable(int listener, pid_t parent)
+{
+  struct seccomp_notif_sizes sz;
+  struct seccomp_notif *req;
+  struct seccomp_notif_resp *resp;
+  size_t rqlen, rslen;
+
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || getppid() != parent
+      || syscall(__NR_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sz) != 0)
+    _exit(1);
+  rqlen = sz.seccomp_notif > sizeof(*req) ? sz.seccomp_notif : sizeof(*req);
+  rslen = sz.seccomp_notif_resp > sizeof(*resp)
+    ? sz.seccomp_notif_resp : sizeof(*resp);
+  if (!(req = malloc(rqlen)) || !(resp = malloc(rslen)))
+    _exit(1);
+  for (;;) {
+    memset(req, 0, rqlen);
+    if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, req) != 0) {
+      if (errno == EINTR || errno == ENOENT)
+        continue;
+      _exit(1);
+    }
+    memset(resp, 0, rslen);
+    resp->id = req->id;
+    resp->val = 2;
+    ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND, resp);
+  }
+}
+#endif /* HAVE_NOTIF_FILTER */
+
+/* What dumpable_left_where_it_cannot_be_put_back's process between tells
+ * it. */
+struct untouched {
+  int filtered;                 /* the filter is in place */
+  int got, got_err;             /* its own PR_GET_DUMPABLE under it */
+  int r, err;                   /* child_spawn() */
+  int st;                       /* the probe's status */
+};
+
+/* What killed_before_exec_dumps_no_core's process between tells it. */
+struct window {
+  char unready[96];             /* what it could not set up, or "" */
+  int closes;                   /* child_spawn_closes_fds() there */
+  int control;                  /* a fork() of it, killed by the filter */
+  int r, err;                   /* child_spawn() */
+  int st;                       /* its child's status */
+};
 
 /* What the process between (the server) tells the case. */
 struct between {
@@ -1206,41 +1397,334 @@ static void child_lists_fds_where_close_range_fails(void **state)
 }
 
 /* Under a seccomp policy that kills a process at a call it does not
- * allow, one without close_range(), the server must not make that call
- * where /proc/self/fd opens: asking whether glibc's closefrom action can
- * run would kill it at every spawn.  The spawn starts the child; the
- * child, which inherits the filter, is not the case's concern.  The
- * process between is not dumpable, so the kill leaves no core file (and
- * the spawn's child, which shares its memory until the exec, dumps none
- * either: before Linux 5.16 that dump would take the process between
- * with it). */
+ * allow, one without close_range(), a spawn does not kill the server,
+ * and starts its child.  The child inherits the filter and is killed
+ * (SIGSYS) at its first close_range(), before it reports anything: in
+ * glibc's closefrom action, before its exec, where the spawn adds that
+ * action, else in child_after_exec().  A filter in a process between
+ * (the server here) stands in for the policy.  The process between is
+ * dumpable, as a server is, with a core limit of 0 so that a kill leaves
+ * no core file.  That limit does not stop the dump itself: before Linux
+ * 5.16, a dump of the spawn's child, which shares the server's memory
+ * until its exec, killed the server with it.  The spawn makes the server
+ * not dumpable for its length (killed_before_exec_dumps_no_core). */
 static void spawn_where_close_range_kills(void **state)
 {
 #ifdef HAVE_FD_FILTER
-  struct between rep;
-  struct pollfd pfd;
-  int resp[2], st;
+  static const struct {
+    int no_proc;
+    const char *what;
+  } cases[] = {
+    { 0, "/proc" },
+  };
   int closes_here = child_spawn_closes_fds();
+  size_t i;
 
   (void)state;
-  assert_int_equal(0, pipe(resp));
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct between rep;
+    struct pollfd pfd;
+    char out[4096];
+    int outp[2], resp[2], st;
+
+    assert_int_equal(0, pipe(outp));
+    assert_int_equal(0, pipe(resp));
+    middle = fork();
+    assert_true(middle >= 0);
+    if (middle == 0) {
+      static const struct rlimit no_core = { 0, 0 };
+      char *argv[2];
+      pid_t pid;
+      int nul = open("/dev/null", O_RDWR);
+
+      memset(&rep, 0, sizeof(rep));
+      argv[0] = probe;
+      argv[1] = NULL;
+      close(outp[0]);
+      close(resp[0]);
+      if (nul >= 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
+          && setrlimit(RLIMIT_CORE, &no_core) == 0
+          && filter_fd_aids(FILTER_KILLS, cases[i].no_proc) == 0) {
+        rep.filtered = 1;
+        rep.closes = child_spawn_closes_fds();
+        rep.r = child_spawn(&pid, probe, argv, nul, outp[1], 2);
+        rep.err = errno;
+        rep.st = -1;
+        if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
+          rep.st = -1;
+      }
+      close(outp[1]);
+      if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+        _exit(1);
+      _exit(0);
+    }
+    close(outp[1]);
+    close(resp[1]);
+    assert_true(read_report(outp[0], out, sizeof(out), NULL, 10000) >= 0);
+    close(outp[0]);
+    assert_int_equal(1, reap(middle, 10000, &st));
+    middle = 0;
+    if (WIFSIGNALED(st))
+      print_message("    %s: the process that spawned died of signal %d "
+                    "(%s)\n", cases[i].what, WTERMSIG(st),
+                    strsignal(WTERMSIG(st)));
+    assert_true(WIFEXITED(st));
+    assert_int_equal(0, WEXITSTATUS(st));
+    pfd.fd = resp[0];
+    pfd.events = POLLIN;
+    assert_true(poll(&pfd, 1, 10000) > 0);
+    assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+    close(resp[0]);
+    if (!rep.filtered) {
+      print_message("    the kernel takes no seccomp filter here: "
+                    "nothing to stand in for the policy\n");
+      skip();
+    }
+    if (rep.r < 0)
+      print_message("    %s: child_spawn() failed: %s\n", cases[i].what,
+                    strerror(rep.err));
+    else if (rep.st != -1 && WIFSIGNALED(rep.st))
+      print_message("    %s: started; the spawn closed %s; the child died "
+                    "of signal %d (%s), its report \"%.*s\"\n",
+                    cases[i].what, rep.closes ? "them" : "nothing",
+                    WTERMSIG(rep.st), strsignal(WTERMSIG(rep.st)),
+                    (int)strcspn(out, "\n"), out);
+    else
+      print_message("    %s: started; the child's status %d\n",
+                    cases[i].what, rep.st);
+    assert_int_equal(0, rep.r);
+    assert_int_equal(closes_here, rep.closes);
+    assert_true(rep.st != -1 && WIFSIGNALED(rep.st));
+    assert_int_equal(SIGSYS, WTERMSIG(rep.st));
+    assert_string_equal("", out);
+  }
+#else
+  (void)state;
+  print_message("    no seccomp filter on this system: nothing to stand in "
+                "for the policy\n");
+  skip();
+#endif
+}
+
+/* Where the server cannot learn its dumpability (prctl() fails), or
+ * holds a value prctl() cannot set back (2: a set-user-ID ircd, or one
+ * with file capabilities, where fs.suid_dumpable is 2), the spawn leaves
+ * its dumpability as it is and never sets it.  A filter in a process
+ * between (the server here) fails PR_GET_DUMPABLE, or has another process
+ * answer it with 2, and kills at PR_SET_DUMPABLE: the process between
+ * lives, and its child runs. */
+static void dumpable_left_where_it_cannot_be_put_back(void **state)
+{
+#if defined(HAVE_FD_FILTER) && defined(HAVE_PRCTL_FILTER)
+  static const struct {
+    unsigned int get_ret;
+    int got;
+    const char *what;
+  } cases[] = {
+    { SECCOMP_RET_ERRNO | EPERM, -1, "PR_GET_DUMPABLE fails" },
+#ifdef HAVE_NOTIF_FILTER
+    { SECCOMP_RET_USER_NOTIF, 2, "PR_GET_DUMPABLE answers 2" },
+#endif
+  };
+  size_t i;
+
+  (void)state;
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct untouched rep;
+    struct pollfd pfd;
+    int resp[2], st;
+
+    assert_int_equal(0, pipe(resp));
+    middle = fork();
+    assert_true(middle >= 0);
+    if (middle == 0) {
+      static const struct rlimit no_core = { 0, 0 };
+      char *argv[2];
+      pid_t pid, sup = 0;
+      int nul = open("/dev/null", O_RDWR), lfd = -1;
+
+      memset(&rep, 0, sizeof(rep));
+      argv[0] = probe;
+      argv[1] = NULL;
+      close(resp[0]);
+      /* A kill at PR_SET_DUMPABLE leaves no core file. */
+      if (nul >= 0 && setrlimit(RLIMIT_CORE, &no_core) == 0)
+        lfd = filter_dumpable(cases[i].get_ret);
+#ifdef HAVE_NOTIF_FILTER
+      if (lfd > 0) {
+        pid_t self = getpid();
+
+        if ((sup = fork()) == 0)
+          answer_dumpable(lfd, self);
+        if (sup < 0)
+          lfd = -1;
+      }
+#endif
+      if (lfd >= 0) {
+        rep.filtered = 1;
+        errno = 0;
+        rep.got = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        rep.got_err = errno;
+        rep.r = child_spawn(&pid, probe, argv, nul, nul, 2);
+        rep.err = errno;
+        rep.st = -1;
+        if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
+          rep.st = -1;
+      }
+      if (sup > 0) {
+        kill(sup, SIGKILL);
+        waitpid(sup, NULL, 0);
+      }
+      if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+        _exit(1);
+      _exit(0);
+    }
+    close(resp[1]);
+    assert_int_equal(1, reap(middle, 10000, &st));
+    middle = 0;
+    if (WIFSIGNALED(st))
+      print_message("    %s: the process that spawned died of signal %d "
+                    "(%s)\n", cases[i].what, WTERMSIG(st),
+                    strsignal(WTERMSIG(st)));
+    assert_true(WIFEXITED(st));
+    assert_int_equal(0, WEXITSTATUS(st));
+    pfd.fd = resp[0];
+    pfd.events = POLLIN;
+    assert_true(poll(&pfd, 1, 10000) > 0);
+    assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+    close(resp[0]);
+    if (!rep.filtered) {
+      print_message("    %s: the kernel takes no such seccomp filter here\n",
+                    cases[i].what);
+      if (i == 0)
+        skip();
+      continue;
+    }
+    print_message("    %s: its own PR_GET_DUMPABLE %d; the spawn %s\n",
+                  cases[i].what, rep.got,
+                  rep.r == 0 ? "started its child" : strerror(rep.err));
+    assert_int_equal(cases[i].got, rep.got);
+    if (cases[i].got < 0)
+      assert_int_equal(EPERM, rep.got_err);
+    assert_int_equal(0, rep.r);
+    assert_true(WIFEXITED(rep.st));
+    assert_int_equal(0, WEXITSTATUS(rep.st));
+  }
+#else
+  (void)state;
+  print_message("    no seccomp filter on this system: nothing to stand in "
+                "for a prctl() that fails\n");
+  skip();
+#endif
+}
+
+#ifdef HAVE_FD_FILTER
+/** In a process between: raise its core limit to the hard one.
+ * @return 0, or -1 when that is 0 (or the limit cannot be read or set) */
+static int raise_core_to_hard(struct rlimit *rl)
+{
+  if (getrlimit(RLIMIT_CORE, rl) != 0 || rl->rlim_max == 0)
+    return -1;
+  rl->rlim_cur = rl->rlim_max;
+  return setrlimit(RLIMIT_CORE, rl);
+}
+
+/** Remove \a dir and the files in it.  @return how many files there were */
+static int remove_dir(const char *dir)
+{
+  DIR *d = opendir(dir);
+  struct dirent *de;
+  char path[1200];
+  int n = 0;
+
+  if (d) {
+    while ((de = readdir(d)))
+      if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) {
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        if (unlink(path) == 0)
+          n++;
+      }
+    closedir(d);
+  }
+  rmdir(dir);
+  return n;
+}
+#endif /* HAVE_FD_FILTER */
+
+/* posix_spawn() on glibc runs its child in the server's memory until the
+ * exec.  A child killed there by a seccomp policy (here: in glibc's
+ * closefrom action, at close_range()) dumps that memory where the server
+ * is dumpable, and before Linux 5.16 the dump killed every process that
+ * shared it: the server.  The spawn makes the server not dumpable for its
+ * length, so that child dumps nothing and dies alone, on every kernel.
+ * Seen in the child's status: no core dump (WCOREDUMP), where a fork() of
+ * the process between (the server here), killed by the same filter,
+ * dumps one.  The dumps go to the case's own directory: it runs only
+ * where kernel.core_pattern names a file there (no program, no other
+ * directory), and removes what was written. */
+static void killed_before_exec_dumps_no_core(void **state)
+{
+#ifdef HAVE_FD_FILTER
+  struct window rep;
+  struct pollfd pfd;
+  char dir[64], pattern[256];
+  int resp[2], st, fd, files;
+  ssize_t n;
+
+  (void)state;
+  if ((fd = open("/proc/sys/kernel/core_pattern", O_RDONLY)) < 0) {
+    print_message("    kernel.core_pattern cannot be read here: where a dump "
+                  "goes is not known\n");
+    skip();
+  }
+  n = read(fd, pattern, sizeof(pattern) - 1);
+  close(fd);
+  pattern[n > 0 ? n : 0] = '\0';
+  pattern[strcspn(pattern, "\n")] = '\0';
+  if (n <= 0 || pattern[0] == '|' || strchr(pattern, '/')) {
+    print_message("    kernel.core_pattern is \"%s\": a dump would go to a "
+                  "program or another directory, not this case's\n",
+                  pattern);
+    skip();
+  }
+  snprintf(dir, sizeof(dir), "child_spawn_core.XXXXXX");
+  assert_non_null(mkdtemp(dir));
+  if (pipe(resp) != 0) {
+    remove_dir(dir);
+    fail();
+  }
   middle = fork();
-  assert_true(middle >= 0);
   if (middle == 0) {
+    struct rlimit rl;
     char *argv[2];
-    pid_t pid;
+    pid_t pid, control;
     int nul = open("/dev/null", O_RDWR);
 
     memset(&rep, 0, sizeof(rep));
     argv[0] = probe;
     argv[1] = NULL;
     close(resp[0]);
-    if (nul >= 0 && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
-        && filter_fd_aids(CLOSE_RANGE_KILLS, 0) == 0) {
-      rep.filtered = 1;
+    if (nul < 0 || chdir(dir) != 0)
+      snprintf(rep.unready, sizeof(rep.unready), "no directory to dump in");
+    else if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0)
+      snprintf(rep.unready, sizeof(rep.unready), "it cannot be dumpable");
+    else if (raise_core_to_hard(&rl) != 0)
+      snprintf(rep.unready, sizeof(rep.unready), "the hard core limit is 0");
+    else if (filter_fd_aids(FILTER_KILLS, 0) != 0)
+      snprintf(rep.unready, sizeof(rep.unready), "the kernel takes no "
+               "seccomp filter");
+    if (!rep.unready[0]) {
       rep.closes = child_spawn_closes_fds();
+      rep.control = -1;
+      if ((control = fork()) == 0) {
+        syscall(__NR_close_range, ~0U, ~0U, 0U);
+        _exit(0);
+      }
+      if (control > 0 && waitpid(control, &rep.control, 0) != control)
+        rep.control = -1;
       rep.r = child_spawn(&pid, probe, argv, nul, nul, 2);
       rep.err = errno;
+      rep.st = -1;
       if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
         rep.st = -1;
     }
@@ -1249,8 +1733,12 @@ static void spawn_where_close_range_kills(void **state)
     _exit(0);
   }
   close(resp[1]);
-  assert_int_equal(1, reap(middle, 10000, &st));
-  middle = 0;
+  st = -1;
+  if (middle > 0 && reap(middle, 30000, &st) == 1)
+    middle = 0;
+  files = remove_dir(dir);
+  assert_true(middle >= 0);
+  assert_int_equal(0, middle);
   if (WIFSIGNALED(st))
     print_message("    the process that spawned died of signal %d (%s)\n",
                   WTERMSIG(st), strsignal(WTERMSIG(st)));
@@ -1261,24 +1749,40 @@ static void spawn_where_close_range_kills(void **state)
   assert_true(poll(&pfd, 1, 10000) > 0);
   assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
   close(resp[0]);
-  if (!rep.filtered) {
-    print_message("    the kernel takes no seccomp filter here: "
-                  "nothing to stand in for the policy\n");
+  if (rep.unready[0]) {
+    print_message("    %s here: the case cannot be set up\n", rep.unready);
+    skip();
+  }
+  if (!rep.closes) {
+    print_message("    the spawn adds no closefrom action here: no child of "
+                  "it is killed before its exec\n");
+    skip();
+  }
+  if (rep.control == -1 || !WIFSIGNALED(rep.control)
+      || !WCOREDUMP(rep.control)) {
+    print_message("    a process the filter kills dumps no core here (status "
+                  "%d): what the spawn prevents cannot be seen\n",
+                  rep.control);
     skip();
   }
   if (rep.r < 0)
     print_message("    child_spawn() failed: %s\n", strerror(rep.err));
   else if (rep.st != -1 && WIFSIGNALED(rep.st))
-    print_message("    started; the child died of signal %d (%s)\n",
-                  WTERMSIG(rep.st), strsignal(WTERMSIG(rep.st)));
+    print_message("    the control dumped a core; the spawn's child died of "
+                  "signal %d (%s), %s; %d core file(s) written\n",
+                  WTERMSIG(rep.st), strsignal(WTERMSIG(rep.st)),
+                  WCOREDUMP(rep.st) ? "dumping a core" : "dumping none",
+                  files);
   else
-    print_message("    started; the child's status %d\n", rep.st);
+    print_message("    the spawn's child's status %d\n", rep.st);
   assert_int_equal(0, rep.r);
-  assert_int_equal(closes_here, rep.closes);
+  assert_true(rep.st != -1 && WIFSIGNALED(rep.st));
+  assert_int_equal(SIGSYS, WTERMSIG(rep.st));
+  assert_false(WCOREDUMP(rep.st));
 #else
   (void)state;
-  print_message("    no seccomp filter on this system: nothing to stand in "
-                "for the policy\n");
+  print_message("    no seccomp filter on this system: nothing to kill the "
+                "spawn's child before its exec\n");
   skip();
 #endif
 }
@@ -1298,10 +1802,13 @@ int main(int argc, char **argv)
     cmocka_unit_test_setup_teardown(orphan_exits_at_start, setup, teardown),
     cmocka_unit_test_setup_teardown(dies_with_its_server, setup, teardown),
     cmocka_unit_test_setup_teardown(missing_binary_fails, setup, teardown),
+    cmocka_unit_test_setup_teardown(dumpable_kept_across_spawn, setup, teardown),
     cmocka_unit_test_setup_teardown(fallback_closes_fds, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_closefrom_would_fail, setup, teardown),
     cmocka_unit_test_setup_teardown(child_lists_fds_where_close_range_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_close_range_kills, setup, teardown),
+    cmocka_unit_test_setup_teardown(dumpable_left_where_it_cannot_be_put_back, setup, teardown),
+    cmocka_unit_test_setup_teardown(killed_before_exec_dumps_no_core, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_cost_flat, setup, teardown),
   };
   const char *slash = argc > 0 ? strrchr(argv[0], '/') : NULL;

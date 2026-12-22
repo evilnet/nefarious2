@@ -218,6 +218,39 @@ static char **child_environ(char *entry)
   return env;
 }
 
+/** posix_spawn(), with this process not dumpable while it runs (Linux).
+ * posix_spawn() on Linux (glibc, musl) runs its child in this process's
+ * memory until the exec (CLONE_VM | CLONE_VFORK).  A child killed there
+ * by a signal that dumps core dumps that memory where it is dumpable, and
+ * before Linux 5.16 the dump killed every process that shared it: the
+ * server.  Such a kill is a seccomp policy's at a call it does not allow
+ * (dumping core since Linux 4.11), such as the close_range() of glibc's
+ * closefrom action.  Memory that is not dumpable is not dumped, on any
+ * kernel, so the child ends alone; its exec gives it a dumpability of its
+ * own.  Where the dumpability cannot be read, or is a value prctl()
+ * cannot set back (2: a set-user-ID ircd, or one with file capabilities,
+ * where fs.suid_dumpable is 2), it is left as it is.  One spawn at a
+ * time: from the server's main thread (include/child_spawn.h). */
+static int spawn_not_dumpable(pid_t *pid, const char *exe,
+                              const posix_spawn_file_actions_t *fa,
+                              const posix_spawnattr_t *attr,
+                              char *const argv[], char *const env[])
+{
+#if defined(__linux__) && defined(PR_SET_DUMPABLE)
+  int was = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0), err, e;
+
+  if (was == 0 || was == 1) {
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    err = posix_spawn(pid, exe, fa, attr, argv, env);
+    e = errno;
+    prctl(PR_SET_DUMPABLE, was, 0, 0, 0);
+    errno = e;
+    return err;
+  }
+#endif
+  return posix_spawn(pid, exe, fa, attr, argv, env);
+}
+
 int child_spawn(pid_t *pid, const char *exe, char *const argv[],
                 int fd0, int fd1, int fd2)
 {
@@ -284,7 +317,7 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
     err = ENOMEM;
     goto out;
   }
-  err = posix_spawn(pid, exe, &fa, &attr, argv, env);
+  err = spawn_not_dumpable(pid, exe, &fa, &attr, argv, env);
 
 out:
   free(env);
