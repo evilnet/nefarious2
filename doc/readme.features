@@ -968,29 +968,31 @@ FreeBSD 13.1 and later and on macOS, and with glibc 2.34 and later where
 /proc is mounted and the server's dumpability can be set and put back
 (below).  The process closes them itself as its first act, also in a
 chroot without /proc on a kernel without close_range().  On Linux it is
-killed when the server dies (also when the binary has file
-capabilities); elsewhere it only exits at once if its server is already
-gone when it starts.  The server
-sets the environment variable IRCD_CHILD_OF in it for this; the variable
-is internal, set by the server for its own children and not something an
-operator sets.  The REHASH configuration check is started the same way.
-That first act is done by the binary the process runs: an ircd file on
-disk built before the children were started with posix_spawn(), started
-by a newer server under valgrind or without /proc, does none of it, so
-its process keeps the server's core file limit, does not die with the
-server, and, where the spawn could not close the server's descriptors,
-its sync process holds them until it ends.
+killed when the server dies (also when the binary has file capabilities);
+elsewhere it only exits at once if its server is already gone when it
+starts.  The server sets the environment variable IRCD_CHILD_OF in it for
+this; the variable is internal, set by the server for its own children
+and not something an operator sets.  The REHASH configuration check is
+started the same way.  That first act is done by the binary the process
+runs: an ircd file on disk built before the children were started with
+posix_spawn(), started by a newer server under valgrind or without
+/proc, does none of it, so its process keeps the server's core file
+limit, does not die with the server, and, where the spawn could not
+close the server's descriptors, its sync process holds them until it
+ends.
 
 On Linux the server is not dumpable while it starts the sync process or
-the REHASH check, for the length of the posix_spawn() call only, not for
-the child's life, so that a child killed before it runs its binary (by a
-seccomp policy, say) ends alone, on every kernel.  Where the server's
-dumpability is 2 (a set-user-ID ircd, or one with file capabilities,
-where fs.suid_dumpable is 2), which prctl() cannot set back, or where it
-cannot be read, it is left alone, and the spawn then leaves the closing
-of the server's descriptors to the process, which does it once it runs
-its binary.  The server calls prctl() for this at each spawn, so a
-seccomp policy that kills a process at prctl(), or at some of its
+the REHASH check: while it prepares the start (its attributes, file
+actions and copy of the environment) and runs posix_spawn(), a matter of
+microseconds in the main thread, not for the child's life.  A child
+killed before it runs its binary (by a seccomp policy, say) then ends
+alone, on every kernel.  Where the server's dumpability is 2 (a
+set-user-ID ircd, or one with file capabilities, where fs.suid_dumpable
+is 2), which prctl() cannot set back, where it cannot be read, or where
+it cannot be set, it is left alone, and the spawn then leaves the
+closing of the server's descriptors to the process, which does it once
+it runs its binary.  The server calls prctl() for this at each spawn, so
+a seccomp policy that kills a process at prctl(), or at some of its
 options, would kill the server at each spawn.
 
 On the kqueue engine (the BSDs, macOS) SIGCHLD is ignored, so the kernel
