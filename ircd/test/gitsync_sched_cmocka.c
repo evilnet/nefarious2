@@ -13,8 +13,10 @@
  * order, the server's own waitpid() at the pipe's end counting as the
  * reap (a SIGCHLD lost while the REHASH check waits inline) and a second
  * reap of the same child doing nothing; nothing of a killed sync is
- * applied, and the next sync repairs the checkout first until one that
- * repaired has run to its end; the queued sync starts once the one before
+ * applied; the next sync repairs the checkout first unless the last one's
+ * result was complete and OK and it was not killed (a crash, a non-zero
+ * exit, a failed status or a kill all leave the repair owed; the exit
+ * status is never an input); the queued sync starts once the one before
  * it is done, however it ended.
  *
  * The helpers beside it: the deadline's bounds, the waiters (each oper
@@ -74,8 +76,8 @@ static void sched_tick_while_running_skips(void **state)
   assert_int_equal(s.state, GSS_RUNNING);
 
   /* While the result is applied, too. */
-  assert_int_equal(gss_eof(&s), GSA_NONE);
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   assert_int_equal(gss_request(&s, 0), GSA_SKIP);
   assert_int_equal(s.queued, 0);
   assert_int_equal(gss_applied(&s), GSA_NONE);
@@ -97,8 +99,8 @@ static void sched_force_while_running_queues_once(void **state)
   /* A force while the result is applied queues as well. */
   memset(&s, 0, sizeof(s));
   start(&s, 1);
-  gss_eof(&s);
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  gss_eof(&s, 1);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   assert_int_equal(gss_request(&s, 1), GSA_JOIN_QUEUED);
   assert_int_equal(s.queued, 1);
   assert_int_equal(s.state, GSS_APPLYING);
@@ -111,10 +113,10 @@ static void sched_eof_then_reap_applies(void **state)
   (void)state;
   memset(&s, 0, sizeof(s));
   start(&s, 0);
-  assert_int_equal(gss_eof(&s), GSA_NONE);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
   assert_int_equal(s.state, GSS_RUNNING);
-  assert_int_equal(gss_eof(&s), GSA_NONE);      /* a second end: nothing */
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);      /* a second end: nothing */
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   assert_int_equal(s.state, GSS_APPLYING);
   assert_int_equal(gss_applied(&s), GSA_NONE);
   assert_int_equal(s.state, GSS_IDLE);
@@ -127,17 +129,18 @@ static void sched_reap_then_eof_applies(void **state)
   (void)state;
   memset(&s, 0, sizeof(s));
   start(&s, 0);
-  assert_int_equal(gss_reaped(&s, 1), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
   assert_int_equal(s.state, GSS_RUNNING);
-  assert_int_equal(gss_eof(&s), GSA_APPLY);
+  assert_int_equal(gss_eof(&s, 1), GSA_APPLY);
   assert_int_equal(s.state, GSS_APPLYING);
 
-  /* A child that exited with an error is applied too: the server reads
-   * why from its exit status (nothing is applied from it then). */
+  /* A child with no result (it exited with an error, or crashed) is
+   * applied too: the server reads why from its exit status and its
+   * records (nothing is applied from it then). */
   memset(&s, 0, sizeof(s));
   start(&s, 0);
-  assert_int_equal(gss_reaped(&s, 0), GSA_NONE);
-  assert_int_equal(gss_eof(&s), GSA_APPLY);
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
+  assert_int_equal(gss_eof(&s, 0), GSA_APPLY);
 }
 
 static void sched_eof_then_own_reap(void **state)
@@ -150,12 +153,12 @@ static void sched_eof_then_own_reap(void **state)
   /* The pipe ends; SIGCHLD was lost (the REHASH check waited inline with
    * it at its default): the server's own waitpid() at the pipe's end is
    * the reap. */
-  assert_int_equal(gss_eof(&s), GSA_NONE);
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   /* Should the event loop's reaper report it as well, nothing more
    * happens: the result is applied once. */
-  assert_int_equal(gss_reaped(&s, 1), GSA_NONE);
-  assert_int_equal(gss_eof(&s), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
   assert_int_equal(s.state, GSS_APPLYING);
 }
 
@@ -171,9 +174,10 @@ static void sched_killed_never_applies(void **state)
   assert_int_equal(s.killed, 1);
   assert_int_equal(s.repair_next, 1);
   assert_int_equal(gss_deadline(&s), GSA_NONE);  /* killed once */
-  /* Even a child that managed to exit 0 before the kill landed. */
-  assert_int_equal(gss_reaped(&s, 1), GSA_NONE);
-  assert_int_equal(gss_eof(&s), GSA_DROP);
+  /* Even a child that managed to write its whole OK result before the
+   * kill landed. */
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
+  assert_int_equal(gss_eof(&s, 1), GSA_DROP);
   assert_int_equal(s.state, GSS_APPLYING);
   assert_int_equal(s.repair_next, 1);
   assert_int_equal(gss_applied(&s), GSA_NONE);
@@ -206,49 +210,179 @@ static void sched_init_repairs_first(void **state)
   assert_int_equal(s.killed, 0);
   assert_int_equal(s.repair_next, 1);
 
-  /* Owed until a repairing sync runs to its end. */
+  /* Owed until a sync's result is complete and OK. */
   assert_int_equal(gss_request(&s, 0), GSA_START);
-  gss_eof(&s);
-  gss_reaped(&s, 1);
+  gss_eof(&s, 1);
+  gss_reaped(&s);
   gss_applied(&s);
   assert_int_equal(s.repair_next, 0);
 }
 
-static void sched_repair_cleared_by_a_clean_run(void **state)
+/* The rule: the next sync repairs unless the last one's result was
+ * complete (its "end" arrived) with status OK and the server did not
+ * kill it.  Any other end can leave lock files behind (a crash, the OOM
+ * killer, the child's own alarm(), an operator's kill), and a repair that
+ * could not remove one fails its sync.  The exit status is no input: on
+ * the kqueue engine it is always lost. */
+
+/* A sync that ended with an OK result, from a clean scheduler state that
+ * owes no repair. */
+static void clean_state(struct gss *s)
+{
+  memset(s, 0, sizeof(*s));
+  start(s, 0);
+  gss_eof(s, 1);
+  assert_int_equal(gss_reaped(s), GSA_APPLY);
+  gss_applied(s);
+  assert_int_equal(s->repair_next, 0);
+  assert_int_equal(s->state, GSS_IDLE);
+}
+
+/* A crash: it died of a signal before its "end" (the pipe ends without a
+ * complete result). */
+static void repair_after_a_crash(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  clean_state(&s);
+  start(&s, 0);
+  assert_int_equal(gss_eof(&s, 0), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
+  assert_int_equal(s.repair_next, 1);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 1);
+
+  /* Reaped before the pipe's end, too. */
+  clean_state(&s);
+  start(&s, 0);
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
+  assert_int_equal(gss_eof(&s, 0), GSA_APPLY);
+  assert_int_equal(s.repair_next, 1);
+}
+
+/* A non-zero exit (66 a refused request, 127 a failed exec, 1 a binary
+ * without the sync mode): no complete result either. */
+static void repair_after_a_nonzero_exit(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  clean_state(&s);
+  start(&s, 1);
+  gss_eof(&s, 0);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 1);
+}
+
+/* An "end" whose status is a failure (a fetch, a checkout, or a repair
+ * that could not remove a lock): the next sync repairs again. */
+static void repair_after_a_failed_status(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  clean_state(&s);
+  start(&s, 0);
+  gss_eof(&s, 0);              /* complete, not OK: what the server tells */
+  gss_reaped(&s);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 1);
+
+  /* And again, until one ends OK. */
+  start(&s, 0);
+  gss_eof(&s, 0);
+  gss_reaped(&s);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 1);
+  start(&s, 0);
+  gss_eof(&s, 1);
+  gss_reaped(&s);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 0);
+}
+
+/* An OK result whose exit status was lost (reaped by another waitpid(),
+ * or always on the kqueue engine, where SIGCHLD is ignored and the kernel
+ * reaps): the reap carries no status, and the result alone clears. */
+static void repair_cleared_by_ok_result_status_lost(void **state)
 {
   struct gss s;
 
   (void)state;
   memset(&s, 0, sizeof(s));
+  s.repair_next = 1;
   start(&s, 0);
-  gss_deadline(&s);
-  gss_eof(&s);
-  gss_reaped(&s, 0);
-  gss_applied(&s);
-  assert_int_equal(s.repair_next, 1);
-
-  /* A repairing sync that failed (exit status not 0): still owed. */
-  start(&s, 0);
-  gss_eof(&s);
-  assert_int_equal(gss_reaped(&s, 0), GSA_APPLY);
-  gss_applied(&s);
-  assert_int_equal(s.repair_next, 1);
-
-  /* A repairing sync killed in turn: still owed. */
-  start(&s, 0);
-  gss_deadline(&s);
-  gss_reaped(&s, 0);
-  assert_int_equal(gss_eof(&s), GSA_DROP);
-  gss_applied(&s);
-  assert_int_equal(s.repair_next, 1);
-
-  /* One that ran to its end (exit status 0): repaired. */
-  start(&s, 0);
-  gss_eof(&s);
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  gss_eof(&s, 1);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   assert_int_equal(s.repair_next, 0);
   gss_applied(&s);
   assert_int_equal(s.repair_next, 0);
+
+  /* The reap first, the pipe's end after. */
+  s.repair_next = 1;
+  start(&s, 0);
+  assert_int_equal(gss_reaped(&s), GSA_NONE);
+  assert_int_equal(s.repair_next, 1);    /* nothing known yet */
+  assert_int_equal(gss_eof(&s, 1), GSA_APPLY);
+  assert_int_equal(s.repair_next, 0);
+}
+
+/* An OK result clears what the scheduler owed since gss_init(). */
+static void repair_cleared_by_ok_result(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  gss_init(&s);
+  assert_int_equal(s.repair_next, 1);
+  start(&s, 0);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
+  assert_int_equal(s.repair_next, 1);    /* not before the sync is over */
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
+  assert_int_equal(s.repair_next, 0);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 0);
+}
+
+/* Killed after its OK result was complete (the deadline, a shutdown or
+ * GITSYNC_ENABLE turned off, before the pipe's end or the reap): nothing
+ * applied, and the next sync repairs. */
+static void repair_after_a_kill_of_an_ok_result(void **state)
+{
+  struct gss s;
+
+  (void)state;
+  clean_state(&s);
+  start(&s, 0);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
+  assert_int_equal(gss_deadline(&s), GSA_KILL);
+  assert_int_equal(gss_reaped(&s), GSA_DROP);
+  assert_int_equal(s.repair_next, 1);
+  gss_applied(&s);
+  assert_int_equal(s.repair_next, 1);
+
+  /* The kill before both. */
+  clean_state(&s);
+  start(&s, 0);
+  assert_int_equal(gss_shutdown(&s), GSA_KILL);
+  gss_reaped(&s);
+  assert_int_equal(gss_eof(&s, 1), GSA_DROP);
+  assert_int_equal(s.repair_next, 1);
+
+  /* A result that was OK is forgotten by the next start: a crash of the
+   * next sync still owes the repair. */
+  clean_state(&s);
+  start(&s, 0);
+  gss_eof(&s, 1);
+  gss_reaped(&s);
+  gss_applied(&s);
+  start(&s, 0);
+  assert_int_equal(s.result_ok, 0);
+  gss_reaped(&s);
+  gss_eof(&s, 0);
+  assert_int_equal(s.repair_next, 1);
 }
 
 static void sched_applied_starts_queued(void **state)
@@ -259,15 +393,15 @@ static void sched_applied_starts_queued(void **state)
   memset(&s, 0, sizeof(s));
   start(&s, 0);
   assert_int_equal(gss_request(&s, 1), GSA_JOIN_QUEUED);
-  gss_eof(&s);
-  assert_int_equal(gss_reaped(&s, 1), GSA_APPLY);
+  gss_eof(&s, 1);
+  assert_int_equal(gss_reaped(&s), GSA_APPLY);
   assert_int_equal(gss_applied(&s), GSA_START_QUEUED);
   assert_int_equal(s.queued, 0);
   assert_int_equal(s.state, GSS_IDLE);
   /* The server starts it as a forced sync. */
   start(&s, 1);
-  gss_eof(&s);
-  gss_reaped(&s, 1);
+  gss_eof(&s, 1);
+  gss_reaped(&s);
   assert_int_equal(gss_applied(&s), GSA_NONE);
 
   /* After a sync that was killed, too: however the one before ended. */
@@ -275,8 +409,8 @@ static void sched_applied_starts_queued(void **state)
   start(&s, 0);
   assert_int_equal(gss_request(&s, 1), GSA_JOIN_QUEUED);
   gss_deadline(&s);
-  gss_reaped(&s, 0);
-  assert_int_equal(gss_eof(&s), GSA_DROP);
+  gss_reaped(&s);
+  assert_int_equal(gss_eof(&s, 1), GSA_DROP);
   assert_int_equal(gss_applied(&s), GSA_START_QUEUED);
   assert_int_equal(s.state, GSS_IDLE);
 
@@ -318,8 +452,8 @@ static void sched_shutdown_kills(void **state)
   memset(&s, 0, sizeof(s));
   start(&s, 0);
   gss_request(&s, 1);
-  gss_eof(&s);
-  gss_reaped(&s, 1);
+  gss_eof(&s, 1);
+  gss_reaped(&s);
   assert_int_equal(gss_shutdown(&s), GSA_NONE);
   assert_int_equal(s.queued, 0);
   assert_int_equal(gss_applied(&s), GSA_NONE);
@@ -337,8 +471,8 @@ static void sched_disable_kills(void **state)
   start(&s, 0);
   assert_int_equal(gss_request(&s, 1), GSA_JOIN_QUEUED);
   assert_int_equal(gss_shutdown(&s), GSA_KILL);
-  assert_int_equal(gss_eof(&s), GSA_NONE);
-  assert_int_equal(gss_reaped(&s, 0), GSA_DROP);
+  assert_int_equal(gss_eof(&s, 1), GSA_NONE);
+  assert_int_equal(gss_reaped(&s), GSA_DROP);
   assert_int_equal(gss_applied(&s), GSA_NONE);
   assert_int_equal(s.state, GSS_IDLE);
   assert_int_equal(s.repair_next, 1);
@@ -608,7 +742,12 @@ int main(void)
     cmocka_unit_test(sched_eof_then_own_reap),
     cmocka_unit_test(sched_killed_never_applies),
     cmocka_unit_test(sched_init_repairs_first),
-    cmocka_unit_test(sched_repair_cleared_by_a_clean_run),
+    cmocka_unit_test(repair_after_a_crash),
+    cmocka_unit_test(repair_after_a_nonzero_exit),
+    cmocka_unit_test(repair_after_a_failed_status),
+    cmocka_unit_test(repair_cleared_by_ok_result_status_lost),
+    cmocka_unit_test(repair_cleared_by_ok_result),
+    cmocka_unit_test(repair_after_a_kill_of_an_ok_result),
     cmocka_unit_test(sched_applied_starts_queued),
     cmocka_unit_test(sched_shutdown_kills),
     cmocka_unit_test(sched_disable_kills),

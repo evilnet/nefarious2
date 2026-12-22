@@ -560,7 +560,8 @@ static int gitsync_rec_state;
 static int gitsync_their_proto;
 
 /** The process's wait status once reaped; gitsync_status_lost when it
- * could not be had (reaped by another waitpid()). */
+ * could not be had (reaped by another waitpid(), and on the kqueue engine
+ * always: it ignores SIGCHLD, so the kernel reaps). */
 static int gitsync_exit_status;
 static int gitsync_status_lost;
 
@@ -1390,7 +1391,9 @@ gitsync_fill_req(struct gitsync_req *req, const char *repo_url,
   req->connect_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_CONNECT_TIMEOUT);
   req->io_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_TIMEOUT);
   req->deadline_s = gss_deadline_clamp(feature_int(FEAT_GITSYNC_DEADLINE));
-  req->repair = gitsync_sched.repair_next;   /* the last sync was killed */
+  /* The last sync did not end with an OK result, or this process has not
+   * synced yet (gitsync_sched.c decides). */
+  req->repair = gitsync_sched.repair_next;
   return 0;
 }
 
@@ -1597,8 +1600,7 @@ gitsync_child_reaped(pid_t child, void *datum, int status)
   gitsync_exit_status = status;
   if (gitsync_dying)
     return;
-  gitsync_settled(gss_reaped(&gitsync_sched, WIFEXITED(status)
-                             && WEXITSTATUS(status) == 0));
+  gitsync_settled(gss_reaped(&gitsync_sched));
 }
 
 /** Reap the child here (WNOHANG), as the event loop would have: at the
@@ -1620,13 +1622,15 @@ gitsync_try_reap(void)
   unregister_child(pid);
   gitsync_proc.pid = 0;
   if (r < 0) {
-    /* Reaped by someone else, unreported: its status is gone. */
+    /* Reaped by someone else, unreported: its status is gone.  That is
+     * no error of the child's, and a complete result still applies
+     * (gitsync_child_error()): on the kqueue engine, which ignores
+     * SIGCHLD so the kernel reaps every child, this is the normal end. */
     gitsync_status_lost = 1;
     st = 0;
   }
   gitsync_exit_status = st;
-  return gss_reaped(&gitsync_sched, r > 0 && WIFEXITED(st)
-                    && WEXITSTATUS(st) == 0);
+  return gss_reaped(&gitsync_sched);
 }
 
 /** Poll for the reap of a child whose pipe has ended. */
@@ -1638,14 +1642,17 @@ gitsync_reap_callback(struct Event *ev)
   gitsync_settled(gitsync_try_reap());
 }
 
-/** The record pipe has ended: closed, and the reap looked for. */
+/** The record pipe has ended: closed, and the reap looked for.  The
+ * scheduler is told whether the records held a complete OK result: the
+ * next sync repairs unless they did (and the server did not kill it). */
 static void
 gitsync_rec_ended(void)
 {
   enum gss_act act;
 
   gitsync_rec_close();
-  act = gss_eof(&gitsync_sched);
+  act = gss_eof(&gitsync_sched,
+                gitsync_parser_status(gitsync_parser) == GITSYNC_OK);
   if (act == GSA_NONE && !gitsync_sched.reaped)
     act = gitsync_try_reap();
   gitsync_settled(act);
@@ -1790,6 +1797,13 @@ gitsync_child_error(char *buf, size_t len)
                   "protocol %d; RESTART to sync", gitsync_their_proto);
     return buf;
   }
+  /* A lost exit status (ECHILD: reaped by another waitpid(), and always on
+   * the kqueue engine, where SIGCHLD is ignored and the kernel reaps) is
+   * no error: what follows judges the records alone.  That is safe because
+   * the child writes "end" only after the whole result, so a child that
+   * died or was refused before it left an incomplete result, which is not
+   * applied ("ended without a result").  Never make it a child error: on
+   * kqueue every sync would fail. */
   if (!gitsync_status_lost) {
     if (WIFSIGNALED(st)) {
       ircd_snprintf(0, buf, len, "the sync process died of signal %d",
@@ -2066,7 +2080,7 @@ gitsync_start_child(struct gitsync_req *req, char *why, size_t whylen)
     }
     close(gitsync_proc.rec_fd);
     gitsync_proc.rec_fd = -1;
-    gitsync_settled(gss_eof(&gitsync_sched));
+    gitsync_settled(gss_eof(&gitsync_sched, 0));
     return 0;
   }
   gitsync_rec_on = 1;
@@ -2164,9 +2178,10 @@ gitsync_begin(struct Client *sptr, int force)
   if (gss_request(&gitsync_sched, force) != GSA_START)
     return;                     /* never: the callers start from IDLE */
   if (gitsync_start_child(&gitsync_cur_req, why, sizeof(why)) != 0) {
-    /* No process: the sync is over, as one that could not run. */
-    gss_reaped(&gitsync_sched, 0);
-    gss_eof(&gitsync_sched);
+    /* No process: the sync is over, as one that could not run (no
+     * result: the next sync still repairs). */
+    gss_reaped(&gitsync_sched);
+    gss_eof(&gitsync_sched, 0);
     ircd_strncpy(gitsync_stats.last_error, why,
                  sizeof(gitsync_stats.last_error));
     log_write(LS_SYSTEM, L_ERROR, 0, "GitSync: %s", why);

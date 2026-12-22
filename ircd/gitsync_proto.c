@@ -667,6 +667,14 @@ gitsync_parser_feed(struct gitsync_parser *p, const char *data, size_t len,
 }
 
 int
+gitsync_parser_status(const struct gitsync_parser *p)
+{
+  if (!p || p->state == PS_BAD || !p->have_status || !p->have_end)
+    return -1;
+  return p->res.status;
+}
+
+int
 gitsync_parser_result(struct gitsync_parser *p, struct gitsync_res *res)
 {
   if (!p->have_status || !p->have_end)

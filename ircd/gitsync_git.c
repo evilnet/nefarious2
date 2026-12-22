@@ -1235,11 +1235,11 @@ gitsync_repair_locks(const struct gitsync_hooks *hooks, const char *dir,
              && 0 == strcmp(d->d_name + n - 5, ".lock")) {
       if (unlink(sub) == 0) {
         gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: removed %s, "
-                     "left by a sync that was killed", sub);
+                     "left by a sync that did not finish", sub);
         removed++;
       } else {
         gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: cannot "
-                     "remove %s, left by a sync that was killed: %s", sub,
+                     "remove %s, left by a sync that did not finish: %s", sub,
                      strerror(errno));
         *failed = 1;
       }
@@ -1249,8 +1249,10 @@ gitsync_repair_locks(const struct gitsync_hooks *hooks, const char *dir,
   return removed;
 }
 
-/** After a sync that was killed: remove what it can have left that would
- * fail the next one -- every lock file under <repo_path>/.git, and every
+/** After a sync that did not end with an OK result (killed, crashed or
+ * failed), and at a process's first sync: remove what such a sync can
+ * have left that would fail the next one -- every lock file under
+ * <repo_path>/.git, and every
  * <repo_path>.clone-* directory (a first clone's, before its rename).
  * Nothing else: not a file or a link named like a clone directory, not a
  * sibling of another name, nothing else in .git.  The next sync's fetch
@@ -1318,11 +1320,11 @@ gitsync_git_repair(const char *repo_path, const struct gitsync_hooks *hooks)
       continue;                         /* a file or a link: not GitSync's */
     if (gitsync_remove_tree_at(hooks, sub) == 0) {
       gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: removed %s, left "
-                   "by a sync that was killed", sub);
+                   "by a sync that did not finish", sub);
       removed++;
     } else {
       gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: cannot remove "
-                   "all of %s, left by a sync that was killed", sub);
+                   "all of %s, left by a sync that did not finish", sub);
       failed = 1;
     }
   }
@@ -1488,8 +1490,17 @@ gitsync_git_sync(const struct gitsync_req *req,
     g.where[0] = '\0';
 
   gitsync_git_options(&g);
-  if (req->repair)
-    gitsync_git_repair(repo_path, hooks);
+  /* The last sync did not end with an OK result, or this process has not
+   * synced yet: what such a sync can have left is removed first.  What
+   * cannot be removed fails this sync before the fetch (the server then
+   * asks for the repair again), never a lock left for the next one. */
+  if (req->repair && gitsync_git_repair(repo_path, hooks) < 0) {
+    gitsync_fmt(res->error, sizeof(res->error), "cannot repair %s after a "
+                "sync that did not finish (the log says what stayed); the "
+                "next sync tries again", repo_path);
+    res->status = GSR_CHECKOUT_ERROR;
+    return GSR_CHECKOUT_ERROR;
+  }
 
   {
     struct stat st;

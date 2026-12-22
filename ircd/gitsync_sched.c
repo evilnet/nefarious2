@@ -42,7 +42,7 @@ gss_request(struct gss *s, int force)
 {
   if (s->state == GSS_IDLE) {
     s->state = GSS_RUNNING;
-    s->eof = s->reaped = s->killed = 0;
+    s->eof = s->reaped = s->killed = s->result_ok = 0;
     return GSA_START;
   }
   if (!force)
@@ -51,34 +51,38 @@ gss_request(struct gss *s, int force)
   return GSA_JOIN_QUEUED;
 }
 
-/** The pipe's end and the reap are both in: the sync is over. */
+/** The pipe's end and the reap are both in: the sync is over.  The next
+ * sync repairs unless this one's result was complete and OK and it was
+ * not killed: only then is nothing of it left in the checkout (its
+ * repair, when it was asked for one, done -- a repair that fails fails
+ * the sync).  Any other end -- a crash, the OOM killer, its own alarm(),
+ * an operator's kill, a failed status -- can have left a lock file. */
 static enum gss_act
 gss_settle(struct gss *s)
 {
   if (!s->eof || !s->reaped)
     return GSA_NONE;
   s->state = GSS_APPLYING;
+  s->repair_next = !(s->result_ok && !s->killed);
   return s->killed ? GSA_DROP : GSA_APPLY;
 }
 
 enum gss_act
-gss_eof(struct gss *s)
+gss_eof(struct gss *s, int result_ok)
 {
   if (s->state != GSS_RUNNING || s->eof)
     return GSA_NONE;
   s->eof = 1;
+  s->result_ok = result_ok ? 1 : 0;
   return gss_settle(s);
 }
 
 enum gss_act
-gss_reaped(struct gss *s, int ok)
+gss_reaped(struct gss *s)
 {
   if (s->state != GSS_RUNNING || s->reaped)
     return GSA_NONE;
   s->reaped = 1;
-  /* It ran to its end, so it did the repair it was asked for. */
-  if (ok && !s->killed)
-    s->repair_next = 0;
   return gss_settle(s);
 }
 

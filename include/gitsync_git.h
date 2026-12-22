@@ -59,7 +59,7 @@ struct gitsync_req {
   int deadline_s;           /* for the child's own alarm() backstop */
   char ca_file[512];        /* "" = none */
   char cert_tag[256];       /* "" = no certificate tag */
-  int repair;               /* the previous sync was killed: gitsync_git_repair() first */
+  int repair;               /* the last sync did not end OK (or none has run): gitsync_git_repair() first; a failed repair fails the sync */
 };
 
 /** The level a note is logged at, the server's log level of the same

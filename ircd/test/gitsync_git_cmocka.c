@@ -13,9 +13,10 @@
  * certificate tag's blob comes back, up to GITSYNC_CERT_MAX bytes; an
  * existing checkout is followed to a changed origin, adopted, or refused
  * as the server did it in-process; something untracked in the way goes
- * to the checkout's stash; the repair after a killed sync removes the lock
- * files under .git and the <checkout>.clone-* directories, nothing else,
- * and without it a stale lock fails the sync; the phases are reported;
+ * to the checkout's stash; the repair (after a sync that did not end OK)
+ * removes the lock files under .git and the <checkout>.clone-*
+ * directories, nothing else, a repair that cannot fails the sync, and
+ * without it a stale lock fails the sync; the phases are reported;
  * gitsync_git_remote_where() names the host and port of each URL form.
  *
  * An SSH remote (the credential and host key callbacks) needs a server
@@ -132,11 +133,12 @@ static int setup_tagged(void **state)
 
 static int teardown(void **state)
 {
-  char cmd[1300];
+  char cmd[2200];
 
   (void)state;
   assert_int_equal(0, chdir(olddir));
-  snprintf(cmd, sizeof(cmd), "rm -rf '%s'", top);
+  /* A test that failed half-way can leave a directory it made read-only. */
+  snprintf(cmd, sizeof(cmd), "chmod -R u+rwx '%s'; rm -rf '%s'", top, top);
   assert_int_equal(0, system(cmd));
   return 0;
 }
@@ -542,7 +544,7 @@ static void untracked_in_the_way_stashed(void **state)
 }
 
 /* ------------------------------------------------------------------ */
-/* The repair after a killed sync                                      */
+/* The repair after a sync that did not end OK                         */
 /* ------------------------------------------------------------------ */
 
 /** Plant what a killed sync leaves, and what the repair must keep. */
@@ -625,6 +627,60 @@ static void repair_flag_repairs_first(void **state)
   assert_false(exists("%s%s", checkout, "/.git/index.lock"));
   assert_false(exists("%s%s", checkout, ".clone-abc123"));
   assert_true(exists("%s%s", checkout, ".keep"));
+}
+
+/** A repair that cannot remove what it should fails the sync, before the
+ * fetch: the server keeps the repair owed and the next sync tries again.
+ * Here a lock file in a directory the server's user cannot write (one the
+ * fetch never needs, so without the check the sync would go on and end
+ * OK, and the repair be forgotten), then a clone directory holding one.
+ * Root can remove both: skipped as root. */
+static void repair_failure_fails_the_sync(void **state)
+{
+  struct gitsync_req req;
+  struct gitsync_res res;
+  char hooksdir[1200], clone[1200], ro[1300];
+
+  (void)state;
+  if (geteuid() == 0)
+    skip();                     /* permissions do not hold root */
+  fill_req(&req);
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  assert_int_equal(0, origin_commit(origin, "# test 2\n", NULL, NULL));
+
+  snprintf(hooksdir, sizeof(hooksdir), "%s/.git/hooks", checkout);
+  plant(hooksdir, "stale.lock", "");
+  assert_int_equal(0, chmod(hooksdir, 0500));
+  req.repair = 1;
+  nnotes = 0;
+  assert_int_equal(GSR_CHECKOUT_ERROR, gitsync_git_sync(&req, &hooks, &res));
+  assert_int_equal(GSR_CHECKOUT_ERROR, res.status);
+  assert_non_null(strstr(res.error, "cannot repair"));
+  assert_non_null(find_note(GSN_WARNING, 1, 1, "stale.lock"));
+  gitsync_git_res_free(&res);
+  assert_string_equal(ORIGIN_DATA, file_in(checkout, "linesync.data"));
+  assert_true(exists("%s%s", hooksdir, "/stale.lock"));
+  assert_int_equal(0, chmod(hooksdir, 0700));
+
+  /* A clone directory that cannot be removed whole. */
+  snprintf(clone, sizeof(clone), "%s.clone-ro1234", checkout);
+  assert_int_equal(0, mkdir(clone, 0700));
+  snprintf(ro, sizeof(ro), "%s/sub", clone);
+  assert_int_equal(0, mkdir(ro, 0700));
+  plant(ro, "f", "x");
+  assert_int_equal(0, chmod(ro, 0500));
+  assert_int_equal(GSR_CHECKOUT_ERROR, gitsync_git_sync(&req, &hooks, &res));
+  assert_non_null(strstr(res.error, "cannot repair"));
+  gitsync_git_res_free(&res);
+  assert_int_equal(0, chmod(ro, 0700));
+
+  /* Writable again: the next sync repairs and syncs. */
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  assert_false(exists("%s%s", hooksdir, "/stale.lock"));
+  assert_false(exists("%s%s", clone, ""));
+  assert_string_equal("# test 2\n", file_in(checkout, "linesync.data"));
 }
 
 /** A first clone killed before its rename leaves only the clone
@@ -797,6 +853,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(untracked_in_the_way_stashed, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_removes_locks_and_clone_dirs, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_flag_repairs_first, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_failure_fails_the_sync, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_without_checkout, setup, teardown),
     cmocka_unit_test_setup_teardown(stale_lock_without_repair_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(phases_reported, setup, teardown),

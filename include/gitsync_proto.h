@@ -113,5 +113,9 @@ extern int gitsync_parser_feed(struct gitsync_parser *p, const char *data, size_
  * cert out (the caller frees it, gitsync_git_res_free()); a second call
  * finds none. */
 extern int gitsync_parser_result(struct gitsync_parser *p, struct gitsync_res *res);
+/** The status of the complete result read (a status and the "end", the
+ * stream not malformed), or -1 when there is none.  Takes nothing:
+ * gitsync_parser_result() still finds the whole result.  NULL is -1. */
+extern int gitsync_parser_status(const struct gitsync_parser *p);
 
 #endif /* INCLUDED_gitsync_proto_h */

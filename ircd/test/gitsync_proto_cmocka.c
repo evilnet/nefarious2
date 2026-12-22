@@ -863,6 +863,60 @@ static void end_without_status_incomplete(void **state)
   gitsync_parser_free(p);
 }
 
+/** gitsync_parser_status(): what the server's scheduler is told at the
+ * pipe's end -- a complete result's status, -1 for none -- without
+ * taking the result (the certificate stays for gitsync_parser_result()). */
+static void status_of_a_complete_result(void **state)
+{
+  struct seen s;
+  struct gitsync_sink k = sink_for(&s);
+  struct gitsync_parser *p;
+  struct gitsync_res got;
+  const char *ok = "commit abc\ncert 2\nab\nstatus 0 fine\nend\n";
+  const char *failed = "status 4 Fetch failed: no route\nend\n";
+
+  (void) state;
+  /* Nothing yet, a status without its end, an end without a status. */
+  p = gitsync_parser_new();
+  assert_int_equal(-1, gitsync_parser_status(p));
+  assert_int_equal(0, gitsync_parser_feed(p, "status 0 fine\n", 14, &k));
+  assert_int_equal(-1, gitsync_parser_status(p));
+  gitsync_parser_free(p);
+  p = gitsync_parser_new();
+  assert_int_equal(1, gitsync_parser_feed(p, "end\n", 4, &k));
+  assert_int_equal(-1, gitsync_parser_status(p));
+  gitsync_parser_free(p);
+
+  /* Another protocol's answer: no result. */
+  p = gitsync_parser_new();
+  assert_int_equal(1, gitsync_parser_feed(p, "proto 2\n", 8, &k));
+  assert_int_equal(-1, gitsync_parser_status(p));
+  gitsync_parser_free(p);
+
+  /* Malformed after a status: no result. */
+  p = gitsync_parser_new();
+  assert_int_equal(-1, gitsync_parser_feed(p, "status 0 x\nstash x\nend\n", 23, &k));
+  assert_int_equal(-1, gitsync_parser_status(p));
+  gitsync_parser_free(p);
+
+  /* A complete OK result: 0, and the result is still there whole. */
+  p = gitsync_parser_new();
+  assert_int_equal(1, gitsync_parser_feed(p, ok, strlen(ok), &k));
+  assert_int_equal(0, gitsync_parser_status(p));
+  assert_int_equal(0, gitsync_parser_status(p));
+  assert_int_equal(0, gitsync_parser_result(p, &got));
+  assert_int_equal(2, (int) got.cert_len);
+  assert_memory_equal("ab", got.cert, 2);
+  free(got.cert);
+  gitsync_parser_free(p);
+
+  /* A complete failed result: its status. */
+  p = gitsync_parser_new();
+  assert_int_equal(1, gitsync_parser_feed(p, failed, strlen(failed), &k));
+  assert_int_equal(4, gitsync_parser_status(p));
+  gitsync_parser_free(p);
+}
+
 static void unknown_record_ignored(void **state)
 {
   struct seen s;
@@ -978,6 +1032,7 @@ int main(void)
     cmocka_unit_test(record_numbers_past_range_malformed),
     cmocka_unit_test(status_without_end_incomplete),
     cmocka_unit_test(end_without_status_incomplete),
+    cmocka_unit_test(status_of_a_complete_result),
     cmocka_unit_test(unknown_record_ignored),
     cmocka_unit_test(put_proto_reaches_sink),
     cmocka_unit_test(result_moves_cert_out_once),

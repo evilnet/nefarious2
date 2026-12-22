@@ -48,25 +48,34 @@ struct gss {
   int eof, reaped;   /* the running child's record pipe closed; it was reaped */
   int killed;        /* the deadline or a shutdown killed it */
   int repair_next;   /* the next sync repairs first (Q3) */
+  int result_ok;     /* its records held a complete result whose status is OK */
 };
 
 /** A process's scheduler: IDLE, nothing queued, and repair_next set --
  * its first sync repairs, since a sync killed before a restart or a
- * crash may have left its clone directory behind. */
+ * crash may have left a lock file or its clone directory behind. */
 extern void gss_init(struct gss *s);
-/** IDLE: START (RUNNING, eof, reaped and killed cleared).  RUNNING or
- * APPLYING: a force joins the queued sync (JOIN_QUEUED, queued set,
- * however many force); anything else is SKIP. */
+/** IDLE: START (RUNNING, eof, reaped, killed and result_ok cleared).
+ * RUNNING or APPLYING: a force joins the queued sync (JOIN_QUEUED, queued
+ * set, however many force); anything else is SKIP. */
 extern enum gss_act gss_request(struct gss *s, int force);
-/** The record pipe closed.  APPLY or DROP once both it and the reap are
- * in, else NONE (and NONE again for a second end). */
-extern enum gss_act gss_eof(struct gss *s);
-/** The child was reaped, \a ok when it exited with status 0: a child
- * not killed that ran to its end did the repair it was asked for
- * (repair_next cleared; the server asks for one exactly while
- * repair_next is set).  Answers as gss_eof(); a second reap of the same
- * child is NONE. */
-extern enum gss_act gss_reaped(struct gss *s, int ok);
+/** The record pipe closed, every record read: \a result_ok when they held
+ * a complete result (its "end" arrived) whose status is OK.  APPLY or DROP
+ * once both it and the reap are in, else NONE (and NONE again for a
+ * second end).
+ *
+ * When both are in, repair_next is decided (the server asks for a repair
+ * exactly while it is set): cleared only when the result was complete
+ * and OK and the server did not kill the sync, set in every other case
+ * -- a crash, a non-zero exit, a failed status (a repair that could not
+ * remove a lock among them), a kill.  The exit status is no input: on the
+ * kqueue engine it is always lost, and an "end" is written only after
+ * the whole of the git work. */
+extern enum gss_act gss_eof(struct gss *s, int result_ok);
+/** The child was reaped (with its exit status or without it: the
+ * scheduler never needs it).  Answers as gss_eof(); a second reap of the
+ * same child is NONE. */
+extern enum gss_act gss_reaped(struct gss *s);
 /** RUNNING and not yet killed: KILL, killed = repair_next = 1.  Else
  * NONE. */
 extern enum gss_act gss_deadline(struct gss *s);
