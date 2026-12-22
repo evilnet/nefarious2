@@ -133,13 +133,16 @@ unesc(const char *in, size_t n, char *out, size_t cap, int nonlast)
   return (int) o;
 }
 
-/** Read a plain non-negative decimal number: digits only, at most \a max.
+/** Read a plain non-negative decimal number: digits only (at most 10),
+ * at most \a max.  A number past \a max is refused as each digit is
+ * added, before it can wrap: ten digits overflow a 32-bit long, which
+ * would read 4294967296 as 0.
  * @return 0 ok, -1 not one.
  */
 static int
 parse_num(const char *s, size_t n, unsigned long max, unsigned long *out)
 {
-  unsigned long v = 0;
+  unsigned long v = 0, d;
   size_t i;
 
   if (n == 0 || n > 10)
@@ -147,10 +150,11 @@ parse_num(const char *s, size_t n, unsigned long max, unsigned long *out)
   for (i = 0; i < n; i++) {
     if (s[i] < '0' || s[i] > '9')
       return -1;
-    v = v * 10 + (unsigned long) (s[i] - '0');
+    d = (unsigned long) (s[i] - '0');
+    if (d > max || v > (max - d) / 10)
+      return -1;                /* v * 10 + d would be past max */
+    v = v * 10 + d;
   }
-  if (v > max)
-    return -1;
   *out = v;
   return 0;
 }

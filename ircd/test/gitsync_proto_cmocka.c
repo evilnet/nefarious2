@@ -333,6 +333,33 @@ static void req_bad_numbers_malformed(void **state)
     assert_int_equal(-1, gitsync_proto_req_decode(bad[i], strlen(bad[i]), &out, &theirs));
 }
 
+/** A number past its field's range is refused, never wrapped: with a
+ * 32-bit long, 4294967296 would read as 0 and 4294967297 as protocol 1.
+ * INT_MAX itself is the last number an int field takes. */
+static void req_numbers_past_range_malformed(void **state)
+{
+  struct gitsync_req out;
+  int theirs = 0;
+  const char *bad[] = {
+    "proto 1\nctimeout 4294967296\nend\n",
+    "proto 1\nctimeout 4294967297\nend\n",
+    "proto 1\nctimeout 2147483648\nend\n",
+    "proto 1\ndeadline 4294967416\nend\n",
+    "proto 1\nrepair 4294967297\nend\n",
+    "proto 4294967297\nend\n",
+    "proto 2147483648\nend\n",
+  };
+  const char *edge = "proto 1\niotimeout 2147483647\nend\n";
+  size_t i;
+
+  (void) state;
+  for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+    assert_int_equal(-1, gitsync_proto_req_decode(bad[i], strlen(bad[i]), &out, &theirs));
+  assert_int_equal(0, theirs);
+  assert_int_equal(0, gitsync_proto_req_decode(edge, strlen(edge), &out, &theirs));
+  assert_int_equal(2147483647, out.io_timeout_ms);
+}
+
 static void req_unknown_key_ignored(void **state)
 {
   struct gitsync_req out;
@@ -773,6 +800,39 @@ static void bad_records_malformed(void **state)
   }
 }
 
+/** A record's number past its field's range is malformed, never wrapped:
+ * with a 32-bit long, "status 4294967296" would read as status 0 (OK).
+ * The field's own maximum is taken. */
+static void record_numbers_past_range_malformed(void **state)
+{
+  const char *bad[] = {
+    "status 4294967296 wrapped\n", "status 4294967297 x\n",
+    "status 2147483648 x\n", "stash 4294967296\n", "stash 2147483648\n",
+    "note 4294967296 0 x\n", "note 0 4294967296 x\n", "note 4294967300 0 x\n",
+    "hostkey 4294967297 h f\n", "cert 4294967296\n", "cert 4294967297\n",
+    "proto 4294967297\n",
+  };
+  const char *edge = "stash 2147483647\nstatus 2147483647 x\nend\n";
+  struct seen s;
+  struct gitsync_sink k = sink_for(&s);
+  struct gitsync_parser *p;
+  struct gitsync_res got;
+  size_t i;
+
+  (void) state;
+  for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    p = gitsync_parser_new();
+    assert_int_equal(-1, gitsync_parser_feed(p, bad[i], strlen(bad[i]), &k));
+    gitsync_parser_free(p);
+  }
+  p = gitsync_parser_new();
+  assert_int_equal(1, gitsync_parser_feed(p, edge, strlen(edge), &k));
+  assert_int_equal(0, gitsync_parser_result(p, &got));
+  assert_int_equal(2147483647, got.status);
+  assert_true(got.stash_entries == 2147483647UL);
+  gitsync_parser_free(p);
+}
+
 static void status_without_end_incomplete(void **state)
 {
   struct seen s;
@@ -895,6 +955,7 @@ int main(void)
     cmocka_unit_test(req_missing_end_malformed),
     cmocka_unit_test(req_field_too_long_malformed),
     cmocka_unit_test(req_bad_numbers_malformed),
+    cmocka_unit_test(req_numbers_past_range_malformed),
     cmocka_unit_test(req_unknown_key_ignored),
     cmocka_unit_test(proto_other_version),
     cmocka_unit_test(records_round_trip_in_one_feed),
@@ -914,6 +975,7 @@ int main(void)
     cmocka_unit_test(note_out_of_range_malformed),
     cmocka_unit_test(writers_refuse_out_of_range),
     cmocka_unit_test(bad_records_malformed),
+    cmocka_unit_test(record_numbers_past_range_malformed),
     cmocka_unit_test(status_without_end_incomplete),
     cmocka_unit_test(end_without_status_incomplete),
     cmocka_unit_test(unknown_record_ignored),
