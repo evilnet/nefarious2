@@ -10,7 +10,9 @@
  * terminal it exits 64 and says so; a malformed or over-long request
  * exits 66 without a record; a failed exec shows as 127; against a
  * server that accepts and never answers the child is still running, holds
- * only its own descriptors, and gitsync_kill() ends it with its group.
+ * only its own descriptors, and gitsync_kill() ends it with its group;
+ * the kill's guard takes no pid of 0 or less (tested as a predicate:
+ * nothing here calls kill() with one).
  *
  * The server must be built first: the suite fails, not skips, when the
  * binary is missing.
@@ -30,6 +32,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -471,15 +474,13 @@ static int list_fds(pid_t pid, struct fdlist *fl)
 
     if (de->d_name[0] == '.')
       continue;
-    /* opendir()'s own descriptor shows in the listing: skip what points
-     * at the directory itself. */
+    /* The listing is the child's own: this process's opendir() descriptor
+     * is not in it, so every entry counts. */
     snprintf(link, sizeof(link), "%s/%s", dirpath, de->d_name);
     n = readlink(link, fl->target[fl->n], sizeof(fl->target[0]) - 1);
     if (n < 0)
       continue;
     fl->target[fl->n][n] = '\0';
-    if (!strncmp(fl->target[fl->n], "/proc/", 6))
-      continue;
     fl->fd[fl->n] = atoi(de->d_name);
     if (++fl->n >= 64)
       break;
@@ -563,32 +564,19 @@ static void kill_ends_the_group(void **state)
 
 /** An idle struct (pid 0, or -1 as "no child") must not be killed: kill(0)
  * takes the caller's own process group, kill(-1) everything the user can
- * signal.  The pid 0 case runs first and, unguarded, ends the helper before
- * the -1 case is reached.  Run in a helper of its own process group,
- * so without the guard only the helper dies. */
+ * signal.  gitsync_kill() signals only a pid gitsync_kill_pid_ok() takes;
+ * the guard is tested here as that predicate alone, so no test ever calls
+ * kill() with 0 or a negative number, whatever the guard does. */
 static void kill_refuses_an_idle_proc(void **state)
 {
-  pid_t helper;
-  int st;
-
   (void)state;
-  helper = fork();
-  assert_true(helper >= 0);
-  if (helper == 0) {
-    struct gitsync_proc idle = { 0, -1, -1 };
-
-    setpgid(0, 0);
-    gitsync_kill(&idle);                /* unguarded: dies here */
-    idle.pid = -1;                      /* only reached with the guard */
-    gitsync_kill(&idle);
-    _exit(0);
-  }
-  setpgid(helper, helper);
-  by_hand_pid = helper;                 /* teardown reaps it if need be */
-  assert_true(reap(helper, 10000, &st));
-  by_hand_pid = 0;
-  assert_true(WIFEXITED(st));
-  assert_int_equal(0, WEXITSTATUS(st));
+  assert_false(gitsync_kill_pid_ok(0));
+  assert_false(gitsync_kill_pid_ok(-1));
+  assert_false(gitsync_kill_pid_ok(-2));
+  assert_false(gitsync_kill_pid_ok((pid_t) INT_MIN));
+  assert_true(gitsync_kill_pid_ok(1));
+  assert_true(gitsync_kill_pid_ok(12345));
+  assert_true(gitsync_kill_pid_ok((pid_t) INT_MAX));
 }
 
 int main(void)

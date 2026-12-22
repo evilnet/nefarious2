@@ -27,11 +27,15 @@ struct gitsync_proc {
  * @return 0 ok, -1 with errno set (nothing is left open) */
 extern int gitsync_spawn(const char *exe, struct gitsync_proc *proc);
 
-/** SIGKILL the child's process group.  Call it while the pid is not yet
- * reaped, so the group is still the child's.  A struct whose pid is 0 or
- * less (idle: zeroed, or -1 for no child) is left alone: kill(0) and
+/** Whether gitsync_kill() may signal \a pid: only a pid above 0.  0 and
+ * less are an idle struct (zeroed, or -1 for no child): kill(0) and
  * kill(-1) would reach the server's own group and every process it may
  * signal. */
+extern int gitsync_kill_pid_ok(pid_t pid);
+
+/** SIGKILL the child's process group.  Call it while the pid is not yet
+ * reaped, so the group is still the child's.  A struct whose pid
+ * gitsync_kill_pid_ok() refuses is left alone. */
 extern void gitsync_kill(const struct gitsync_proc *proc);
 
 #endif /* INCLUDED_gitsync_spawn_h */
