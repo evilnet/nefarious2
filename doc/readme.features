@@ -907,9 +907,11 @@ Seconds a GitSync sync may run in all, from its start to its result; used
 clamped to 30..3600.  Every sync runs in a second ircd process ("ircd
 --gitsync-sync", started like the REHASH configuration check), so the
 server keeps serving while it waits on the remote.  When the deadline
-passes the server kills the sync process and the status is "Timeout"
-("timed out after 120 s connecting to host:22 (the connection or the SSH
-handshake)").  This is what bounds an SSH server that accepts the
+passes the server kills the sync process and the status is "Timeout",
+with where the sync was, for example "timed out after 120 s connecting to
+host:22 (the connection or the SSH handshake)"; the phase named varies
+("authenticating to host:22", "fetching from host:22", "updating the
+checkout", ...).  This is what bounds an SSH server that accepts the
 connection and never answers; GITSYNC_CONNECT_TIMEOUT and GITSYNC_TIMEOUT
 still apply inside the process.
 
@@ -923,17 +925,41 @@ fingerprint, GITSYNC_CA_FILE or GITSYNC_CERT_TAG changed while it ran;
 turning GITSYNC_ENABLE off kills a running sync.  A GITSYNC force while a
 sync runs queues ONE forced sync for when it ends, and every oper who
 forced meanwhile is told its result; a periodic tick meanwhile is skipped.
-GITSYNC status shows "Running: <n> s, <phase>" while a sync runs.  After a
-killed sync, and at the first sync of every server process, the sync
-first removes the "*.lock" files under <checkout>/.git and the
-"<checkout>.clone-*" directories, and nothing else.
+GITSYNC status shows "Running: <n> s, <phase>" while a sync runs.
 
-The sync process is started from the ircd binary on disk.  After that
-binary is upgraded without a RESTART it can be another build; if it speaks
-another GitSync protocol nothing syncs, and the status says "the ircd
-binary on disk speaks GitSync protocol N; RESTART to sync".  RESTART
-fixes it.  Starting it costs the main loop one fork, in proportion to the
-server's memory (about 6 ms at 256 MB, 22 ms at 1 GB).
+At the first sync of every server process, and after every sync that did
+not end with a complete OK result (one the server killed, one that crashed
+or that something else killed -- the OOM killer, its own alarm, an
+operator -- and one that failed), the sync first repairs the checkout: it
+removes the "*.lock" files under <checkout>/.git (a regular file or a
+symbolic link, the link itself) and the "<checkout>.clone-*" directories
+the server's user owns, and nothing else.  It follows no symbolic link, at
+any depth, and leaves alone a "<checkout>.clone-*" entry that is not a
+directory or that another user owns.  A repair that cannot remove
+something fails that sync ("cannot repair <checkout> after a sync that did
+not finish"; the log says what stayed), and the next sync repairs again.
+
+Natively on Linux the sync process runs the server's own running image
+(/proc/self/exe), so it is always the server's build, whatever happened to
+the file on disk.  A server run under valgrind, or on a system without
+/proc, starts it from the ircd file on disk (the path the server was
+started as, else SPATH): after that file is upgraded without a RESTART it
+can be another build.  If that build speaks another GitSync protocol
+nothing syncs, and the status says "the ircd binary on disk speaks GitSync
+protocol N; RESTART to sync".  A build from before the sync process
+answers "--gitsync-sync" with its usage text and exit status 1, and the
+status says "the sync process exited with status 1".  RESTART fixes
+either.  Starting the process costs the main loop one fork, in proportion
+to the server's memory (measured on a native run, not under valgrind:
+about 6 ms at 256 MB, 22 ms at 1 GB).
+
+On the kqueue engine (the BSDs, macOS) SIGCHLD is ignored, so the kernel
+reaps every sync process and the server never learns its exit status.  A
+sync that ends with a result works as anywhere (an OK result applies, and
+the next sync does not repair), and another protocol's answer is still
+told; but the diagnoses read from the exit status -- could not be started
+(127), refused its request (66), died of a signal, exited with status N --
+all read as "the sync process ended without a result".
 
 BOUNCER_MAX_ALIASES
  * Type: integer

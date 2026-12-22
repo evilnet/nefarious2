@@ -76,7 +76,11 @@ Every sync runs in `ircd --gitsync-sync` (started like the REHASH check's `ircd 
 - `ircd/gitsync.c` keeps everything that changes the running server: reading, validating and writing the include file, the rehash, the certificate install, TOFU, notices, statistics.
 - Each module has a CMocka suite that links it alone (`ircd/test/gitsync_*_cmocka`).
 
-Reaper rule: the child is reaped by the event loop. Register it with `register_child()`; never call a bare `waitpid()` on it (it would steal or lose the exit status other reapers expect).
+Reaper rule: the child is reaped by the event loop. Register it with `register_child()`, and call no other `waitpid()` on it (one would steal or lose the exit status other reapers expect), with one exception: `gitsync_try_reap()` (`ircd/gitsync.c`), at the end of the record pipe and while polling after it, runs a `WNOHANG` `waitpid()` of its own child's pid (a SIGCHLD can be lost while the REHASH check waits inline) and, once that reaps it or finds it gone, calls `unregister_child()` at once, so the loop never reports it again. Keep it the only one.
+
+The kqueue engine (BSDs, macOS) sets SIGCHLD to `SIG_IGN`, so the kernel reaps every child: `register_child()` never reports the sync process, every end takes the lost-status path (`ECHILD` in `gitsync_try_reap()`), and the exit-status diagnoses (127, 66, a signal, any other status) read as "the sync process ended without a result". A complete result still applies: the child writes `end` only after the whole result. Never turn a lost status into a child error.
+
+Repair rule (`gss.repair_next`, decided in `gitsync_sched.c` when a sync is over): the next sync repairs unless the last one's records held a complete result (`end` arrived) with status OK and the server did not kill it; the exit status is no input. `gitsync_git_repair()` removes by descriptor only (`openat()` with `O_NOFOLLOW`, the device and inode checked against the `fstatat()` that chose the entry, `unlinkat()`), follows no link at any depth, and takes only `<checkout>.clone-*` directories the server's effective user owns and `*.lock` regular files or links under `.git`. A repair that cannot remove something fails the sync, so the next one repairs again.
 
 ## Config File Parsing
 
