@@ -167,6 +167,7 @@ CMOCKA_TESTPROGS = \
 	replay_slot_cmocka \
 	gitsync_content_cmocka \
 	gitsync_git_cmocka \
+	gitsync_proto_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
@@ -336,6 +337,7 @@ DEP_SRC = \
 	replay_slot_cmocka.c \
 	gitsync_content_cmocka.c \
 	gitsync_git_cmocka.c \
+	gitsync_proto_cmocka.c \
 	gitsync_origin.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
@@ -1705,6 +1707,15 @@ gitsync_git_cmocka.o: ${srcdir}/gitsync_git_cmocka.c ${srcdir}/gitsync_origin.h
 GITSYNC_GIT_CMOCKA_OBJS = gitsync_git_cmocka.o gitsync_origin.o gitsync_git_test.o gitsync_content_test.o
 gitsync_git_cmocka: $(GITSYNC_GIT_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_GIT_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
+
+# gitsync_proto tests - the request and records GitSync's sync process
+# reads and writes.  Links the pure ../gitsync_proto.c (libc only).
+gitsync_proto_test.o: ../gitsync_proto.c ../../include/gitsync_proto.h ../../include/gitsync_git.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../gitsync_proto.c
+
+GITSYNC_PROTO_CMOCKA_OBJS = gitsync_proto_cmocka.o gitsync_proto_test.o
+gitsync_proto_cmocka: $(GITSYNC_PROTO_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(GITSYNC_PROTO_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # send_label tests - labeled-response (issue #216): a channel event a
 # client's own command caused (its PART, TOPIC, KICK, MODE) carries the

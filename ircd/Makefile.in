@@ -121,6 +121,7 @@ IRCD_SRC = \
 	gitsync.c \
 	gitsync_content.c \
 	gitsync_git.c \
+	gitsync_proto.c \
 	gitsync_timer.c \
 	hash.c \
 	history.c \
