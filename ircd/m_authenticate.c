@@ -261,6 +261,54 @@ int authenticate_too_long(struct Client *cptr)
   return authenticate_end(cptr, 0);
 }
 
+/** The name a SASL log line gives a local client: its nick, or "*" before
+ * it has one (a nick set aside for a bouncer session stays unset until
+ * the login). */
+static const char *sasl_log_nick(struct Client *cptr)
+{
+  return cli_name(cptr)[0] ? cli_name(cptr) : "*";
+}
+
+/** Log one AUTHENTICATE line of a local client (LS_USER, L_INFO: what a
+ * minimal production log keeps), before anything acts on it: what it is
+ * and the exchange it falls in.  What the client sent is told only as an
+ * abort, an empty response, or the name of a mechanism this server
+ * advertises to it; anything else as its length.  Never the bytes of a
+ * response: a credential pipelined behind an exchange that already ended
+ * looks like any other line here.
+ * @param[in] cptr The client.
+ * @param[in] arg The line's argument, at most 400 bytes. */
+static void sasl_log_client_line(struct Client *cptr, const char *arg)
+{
+  char what[64];
+  int inflight = cli_saslcookie(cptr) && !IsSASLExchangeDone(cptr);
+
+  if (arg[0] == '*' && arg[1] == '\0')
+    ircd_strncpy(what, "* (abort)", sizeof(what));
+  else if (arg[0] == '+' && arg[1] == '\0')
+    ircd_strncpy(what, "+ (empty response)", sizeof(what));
+  else if (!inflight && !cli_saslsession(cptr)
+           && strlen(arg) < 32
+           && sasl_mechanism_listed(arg, cap_sasl_mechanisms_to(cptr)))
+    ircd_snprintf(0, what, sizeof(what), "%s (mechanism)", arg);
+  else
+    ircd_snprintf(0, what, sizeof(what), "<%u bytes>",
+                  (unsigned int)strlen(arg));
+
+  if (inflight)
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) AUTHENTICATE %s in "
+              "exchange %u, %lds in, %s's turn",
+              cli_fd(cptr), sasl_log_nick(cptr), what, cli_saslcookie(cptr),
+              cli_saslstart(cptr) ? (long)(CurrentTime - cli_saslstart(cptr))
+                                  : 0L,
+              (con_sasl_xflags(cli_connect(cptr)) & SASLX_CLIENTTURN)
+                ? "the client" : "the backend");
+  else
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) AUTHENTICATE %s with no "
+              "exchange in flight%s", cli_fd(cptr), sasl_log_nick(cptr),
+              what, cli_saslsession(cptr) ? " (a local session)" : "");
+}
+
 int m_authenticate(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Client* acptr;
@@ -293,6 +341,9 @@ int m_authenticate(struct Client* cptr, struct Client* sptr, int parc, char* par
    * be read as data of this one (and its QUIT answered 906). */
   if (strlen(parv[1]) > 400)
     return authenticate_too_long(cptr);
+
+  if (MyConnect(cptr))
+    sasl_log_client_line(cptr, parv[1]);
 
   /* Handle AUTHENTICATE * to abort SASL session (IRCv3 spec); only an
    * exchange in progress is aborted -- or lines held for a WEBIRC check
@@ -494,6 +545,10 @@ int m_authenticate(struct Client* cptr, struct Client* sptr, int parc, char* par
       }
 
       sasl_turn_line_out(&con_sasl_unanswered(cli_connect(cptr)));
+      log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) [%s] starts exchange "
+                "%u with IAuth: mechanism %s", cli_fd(cptr),
+                sasl_log_nick(cptr), cli_sock_ip(cptr), cli_saslcookie(cptr),
+                parv[1]);
 
       /* Send host info if configured */
       if (feature_bool(FEAT_SASL_SENDHOST))
@@ -626,6 +681,12 @@ int m_authenticate(struct Client* cptr, struct Client* sptr, int parc, char* par
         sasl_turn_line_out(&con_sasl_unanswered(cli_connect(cptr)));
     }
   }
+
+  if (first)
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) [%s] starts exchange %u "
+              "with services %s: mechanism %s", cli_fd(cptr),
+              sasl_log_nick(cptr), cli_sock_ip(cptr), cli_saslcookie(cptr),
+              acptr ? cli_name(acptr) : "* (every server)", parv[1]);
 
   if (!t_active(&cli_sasltimeout(cptr))) {
     cli_freeflag(cptr) |= FREEFLAG_SASLTIMER;

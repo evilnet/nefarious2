@@ -88,6 +88,7 @@
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
+#include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "msg.h"
 #include "numeric.h"
@@ -155,6 +156,27 @@ static int sasl_mech_list_clean(const char *list)
   }
 }
 
+/** What a SASL log line says of a services reply: its type, with its data
+ * where that tells nothing secret -- an empty challenge ("+"), the account
+ * of an L, the outcome of a D, the list of an M -- else the data's length.
+ * @param[out] buf Where to write it.
+ * @param[in] len Size of \a buf.
+ * @param[in] reply The reply's type (C, L, D, M).
+ * @param[in] data Its data. */
+static void sasl_log_reply(char *buf, size_t len, const char *reply,
+                           const char *data)
+{
+  if (reply[0] == 'C' && !strcmp(data, "+"))
+    ircd_snprintf(0, buf, len, "C + (empty challenge)");
+  else if (reply[0] == 'C')
+    ircd_snprintf(0, buf, len, "C <%u bytes>", (unsigned int)strlen(data));
+  else if (reply[0] == 'L' || reply[0] == 'D' || reply[0] == 'M')
+    ircd_snprintf(0, buf, len, "%c %.64s", reply[0], data);
+  else
+    ircd_snprintf(0, buf, len, "%.8s <%u bytes>", reply,
+                  (unsigned int)strlen(data));
+}
+
 int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Client* acptr;
@@ -165,6 +187,7 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   char* fdstr;
   char* cookiestr;
   unsigned int fd, cookie;
+  char what[96];      /* the reply, as a SASL log line tells it */
 
   if (parc < 5) /* have enough parameters? */
     return need_more_params(sptr, "SASL");
@@ -174,6 +197,7 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   data = parv[4];
   if (parc > 5)
     ext = parv[5];
+  sasl_log_reply(what, sizeof(what), reply, data);
 
   if (!strcmp(parv[1], "*")) {
     /* Network-wide forms are relayed as-is.  "SASL * * M :<mechanisms>"
@@ -256,8 +280,8 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * server link -- so a reply saying 0 (or anything atoi() reads as 0)
    * names nobody. */
   if (!cookie) {
-    log_write(LS_DEBUG, L_DEBUG, 0, "SASL: Reply with cookie 0 for fd %u "
-              "ignored (from %C)", fd, sptr);
+    log_write(LS_USER, L_INFO, 0, "SASL: reply %s with cookie 0 for fd %u "
+              "dropped (from %C)", what, fd, sptr);
     return 0;
   }
 
@@ -268,13 +292,23 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
    * rejects a negative atoi() result (wrapped to a huge value).  An in-bounds
    * but unused slot is still rejected by the NULL check that follows. */
   if (fd >= MAXCONNECTIONS || !(acptr = LocalClientArray[fd])) {
-    log_write(LS_DEBUG, L_DEBUG, 0, "SASL: Client for fd %u not found (from %C, cookie %u)",
-              fd, sptr, cookie);
+    log_write(LS_USER, L_INFO, 0, "SASL: reply %s for fd %u dropped: no "
+              "client there (from %C, cookie %u)", what, fd, sptr, cookie);
     return 0;
   }
   if (cli_saslcookie(acptr) != cookie) {
-    log_write(LS_DEBUG, L_DEBUG, 0, "SASL: Cookie mismatch for %C (fd %u) - expected %u, got %u (from %C)",
-              acptr, fd, cli_saslcookie(acptr), cookie, sptr);
+    /* A late answer to an exchange that already ended (its timeout, an
+     * abort) lands here: the client has no cookie, or a new exchange's. */
+    if (cli_saslcookie(acptr))
+      log_write(LS_USER, L_INFO, 0, "SASL: reply %s for fd %u (%s) dropped: "
+                "exchange %u is not in flight, the client's is %u (from %C)",
+                what, fd, cli_name(acptr)[0] ? cli_name(acptr) : "*", cookie,
+                cli_saslcookie(acptr), sptr);
+    else
+      log_write(LS_USER, L_INFO, 0, "SASL: reply %s for fd %u (%s) dropped: "
+                "exchange %u is not in flight, the client has none (from %C)",
+                what, fd, cli_name(acptr)[0] ? cli_name(acptr) : "*", cookie,
+                sptr);
     return 0;
   }
 
@@ -319,6 +353,12 @@ int ms_sasl(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       return 0;
     }
   }
+
+  log_write(LS_USER, L_INFO, 0, "SASL: services %C answer exchange %u of "
+            "fd %u (%s), %lds in: %s", sptr, cookie, fd,
+            cli_name(acptr)[0] ? cli_name(acptr) : "*",
+            cli_saslstart(acptr) ? (long)(CurrentTime - cli_saslstart(acptr))
+                                 : 0L, what);
 
   if (reply[0] == 'C') {
     /* services answered (sasl_relay_challenge(): whose turn it is) */
@@ -439,6 +479,19 @@ int abort_sasl(struct Client* cptr, int timeout) {
    * still in flight is aborted, and its timeout fires (IsSASLExchangeDone). */
   if (!cli_saslcookie(cptr) || IsSASLExchangeDone(cptr))
     return 0;
+
+  log_write(LS_USER, L_INFO, 0, "SASL: exchange %u of fd %d (%s) ends %lds "
+            "in, %s's turn, %s: %s", cli_saslcookie(cptr), cli_fd(cptr),
+            cli_name(cptr)[0] ? cli_name(cptr) : "*",
+            cli_saslstart(cptr) ? (long)(CurrentTime - cli_saslstart(cptr))
+                                : 0L,
+            (con_sasl_xflags(cli_connect(cptr)) & SASLX_CLIENTTURN)
+              ? "the client" : "the backend",
+            cli_saslagent(cptr) ? "services answered before"
+                                : "no answer from services",
+            timeout == SASL_ABORT_REPLY_TIMEOUT ? "timed out, 904"
+            : timeout == SASL_ABORT_REPLY_ABORTED ? "aborted, 906"
+            : "aborted, no reply here");
 
   /* Look up the target server */
   if (!(acptr = cli_saslagent(cptr))) {

@@ -573,6 +573,11 @@ static void auth_complete_sasl(struct Client *client)
    * register mid-exchange.  One whose credentials went out counts
    * (SASL_MAX_FAILURES; the limit is final then, and this registration
    * goes on). */
+  if (cli_saslcookie(client) && !IsSASLExchangeDone(client))
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) registers with exchange "
+              "%u still in flight: it is aborted", cli_fd(client),
+              cli_name(client)[0] ? cli_name(client) : "*",
+              cli_saslcookie(client));
   sasl_exchange_abandoned(client, 0);
   abort_sasl(client, 0);
 }

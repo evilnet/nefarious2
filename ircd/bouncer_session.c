@@ -10865,6 +10865,10 @@ static int bounce_hold_session(struct Client *cptr,
    * revived connection's first AUTHENTICATE was taken as the dead
    * exchange's data, and its timeout answered the new device. */
   sasl_session_free(cptr);
+  if (cli_saslcookie(cptr) && !IsSASLExchangeDone(cptr))
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) is held with exchange %u "
+              "in flight", cli_fd(cptr), cli_name(cptr)[0] ? cli_name(cptr) : "*",
+              cli_saslcookie(cptr));
   abort_sasl(cptr, 0);
 
   /* An asynchronous OPER check in flight ends with the socket too: its

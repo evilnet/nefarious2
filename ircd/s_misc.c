@@ -992,6 +992,11 @@ int exit_client(struct Client *cptr,
      * bounce_hold_session()). */
     if (IsUser(victim) || IsUserPort(victim)) {
       sasl_session_free(victim);  /* Clean up local SASL session if present */
+      if (cli_saslcookie(victim) && !IsSASLExchangeDone(victim))
+        log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s) exits with exchange "
+                  "%u in flight", cli_fd(victim),
+                  cli_name(victim)[0] ? cli_name(victim) : "*",
+                  cli_saslcookie(victim));
       abort_sasl(victim, 0);
       pending_rename_client_exit(victim);
     }

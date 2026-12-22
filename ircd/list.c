@@ -507,9 +507,10 @@ void free_client(struct Client* cptr)
           if (cli_saslcookie(acptr) && !IsSASLExchangeDone(acptr)) {
             /* Only log first few to avoid log spam during netsplit */
             if (aborted < 5) {
-              log_write(LS_DEBUG, L_DEBUG, 0,
-                        "SASL: Aborting session for %C - agent %C disconnected",
-                        acptr, cptr);
+              log_write(LS_USER, L_INFO, 0,
+                        "SASL: fd %d (%s): agent %C left the network, its "
+                        "exchange is aborted", cli_fd(acptr),
+                        cli_name(acptr)[0] ? cli_name(acptr) : "*", cptr);
             }
             abort_sasl(acptr, 0);  /* 0 = not a timeout, just abort */
             aborted++;

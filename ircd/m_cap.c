@@ -1334,6 +1334,14 @@ cap_req(struct Client *sptr, const char *caplist)
 
   /* Notify client of accepted changes and copy over results. */
   cap_dependents_drop(sptr, cli_active_own(sptr), &as);   /* before the ACK */
+  /* What starts a SASL exchange on most clients: the ACK of sasl. */
+  if (MyConnect(sptr) && (CapHas(&set, CAP_SASL) || CapHas(&rem, CAP_SASL)))
+    log_write(LS_USER, L_INFO, 0, "SASL: fd %d (%s, %s) CAP REQ %ssasl, "
+              "ACK (it was %son)", cli_fd(sptr),
+              cli_name(sptr)[0] ? cli_name(sptr) : "*",
+              IsUnknown(sptr) ? "unregistered" : "registered",
+              CapHas(&rem, CAP_SASL) ? "-" : "",
+              CapHas(cli_active_own(sptr), CAP_SASL) ? "" : "not ");
   send_caplist(sptr, &set, &rem, "ACK");
   *cli_capab(sptr) = cs;
   *cli_active_own(sptr) = as;
