@@ -8,6 +8,7 @@
 
 #ifdef USE_LIBGIT2
 
+#include "child_spawn.h"
 #include "gitsync_child.h"
 #include "gitsync_git.h"
 #include "gitsync_proto.h"
@@ -73,6 +74,9 @@ int gitsync_child_main(void)
   ssize_t len;
   int their_proto = 0, r, deadline;
 
+  /* The setup a child of the server's does itself, first (child_spawn.h):
+   * nothing changes when it is run by hand. */
+  child_after_exec();
   if (isatty(0)) {
     if (write(2, by_hand, sizeof(by_hand) - 1) < 0)
       ;                         /* nothing to say it to */

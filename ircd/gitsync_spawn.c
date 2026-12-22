@@ -10,7 +10,7 @@
 
 #include "gitsync_spawn.h"
 #include "gitsync_child.h"
-#include "child_exec.h"
+#include "child_spawn.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -29,28 +29,10 @@ static int set_server_end(int fd)
   return 0;
 }
 
-/* In the child, between fork() and exec: async-signal-safe calls only.
- * Every signal is blocked on entry (gitsync_spawn()). */
-static void run_child(const char *exe, int req_r, int rec_w)
-{
-  char *argv[3];
-  int fd;
-
-  if ((fd = open("/dev/null", O_RDWR)) < 0
-      || dup2(req_r, 0) < 0 || dup2(rec_w, 1) < 0 || dup2(fd, 2) < 0)
-    _exit(127);
-  child_exec_prepare(2);
-  argv[0] = (char *)exe;
-  argv[1] = (char *)GITSYNC_CHILD_ARG;
-  argv[2] = NULL;
-  execv(exe, argv);
-  _exit(127);
-}
-
 int gitsync_spawn(const char *exe, struct gitsync_proc *proc)
 {
-  int req[2], rec[2], err;
-  sigset_t all, old;
+  char *argv[3];
+  int req[2], rec[2], nul = -1, r, err;
   pid_t pid;
 
   if (pipe(req) < 0)
@@ -62,7 +44,8 @@ int gitsync_spawn(const char *exe, struct gitsync_proc *proc)
     errno = err;
     return -1;
   }
-  if (set_server_end(req[1]) < 0 || set_server_end(rec[0]) < 0) {
+  if (set_server_end(req[1]) < 0 || set_server_end(rec[0]) < 0
+      || (nul = open("/dev/null", O_WRONLY)) < 0) {
     err = errno;
     close(req[0]);
     close(req[1]);
@@ -71,24 +54,25 @@ int gitsync_spawn(const char *exe, struct gitsync_proc *proc)
     errno = err;
     return -1;
   }
-  /* No signal handler of the server's may run in the child before it
-   * resets them (child_exec_prepare()). */
-  sigfillset(&all);
-  sigprocmask(SIG_BLOCK, &all, &old);
-  pid = fork();
-  if (pid == 0)
-    run_child(exe, req[0], rec[1]);
+  argv[0] = (char *)exe;
+  argv[1] = (char *)GITSYNC_CHILD_ARG;
+  argv[2] = NULL;
+  /* Every signal at its default and none blocked, a process group of its
+   * own, and nothing of the server's but these three (child_spawn.h). */
+  r = child_spawn(&pid, exe, argv, req[0], rec[1], nul);
   err = errno;
-  /* Here as well as in the child: the group must exist before a kill can
-   * name it, whichever of the two runs first. */
-  if (pid > 0)
+  /* Here as well as in the spawn: the group must exist before a kill can
+   * name it, also where posix_spawn() returns before the child made it.
+   * Once the child has run its exec this fails (EACCES): the spawn made
+   * the group by then. */
+  if (r == 0)
     setpgid(pid, pid);
-  sigprocmask(SIG_SETMASK, &old, NULL);
-  /* The child's ends are closed here, the server's in the child (it
-   * closes everything above 2): EOF arrives when the other side goes. */
+  /* The child's ends are closed here, and the server's never reach the
+   * child (close-on-exec): EOF arrives when the other side goes. */
+  close(nul);
   close(req[0]);
   close(rec[1]);
-  if (pid < 0) {
+  if (r < 0) {
     close(req[1]);
     close(rec[0]);
     errno = err;

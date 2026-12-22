@@ -8,11 +8,15 @@
  * a file:// repository ends in "status 0" with the checkout made; another
  * protocol is answered with a "proto" record and exit status 65; run on a
  * terminal it exits 64 and says so; a malformed or over-long request
- * exits 66 without a record; a failed exec shows as 127; against a
- * server that accepts and never answers the child is still running, holds
- * only its own descriptors, and gitsync_kill() ends it with its group;
- * the kill's guard takes no pid of 0 or less (tested as a predicate:
- * nothing here calls kill() with one).
+ * exits 66 without a record; told a server that is not its parent it
+ * exits CHILD_EXIT_ORPHANED before it reads its request; a binary that
+ * cannot be run is one failure, posix_spawn()'s error or an exit status
+ * of 127 as the C library reports it, and leaves no descriptor; against
+ * a server that accepts and never answers the child is still running,
+ * holds only its own descriptors, and gitsync_kill() ends it with its
+ * group; the kill's guard takes no pid of 0 or less (tested as a
+ * predicate: nothing here calls kill() with one); and the spawn's cost
+ * does not grow with the server's memory.
  *
  * The server must be built first: the suite fails, not skips, when the
  * binary is missing.
@@ -49,6 +53,7 @@
 
 #include <git2.h>
 
+#include "child_spawn.h"
 #include "gitsync_child.h"
 #include "gitsync_git.h"
 #include "gitsync_origin.h"
@@ -118,6 +123,28 @@ static long now_ms(void)
 
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+static long now_us(void)
+{
+  struct timespec t;
+
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec * 1000000L + t.tv_nsec / 1000L;
+}
+
+/** The descriptors this process holds. */
+static int count_fds(void)
+{
+  long max = sysconf(_SC_OPEN_MAX);
+  int fd, n = 0;
+
+  if (max < 0 || max > 65536)
+    max = 65536;
+  for (fd = 0; fd < max; fd++)
+    if (fcntl(fd, F_GETFD) >= 0)
+      n++;
+  return n;
 }
 
 static void pause_ms(int ms)
@@ -379,22 +406,104 @@ static void child_malformed_request_exits_66(void **state)
   gitsync_parser_free(parser);
 }
 
-static void spawn_exec_failure_exits_127(void **state)
+/** Whether posix_spawn() here reports a binary that cannot be run as its
+ * own error, as child_spawn() then does (glibc: ENOENT), rather than as
+ * a child's exit status 127. */
+static int exec_failure_is_reported(const char *exe)
+{
+  char *argv[2];
+  int nul, r, st;
+  pid_t pid;
+
+  argv[0] = (char *)exe;
+  argv[1] = NULL;
+  nul = open("/dev/null", O_RDWR);
+  assert_true(nul >= 0);
+  r = child_spawn(&pid, exe, argv, nul, nul, nul);
+  close(nul);
+  if (r < 0)
+    return 1;
+  assert_true(reap(pid, 10000, &st));
+  return 0;
+}
+
+/* One failure, as the C library reports it: gitsync_spawn() fails with
+ * posix_spawn()'s error and no child is left, or the child exits 127
+ * without a record.  Either way the server's ends of both pipes are
+ * closed, and no descriptor is left behind. */
+static void spawn_missing_binary_is_one_failure(void **state)
 {
   struct gitsync_parser *parser = gitsync_parser_new();
   char nope[1200];
-  int st;
+  int st, n0, r, err, reported;
 
   (void)state;
+  assert_non_null(parser);
   snprintf(nope, sizeof(nope), "%s/no-such-binary", top);
-  assert_int_equal(0, gitsync_spawn(nope, &proc));
-  have_proc = 1;
-  close(proc.req_fd);
-  assert_int_equal(0, collect(parser, 10000));
-  assert_true(finish(&st));
-  assert_true(WIFEXITED(st));
-  assert_int_equal(127, WEXITSTATUS(st));
+  reported = exec_failure_is_reported(nope);
+  n0 = count_fds();
+  r = gitsync_spawn(nope, &proc);
+  err = errno;
+  if (r == 0)
+    have_proc = 1;              /* the teardown's, should a check fail */
+  if (reported) {
+    assert_int_equal(-1, r);
+    print_message("    posix_spawn() refused it: %s\n", strerror(err));
+    assert_int_equal(ENOENT, err);
+    assert_int_equal(-1, waitpid(-1, &st, WNOHANG));    /* no child */
+    assert_int_equal(ECHILD, errno);
+  } else {
+    print_message("    the C library reports it as an exit status\n");
+    assert_int_equal(0, r);
+    close(proc.req_fd);
+    proc.req_fd = -1;
+    assert_int_equal(0, collect(parser, 10000));
+    assert_int_equal(0, (int)seen.bytes);
+    assert_true(finish(&st));
+    assert_true(WIFEXITED(st));
+    assert_int_equal(127, WEXITSTATUS(st));
+  }
+  assert_int_equal(n0, count_fds());
   gitsync_parser_free(parser);
+}
+
+/* Started by a server that is gone (the variable names a process that is
+ * not its parent): its first statement ends it, before it reads its
+ * request or writes a record.  Started by hand, with the variable set. */
+static void child_orphan_exits_at_once(void **state)
+{
+  char entry[64], *envp[2];
+  int recp[2], st = 0;
+  ssize_t n;
+  char buf[64];
+
+  (void)state;
+  snprintf(entry, sizeof(entry), "%s=%ld", CHILD_SPAWN_ENV, (long)getppid());
+  envp[0] = entry;
+  envp[1] = NULL;
+  assert_int_equal(0, pipe(recp));
+
+  by_hand_pid = fork();
+  assert_true(by_hand_pid >= 0);
+  if (by_hand_pid == 0) {
+    int nul = open("/dev/null", O_RDONLY);
+
+    /* An empty request: without the check it is refused (66). */
+    if (nul < 0 || dup2(nul, 0) < 0 || dup2(recp[1], 1) < 0)
+      _exit(126);
+    close(recp[0]);
+    close(recp[1]);
+    execle(ircd_exe, ircd_exe, GITSYNC_CHILD_ARG, (char *)NULL, envp);
+    _exit(127);
+  }
+  close(recp[1]);
+  assert_true(reap(by_hand_pid, 10000, &st));
+  by_hand_pid = 0;
+  n = read(recp[0], buf, sizeof(buf));
+  close(recp[0]);
+  assert_true(WIFEXITED(st));
+  assert_int_equal(CHILD_EXIT_ORPHANED, WEXITSTATUS(st));
+  assert_int_equal(0, (int)n);  /* no record */
 }
 
 static void child_by_hand_exits_64(void **state)
@@ -579,6 +688,54 @@ static void kill_refuses_an_idle_proc(void **state)
   assert_true(gitsync_kill_pid_ok((pid_t) INT_MAX));
 }
 
+static int cmp_long(const void *a, const void *b)
+{
+  long x = *(const long *)a, y = *(const long *)b;
+
+  return x < y ? -1 : x > y;
+}
+
+/* fork() copies the page tables: its cost to the server's loop grows with
+ * the server's memory (about 13 ms and more at 512 MB on the host this
+ * was written on).  The spawn's does not.  Each child is given no
+ * request, refuses it and ends. */
+static void spawn_cost_flat(void **state)
+{
+  const size_t size = (size_t)512 << 20;
+  volatile char *mem;
+  long us[10], median;
+  size_t off;
+  int i, st, ok = 1;
+
+  (void)state;
+  mem = malloc(size);
+  assert_non_null(mem);
+  for (off = 0; off < size; off += 4096)
+    mem[off] = (char)off;
+  for (i = 0; i < 10 && ok; i++) {
+    long t0 = now_us();
+    int r = gitsync_spawn(ircd_exe, &proc);
+
+    us[i] = now_us() - t0;
+    if (r < 0) {
+      ok = 0;
+      break;
+    }
+    have_proc = 1;
+    close(proc.req_fd);
+    proc.req_fd = -1;
+    if (!finish(&st))
+      ok = 0;
+  }
+  free((void *)mem);
+  assert_true(ok);
+  qsort(us, 10, sizeof(us[0]), cmp_long);
+  median = (us[4] + us[5]) / 2;
+  print_message("    gitsync_spawn() with 512 MB held: median %ld us, "
+                "max %ld us\n", median, us[9]);
+  assert_true(median < 5000);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -586,9 +743,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(child_syncs_a_file_repo, setup, teardown),
     cmocka_unit_test_setup_teardown(child_refuses_other_protocol, setup, teardown),
     cmocka_unit_test_setup_teardown(child_malformed_request_exits_66, setup, teardown),
-    cmocka_unit_test_setup_teardown(spawn_exec_failure_exits_127, setup, teardown),
+    cmocka_unit_test_setup_teardown(spawn_missing_binary_is_one_failure, setup, teardown),
     cmocka_unit_test_setup_teardown(child_by_hand_exits_64, setup, teardown),
+    cmocka_unit_test_setup_teardown(child_orphan_exits_at_once, setup, teardown),
     cmocka_unit_test_setup_teardown(kill_ends_the_group, setup, teardown),
+    cmocka_unit_test_setup_teardown(spawn_cost_flat, setup, teardown),
   };
   int ret;
 

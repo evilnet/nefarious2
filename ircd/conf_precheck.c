@@ -7,7 +7,7 @@
 #include "config.h"
 
 #include "conf_precheck.h"
-#include "child_exec.h"
+#include "child_spawn.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -17,14 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -74,31 +70,6 @@ static long elapsed_ms(const struct timespec *t0)
 
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (t.tv_sec - t0->tv_sec) * 1000L + (t.tv_nsec - t0->tv_nsec) / 1000000L;
-}
-
-/* In the child, between fork() and exec: async-signal-safe calls only.
- * Every signal is blocked on entry (conf_precheck_run()). */
-static void run_check(const char *exe, const char *dpath, const char *conf,
-                      int wfd)
-{
-  char *argv[7];
-  int fd;
-
-  if ((fd = open("/dev/null", O_RDONLY)) < 0
-      || dup2(fd, 0) < 0 || dup2(wfd, 1) < 0 || dup2(wfd, 2) < 0)
-    _exit(127);
-  /* Signals, process group, core limit, the server's descriptors, and
-   * death with the server (child_exec.c). */
-  child_exec_prepare(2);
-  argv[0] = (char *)exe;
-  argv[1] = (char *)"-k";
-  argv[2] = (char *)"-d";
-  argv[3] = (char *)dpath;
-  argv[4] = (char *)"-f";
-  argv[5] = (char *)conf;
-  argv[6] = NULL;
-  execv(exe, argv);
-  _exit(127);
 }
 
 /* End @a out (@a used bytes so far) with a line saying how the check
@@ -169,9 +140,8 @@ precheck_run(const char *exe, const char *dpath, const char *conf,
 {
   struct timespec t0, exited_at;
   size_t used = 0;
-  char note[160];
-  int p[2], status, done = 0, eof = 0, wait_error = 0, i;
-  sigset_t all, old;
+  char note[160], *argv[7];
+  int p[2], nul, status, done = 0, eof = 0, wait_error = 0, i;
   pid_t pid, r;
 
   out[0] = '\0';
@@ -191,27 +161,43 @@ precheck_run(const char *exe, const char *dpath, const char *conf,
     note_end(out, outlen, 0, note);
     return CONF_PRECHECK_FAILED;
   }
-  /* No signal handler of the server's may run in the child before it
-   * resets them. */
-  sigfillset(&all);
-  sigprocmask(SIG_BLOCK, &all, &old);
-  pid = fork();
-  if (pid == 0)
-    run_check(exe, dpath, conf, p[1]);
-  i = errno;
-  /* Here as well as in the child: the group must exist before a timeout
-   * can kill it, whichever of the two runs first. */
-  if (pid > 0)
-    setpgid(pid, pid);
-  sigprocmask(SIG_SETMASK, &old, NULL);
-  if (pid < 0) {
+  if ((nul = open("/dev/null", O_RDONLY)) < 0) {
+    i = errno;
     close(p[0]);
     close(p[1]);
-    snprintf(note, sizeof(note), "it could not be started: fork(): %s\n",
-             strerror(i));
+    snprintf(note, sizeof(note), "it could not be started: open(/dev/null): "
+             "%s\n", strerror(i));
     note_end(out, outlen, 0, note);
     return CONF_PRECHECK_FAILED;
   }
+  argv[0] = (char *)exe;
+  argv[1] = (char *)"-k";
+  argv[2] = (char *)"-d";
+  argv[3] = (char *)dpath;
+  argv[4] = (char *)"-f";
+  argv[5] = (char *)conf;
+  argv[6] = NULL;
+  /* Every signal at its default and none blocked, a process group of its
+   * own, /dev/null on 0, the output pipe on 1 and 2, and nothing else of
+   * the server's (child_spawn.h).  The check's own first statement does
+   * the rest (child_after_exec() in main()): no core file, and death with
+   * the server. */
+  if (child_spawn(&pid, exe, argv, nul, p[1], p[1]) < 0) {
+    i = errno;
+    close(nul);
+    close(p[0]);
+    close(p[1]);
+    snprintf(note, sizeof(note), "it could not be started: posix_spawn(): "
+             "%s\n", strerror(i));
+    note_end(out, outlen, 0, note);
+    return CONF_PRECHECK_FAILED;
+  }
+  /* Here as well as in the spawn: the group must exist before a timeout
+   * can kill it, also where posix_spawn() returns before the child made
+   * it.  Once the child has run its exec this fails (EACCES): the spawn
+   * made the group by then. */
+  setpgid(pid, pid);
+  close(nul);
   close(p[1]);
 
   /* Drain its output while it runs so a full pipe cannot stall it.

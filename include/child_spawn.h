@@ -48,8 +48,4 @@ extern const int child_spawn_closes_fds;
  * the variable removed.  Without it (run by hand) nothing changes. */
 extern void child_after_exec(void);
 
-/** Close every descriptor from \a from up, in one call where the system
- * has one.  System calls only: usable between fork() and exec. */
-extern void child_close_from(int from);
-
 #endif /* INCLUDED_child_spawn_h */

@@ -845,13 +845,11 @@ SASL_TURN_CMOCKA_OBJS = sasl_turn_cmocka.o
 sasl_turn_cmocka: $(SASL_TURN_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(SASL_TURN_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # conf_precheck tests - the REHASH precheck, a fresh "ircd -k" run on the
-# configuration before the running one is discarded; a shell script
-# stands in for the binary.  Standalone.
-CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o child_exec_test.o child_spawn_test.o
-child_exec_test.o: ../child_exec.c ../../include/child_exec.h ../../include/child_spawn.h
-	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../child_exec.c
-
-conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS)
+# configuration before the running one is discarded; a shell script, or
+# child_probe (built below with the child_spawn tests), stands in for the
+# binary.  Standalone.
+CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o child_spawn_test.o
+conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS) child_probe
 	${CC} -o $@ $(LDFLAGS) $(CONF_PRECHECK_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # child_spawn tests - a child of the server started with posix_spawn
 # (../child_spawn.c).  Each case runs child_probe, a test program built
@@ -867,7 +865,6 @@ child_spawn_test.o: ../child_spawn.c ../../include/child_spawn.h
 CHILD_SPAWN_NOCLOSE = -DCHILD_SPAWN_TEST_NO_CLOSEFROM \
 	-Dchild_spawn=child_spawn_noclose \
 	-Dchild_after_exec=child_after_exec_noclose \
-	-Dchild_close_from=child_close_from_noclose \
 	-Dchild_spawn_closes_fds=child_spawn_closes_fds_noclose
 
 child_spawn_noclose_test.o: ../child_spawn.c ../../include/child_spawn.h
@@ -1758,13 +1755,13 @@ gitsync_git_cmocka: $(GITSYNC_GIT_CMOCKA_OBJS)
 # suite fails when the server is not built), its records read with the
 # parser.  Links the same libgit2 libraries as gitsync_git_cmocka (the
 # origin fixture).  Empty without libgit2.
-gitsync_spawn_test.o: ../gitsync_spawn.c ../../include/gitsync_spawn.h ../../include/gitsync_child.h ../../include/child_exec.h
+gitsync_spawn_test.o: ../gitsync_spawn.c ../../include/gitsync_spawn.h ../../include/gitsync_child.h ../../include/child_spawn.h
 	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../gitsync_spawn.c
 
 gitsync_child_cmocka.o: ${srcdir}/gitsync_child_cmocka.c ${srcdir}/gitsync_origin.h
 	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -DIRCD_BINARY='"../ircd"' -c -o $@ ${srcdir}/gitsync_child_cmocka.c
 
-GITSYNC_CHILD_CMOCKA_OBJS = gitsync_child_cmocka.o gitsync_origin.o gitsync_spawn_test.o child_exec_test.o child_spawn_test.o gitsync_proto_test.o gitsync_git_test.o gitsync_content_test.o
+GITSYNC_CHILD_CMOCKA_OBJS = gitsync_child_cmocka.o gitsync_origin.o gitsync_spawn_test.o child_spawn_test.o gitsync_proto_test.o gitsync_git_test.o gitsync_content_test.o
 gitsync_child_cmocka: $(GITSYNC_CHILD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_CHILD_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
 

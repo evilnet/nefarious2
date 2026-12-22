@@ -56,12 +56,14 @@ const int child_spawn_closes_fds = 0;
 const int child_spawn_closes_fds = 1;
 #endif
 
-/* One close() per number up to the hard limit costs a blocked loop in
+#ifdef CHILD_CLOSES_FDS
+/* Close every descriptor from \a from up, where the spawn could not.  One
+ * close() per number up to the hard limit costs a blocked loop in
  * proportion to it (300 ms and more at 524288); closefrom() or Linux's
  * close_range() is one call.  The BSDs and Solaris are named here as well
  * as tested for: a configure that was not regenerated does not define
  * HAVE_CLOSEFROM. */
-void child_close_from(int from)
+static void child_close_from(int from)
 {
 #if defined(HAVE_CLOSEFROM) || defined(__FreeBSD__) || defined(__OpenBSD__) \
     || defined(__NetBSD__) || defined(__DragonFly__) || defined(__sun)
@@ -80,6 +82,7 @@ void child_close_from(int from)
     close(fd);
 #endif
 }
+#endif /* CHILD_CLOSES_FDS */
 
 /** The server's environment without any CHILD_SPAWN_ENV entry (the
  * server may have been started by one), and \a entry at its end.  The

@@ -26,6 +26,7 @@
 #include "ircd.h"
 #include "chathistory.h"
 #include "IPcheck.h"
+#include "child_spawn.h"
 #include "class.h"
 #include "client.h"
 #include "conf_precheck.h"
@@ -1064,6 +1065,13 @@ int main(int argc, char **argv) {
   cli_fd(&me) = -1;
 
   parse_command_line(argc, argv);
+
+  /* A configuration check the server started (conf_precheck.c) does its
+   * own setup first (child_spawn.h): known only once the command line is
+   * read, and after set_core_limit(), whose limit it replaces with 0.
+   * Nothing changes when "ircd -k" is run by hand. */
+  if (thisServer.bootopt & BOOT_CHKCONF)
+    child_after_exec();
 
   /* Before the chdir(): argv[0] may be relative to where we started. */
   conf_precheck_started(argv[0]);

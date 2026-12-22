@@ -138,7 +138,6 @@ IRCD_SRC = \
 	chathistory_presence.c \
 	chathistory_ref.c \
 	chathistory_recv.c \
-	child_exec.c \
 	child_spawn.c \
 	conf_precheck.c \
 	pm_pair_index.c \

@@ -3,7 +3,10 @@
  *
  * The REHASH precheck: a fresh "ircd -k" run on the configuration, before
  * the running one is discarded (conf_precheck_run()).  The binary is a
- * shell script here, which stands in for each way the check can end.
+ * shell script here, which stands in for each way the check can end, or
+ * child_probe (child_probe.c, built beside this suite: the suite fails,
+ * not skips, when it is missing), which reports what the check's process
+ * holds once its first statement (child_after_exec()) has run.
  */
 #include "config.h"
 
@@ -24,9 +27,75 @@
 #include <unistd.h>
 #include <cmocka.h>
 
+#include "child_spawn.h"
 #include "conf_precheck.h"
 
 static char script[64];
+static char probe_dir[1024];    /* where the suite and child_probe are */
+static char probe[1100];        /* child_probe, resolved */
+
+/** The value of the probe's line @a key ("" for a key alone on its line),
+ * or "<missing>".  Each call has a buffer of its own among 4. */
+static const char *field(const char *report, const char *key)
+{
+  static char vals[4][512];
+  static int next;
+  size_t klen = strlen(key);
+  const char *p = report;
+  char *out = vals[next++ % 4];
+
+  while (p && *p) {
+    if (0 == strncmp(p, key, klen) && (p[klen] == ' ' || p[klen] == '\n')) {
+      const char *v = p + klen + (p[klen] == ' ');
+      size_t n = strcspn(v, "\n");
+
+      if (n >= sizeof(vals[0]))
+        n = sizeof(vals[0]) - 1;
+      memcpy(out, v, n);
+      out[n] = '\0';
+      return out;
+    }
+    p = strchr(p, '\n');
+    if (p)
+      p++;
+  }
+  return "<missing>";
+}
+
+/** The descriptors this process holds. */
+static int count_fds(void)
+{
+  long max = sysconf(_SC_OPEN_MAX);
+  int fd, n = 0;
+
+  if (max < 0 || max > 65536)
+    max = 65536;
+  for (fd = 0; fd < max; fd++)
+    if (fcntl(fd, F_GETFD) >= 0)
+      n++;
+  return n;
+}
+
+/** Whether posix_spawn() here reports a binary that cannot be run as its
+ * own error, as child_spawn() then does (glibc: ENOENT), rather than as
+ * a child's exit status 127. */
+static int exec_failure_is_reported(const char *exe)
+{
+  char *argv[2];
+  int nul, r, st;
+  pid_t pid;
+
+  argv[0] = (char *)exe;
+  argv[1] = NULL;
+  nul = open("/dev/null", O_RDWR);
+  assert_true(nul >= 0);
+  r = child_spawn(&pid, exe, argv, nul, nul, nul);
+  close(nul);
+  if (r < 0)
+    return 1;
+  assert_int_equal(waitpid(pid, &st, 0), pid);
+  return 0;
+}
 
 /* Write @a body as an executable /bin/sh script. */
 static void make_script(const char *body)
@@ -110,14 +179,37 @@ static void other_ends_fail(void **state)
   assert_int_equal(conf_precheck_run(script, "/tmp", "c", 5000, out, sizeof(out)),
                    CONF_PRECHECK_FAILED);
   assert_non_null(strstr(out, "it died of signal 9"));
+}
+
+/* A binary that cannot be run is one failure: the check could not be
+ * started, and the text names posix_spawn() and its error where the C
+ * library reports it so (glibc), else says how the child ended (exit
+ * status 127).  No child is left, and no descriptor. */
+static void precheck_missing_binary_says_posix_spawn(void **state)
+{
+  char out[512], want[160];
+  int n0, st;
+
+  (void)state;
+  n0 = count_fds();
   assert_int_equal(conf_precheck_run("/nonexistent/ircd", "/tmp", "c", 5000,
                                      out, sizeof(out)),
                    CONF_PRECHECK_FAILED);
-  assert_non_null(strstr(out, "it could not be run (/nonexistent/ircd"));
+  assert_int_equal(count_fds(), n0);
+  assert_int_equal(waitpid(-1, &st, WNOHANG), -1);   /* nothing left */
+  if (exec_failure_is_reported("/nonexistent/ircd")) {
+    snprintf(want, sizeof(want), "it could not be started: posix_spawn(): "
+             "%s\n", strerror(ENOENT));
+    assert_string_equal(out, want);
+  } else {
+    print_message("    the C library reports it as an exit status\n");
+    assert_non_null(strstr(out, "it could not be run (/nonexistent/ircd: "
+                                "exit status 127)"));
+  }
 }
 
-/* A process limit: fork() fails, and the reason is given. */
-static void a_failed_fork_says_why(void **state)
+/* A process limit: the spawn fails, and the reason is given. */
+static void a_failed_spawn_says_why(void **state)
 {
   char out[512];
   struct rlimit old, none = { 0, 0 };
@@ -133,7 +225,7 @@ static void a_failed_fork_says_why(void **state)
                                      sizeof(out)),
                    CONF_PRECHECK_FAILED);
   setrlimit(RLIMIT_NPROC, &old);
-  assert_non_null(strstr(out, "it could not be started: fork(): "));
+  assert_non_null(strstr(out, "it could not be started: posix_spawn(): "));
 }
 
 /* Closing the server's descriptors does not cost one close() per number
@@ -174,11 +266,13 @@ static void a_crash_fails(void **state)
   char out[512], small[24];
 
   (void)state;
-  make_script("echo 'reading ircd.conf'; kill -SEGV $$");
+  /* No core file: the script sets the limit the real check sets as its
+   * first statement (child_after_exec()). */
+  make_script("ulimit -c 0; echo 'reading ircd.conf'; kill -SEGV $$");
   assert_int_equal(conf_precheck_run(script, "/tmp", "c", 5000, out, sizeof(out)),
                    CONF_PRECHECK_FAILED);
   assert_non_null(strstr(out, "reading ircd.conf\nit died of signal 11"));
-  make_script("kill -ABRT $$");   /* an assert() */
+  make_script("ulimit -c 0; kill -ABRT $$");   /* an assert() */
   assert_int_equal(conf_precheck_run(script, "/tmp", "c", 5000, out, sizeof(out)),
                    CONF_PRECHECK_FAILED);
   /* No room: the note goes over the tail of the output. */
@@ -316,21 +410,48 @@ static void descriptors_are_not_inherited(void **state)
   assert_string_equal(out, "closed\n");
 }
 
-/* A check that crashes leaves no core file, whatever the server's own
- * limit: the check runs with a core limit of 0. */
-static void a_check_leaves_no_core(void **state)
+/* The check's process holds 0, 1 and 2 only (/dev/null, and the output
+ * pipe twice), none of the server's: a decoy stands for them, open
+ * without close-on-exec as most of the server's are.  Where the spawn
+ * closes descriptors they are gone before the check's first statement. */
+static void precheck_child_holds_only_its_fds(void **state)
 {
-  struct rlimit rl;
-  char out[64];
+  enum conf_precheck_result res;
+  char out[4096];
+  int decoy;
 
   (void)state;
-  assert_int_equal(getrlimit(RLIMIT_CORE, &rl), 0);
+  decoy = open("/dev/null", O_RDONLY);
+  assert_true(decoy > 2);
+  res = conf_precheck_run(probe, "/tmp", "c", 5000, out, sizeof(out));
+  close(decoy);
+  assert_int_equal(res, CONF_PRECHECK_OK);
+  assert_string_equal(field(out, "end"), "");
+  if (child_spawn_closes_fds)
+    assert_string_equal(field(out, "fds_at_start"), "0 1 2");
+  assert_string_equal(field(out, "fds"), "0 1 2");
+}
+
+/* A check that crashes leaves no core file, whatever the server's own
+ * limit: the check's first statement sets both of its limits to 0. */
+static void a_check_leaves_no_core(void **state)
+{
+  enum conf_precheck_result res;
+  struct rlimit old, rl;
+  char out[4096];
+
+  (void)state;
+  assert_int_equal(getrlimit(RLIMIT_CORE, &old), 0);
+  if (old.rlim_max == 0)
+    skip();                     /* 0 kept cannot be told from 0 set */
+  rl = old;
   rl.rlim_cur = rl.rlim_max;    /* as set_core_limit() does */
   assert_int_equal(setrlimit(RLIMIT_CORE, &rl), 0);
-  make_script("ulimit -c");
-  assert_int_equal(conf_precheck_run(script, "/tmp", "c", 5000, out, sizeof(out)),
-                   CONF_PRECHECK_OK);
-  assert_string_equal(out, "0\n");
+  res = conf_precheck_run(probe, "/tmp", "c", 5000, out, sizeof(out));
+  setrlimit(RLIMIT_CORE, &old);
+  assert_int_equal(res, CONF_PRECHECK_OK);
+  assert_string_equal(field(out, "core_soft"), "0");
+  assert_string_equal(field(out, "core_hard"), "0");
 }
 
 /* ---- Which binary the check runs (conf_precheck_started(),
@@ -459,14 +580,30 @@ static void a_relative_start_is_resolved_at_once(void **state)
   assert_int_equal(chdir(cwd), 0);
 }
 
-int main(void)
+static int group_setup(void **state)
+{
+  char path[1100];
+
+  (void)state;
+  snprintf(path, sizeof(path), "%s/child_probe", probe_dir);
+  if (!realpath(path, probe) || access(probe, X_OK) != 0) {
+    print_error("%s is missing: build it first (make conf_precheck_cmocka "
+                "in ircd/test builds it); this suite does not skip without "
+                "it.\n", path);
+    return -1;
+  }
+  return 0;
+}
+
+int main(int argc, char **argv)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_teardown(errors_are_reported, teardown),
     cmocka_unit_test_teardown(a_clean_file_passes, teardown),
     cmocka_unit_test_teardown(the_arguments, teardown),
     cmocka_unit_test_teardown(other_ends_fail, teardown),
-    cmocka_unit_test_teardown(a_failed_fork_says_why, teardown),
+    cmocka_unit_test_teardown(precheck_missing_binary_says_posix_spawn, teardown),
+    cmocka_unit_test_teardown(a_failed_spawn_says_why, teardown),
     cmocka_unit_test_teardown(a_large_descriptor_limit_is_quick, teardown),
     cmocka_unit_test_teardown(a_crash_fails, teardown),
     cmocka_unit_test_teardown(sigchld_ignored_is_still_waited_for, teardown),
@@ -475,6 +612,7 @@ int main(void)
     cmocka_unit_test_teardown(a_leftover_process_does_not_hold_the_wait, teardown),
     cmocka_unit_test_teardown(long_output_is_cut, teardown),
     cmocka_unit_test_teardown(descriptors_are_not_inherited, teardown),
+    cmocka_unit_test_teardown(precheck_child_holds_only_its_fds, teardown),
     cmocka_unit_test_teardown(a_check_leaves_no_core, teardown),
     cmocka_unit_test_setup_teardown(started_as_its_own_image_uses_self, binary_setup, binary_teardown),
     cmocka_unit_test_setup_teardown(spath_is_its_image_uses_self, binary_setup, binary_teardown),
@@ -483,6 +621,12 @@ int main(void)
     cmocka_unit_test_setup_teardown(without_self_uses_the_started_file, binary_setup, binary_teardown),
     cmocka_unit_test_setup_teardown(a_relative_start_is_resolved_at_once, binary_setup, binary_teardown),
   };
+  const char *slash = argc > 0 ? strrchr(argv[0], '/') : NULL;
 
-  return cmocka_run_group_tests(tests, NULL, NULL);
+  /* child_probe is beside the suite, wherever it is run from. */
+  if (slash)
+    snprintf(probe_dir, sizeof(probe_dir), "%.*s", (int)(slash - argv[0]), argv[0]);
+  else
+    snprintf(probe_dir, sizeof(probe_dir), ".");
+  return cmocka_run_group_tests(tests, group_setup, NULL);
 }

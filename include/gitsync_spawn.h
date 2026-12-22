@@ -23,8 +23,10 @@ struct gitsync_proc {
  * reaped here.  The server registers its pid with register_child() at
  * once (the event loop's reaper reports it) and, at the end of the record
  * pipe, waitpid()s it itself with WNOHANG, in case the SIGCHLD was lost;
- * a test waitpid()s it.  An exec that fails shows as exit status 127.
- * @return 0 ok, -1 with errno set (nothing is left open) */
+ * a test waitpid()s it.  Started with posix_spawn() (child_spawn.h): an
+ * exec that fails is -1 with its error (ENOENT for a missing \a exe on
+ * glibc), or, on a C library that cannot report it, exit status 127.
+ * @return 0 ok, -1 with errno set (nothing is left open, no child) */
 extern int gitsync_spawn(const char *exe, struct gitsync_proc *proc);
 
 /** Whether gitsync_kill() may signal \a pid: only a pid above 0.  0 and
