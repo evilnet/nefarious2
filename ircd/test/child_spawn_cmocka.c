@@ -16,8 +16,12 @@
  * with CHILD_SPAWN_TEST_NO_CLOSEFROM, child_after_exec() closes what the
  * spawn left; where glibc's closefrom action would fail the spawn (no
  * close_range(), no /proc), the spawn leaves it out, starts the child,
- * and child_after_exec() closes them (Linux); and the spawn's cost does
- * not grow with the server's memory.
+ * and child_after_exec() closes them (Linux); where close_range() fails
+ * and /proc is mounted, child_after_exec() closes what /proc/self/fd
+ * lists, not every number up to a high descriptor limit (Linux); a
+ * seccomp policy that kills a process at close_range() does not kill the
+ * server at a spawn where /proc is mounted (Linux); and the spawn's cost
+ * does not grow with the server's memory.
  *
  * The probes must be built first (the suite's make target builds them):
  * the suite fails, not skips, when one is missing.
@@ -172,10 +176,11 @@ static int read_report(int fd, char *buf, size_t len, const char *stop, int ms)
 }
 
 /** The value of the probe's line \a key ("" for a key alone on its line),
- * or "<missing>".  Each call has a buffer of its own among 8. */
+ * or "<missing>".  Each call has a buffer of its own among 8, as long as
+ * the probe's longest line. */
 static const char *field(const char *report, const char *key)
 {
-  static char vals[8][512];
+  static char vals[8][2048];
   static int next;
   size_t klen = strlen(key);
   const char *p = report;
@@ -773,13 +778,28 @@ static void deny_directory_open(struct sock_filter *f, unsigned short *n,
   bpf_put(f, n, BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
 }
 
-/** In this process and whatever it starts: close_range() fails with
- * \a close_range_err (0: it works), and, with \a no_proc, opening any
- * directory fails with ENOENT, as opening /proc/self/fd does where /proc
- * is not mounted.  Only the process's own system calls are seen, so the
- * architecture is not checked.  @return 0, or -1 when the kernel takes
- * no filter here */
-static int filter_fd_aids(int close_range_err, int no_proc)
+/* A filter's answer to close_range(): the process is killed (SIGSYS),
+ * as under a policy that kills at a call it does not allow. */
+#ifdef SECCOMP_RET_KILL_PROCESS
+# define CLOSE_RANGE_KILLS SECCOMP_RET_KILL_PROCESS
+#else
+# define CLOSE_RANGE_KILLS SECCOMP_RET_KILL
+#endif
+
+/** A filter's answer to close_range(): it fails with \a err, or, with 0,
+ * it is allowed. */
+static unsigned int close_range_fails(int err)
+{
+  return err ? SECCOMP_RET_ERRNO | (unsigned int)err : SECCOMP_RET_ALLOW;
+}
+
+/** In this process and whatever it starts: close_range() gets
+ * \a close_range_ret (close_range_fails(), CLOSE_RANGE_KILLS), and, with
+ * \a no_proc, opening any directory fails with ENOENT, as opening
+ * /proc/self/fd does where /proc is not mounted.  Only the process's own
+ * system calls are seen, so the architecture is not checked.  @return 0,
+ * or -1 when the kernel takes no filter here */
+static int filter_fd_aids(unsigned int close_range_ret, int no_proc)
 {
   struct sock_filter f[16];
   struct sock_fprog prog;
@@ -787,10 +807,9 @@ static int filter_fd_aids(int close_range_err, int no_proc)
 
   bpf_put(f, &n, BPF_LD | BPF_W | BPF_ABS, 0, 0,
           offsetof(struct seccomp_data, nr));
-  if (close_range_err) {
+  if (close_range_ret != SECCOMP_RET_ALLOW) {
     bpf_put(f, &n, BPF_JMP | BPF_JEQ | BPF_K, 0, 1, __NR_close_range);
-    bpf_put(f, &n, BPF_RET | BPF_K, 0, 0,
-            SECCOMP_RET_ERRNO | (unsigned int)close_range_err);
+    bpf_put(f, &n, BPF_RET | BPF_K, 0, 0, close_range_ret);
   }
   if (no_proc) {
     deny_directory_open(f, &n, __NR_openat, 2);
@@ -813,6 +832,32 @@ struct between {
   int r, err;                   /* child_spawn() */
   int st;                       /* the probe's status */
 };
+
+/* child_lists_fds_where_close_range_fails: the descriptor limit raised
+ * to (the server raises its own to the hard limit), the lowest one the
+ * case can tell, the bound on a spawn and its reaping, and the runs. */
+#define LISTED_LIMIT 524288
+#define LISTED_MIN_LIMIT 262144
+#define LISTED_BOUND_US 50000L
+#define LISTED_RUNS 5
+
+/* What that case's process between tells it, per spawn (child_spawn(),
+ * the fallback build's) and run. */
+struct listed {
+  int filtered;                 /* the filter is in place */
+  int held;                     /* it holds 100 to 299 and high */
+  long limit;                   /* its descriptor limit, 0: not raised */
+  int high;                     /* a descriptor far above those */
+  struct {
+    int r, err;                 /* the spawn */
+    int st;                     /* the probe's status */
+    long us;                    /* from the spawn to the reaping */
+    int ended;                  /* the probe's report ran to its end */
+    int all_at_start;           /* it held the decoy, 100, 299 and high
+                                 * before child_after_exec() */
+    char fds[64];               /* what it held after child_after_exec() */
+  } run[2][LISTED_RUNS];
+};
 #endif /* HAVE_FD_FILTER */
 
 /* glibc runs its closefrom action as close_range(), else by listing
@@ -823,7 +868,8 @@ struct between {
  * has run.  Where one of the two works, the spawn closes as it does with
  * no filter.  A filter in a process between (the server here) stands in
  * for the system.  The descriptor limit is lowered there: where
- * close_range() fails, the child closes one number at a time up to it. */
+ * close_range() fails and /proc cannot be opened, the child closes one
+ * number at a time up to it. */
 static void spawn_where_closefrom_would_fail(void **state)
 {
 #ifdef HAVE_FD_FILTER
@@ -866,7 +912,8 @@ static void spawn_where_closefrom_would_fail(void **state)
         setrlimit(RLIMIT_NOFILE, &rl);
       }
       if (nul >= 0
-          && filter_fd_aids(cases[i].close_range_err, cases[i].no_proc) == 0) {
+          && filter_fd_aids(close_range_fails(cases[i].close_range_err),
+                            cases[i].no_proc) == 0) {
         rep.filtered = 1;
         rep.closes = child_spawn_closes_fds();
         rep.r = child_spawn(&pid, probe, argv, nul, outp[1], 2);
@@ -998,6 +1045,244 @@ static void spawn_cost_flat(void **state)
   assert_true(median < 5000);
 }
 
+#ifdef HAVE_FD_FILTER
+/** In child_lists_fds_where_close_range_fails's process between: start
+ * the probe with spawn \a v (0 child_spawn(), 1 the fallback build's),
+ * time it to its reaping, and note it in \a rep's run \a i. */
+static void listed_run(struct listed *rep, int v, int i)
+{
+  static const spawn_fn spawns[2] = { child_spawn, child_spawn_noclose };
+  const char *exe = v ? probe_noclose : probe;
+  char *argv[2];
+  char out[4096];
+  int p[2], nul, st = -1;
+  long t0;
+  pid_t pid;
+
+  argv[0] = (char *)exe;
+  argv[1] = NULL;
+  rep->run[v][i].r = -1;
+  if (pipe(p) != 0)
+    return;
+  nul = open("/dev/null", O_RDWR);
+  t0 = now_us();
+  rep->run[v][i].r = spawns[v](&pid, exe, argv, nul, p[1], 2);
+  rep->run[v][i].err = errno;
+  if (rep->run[v][i].r == 0 && waitpid(pid, &st, 0) != pid)
+    st = -1;
+  rep->run[v][i].us = now_us() - t0;
+  rep->run[v][i].st = st;
+  close(nul);
+  close(p[1]);
+  if (rep->run[v][i].r == 0
+      && read_report(p[0], out, sizeof(out), NULL, 10000) >= 0) {
+    const char *start = field(out, "fds_at_start");
+
+    rep->run[v][i].ended = 0 == strcmp("", field(out, "end"));
+    rep->run[v][i].all_at_start = list_has(start, decoy)
+      && list_has(start, 100) && list_has(start, 299)
+      && list_has(start, rep->high);
+    snprintf(rep->run[v][i].fds, sizeof(rep->run[v][i].fds), "%s",
+             field(out, "fds"));
+  }
+  close(p[0]);
+}
+#endif /* HAVE_FD_FILTER */
+
+/* Where close_range() fails (a kernel before 5.9, a seccomp filter
+ * without it) and /proc is mounted, child_after_exec() closes what
+ * /proc/self/fd lists.  One close() per number up to the descriptor
+ * limit, which the server raises to its hard limit, costs about 290 ms
+ * at 524288 on the host this was written on (0.55 us a number; about
+ * 400 ms under this case's filter), every spawn, inside the REHASH
+ * check's inline wait.  The spawn with the listing costs 3 to 6 ms
+ * there, in proportion to the highest descriptor held, not to the
+ * limit (about 20 ms with one at 524287).  Bound: 50 ms, a third of the
+ * loop's time at the lowest limit the case runs at (262144: 145 ms
+ * there), and eight times the spawn's.  Both spawns: child_spawn(),
+ * whose closefrom action (glibc lists /proc itself) leaves the child
+ * nothing to close, and the fallback build's, whose child's listing is
+ * the only close: the process between holds 200 descriptors from 100
+ * up, more than one read of the directory takes, and 65535, far above
+ * them. */
+static void child_lists_fds_where_close_range_fails(void **state)
+{
+#ifdef HAVE_FD_FILTER
+  static const char *const what[2] = { "child_spawn()",
+                                       "the fallback build's spawn" };
+  struct listed rep;
+  struct pollfd pfd;
+  long us[2][LISTED_RUNS], median[2];
+  int resp[2], st, v, i;
+
+  (void)state;
+  assert_int_equal(0, pipe(resp));
+  middle = fork();
+  assert_true(middle >= 0);
+  if (middle == 0) {
+    struct rlimit rl;
+    rlim_t want = LISTED_LIMIT;
+    int k;
+
+    memset(&rep, 0, sizeof(rep));
+    close(resp[0]);
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+      if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < want)
+        want = rl.rlim_max;
+      rl.rlim_cur = want;
+      if (setrlimit(RLIMIT_NOFILE, &rl) == 0)
+        rep.limit = (long)want;
+    }
+    if (rep.limit >= LISTED_MIN_LIMIT
+        && filter_fd_aids(close_range_fails(ENOSYS), 0) == 0) {
+      rep.filtered = 1;
+      rep.high = 65535;
+      rep.held = dup2(decoy, rep.high) == rep.high;
+      for (k = 0; k < 200 && rep.held; k++)
+        rep.held = dup2(decoy, 100 + k) == 100 + k;
+      for (v = 0; v < 2 && rep.held; v++)
+        for (i = 0; i < LISTED_RUNS; i++)
+          listed_run(&rep, v, i);
+    }
+    if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+      _exit(1);
+    _exit(0);
+  }
+  close(resp[1]);
+  /* The loop's runs take seconds: ten of about 400 ms. */
+  assert_int_equal(1, reap(middle, 60000, &st));
+  middle = 0;
+  assert_true(WIFEXITED(st));
+  assert_int_equal(0, WEXITSTATUS(st));
+  pfd.fd = resp[0];
+  pfd.events = POLLIN;
+  assert_true(poll(&pfd, 1, 10000) > 0);
+  assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+  close(resp[0]);
+  if (rep.limit == 0) {
+    print_message("    the descriptor limit cannot be raised here\n");
+    skip();
+  }
+  if (rep.limit < LISTED_MIN_LIMIT) {
+    print_message("    the descriptor limit here is at most %ld: a loop to "
+                  "it cannot be told from a listing by its time\n",
+                  rep.limit);
+    skip();
+  }
+  if (!rep.filtered) {
+    print_message("    the kernel takes no seccomp filter here: "
+                  "nothing to stand in for the system\n");
+    skip();
+  }
+  assert_true(rep.held);
+  for (v = 0; v < 2; v++) {
+    for (i = 0; i < LISTED_RUNS; i++) {
+      if (rep.run[v][i].r < 0)
+        print_message("    %s failed: %s\n", what[v],
+                      strerror(rep.run[v][i].err));
+      assert_int_equal(0, rep.run[v][i].r);
+      assert_true(WIFEXITED(rep.run[v][i].st));
+      assert_int_equal(0, WEXITSTATUS(rep.run[v][i].st));
+      assert_true(rep.run[v][i].ended);
+      assert_string_equal("0 1 2", rep.run[v][i].fds);
+      if (v == 1)
+        assert_true(rep.run[v][i].all_at_start);
+      us[v][i] = rep.run[v][i].us;
+    }
+    qsort(us[v], LISTED_RUNS, sizeof(us[v][0]), cmp_long);
+    median[v] = us[v][LISTED_RUNS / 2];
+    print_message("    close_range() ENOSYS, /proc, descriptor limit %ld, "
+                  "%s: spawn to reaping median %ld us, max %ld us\n",
+                  rep.limit, what[v], median[v], us[v][LISTED_RUNS - 1]);
+  }
+  for (v = 0; v < 2; v++)
+    assert_true(median[v] < LISTED_BOUND_US);
+#else
+  (void)state;
+  print_message("    no seccomp filter on this system: nothing to stand in "
+                "for a kernel without close_range()\n");
+  skip();
+#endif
+}
+
+/* Under a seccomp policy that kills a process at a call it does not
+ * allow, one without close_range(), the server must not make that call
+ * where /proc/self/fd opens: asking whether glibc's closefrom action can
+ * run would kill it at every spawn.  The spawn starts the child; the
+ * child, which inherits the filter, is not the case's concern.  The
+ * process between is not dumpable, so the kill leaves no core file (and
+ * the spawn's child, which shares its memory until the exec, dumps none
+ * either: before Linux 5.16 that dump would take the process between
+ * with it). */
+static void spawn_where_close_range_kills(void **state)
+{
+#ifdef HAVE_FD_FILTER
+  struct between rep;
+  struct pollfd pfd;
+  int resp[2], st;
+  int closes_here = child_spawn_closes_fds();
+
+  (void)state;
+  assert_int_equal(0, pipe(resp));
+  middle = fork();
+  assert_true(middle >= 0);
+  if (middle == 0) {
+    char *argv[2];
+    pid_t pid;
+    int nul = open("/dev/null", O_RDWR);
+
+    memset(&rep, 0, sizeof(rep));
+    argv[0] = probe;
+    argv[1] = NULL;
+    close(resp[0]);
+    if (nul >= 0 && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+        && filter_fd_aids(CLOSE_RANGE_KILLS, 0) == 0) {
+      rep.filtered = 1;
+      rep.closes = child_spawn_closes_fds();
+      rep.r = child_spawn(&pid, probe, argv, nul, nul, 2);
+      rep.err = errno;
+      if (rep.r == 0 && waitpid(pid, &rep.st, 0) != pid)
+        rep.st = -1;
+    }
+    if (write(resp[1], &rep, sizeof(rep)) != (ssize_t)sizeof(rep))
+      _exit(1);
+    _exit(0);
+  }
+  close(resp[1]);
+  assert_int_equal(1, reap(middle, 10000, &st));
+  middle = 0;
+  if (WIFSIGNALED(st))
+    print_message("    the process that spawned died of signal %d (%s)\n",
+                  WTERMSIG(st), strsignal(WTERMSIG(st)));
+  assert_true(WIFEXITED(st));
+  assert_int_equal(0, WEXITSTATUS(st));
+  pfd.fd = resp[0];
+  pfd.events = POLLIN;
+  assert_true(poll(&pfd, 1, 10000) > 0);
+  assert_int_equal(sizeof(rep), read(resp[0], &rep, sizeof(rep)));
+  close(resp[0]);
+  if (!rep.filtered) {
+    print_message("    the kernel takes no seccomp filter here: "
+                  "nothing to stand in for the policy\n");
+    skip();
+  }
+  if (rep.r < 0)
+    print_message("    child_spawn() failed: %s\n", strerror(rep.err));
+  else if (rep.st != -1 && WIFSIGNALED(rep.st))
+    print_message("    started; the child died of signal %d (%s)\n",
+                  WTERMSIG(rep.st), strsignal(WTERMSIG(rep.st)));
+  else
+    print_message("    started; the child's status %d\n", rep.st);
+  assert_int_equal(0, rep.r);
+  assert_int_equal(closes_here, rep.closes);
+#else
+  (void)state;
+  print_message("    no seccomp filter on this system: nothing to stand in "
+                "for the policy\n");
+  skip();
+#endif
+}
+
 int main(int argc, char **argv)
 {
   const struct CMUnitTest tests[] = {
@@ -1015,6 +1300,8 @@ int main(int argc, char **argv)
     cmocka_unit_test_setup_teardown(missing_binary_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(fallback_closes_fds, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_closefrom_would_fail, setup, teardown),
+    cmocka_unit_test_setup_teardown(child_lists_fds_where_close_range_fails, setup, teardown),
+    cmocka_unit_test_setup_teardown(spawn_where_close_range_kills, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_cost_flat, setup, teardown),
   };
   const char *slash = argc > 0 ? strrchr(argv[0], '/') : NULL;

@@ -11,8 +11,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,19 +63,23 @@ extern char **environ;
  * whole spawn fails with ENOENT.  The spawned process has this one's
  * kernel, filter, root, mounts and user, so what works here works there.
  * Asked at each spawn, not once: the server may chroot after it starts.
+ * /proc is asked first, and close_range() only where it cannot be
+ * opened: a seccomp policy that kills a process at a call it does not
+ * allow, without close_range(), would otherwise kill the server here.
  * A close_range() above every descriptor closes nothing. */
 static int closefrom_action_runs(void)
 {
   int fd;
 
+  if ((fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) >= 0) {
+    close(fd);
+    return 1;
+  }
 #ifdef SYS_close_range
   if (syscall(SYS_close_range, ~0U, ~0U, 0U) == 0)
     return 1;
 #endif
-  if ((fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
-    return 0;
-  close(fd);
-  return 1;
+  return 0;
 }
 #endif
 
@@ -89,11 +96,83 @@ int child_spawn_closes_fds(void)
 #endif
 }
 
-/** Close every descriptor from \a from up.  One close() per number up to
- * the limit costs a blocked loop in proportion to it (300 ms and more at
- * 524288); Linux's close_range(), or closefrom() on the BSDs and Solaris,
- * is one call.  Never glibc's closefrom(): where close_range() fails and
- * /proc/self/fd cannot be opened, it aborts the process. */
+#if defined(__linux__) && defined(SYS_getdents64)
+/** One record of getdents64(), laid out as the kernel writes it (its
+ * struct linux_dirent64): d_reclen counts the record with its padding,
+ * d_name ends with a NUL. */
+struct child_dirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[1];
+};
+
+/** Close every descriptor from \a from up that /proc/self/fd lists, but
+ * the listing's own.  System calls only (open(), getdents64(), lseek(),
+ * close()), no allocation: it runs in whatever state the process is in.
+ * A read that closed something starts the listing again from its
+ * beginning, so nothing that closing moves is passed over; it ends with
+ * a listing from its beginning to its end that closed nothing.
+ * @return 0, or -1 when /proc/self/fd cannot be opened or read (what is
+ * not closed is then left to the caller) */
+static int child_close_listed(int from)
+{
+  union {
+    uint64_t align;
+    char b[4096];
+  } buf;
+  long n, at;
+  int dir, fd, closed;
+
+  if ((dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+    return -1;
+  while ((n = syscall(SYS_getdents64, dir, buf.b, sizeof(buf.b))) > 0) {
+    closed = 0;
+    for (at = 0; at < n; ) {
+      const char *name = buf.b + at + offsetof(struct child_dirent64, d_name);
+      unsigned short len;
+
+      memcpy(&len, buf.b + at + offsetof(struct child_dirent64, d_reclen),
+             sizeof(len));
+      if (len <= offsetof(struct child_dirent64, d_name) || len > n - at) {
+        n = -1;
+        break;
+      }
+      at += len;
+      /* "." and "..": no digit.  A number too long for an int is no
+       * descriptor's. */
+      if (*name < '0' || *name > '9')
+        continue;
+      for (fd = 0; *name >= '0' && *name <= '9'; name++) {
+        if (fd > (INT_MAX - 9) / 10)
+          break;
+        fd = fd * 10 + (*name - '0');
+      }
+      if (*name || fd < from || fd == dir)
+        continue;
+      close(fd);
+      closed = 1;
+    }
+    if (n < 0 || (closed && lseek(dir, 0, SEEK_SET) != 0)) {
+      n = -1;
+      break;
+    }
+  }
+  close(dir);
+  return n < 0 ? -1 : 0;
+}
+#endif
+
+/** Close every descriptor from \a from up.  Linux's close_range(), or
+ * closefrom() on the BSDs and Solaris, is one call.  Where close_range()
+ * fails (a kernel before 5.9, a seccomp filter without it), the
+ * descriptors /proc/self/fd lists are closed.  Only where that cannot be
+ * opened or read is every number up to the descriptor limit closed, one
+ * close() each: a blocked loop in proportion to the limit, which the
+ * server raises to its hard limit (0.3 to 0.4 s at 524288).  Never glibc's
+ * closefrom(): where close_range() fails and /proc/self/fd cannot be
+ * opened, it aborts the process. */
 static void child_close_from(int from)
 {
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
@@ -104,6 +183,10 @@ static void child_close_from(int from)
 
 #if defined(__linux__) && defined(SYS_close_range)
   if (syscall(SYS_close_range, (unsigned)from, ~0U, 0U) == 0)
+    return;
+#endif
+#if defined(__linux__) && defined(SYS_getdents64)
+  if (child_close_listed(from) == 0)
     return;
 #endif
   max = (int)sysconf(_SC_OPEN_MAX);
