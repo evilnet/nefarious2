@@ -16,8 +16,10 @@
  *   end
  *
  * A list with nothing in it is the key alone.  With a first argument
- * "sleep" it then sleeps 60 s; any other argument (the REHASH check's -k
- * -d <dir> -f <file>) is ignored.  A test program: never installed.
+ * "sleep" it then sleeps 60 s; with "started" it writes a line "started"
+ * first, before child_after_exec(), so a case tells a probe that ran
+ * from one that never did; any other argument (the REHASH check's -k -d
+ * <dir> -f <file>) is ignored.  A test program: never installed.
  */
 #include "config.h"
 
@@ -102,6 +104,9 @@ int main(int argc, char **argv)
   const char *v;
   int sig;
 
+  if (argc > 1 && 0 == strcmp(argv[1], "started")
+      && write(1, "started\n", 8) != 8)
+    return 1;
   /* Before anything opens a descriptor of its own. */
   list_fds(at_start, sizeof(at_start));
   child_after_exec();

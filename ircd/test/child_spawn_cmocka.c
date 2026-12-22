@@ -14,13 +14,14 @@
  * parent it exits CHILD_EXIT_ORPHANED at once; killed with its server
  * (Linux); a missing binary fails without leaking a descriptor; built
  * with CHILD_SPAWN_TEST_NO_CLOSEFROM, child_after_exec() closes what the
- * spawn left; where glibc's closefrom action would fail the spawn (no
- * close_range(), no /proc), the spawn leaves it out, starts the child,
- * and child_after_exec() closes them (Linux); where close_range() fails
- * and /proc is mounted, child_after_exec() closes what /proc/self/fd
- * lists, not every number up to a high descriptor limit (Linux); a
- * seccomp policy that kills a process at close_range() does not kill the
- * server at a spawn where /proc is mounted (Linux); the server is not
+ * spawn left; without /proc, where glibc's closefrom action might fail
+ * the spawn, the spawn leaves it out, starts the child, and
+ * child_after_exec() closes them (Linux); where close_range() fails and
+ * /proc is mounted, child_after_exec() closes what /proc/self/fd lists,
+ * not every number up to a high descriptor limit (Linux); a seccomp
+ * policy that kills a process at close_range() does not kill the server
+ * at a spawn, with /proc mounted or not, and kills the child before it
+ * reports anything (Linux); the server is not
  * dumpable while posix_spawn() runs, so a child killed before its exec
  * dumps no core, and is as dumpable as before once the spawn returns,
  * also after a failed one; where its dumpability cannot be read, or is a
@@ -62,8 +63,9 @@
 
 #include "child_spawn.h"
 
-/* A seccomp filter stands in for a kernel without close_range() and a
- * system without /proc (spawn_where_closefrom_would_fail). */
+/* Seccomp filters stand in for a kernel without close_range(), a system
+ * without /proc, and a policy that kills a process at a call it does not
+ * allow (spawn_where_closefrom_might_fail and the cases after it). */
 #if defined(__linux__) && defined(SECCOMP_MODE_FILTER) \
     && defined(__NR_close_range) && defined(__NR_openat)
 # define HAVE_FD_FILTER 1
@@ -1054,14 +1056,16 @@ struct listed {
 /* glibc runs its closefrom action as close_range(), else by listing
  * /proc/self/fd, and fails the whole spawn (ENOENT) when neither works: a
  * kernel before 5.9 or a seccomp filter without close_range(), in a
- * chroot without /proc.  There the spawn leaves the action out and still
- * starts the child, which holds only 0, 1 and 2 once child_after_exec()
- * has run.  Where one of the two works, the spawn closes as it does with
- * no filter.  A filter in a process between (the server here) stands in
- * for the system.  The descriptor limit is lowered there: where
- * close_range() fails and /proc cannot be opened, the child closes one
- * number at a time up to it. */
-static void spawn_where_closefrom_would_fail(void **state)
+ * chroot without /proc.  The spawn adds the action only where
+ * /proc/self/fd opens, where it is sure to run, and closes there as it
+ * does with no filter.  Without /proc it leaves the action out, also
+ * where close_range() works (only a close_range() of the server's would
+ * tell), and still starts the child, which holds only 0, 1 and 2 once
+ * child_after_exec() has run.  A filter in a process between (the server
+ * here) stands in for the system.  The descriptor limit is lowered
+ * there: where close_range() fails and /proc cannot be opened, the child
+ * closes one number at a time up to it. */
+static void spawn_where_closefrom_might_fail(void **state)
 {
 #ifdef HAVE_FD_FILTER
   static const struct {
@@ -1142,7 +1146,7 @@ static void spawn_where_closefrom_would_fail(void **state)
     assert_int_equal(0, rep.r);
     expect_report(out, rep.st);
     assert_string_equal("0 1 2", field(out, "fds"));
-    if (cases[i].close_range_err && cases[i].no_proc)
+    if (cases[i].no_proc)
       assert_int_equal(0, rep.closes);
     else
       assert_int_equal(closes_here, rep.closes);
@@ -1398,10 +1402,12 @@ static void child_lists_fds_where_close_range_fails(void **state)
 
 /* Under a seccomp policy that kills a process at a call it does not
  * allow, one without close_range(), a spawn does not kill the server,
- * and starts its child.  The child inherits the filter and is killed
- * (SIGSYS) at its first close_range(), before it reports anything: in
- * glibc's closefrom action, before its exec, where the spawn adds that
- * action, else in child_after_exec().  A filter in a process between
+ * with /proc mounted or not (the server makes no close_range() of its
+ * own), and starts its child.  The child inherits the filter and is
+ * killed (SIGSYS) at its first close_range(), before it reports anything:
+ * in glibc's closefrom action, before its exec, where the spawn adds that
+ * action (/proc mounted), else in child_after_exec(), after the probe's
+ * first line (it is run with "started").  A filter in a process between
  * (the server here) stands in for the policy.  The process between is
  * dumpable, as a server is, with a core limit of 0 so that a kill leaves
  * no core file.  That limit does not stop the dump itself: before Linux
@@ -1416,6 +1422,7 @@ static void spawn_where_close_range_kills(void **state)
     const char *what;
   } cases[] = {
     { 0, "/proc" },
+    { 1, "no /proc" },
   };
   int closes_here = child_spawn_closes_fds();
   size_t i;
@@ -1433,13 +1440,14 @@ static void spawn_where_close_range_kills(void **state)
     assert_true(middle >= 0);
     if (middle == 0) {
       static const struct rlimit no_core = { 0, 0 };
-      char *argv[2];
+      char *argv[3];
       pid_t pid;
       int nul = open("/dev/null", O_RDWR);
 
       memset(&rep, 0, sizeof(rep));
       argv[0] = probe;
-      argv[1] = NULL;
+      argv[1] = (char *)"started";
+      argv[2] = NULL;
       close(outp[0]);
       close(resp[0]);
       if (nul >= 0 && prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0
@@ -1485,18 +1493,24 @@ static void spawn_where_close_range_kills(void **state)
                     strerror(rep.err));
     else if (rep.st != -1 && WIFSIGNALED(rep.st))
       print_message("    %s: started; the spawn closed %s; the child died "
-                    "of signal %d (%s), its report \"%.*s\"\n",
-                    cases[i].what, rep.closes ? "them" : "nothing",
-                    WTERMSIG(rep.st), strsignal(WTERMSIG(rep.st)),
-                    (int)strcspn(out, "\n"), out);
+                    "of signal %d (%s) %s\n", cases[i].what,
+                    rep.closes ? "them" : "nothing", WTERMSIG(rep.st),
+                    strsignal(WTERMSIG(rep.st)),
+                    out[0] ? "after its exec" : "before its exec");
     else
       print_message("    %s: started; the child's status %d\n",
                     cases[i].what, rep.st);
     assert_int_equal(0, rep.r);
-    assert_int_equal(closes_here, rep.closes);
+    if (cases[i].no_proc)
+      assert_int_equal(0, rep.closes);
+    else
+      assert_int_equal(closes_here, rep.closes);
     assert_true(rep.st != -1 && WIFSIGNALED(rep.st));
     assert_int_equal(SIGSYS, WTERMSIG(rep.st));
-    assert_string_equal("", out);
+    /* Killed in the spawn's closefrom action it never ran the probe;
+     * killed in child_after_exec() it ran it, which wrote its first line
+     * and nothing else. */
+    assert_string_equal(rep.closes ? "" : "started\n", out);
   }
 #else
   (void)state;
@@ -1804,7 +1818,7 @@ int main(int argc, char **argv)
     cmocka_unit_test_setup_teardown(missing_binary_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(dumpable_kept_across_spawn, setup, teardown),
     cmocka_unit_test_setup_teardown(fallback_closes_fds, setup, teardown),
-    cmocka_unit_test_setup_teardown(spawn_where_closefrom_would_fail, setup, teardown),
+    cmocka_unit_test_setup_teardown(spawn_where_closefrom_might_fail, setup, teardown),
     cmocka_unit_test_setup_teardown(child_lists_fds_where_close_range_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_close_range_kills, setup, teardown),
     cmocka_unit_test_setup_teardown(dumpable_left_where_it_cannot_be_put_back, setup, teardown),

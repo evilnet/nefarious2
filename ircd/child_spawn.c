@@ -37,9 +37,9 @@ extern char **environ;
  * the C library has one (glibc 2.34, FreeBSD 13.1), POSIX_SPAWN_CLOEXEC_
  * DEFAULT on macOS (only what the file actions name is inherited).  Each
  * child closes them as well, in child_after_exec(): elsewhere, and where
- * glibc's action cannot run (closefrom_action_runs()), that is the only
- * close, a dynamic loader's time after the exec.  CHILD_SPAWN_TEST_NO_
- * CLOSEFROM forces that case for a test build. */
+ * glibc's action is left out (no /proc, closefrom_action_runs()), that
+ * is the only close, a dynamic loader's time after the exec.  CHILD_
+ * SPAWN_TEST_NO_CLOSEFROM forces that case for a test build. */
 #if !defined(CHILD_SPAWN_TEST_NO_CLOSEFROM)
 # if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
 #  define SPAWN_CLOEXEC_DEFAULT 1
@@ -56,30 +56,27 @@ extern char **environ;
 #endif
 
 #ifdef SPAWN_CLOSEFROM_GLIBC
-/** Whether glibc's closefrom action can run in this process.  glibc runs
- * it as close_range(); where that fails (a kernel before 5.9, a seccomp
- * filter without it) it lists /proc/self/fd and closes what it finds;
- * and where that cannot be opened either (no /proc, as in a chroot) the
- * whole spawn fails with ENOENT.  The spawned process has this one's
- * kernel, filter, root, mounts and user, so what works here works there.
- * Asked at each spawn, not once: the server may chroot after it starts.
- * /proc is asked first, and close_range() only where it cannot be
- * opened: a seccomp policy that kills a process at a call it does not
- * allow, without close_range(), would otherwise kill the server here.
- * A close_range() above every descriptor closes nothing. */
+/** Whether glibc's closefrom action is sure to run in this process:
+ * whether /proc/self/fd opens.  glibc runs the action as close_range();
+ * where that fails (a kernel before 5.9, a seccomp filter without it) it
+ * lists /proc/self/fd and closes what it finds; and where that cannot be
+ * opened either (no /proc, as in a chroot) the whole spawn fails with
+ * ENOENT.  The spawned process has this one's kernel, filter, root,
+ * mounts and user, so what opens here opens there.  Without /proc the
+ * action could still run, by close_range(), but only a close_range()
+ * here would tell, and the server never makes one: a seccomp policy that
+ * kills a process at a call it does not allow, without close_range(),
+ * would kill the server at every spawn.  There the action is left out
+ * and the child closes the descriptors itself after its exec.  Asked at
+ * each spawn, not once: the server may chroot after it starts. */
 static int closefrom_action_runs(void)
 {
   int fd;
 
-  if ((fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) >= 0) {
-    close(fd);
-    return 1;
-  }
-#ifdef SYS_close_range
-  if (syscall(SYS_close_range, ~0U, ~0U, 0U) == 0)
-    return 1;
-#endif
-  return 0;
+  if ((fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
+    return 0;
+  close(fd);
+  return 1;
 }
 #endif
 
@@ -306,7 +303,7 @@ int child_spawn(pid_t *pid, const char *exe, char *const argv[],
   }
 #ifdef SPAWN_CLOSEFROM
   /* After the dup2s, which read some of what it closes.  Left out where
-   * it would fail the spawn: the child closes them itself. */
+   * it might fail the spawn: the child closes them itself. */
   if (child_spawn_closes_fds()
       && (err = posix_spawn_file_actions_addclosefrom_np(&fa, 3)) != 0)
     goto out;

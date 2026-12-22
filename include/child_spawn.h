@@ -46,9 +46,11 @@ extern int child_spawn(pid_t *pid, const char *exe, char *const argv[],
 /** Whether child_spawn() called now closes the server's descriptors
  * itself, so that the child holds only 0, 1 and 2 from its first
  * statement: 1 where the C library has a way to (a closefrom action,
- * POSIX_SPAWN_CLOEXEC_DEFAULT) and it can run in this process (on glibc:
- * close_range() works, or /proc/self/fd can be opened; asked at each
- * spawn).  0 where child_after_exec() is the first to close them. */
+ * POSIX_SPAWN_CLOEXEC_DEFAULT) and it is sure to run in this process (on
+ * glibc: /proc/self/fd opens, which glibc lists where its close_range()
+ * fails; asked at each spawn, never by a close_range() of the server's
+ * own).  0 where child_after_exec() is the first to close them, as
+ * without /proc. */
 extern int child_spawn_closes_fds(void);
 
 /** The first statement of each of the server's child modes.  With

@@ -963,9 +963,10 @@ starts under strict memory overcommit, where a fork of a large server can
 fail.  Neither holds under valgrind, which runs posix_spawn() as a fork,
 or with glibc before 2.24, whose posix_spawn() is one.  The process holds
 no descriptor of the server's but 0, 1 and 2 (the spawn closes them where
-the C library can, and the process closes them itself as its first act,
-also in a chroot without /proc on a kernel without close_range()), and
-leads a process group of its own.  On Linux it is killed when the server
+the C library can and /proc is mounted, and the process closes them
+itself as its first act, also in a chroot without /proc on a kernel
+without close_range()), and leads a process group of its own.  On Linux
+it is killed when the server
 dies (also when the binary has file capabilities); elsewhere it only
 exits at once if its server is already gone when it starts.  The server
 sets the environment variable IRCD_CHILD_OF in it for this; the variable
