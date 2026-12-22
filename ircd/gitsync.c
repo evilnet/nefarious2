@@ -25,6 +25,7 @@
 
 #include "gitsync.h"
 #include "gitsync_content.h"
+#include "gitsync_git.h"
 #include "client.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
@@ -56,22 +57,23 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <dirent.h>
 
 /** Maximum size of linesync.data file (1 MB) */
 #define GITSYNC_MAX_SIZE (1024 * 1024)
 
+/* The git half's statuses (gitsync_git.h, which cannot include this
+ * file's headers) are enum GitsyncStatus's values: checked here, at
+ * compile time (the pre-C11 negative-array form). */
+#define GITSYNC_GSR_CHECK(gsr, status) \
+  typedef char gitsync_gsr_check_##gsr[((gsr) == (status)) ? 1 : -1]
+GITSYNC_GSR_CHECK(GSR_OK, GITSYNC_OK);
+GITSYNC_GSR_CHECK(GSR_CLONE_ERROR, GITSYNC_CLONE_ERROR);
+GITSYNC_GSR_CHECK(GSR_FETCH_ERROR, GITSYNC_FETCH_ERROR);
+GITSYNC_GSR_CHECK(GSR_CHECKOUT_ERROR, GITSYNC_CHECKOUT_ERROR);
+GITSYNC_GSR_CHECK(GSR_SSH_ERROR, GITSYNC_SSH_ERROR);
+
 /** Global gitsync statistics */
 static struct GitsyncStats gitsync_stats;
-
-/** The libgit2 version built against, as major * 100 + minor. */
-#if defined(LIBGIT2_VERSION_MAJOR)
-#define GITSYNC_GIT2_VERSION (LIBGIT2_VERSION_MAJOR * 100 + LIBGIT2_VERSION_MINOR)
-#elif defined(LIBGIT2_VER_MAJOR)
-#define GITSYNC_GIT2_VERSION (LIBGIT2_VER_MAJOR * 100 + LIBGIT2_VER_MINOR)
-#else
-#define GITSYNC_GIT2_VERSION 0
-#endif
 
 /** libgit2 initialized flag */
 static int git_initialized = 0;
@@ -308,236 +310,6 @@ gitsync_generate_ssh_key(const char *key_path)
   return 1;
 }
 
-/** SSH credentials callback for libgit2
- * @param out Credential output
- * @param url URL being accessed
- * @param username_from_url Username from URL
- * @param allowed_types Allowed credential types
- * @param payload User payload (unused)
- * @return 0 on success, negative on error
- */
-/** Track credential callback attempts to prevent infinite retry loops.
- * libgit2 calls the callback again after auth failure — if we already
- * provided credentials, there's no point retrying with the same key. */
-static int gitsync_cred_attempts;
-
-/** Why the credential callback gave up, for the failure it causes:
- * libgit2 reports a callback's refusal with no message of its own ("no
- * error").  Empty when it did not. */
-static char gitsync_cred_failure[256];
-
-/** The key and user the credential callback offered last. */
-static char gitsync_cred_key[200];
-static char gitsync_cred_user[64];
-
-/** Write the failure of a libgit2 transfer into gitsync_stats.last_error:
- * the credential callback's reason when it gave up, else libgit2's
- * message, else its error code.
- * @param what "Clone" or "Fetch".
- * @param error The libgit2 return code.
- * @return Non-zero if it was an SSH authentication failure.
- */
-static int
-gitsync_transfer_error(const char *what, int error)
-{
-  const git_error *e = git_error_last();
-
-  if (gitsync_cred_failure[0]) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "%s failed: %s", what, gitsync_cred_failure);
-    return 1;
-  }
-  if (e && e->klass != GIT_ERROR_NONE && e->message && *e->message) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "%s failed: %s", what, e->message);
-    return strstr(e->message, "authentication") || strstr(e->message, "SSH")
-      || strstr(e->message, "key");
-  }
-  ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                "%s failed: libgit2 error %d, no message", what, error);
-  return 0;
-}
-
-static int
-gitsync_cred_callback(git_credential **out, const char *url,
-                      const char *username_from_url,
-                      unsigned int allowed_types, void *payload)
-{
-  const char *ssh_key;
-  const char *pubkey_path;
-  struct stat st;
-
-  (void)url;
-  (void)payload;
-
-  if (!(allowed_types & GIT_CREDENTIAL_SSH_KEY))
-    return GIT_PASSTHROUGH;
-
-  /* If we already provided credentials and they failed, stop retrying */
-  if (gitsync_cred_attempts > 0) {
-    Debug((DEBUG_INFO, "GitSync: SSH auth failed, not retrying"));
-    if (!gitsync_cred_failure[0])
-      ircd_snprintf(0, gitsync_cred_failure, sizeof(gitsync_cred_failure),
-                    "SSH authentication refused by the remote for user %s "
-                    "with the key at %s", gitsync_cred_user,
-                    gitsync_cred_key);
-    return GIT_EUSER;
-  }
-  gitsync_cred_attempts++;
-
-  ssh_key = feature_str(FEAT_GITSYNC_SSH_KEY);
-  if (ssh_key && *ssh_key) {
-    /* GITSYNC_SSH_KEY is set - use dedicated gitsync key */
-    if (stat(ssh_key, &st) != 0) {
-      /* Key file doesn't exist - generate it using ssh-keygen */
-      Debug((DEBUG_INFO, "GitSync: SSH key %s not found, generating...", ssh_key));
-      if (!gitsync_generate_ssh_key(ssh_key)) {
-        ircd_snprintf(0, gitsync_cred_failure, sizeof(gitsync_cred_failure),
-                      "cannot generate the SSH key at %s", ssh_key);
-        return GIT_EAUTH;
-      }
-    }
-  } else {
-    /* Fall back to SSL certificate (contains private key) */
-    ssh_key = feature_str(FEAT_SSL_CERTFILE);
-    if (!ssh_key || !*ssh_key)
-      ssh_key = "ssl/ircd.pem";  /* Default location */
-  }
-
-  /* For PEM files, we don't have a separate .pub file - libgit2 can extract it */
-  pubkey_path = NULL;
-
-  Debug((DEBUG_INFO, "GitSync: Using SSH key from %s", ssh_key));
-  /* Named if the remote refuses it (the callback is called again). */
-  ircd_strncpy(gitsync_cred_key, ssh_key, sizeof(gitsync_cred_key));
-  ircd_strncpy(gitsync_cred_user, username_from_url ? username_from_url
-               : "git", sizeof(gitsync_cred_user));
-
-  return git_credential_ssh_key_new(out,
-                                    username_from_url ? username_from_url : "git",
-                                    pubkey_path,
-                                    ssh_key,
-                                    NULL);  /* No passphrase */
-}
-
-/** Format SSH host key fingerprint as hex string
- * @param hash Raw hash bytes
- * @param hash_len Length of hash
- * @param buf Output buffer
- * @param buflen Buffer size
- */
-static void
-gitsync_format_fingerprint(const unsigned char *hash, size_t hash_len,
-                           char *buf, size_t buflen)
-{
-  size_t i;
-  size_t pos = 0;
-
-  for (i = 0; i < hash_len && pos + 3 < buflen; i++) {
-    if (i > 0)
-      buf[pos++] = ':';
-    ircd_snprintf(0, buf + pos, buflen - pos, "%02x", hash[i]);
-    pos += 2;
-  }
-  buf[pos] = '\0';
-}
-
-/** Certificate check callback with TOFU (Trust On First Use)
- * @param cert Certificate
- * @param valid Validity flag from libgit2
- * @param host Host being accessed
- * @param payload User payload
- * @return 0 to accept an SSH host key, -1 to reject it; GIT_PASSTHROUGH
- *   (a negative code) for any other certificate, so that libgit2's own
- *   verification decides
- */
-static int
-gitsync_cert_callback(git_cert *cert, int valid, const char *host, void *payload)
-{
-  git_cert_hostkey *hostkey;
-  char fingerprint[128];
-  const char *configured_fp;
-  const char *trusted_fp;
-
-  (void)valid;   /* used by Debug() only */
-  (void)payload;
-
-  /* Only handle SSH host keys.  Any other certificate (an HTTPS remote's
-   * X.509) is libgit2's to judge: GIT_PASSTHROUGH honours its own
-   * verification.  (0 here meant "proceed" whatever that said: any
-   * certificate was accepted.) */
-  if (cert->cert_type != GIT_CERT_HOSTKEY_LIBSSH2) {
-    Debug((DEBUG_INFO, "GitSync: Non-SSH certificate type %d (%s by libgit2)",
-           cert->cert_type, valid ? "valid" : "not valid"));
-    return GIT_PASSTHROUGH;
-  }
-
-  hostkey = (git_cert_hostkey *)cert;
-
-  /* Format the fingerprint - prefer SHA256, fallback to SHA1 */
-  if (hostkey->type & GIT_CERT_SSH_SHA256) {
-    gitsync_format_fingerprint(hostkey->hash_sha256, 32, fingerprint, sizeof(fingerprint));
-  } else if (hostkey->type & GIT_CERT_SSH_SHA1) {
-    gitsync_format_fingerprint(hostkey->hash_sha1, 20, fingerprint, sizeof(fingerprint));
-  } else if (hostkey->type & GIT_CERT_SSH_MD5) {
-    gitsync_format_fingerprint(hostkey->hash_md5, 16, fingerprint, sizeof(fingerprint));
-  } else {
-    Debug((DEBUG_INFO, "GitSync: Unknown host key hash type"));
-    return -1;  /* Reject unknown hash type */
-  }
-
-  /* Check configured fingerprint first */
-  configured_fp = feature_str(FEAT_GITSYNC_HOST_FINGERPRINT);
-
-  /* Determine which fingerprint to trust */
-  if (configured_fp && *configured_fp) {
-    trusted_fp = configured_fp;
-  } else if (gitsync_runtime_fingerprint[0]) {
-    trusted_fp = gitsync_runtime_fingerprint;
-  } else {
-    trusted_fp = NULL;
-  }
-
-  if (!trusted_fp) {
-    /* TOFU: First connection, trust and store this fingerprint */
-    ircd_strncpy(gitsync_runtime_fingerprint, fingerprint,
-                 sizeof(gitsync_runtime_fingerprint) - 1);
-    ircd_strncpy(gitsync_runtime_host, host,
-                 sizeof(gitsync_runtime_host) - 1);
-
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: TOFU - Trusting host %s with fingerprint %s", host, fingerprint);
-    log_write(LS_SYSTEM, L_INFO, 0,
-      "GitSync: TOFU - Trusting host %s with fingerprint %s", host, fingerprint);
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: To persist, add to config: Set GITSYNC_HOST_FINGERPRINT \"%s\"",
-      fingerprint);
-
-    return 0;  /* Accept */
-  }
-
-  /* Verify fingerprint matches */
-  if (ircd_strcmp(fingerprint, trusted_fp) != 0) {
-    /* FINGERPRINT MISMATCH - possible MITM attack! */
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: WARNING! Host key for %s has CHANGED!", host);
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: Expected: %s", trusted_fp);
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: Got:      %s", fingerprint);
-    sendto_opmask_butone(0, SNO_OLDSNO,
-      "GitSync: Rejecting connection - possible MITM attack!");
-    log_write(LS_SYSTEM, L_CRIT, 0,
-      "GitSync: HOST KEY MISMATCH for %s! Expected %s, got %s",
-      host, trusted_fp, fingerprint);
-
-    return -1;  /* REJECT */
-  }
-
-  Debug((DEBUG_INFO, "GitSync: Host key verified for %s", host));
-  return 0;  /* Accept - fingerprint matches */
-}
-
 /** Get full path to local repository
  * @param buf Buffer to store path
  * @param bufsize Buffer size
@@ -565,711 +337,6 @@ dir_exists(const char *path)
 {
   struct stat st;
   return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
-}
-
-/** Clone repository if it doesn't exist
- * @param repo_url Repository URL
- * @param local_path Local path to clone to
- * @param[out] repo Opened repository
- * @return GITSYNC_OK on success, error code otherwise
- */
-static enum GitsyncStatus
-gitsync_clone(const char *repo_url, const char *local_path, const char *branch,
-              git_repository **repo)
-{
-  git_clone_options clone_opts;
-  int error;
-
-  /* Initialize clone options - use runtime init for ABI compatibility */
-  git_clone_options_init(&clone_opts, GIT_CLONE_OPTIONS_VERSION);
-  git_fetch_options_init(&clone_opts.fetch_opts, GIT_FETCH_OPTIONS_VERSION);
-
-  clone_opts.fetch_opts.callbacks.credentials = gitsync_cred_callback;
-  clone_opts.fetch_opts.callbacks.certificate_check = gitsync_cert_callback;
-  /* The configured branch, not the remote's default: the first sync
-   * reads what a later fetch-and-reset would. */
-  clone_opts.checkout_branch = branch;
-  /* Nothing written to the working tree yet: the commit is checked first
-   * (gitsync_first_clone()). */
-  clone_opts.checkout_opts.checkout_strategy = GIT_CHECKOUT_NONE;
-  clone_opts.fetch_opts.proxy_opts.type = GIT_PROXY_NONE;
-
-  Debug((DEBUG_INFO, "GitSync: Cloning %s to %s", repo_url, local_path));
-
-  gitsync_cred_attempts = 0;
-  gitsync_cred_failure[0] = '\0';
-  error = git_clone(repo, repo_url, local_path, &clone_opts);
-  if (error < 0)
-    return gitsync_transfer_error("Clone", error) ? GITSYNC_SSH_ERROR
-      : GITSYNC_CLONE_ERROR;
-
-  return GITSYNC_OK;
-}
-
-/** The file inside a checkout that says GitSync cloned or adopted it and
- * may fetch into it and reset it; it holds the repository URL. */
-#define GITSYNC_MARK ".git/gitsync-checkout"
-
-/** Whether the checkout at \a path carries GitSync's mark: GitSync
- * cloned it, or adopted it with the configured origin, and may re-point
- * it when GITSYNC_REPOSITORY changes. */
-static int
-gitsync_checkout_marked(const char *path)
-{
-  char mark[1100];
-  struct stat st;
-
-  ircd_snprintf(0, mark, sizeof(mark), "%s/" GITSYNC_MARK, path);
-  return 0 == lstat(mark, &st) && S_ISREG(st.st_mode);
-}
-
-/** Mark the checkout at \a path as GitSync's ("cloned <url>" for one its
- * clone made, "adopted <url>" for an existing checkout of the configured
- * repository it fetched into; the word is for the reader).
- * @return 0, or -1 (errno set). */
-static int
-gitsync_checkout_mark(const char *path, const char *word, const char *url)
-{
-  char mark[1100];
-  int fd;
-  ssize_t n = (ssize_t) strlen(url);
-  ssize_t w = (ssize_t) strlen(word);
-
-  ircd_snprintf(0, mark, sizeof(mark), "%s/" GITSYNC_MARK, path);
-  fd = open(mark, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-  if (fd < 0)
-    return -1;
-  if (write(fd, word, w) != w || write(fd, " ", 1) != 1
-      || write(fd, url, n) != n || write(fd, "\n", 1) != 1) {
-    close(fd);
-    return -1;
-  }
-  return close(fd);
-}
-
-/** Make the checkout directory \a path 0700 -- the directory itself,
- * never what a link there points to.  It holds the configuration GitSync
- * pulls (and may hold the server's SSH key). */
-static void
-gitsync_checkout_private(const char *path)
-{
-  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-
-  if (fd < 0 || fchmod(fd, 0700) != 0)
-    log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: cannot make the checkout "
-              "%s 0700: %s", path, strerror(errno));
-  if (fd >= 0)
-    close(fd);
-}
-
-/** Remove \a path and, when it is a directory, what is in it: each entry
- * lstat()ed, a symbolic link unlinked, never followed.  A path that would
- * not fit the buffer stops the removal there (logged), never a cut one.
- * @return 0, or -1 if something stayed. */
-static int
-gitsync_remove_tree_at(const char *path)
-{
-  struct stat st;
-  struct dirent *d;
-  DIR *dir;
-  char sub[1200];
-  int ret = 0;
-
-  if (lstat(path, &st) != 0)
-    return errno == ENOENT ? 0 : -1;
-  if (!S_ISDIR(st.st_mode))
-    return unlink(path);
-  if (!(dir = opendir(path)))
-    return -1;
-  while ((d = readdir(dir)))
-    if (strcmp(d->d_name, ".") && strcmp(d->d_name, "..")) {
-      if ((size_t) snprintf(sub, sizeof(sub), "%s/%s", path, d->d_name)
-          >= sizeof(sub)) {
-        log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: not removing %s/%s: "
-                  "path too long", path, d->d_name);
-        ret = -1;
-        continue;
-      }
-      if (gitsync_remove_tree_at(sub) != 0)
-        ret = -1;
-    }
-  closedir(dir);
-  return rmdir(path) != 0 ? -1 : ret;
-}
-
-/** Remove the temporary directory a first clone made in THIS sync:
- * \a tmp_path, which mkdtemp() made as "<repo_path>.clone-XXXXXX" -- never
- * the checkout itself, nothing that existed before the sync. */
-static void
-gitsync_remove_clone_tmp(const char *repo_path, const char *tmp_path)
-{
-  size_t n = strlen(repo_path);
-
-  assert(0 == strncmp(tmp_path, repo_path, n)
-         && 0 == strncmp(tmp_path + n, ".clone-", 7));
-  if (gitsync_remove_tree_at(tmp_path) != 0)
-    log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: could not remove all of "
-              "%s", tmp_path);
-}
-
-/** Whether directory \a path is empty. */
-static int
-gitsync_dir_empty(const char *path)
-{
-  struct dirent *d;
-  DIR *dir = opendir(path);
-  int empty = 1;
-
-  if (!dir)
-    return 0;
-  while ((d = readdir(dir)))
-    if (strcmp(d->d_name, ".") && strcmp(d->d_name, "..")) {
-      empty = 0;
-      break;
-    }
-  closedir(dir);
-  return empty;
-}
-
-/** Payload of gitsync_mode_walk(). */
-struct gitsync_mode_walk {
-  char path[512];               /**< The first entry refused. */
-  unsigned int mode;
-};
-
-/** git_tree_walk() callback: stop at the first entry that is not a
- * regular file or a tree. */
-static int
-gitsync_mode_walk(const char *root, const git_tree_entry *entry, void *payload)
-{
-  struct gitsync_mode_walk *w = payload;
-  unsigned int mode = (unsigned int) git_tree_entry_filemode(entry);
-
-  if (gitsync_filemode_allowed(mode))
-    return 0;
-  ircd_snprintf(0, w->path, sizeof(w->path), "%s%s", root,
-                git_tree_entry_name(entry));
-  w->mode = mode;
-  return -1;
-}
-
-/** Refuse a commit whose tree holds anything but regular files
- * (100644/100755) and trees -- a symbolic link, a submodule: the
- * configuration repository needs none, and a link could make a checkout
- * write, or a read, go outside the tree.  The whole tree is walked.
- * @return 0, or -1 with gitsync_stats.last_error set. */
-static int
-gitsync_check_commit(git_object *commit)
-{
-  struct gitsync_mode_walk walk;
-  git_tree *tree = NULL;
-
-  if (git_commit_tree(&tree, (git_commit *) commit) < 0) {
-    const git_error *e = git_error_last();
-
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Cannot read the commit's tree: %s",
-                  e && e->message ? e->message : "unknown error");
-    return -1;
-  }
-  walk.path[0] = '\0';
-  git_tree_walk(tree, GIT_TREEWALK_PRE, gitsync_mode_walk, &walk);
-  git_tree_free(tree);
-  if (walk.path[0]) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "the repository contains %s at %s; not applied",
-                  walk.mode == 0120000 ? "a symbolic link"
-                  : walk.mode == 0160000 ? "a submodule"
-                  : "an entry that is not a regular file", walk.path);
-    return -1;
-  }
-  return 0;
-}
-
-/** Payload of gitsync_way_cb(). */
-struct gitsync_in_the_way {
-  int n;                        /**< Paths found. */
-  char paths[300];              /**< The first few. */
-  int nreplaced;                /**< Directories turned to files. */
-  char replaced[16][512];
-};
-
-static void
-gitsync_way_add(struct gitsync_in_the_way *w, const char *path)
-{
-  if (w->n < 3)
-    ircd_snprintf(0, w->paths + strlen(w->paths),
-                  sizeof(w->paths) - strlen(w->paths), "%s%s",
-                  w->n ? ", " : "", path);
-  w->n++;
-}
-
-/** Notify callback of the dry run.  libgit2 reports as a CONFLICT with no
- * baseline every untracked (and, with DONT_OVERWRITE_IGNORED, ignored)
- * path the commit would write over -- a directory where it needs a file,
- * or a file where it needs a directory, included.  A tracked directory
- * the commit turns into a file is reported UPDATED and untracked files in
- * it UNTRACKED: those are in the way too.  A CONFLICT with a baseline is a
- * tracked file modified locally: GitSync's own, reset as before. */
-static int
-gitsync_way_cb(git_checkout_notify_t why, const char *path,
-               const git_diff_file *baseline, const git_diff_file *target,
-               const git_diff_file *workdir, void *payload)
-{
-  struct gitsync_in_the_way *w = payload;
-  int i;
-
-  (void)workdir;
-  if (why == GIT_CHECKOUT_NOTIFY_CONFLICT && !baseline)
-    gitsync_way_add(w, path);
-  else if (why == GIT_CHECKOUT_NOTIFY_UPDATED && baseline && target
-           && baseline->mode == GIT_FILEMODE_TREE
-           && target->mode != GIT_FILEMODE_TREE) {
-    if (w->nreplaced < 16)
-      ircd_strncpy(w->replaced[w->nreplaced], path, sizeof(w->replaced[0]));
-    else
-      gitsync_way_add(w, path);         /* too many to follow: refuse */
-    w->nreplaced++;
-  } else if (why == GIT_CHECKOUT_NOTIFY_UNTRACKED)
-    for (i = 0; i < w->nreplaced && i < 16; i++)
-      if (gitsync_path_under(path, w->replaced[i])) {
-        gitsync_way_add(w, path);
-        break;
-      }
-  return 0;
-}
-
-/** Dry-run a SAFE checkout of \a commit (GIT_CHECKOUT_SAFE |
- * GIT_CHECKOUT_DRY_RUN | GIT_CHECKOUT_DONT_OVERWRITE_IGNORED) and gather
- * what is in the way (gitsync_way_cb()) into \a w.
- * @return 0, or -1 with gitsync_stats.last_error set. */
-static int
-gitsync_dry_run(git_repository *repo, git_object *commit,
-                struct gitsync_in_the_way *w)
-{
-  git_checkout_options opts;
-  int error;
-
-  memset(w, 0, sizeof(*w));
-  git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
-  opts.checkout_strategy = GIT_CHECKOUT_SAFE | GIT_CHECKOUT_DRY_RUN
-    | GIT_CHECKOUT_DONT_OVERWRITE_IGNORED;
-  opts.notify_flags = GIT_CHECKOUT_NOTIFY_CONFLICT | GIT_CHECKOUT_NOTIFY_UPDATED
-    | GIT_CHECKOUT_NOTIFY_UNTRACKED;
-  opts.notify_cb = gitsync_way_cb;
-  opts.notify_payload = w;
-  error = git_checkout_tree(repo, commit, &opts);
-  if (error < 0 && error != GIT_ECONFLICT && !w->n) {
-    const git_error *e = git_error_last();
-
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Checkout check failed: %s",
-                  e && e->message ? e->message : "unknown error");
-    return -1;
-  }
-  return 0;
-}
-
-/** git_stash_foreach() callback: the newest entry's id. */
-static int
-gitsync_stash_top_cb(size_t index, const char *message,
-                     const git_oid *stash_id, void *payload)
-{
-  (void)message;
-  if (index == 0)
-    git_oid_cpy(payload, stash_id);
-  return 1;                     /* the newest only */
-}
-
-/** A sync refused after it stashed the checkout's untracked files: put
- * them back (git_stash_pop() of entry 0, once it is checked to be the one
- * this sync made, \a stashed).  If they cannot be put back, the stash is
- * kept and the refusal says so, in the status and to the operators. */
-static void
-gitsync_unstash(git_repository *repo, const git_oid *stashed,
-                const char *checkout)
-{
-  const git_error *e;
-  const char *why = "it is no longer the newest stash entry";
-  char reason[sizeof(gitsync_stats.last_error)];
-  git_oid top;
-
-  memset(&top, 0, sizeof(top));
-  git_stash_foreach(repo, gitsync_stash_top_cb, &top);
-  if (git_oid_equal(&top, stashed)) {
-    if (git_stash_pop(repo, 0, NULL) == 0)
-      return;
-    e = git_error_last();
-    why = (e && e->message) ? e->message : "unknown error";
-  }
-  /* What to do first, the refusal's own reason after it. */
-  ircd_strncpy(reason, gitsync_stats.last_error, sizeof(reason));
-  ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                "the update was not applied; the files moved to the stash "
-                "could not be put back: run \"git -C %s stash pop\" (%s) -- %s",
-                checkout, why, reason);
-  log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: the update was not applied; "
-            "the files moved to the stash could not be put back: run "
-            "\"git -C %s stash pop\" (%s) -- %s", checkout, why, reason);
-  sendto_opmask_butone(0, SNO_OLDSNO, "GitSync: the update was not applied; "
-                       "the files moved to the stash of %s could not be put "
-                       "back: run \"git -C %s stash pop\"", checkout, checkout);
-}
-
-/** A sync never destroys a file it did not put there: when a dry run finds
- * something untracked or ignored in the way of the update, the checkout's
- * untracked (and ignored) files -- all of them -- are moved to its git
- * stash (one entry, as "GitSync"), and the update proceeds.  If they
- * cannot be stashed, or something is still in the way afterwards (the
- * stash is then put back, gitsync_unstash()), the sync is refused and
- * nothing changes.  The hard reset that follows has only tracked files --
- * GitSync's -- to update.
- * @param[out] stashed The stash entry made, or all zero for none.
- * @return 0, or -1 with gitsync_stats.last_error set. */
-static int
-gitsync_clear_the_way(git_repository *repo, git_object *commit,
-                      const char *checkout, git_oid *stashed)
-{
-  struct gitsync_in_the_way w;
-  git_signature *sig = NULL;
-  git_oid oid;
-  char msg[200], when[32];
-  time_t now = time(NULL);
-  int error;
-
-  memset(stashed, 0, sizeof(*stashed));
-  if (gitsync_dry_run(repo, commit, &w))
-    return -1;
-  if (!w.n)
-    return 0;                   /* a normal sync touches nothing untracked */
-
-  strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S UTC", gmtime(&now));
-  ircd_snprintf(0, msg, sizeof(msg), "GitSync: files in the way of commit "
-                "%.8s, %s", git_oid_tostr_s(git_object_id(commit)), when);
-  error = git_signature_now(&sig, "GitSync", "gitsync@localhost");
-  if (error == 0)
-    error = git_stash_save(&oid, repo, sig, msg, GIT_STASH_INCLUDE_UNTRACKED
-                           | GIT_STASH_INCLUDE_IGNORED);
-  git_signature_free(sig);
-  if (error < 0) {
-    const git_error *e = git_error_last();
-
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "commit %.8s would overwrite or remove %s%s in %s, which "
-                  "GitSync did not put there, and the checkout cannot be "
-                  "stashed (%s); not applied",
-                  git_oid_tostr_s(git_object_id(commit)), w.paths,
-                  w.n > 3 ? " and more" : "", checkout,
-                  e && e->message ? e->message : "unknown error");
-    return -1;
-  }
-  log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: %s%s (%d) in the way of commit "
-            "%.8s: ALL untracked and ignored files in %s were moved to its "
-            "git stash -- "
-            "\"git -C %s stash list\" shows them, \"git -C %s stash pop\" "
-            "puts them back", w.paths, w.n > 3 ? " ..." : "", w.n,
-            git_oid_tostr_s(git_object_id(commit)), checkout, checkout,
-            checkout);
-  sendto_opmask_butone(0, SNO_OLDSNO, "GitSync: %s%s (%d) in the way of "
-                       "commit %.8s: ALL untracked and ignored files in %s "
-                       "were moved to its git stash -- \"git -C %s stash "
-                       "pop\" puts them "
-                       "back", w.paths, w.n > 3 ? " ..." : "", w.n,
-                       git_oid_tostr_s(git_object_id(commit)), checkout,
-                       checkout);
-
-  git_oid_cpy(stashed, &oid);
-
-  /* Still in the way (a case the stash does not clear): refuse, never
-   * force -- with the stash put back. */
-  if (gitsync_dry_run(repo, commit, &w) == 0) {
-    if (!w.n)
-      return 0;
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "commit %.8s would still overwrite or remove %s%s in %s "
-                  "after stashing; not applied",
-                  git_oid_tostr_s(git_object_id(commit)), w.paths,
-                  w.n > 3 ? " and more" : "", checkout);
-  }
-  gitsync_unstash(repo, stashed, checkout);
-  return -1;
-}
-
-/** git_stash_foreach() callback: count. */
-static int
-gitsync_stash_count_cb(size_t index, const char *message,
-                       const git_oid *stash_id, void *payload)
-{
-  (void)index;
-  (void)message;
-  (void)stash_id;
-  ++*(unsigned long *) payload;
-  return 0;
-}
-
-/** The checkout's origin URL as its configuration spells it
- * (remote.origin.url, without url.<base>.insteadOf rewriting), copied
- * into \a buf ("" when it has none). */
-static void
-gitsync_origin_url(git_repository *repo, char *buf, size_t size)
-{
-  git_config *cfg = NULL;
-  git_config *snap = NULL;
-  const char *url = NULL;
-
-  buf[0] = '\0';
-  if (git_repository_config(&cfg, repo) < 0)
-    return;
-  if (git_config_snapshot(&snap, cfg) == 0
-      && git_config_get_string(&url, snap, "remote.origin.url") == 0 && url)
-    ircd_strncpy(buf, url, size);
-  git_config_free(snap);
-  git_config_free(cfg);
-}
-
-/** Note the checkout's HEAD commit as the commit synced. */
-static void
-gitsync_note_head(git_repository *repo)
-{
-  git_reference *head_ref = NULL;
-  git_object *head_obj = NULL;
-
-  if (git_repository_head(&head_ref, repo) == 0 &&
-      git_reference_peel(&head_obj, head_ref, GIT_OBJECT_COMMIT) == 0) {
-    git_oid_tostr(gitsync_stats.last_commit, sizeof(gitsync_stats.last_commit),
-                  git_object_id(head_obj));
-    git_object_free(head_obj);
-  }
-  if (head_ref)
-    git_reference_free(head_ref);
-}
-
-/** First clone of \a repo_url for the checkout \a repo_path (resolved),
- * which does not exist or is an empty directory of the server's own:
- * into a fresh "<checkout>.clone-XXXXXX" (mkdtemp(), 0700) without
- * writing the working tree; the commit is checked (gitsync_check_commit())
- * and only then checked out (SAFE), the directory marked and renamed into
- * place (rename() replaces an empty directory).  A failed clone removes
- * only that temporary directory, made in this sync.
- * @param[out] repo The new checkout, open.
- * @return GITSYNC_OK, or an error (gitsync_stats.last_error set). */
-static enum GitsyncStatus
-gitsync_first_clone(const char *repo_url, const char *repo_path,
-                    const char *branch, git_repository **repo)
-{
-  char tmp_path[1100];
-  git_repository *fresh = NULL;
-  git_object *head = NULL;
-  git_checkout_options copts;
-  enum GitsyncStatus status;
-  int error;
-
-  ircd_snprintf(0, tmp_path, sizeof(tmp_path), "%s.clone-XXXXXX", repo_path);
-  if (!mkdtemp(tmp_path)) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Cannot make a directory beside %s to clone into: %s",
-                  repo_path, strerror(errno));
-    return GITSYNC_CLONE_ERROR;
-  }
-  status = gitsync_clone(repo_url, tmp_path, branch, &fresh);
-  if (status != GITSYNC_OK) {
-    gitsync_remove_clone_tmp(repo_path, tmp_path);         /* made in this sync */
-    return status;
-  }
-  if (git_revparse_single(&head, fresh, "HEAD") < 0
-      || gitsync_check_commit(head) != 0) {
-    if (!head)
-      ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                    "The clone has no HEAD");
-    git_object_free(head);
-    git_repository_free(fresh);
-    gitsync_remove_clone_tmp(repo_path, tmp_path);
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-  git_checkout_options_init(&copts, GIT_CHECKOUT_OPTIONS_VERSION);
-  copts.checkout_strategy = GIT_CHECKOUT_SAFE;
-  error = git_checkout_tree(fresh, head, &copts);
-  git_object_free(head);
-  git_repository_free(fresh);
-  if (error < 0) {
-    const git_error *e = git_error_last();
-
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Checkout failed: %s", e && e->message ? e->message : "unknown error");
-    gitsync_remove_clone_tmp(repo_path, tmp_path);
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-  gitsync_checkout_private(tmp_path);
-  if (gitsync_checkout_mark(tmp_path, "cloned", repo_url) != 0
-      || rename(tmp_path, repo_path) != 0) {      /* replaces an empty dir */
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Cannot put the new checkout in place at %s: %s", repo_path,
-                  strerror(errno));
-    gitsync_remove_clone_tmp(repo_path, tmp_path);
-    return GITSYNC_CLONE_ERROR;
-  }
-  error = git_repository_open(repo, repo_path);
-  if (error < 0) {
-    const git_error *e = git_error_last();
-
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Cannot open repository: %s", e ? e->message : "unknown error");
-    return GITSYNC_CLONE_ERROR;
-  }
-  return GITSYNC_OK;
-}
-
-/** Fetch GITSYNC_REPOSITORY's branch into the checkout and reset to it.
- * The fetch goes to \a repo_url itself, through an anonymous remote made
- * without the checkout's url.<base>.insteadOf rewriting
- * (GIT_REMOTE_CREATE_SKIP_INSTEADOF) and without a proxy
- * (GIT_PROXY_NONE): whatever the checkout's .git/config says about
- * "origin", insteadOf or proxies does not redirect it.  The tip is what
- * this fetch wrote to refs/remotes/origin/<branch> (cleared first): a
- * repository without the branch fails the sync.  The commit is
- * checked (gitsync_check_commit()), and when something untracked is in
- * the way the checkout's untracked files go to its git stash
- * (gitsync_clear_the_way()); a refusal from either changes nothing.  Then a hard
- * reset: tracked files (GitSync's) are updated, other untracked ones stay
- * -- no clean ever runs; objects left behind stay in .git (no gc).
- * @param repo The checkout.
- * @param repo_url GITSYNC_REPOSITORY.
- * @param branch GITSYNC_BRANCH.
- * @param checkout Its directory, resolved.
- */
-static enum GitsyncStatus
-gitsync_fetch_and_reset(git_repository *repo, const char *repo_url,
-                        const char *branch, const char *checkout)
-{
-  git_remote *remote = NULL;
-  git_object *before = NULL;
-  git_oid stashed;
-  git_remote_create_options ropts;
-  git_fetch_options fetch_opts;
-  git_reference *ref = NULL;
-  git_object *target = NULL;
-  char refspec[1200], tracking[600];
-  char *specs[1];
-  git_strarray refspecs;
-  int error;
-
-  /* Initialize fetch options - use runtime init for ABI compatibility */
-  git_fetch_options_init(&fetch_opts, GIT_FETCH_OPTIONS_VERSION);
-
-  fetch_opts.callbacks.credentials = gitsync_cred_callback;
-  fetch_opts.callbacks.certificate_check = gitsync_cert_callback;
-  fetch_opts.proxy_opts.type = GIT_PROXY_NONE;
-  /* Fetch all tags (equivalent to git fetch --tags) */
-  fetch_opts.download_tags = GIT_REMOTE_DOWNLOAD_TAGS_ALL;
-
-  git_remote_create_options_init(&ropts, GIT_REMOTE_CREATE_OPTIONS_VERSION);
-  ropts.repository = repo;
-  ropts.name = NULL;            /* anonymous: nothing read from the config */
-  ropts.flags = GIT_REMOTE_CREATE_SKIP_INSTEADOF
-    | GIT_REMOTE_CREATE_SKIP_DEFAULT_FETCHSPEC;
-  error = git_remote_create_with_opts(&remote, repo_url, &ropts);
-  if (error < 0) {
-    const git_error *e = git_error_last();
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Remote setup failed: %s", e ? e->message : "unknown error");
-    return GITSYNC_FETCH_ERROR;
-  }
-
-  /* The tip is what THIS fetch brings: a tracking ref left by an earlier
-   * one (another repository, or a branch since deleted) goes first, so a
-   * repository without the branch fails the sync instead of resetting to
-   * a stale commit.  The checkout itself (HEAD) is not touched. */
-  ircd_snprintf(0, tracking, sizeof(tracking), "refs/remotes/origin/%s", branch);
-  if (git_reference_lookup(&ref, repo, tracking) == 0) {
-    error = git_reference_delete(ref);
-    git_reference_free(ref);
-    ref = NULL;
-    if (error < 0) {
-      const git_error *e = git_error_last();
-      ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                    "Cannot clear %s before the fetch: %s", tracking,
-                    e ? e->message : "unknown error");
-      git_remote_free(remote);
-      return GITSYNC_FETCH_ERROR;
-    }
-  }
-
-  ircd_snprintf(0, refspec, sizeof(refspec),
-                "+refs/heads/%s:%s", branch, tracking);
-  specs[0] = refspec;
-  refspecs.strings = specs;
-  refspecs.count = 1;
-
-  Debug((DEBUG_INFO, "GitSync: Fetching %s (with tags)", branch));
-  gitsync_cred_attempts = 0;
-  gitsync_cred_failure[0] = '\0';
-  error = git_remote_fetch(remote, &refspecs, &fetch_opts, "gitsync fetch");
-  git_remote_free(remote);
-
-  if (error < 0)
-    return gitsync_transfer_error("Fetch", error) ? GITSYNC_SSH_ERROR
-      : GITSYNC_FETCH_ERROR;
-
-  /* Get reference to origin/branch, as this fetch wrote it */
-  error = git_reference_lookup(&ref, repo, tracking);
-  if (error == GIT_ENOTFOUND) {
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "branch %s not found in %s; not applied", branch, repo_url);
-    return GITSYNC_FETCH_ERROR;
-  }
-  if (error < 0) {
-    const git_error *e = git_error_last();
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Branch lookup failed: %s", e ? e->message : "unknown error");
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-
-  /* Get the commit object */
-  error = git_reference_peel(&target, ref, GIT_OBJECT_COMMIT);
-  git_reference_free(ref);
-
-  if (error < 0) {
-    const git_error *e = git_error_last();
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Peel failed: %s", e ? e->message : "unknown error");
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-
-  /* Nothing of the commit reaches the checkout before it is checked, and
-   * a sync never overwrites a file it did not put there. */
-  if (gitsync_check_commit(target)
-      || gitsync_clear_the_way(repo, target, checkout, &stashed)) {
-    git_object_free(target);
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-
-  /* Hard reset to origin/branch (unrelated histories too: no merge) */
-  Debug((DEBUG_INFO, "GitSync: Resetting to %s", git_oid_tostr_s(git_object_id(target))));
-  if (git_revparse_single(&before, repo, "HEAD") < 0)
-    before = NULL;
-  error = git_reset(repo, target, GIT_RESET_HARD, NULL);
-  if (error >= 0)
-    git_oid_tostr(gitsync_stats.last_commit, sizeof(gitsync_stats.last_commit),
-                  git_object_id(target));
-  git_object_free(target);
-
-  if (error < 0) {
-    const git_error *e = git_error_last();
-    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                  "Reset failed: %s", e ? e->message : "unknown error");
-    /* After a stash, the checkout as it was found: its tracked files back
-     * from a reset that failed half way, then the stash on top of them. */
-    if (!git_oid_is_zero(&stashed)) {
-      if (before)
-        git_reset(repo, before, GIT_RESET_HARD, NULL);
-      gitsync_unstash(repo, &stashed, checkout);
-    }
-    git_object_free(before);
-    return GITSYNC_CHECKOUT_ERROR;
-  }
-
-  git_object_free(before);
-  return GITSYNC_OK;
 }
 
 /** Open the regular file \a rel of the checkout \a checkout (resolved)
@@ -1944,63 +1011,27 @@ gitsync_install_cert(const char *content, size_t size, const char *source_desc,
 }
 
 /** Update TLS certificate from git blob tag (legacy mode).
- * Resolves a git tag to a blob object and installs the cert atomically.
- * @param repo Repository
+ * The sync read the blob the tag resolves to (gitsync_git.c: none when
+ * the tag is missing, is not a blob, or is too large); it is installed
+ * atomically.
+ * @param res The sync's result, with the blob
  * @param tag_name Name of tag containing certificate blob
  * @param force Non-zero for GITSYNC FORCE (see gitsync_install_cert())
  * @return 1 if certificate was updated, 0 otherwise
  */
 static int
-gitsync_update_cert(git_repository *repo, const char *tag_name, int force)
+gitsync_update_cert(const struct gitsync_res *res, const char *tag_name,
+                    int force)
 {
-  git_object *obj = NULL;
-  const git_blob *blob = NULL;
-  const char *cert_content;
-  size_t cert_size;
   int result;
-  int error;
-  char refspec[256];
   char source_desc[128];
 
-  /* Look up the tag */
-  ircd_snprintf(0, refspec, sizeof(refspec), "refs/tags/%s", tag_name);
-  error = git_revparse_single(&obj, repo, refspec);
-  if (error < 0) {
-    error = git_revparse_single(&obj, repo, tag_name);
-    if (error < 0) {
-      Debug((DEBUG_INFO, "GitSync: Tag %s not found", tag_name));
-      return 0;
-    }
-  }
-
-  /* Peel to blob if it's an annotated tag */
-  if (git_object_type(obj) == GIT_OBJECT_TAG) {
-    git_object *target = NULL;
-    error = git_tag_peel(&target, (git_tag *)obj);
-    git_object_free(obj);
-    if (error < 0) {
-      Debug((DEBUG_INFO, "GitSync: Cannot peel tag %s", tag_name));
-      return 0;
-    }
-    obj = target;
-  }
-
-  /* Must be a blob */
-  if (git_object_type(obj) != GIT_OBJECT_BLOB) {
-    Debug((DEBUG_INFO, "GitSync: Tag %s is not a blob (type %d)",
-           tag_name, git_object_type(obj)));
-    git_object_free(obj);
+  if (!res->cert)
     return 0;
-  }
-
-  blob = (const git_blob *)obj;
-  cert_content = (const char *)git_blob_rawcontent(blob);
-  cert_size = git_blob_rawsize(blob);
 
   ircd_snprintf(0, source_desc, sizeof(source_desc), "tag %s", tag_name);
-  result = gitsync_install_cert(cert_content, cert_size, source_desc, force);
+  result = gitsync_install_cert(res->cert, res->cert_len, source_desc, force);
 
-  git_object_free(obj);
   return (result > 0) ? 1 : 0;
 }
 
@@ -2096,57 +1127,171 @@ gitsync_timeout_ms(enum Feature feat)
   return secs * 1000;
 }
 
-/** Bound what a sync may wait for the remote: GITSYNC_CONNECT_TIMEOUT
- * for a connection, GITSYNC_TIMEOUT for each read or write.  The sync
- * runs in the main loop; without them a remote that accepts and never
- * answers, or drops the connection attempt, holds the server for as long
- * as the system lets it (minutes) or for ever.  libgit2 1.7 and later
- * only; older libraries keep their defaults.
- *
- * Not bounded: an SSH server that accepts and never answers.  libgit2
- * (1.9, libssh2 transport) hands the I/O timeout to libssh2, whose
- * handshake gives up after it, but calls the handshake again while it
- * reports a timeout, so the sync waits for as long as the server holds
- * the connection.  Only running the sync outside the main loop bounds
- * that. */
+/** Say a note of the git half (gitsync_git.c) as the server said it when
+ * the code was its own: logged at the note's level (GSN_DEBUG through
+ * Debug(), as before), and told to the operators as tell_opers says. */
 static void
-gitsync_set_timeouts(void)
+gitsync_replay_note(void *ctx, enum gitsync_note_level level, int tell_opers,
+                    const char *text)
 {
-#if GITSYNC_GIT2_VERSION >= 107
-  git_libgit2_opts(GIT_OPT_SET_SERVER_CONNECT_TIMEOUT,
-                   gitsync_timeout_ms(FEAT_GITSYNC_CONNECT_TIMEOUT));
-  git_libgit2_opts(GIT_OPT_SET_SERVER_TIMEOUT,
-                   gitsync_timeout_ms(FEAT_GITSYNC_TIMEOUT));
-#endif
+  enum LogLevel lev;
+
+  (void)ctx;
+  if (tell_opers != GSN_OPERS_ONLY) {
+    switch (level) {
+    case GSN_DEBUG:
+      Debug((DEBUG_INFO, "%s", text));
+      break;
+    case GSN_INFO:
+    case GSN_NOTICE:
+    case GSN_WARNING:
+    case GSN_CRIT:
+      lev = level == GSN_INFO ? L_INFO : level == GSN_NOTICE ? L_NOTICE
+        : level == GSN_WARNING ? L_WARNING : L_CRIT;
+      log_write(LS_SYSTEM, lev, 0, "%s", text);
+      break;
+    }
+  }
+  if (tell_opers != GSN_LOG_ONLY)
+    sendto_opmask_butone(0, SNO_OLDSNO, "%s", text);
 }
 
-/** The CA file loaded into libgit2 last ("" for none). */
-static char gitsync_ca_loaded[512];
-
-/** Load GITSYNC_CA_FILE as the certificate authorities an HTTPS remote's
- * certificate may be signed by, when it is set and changed.  libgit2's
- * TLS backend decides what that means: with mbedTLS (Debian's build) the
- * file replaces the system's list (SSL_CERT_FILE and SSL_CERT_DIR are
- * not read), with OpenSSL it adds to it.  Emptying the feature again
- * keeps the file loaded until a restart. */
+/** What the sync's host key check found: a key trusted on first use is
+ * stored for this run and announced, a changed one warned about -- the
+ * texts the certificate callback said when it was the server's.
+ * @param res The sync's result.
+ * @param trusted_fp The fingerprint it was judged against ("" for none).
+ */
 static void
-gitsync_set_ca_file(void)
+gitsync_host_key_seen(const struct gitsync_res *res, const char *trusted_fp)
 {
-  const char *ca = feature_str(FEAT_GITSYNC_CA_FILE);
+  const char *host = res->seen_host;
+  const char *fingerprint = res->seen_fp;
 
-  if (!ca || !*ca || !strcmp(ca, gitsync_ca_loaded))
-    return;
-  if (git_libgit2_opts(GIT_OPT_SET_SSL_CERT_LOCATIONS, ca, NULL) < 0) {
-    const git_error *e = git_error_last();
+  switch (res->hostkey) {
+  case GSH_TRUSTED_NEW:
+    /* TOFU: First connection, trust and store this fingerprint */
+    ircd_strncpy(gitsync_runtime_fingerprint, fingerprint,
+                 sizeof(gitsync_runtime_fingerprint) - 1);
+    ircd_strncpy(gitsync_runtime_host, host,
+                 sizeof(gitsync_runtime_host) - 1);
 
-    log_write(LS_SYSTEM, L_WARNING, 0, "GitSync: cannot load the CA file "
-              "%s: %s", ca, e && e->message ? e->message : "unknown error");
-    sendto_opmask_butone(0, SNO_OLDSNO, "GitSync: cannot load the CA file "
-                         "%s: %s", ca, e && e->message ? e->message
-                         : "unknown error");
-    return;
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: TOFU - Trusting host %s with fingerprint %s", host, fingerprint);
+    log_write(LS_SYSTEM, L_INFO, 0,
+      "GitSync: TOFU - Trusting host %s with fingerprint %s", host, fingerprint);
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: To persist, add to config: Set GITSYNC_HOST_FINGERPRINT \"%s\"",
+      fingerprint);
+    break;
+  case GSH_MISMATCH:
+    /* FINGERPRINT MISMATCH - possible MITM attack! */
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: WARNING! Host key for %s has CHANGED!", host);
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: Expected: %s", trusted_fp);
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: Got:      %s", fingerprint);
+    sendto_opmask_butone(0, SNO_OLDSNO,
+      "GitSync: Rejecting connection - possible MITM attack!");
+    log_write(LS_SYSTEM, L_CRIT, 0,
+      "GitSync: HOST KEY MISMATCH for %s! Expected %s, got %s",
+      host, trusted_fp, fingerprint);
+    break;
+  case GSH_NONE:
+  case GSH_MATCHED:
+    break;
   }
-  ircd_strncpy(gitsync_ca_loaded, ca, sizeof(gitsync_ca_loaded));
+}
+
+/** The SSH key a sync of \a repo_url offers: GITSYNC_SSH_KEY, else
+ * SSL_CERTFILE (a PEM with the private key), else ssl/ircd.pem.  A
+ * missing GITSYNC_SSH_KEY is generated now when the sync goes over SSH
+ * (gitsync_git_url_is_ssh()), as the credential callback did when the
+ * remote asked for it; a failure is logged, and the sync then fails on the
+ * missing key.  Another remote never asks for a key: none is made, and
+ * the sync does not need ssh-keygen. */
+static const char *
+gitsync_ssh_key(const char *repo_url)
+{
+  const char *ssh_key = feature_str(FEAT_GITSYNC_SSH_KEY);
+  struct stat st;
+
+  if (ssh_key && *ssh_key) {
+    /* GITSYNC_SSH_KEY is set - use dedicated gitsync key */
+    if (gitsync_git_url_is_ssh(repo_url) && stat(ssh_key, &st) != 0) {
+      /* Key file doesn't exist - generate it using ssh-keygen */
+      Debug((DEBUG_INFO, "GitSync: SSH key %s not found, generating...", ssh_key));
+      gitsync_generate_ssh_key(ssh_key);
+    }
+    return ssh_key;
+  }
+  /* Fall back to SSL certificate (contains private key) */
+  ssh_key = feature_str(FEAT_SSL_CERTFILE);
+  if (!ssh_key || !*ssh_key)
+    ssh_key = "ssl/ircd.pem";  /* Default location */
+  return ssh_key;
+}
+
+/** Copy \a value, what \a name says, into the request's \a field of
+ * \a size bytes.  A value that does not fit is never cut (a cut URL or
+ * path names something else): the sync is refused.
+ * @return 0, or -1 with gitsync_stats.last_error set. */
+static int
+gitsync_req_set(char *field, size_t size, const char *value,
+                const char *name)
+{
+  if (strlen(value) >= size) {
+    ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
+                  "%s is longer than %d characters: refused", name,
+                  (int) size - 1);
+    return -1;
+  }
+  ircd_strncpy(field, value, size);
+  return 0;
+}
+
+/** The request for the git half, from the configuration as it is now.
+ * @param[out] req The request.
+ * @param repo_url GITSYNC_REPOSITORY.
+ * @param branch GITSYNC_BRANCH (or its default).
+ * @param repo_path The checkout, resolved (gitsync_local_path_check()).
+ * @return 0, or -1 with gitsync_stats.last_error set. */
+static int
+gitsync_fill_req(struct gitsync_req *req, const char *repo_url,
+                 const char *branch, const char *repo_path)
+{
+  const char *trusted_fp = gitsync_get_host_fingerprint(NULL, 0);
+  const char *ca = feature_str(FEAT_GITSYNC_CA_FILE);
+#ifdef USE_SSL
+  const char *cert_tag = feature_str(FEAT_GITSYNC_CERT_TAG);
+#endif
+
+  memset(req, 0, sizeof(*req));
+  if (gitsync_req_set(req->repo_url, sizeof(req->repo_url), repo_url,
+                      "GITSYNC_REPOSITORY")
+      || gitsync_req_set(req->branch, sizeof(req->branch), branch,
+                         "GITSYNC_BRANCH")
+      || gitsync_req_set(req->repo_path, sizeof(req->repo_path), repo_path,
+                         "GITSYNC_LOCAL_PATH")
+      || gitsync_req_set(req->ssh_key, sizeof(req->ssh_key),
+                         gitsync_ssh_key(repo_url), "The SSH key's path")
+      || gitsync_req_set(req->host_fp, sizeof(req->host_fp),
+                         trusted_fp ? trusted_fp : "",
+                         "GITSYNC_HOST_FINGERPRINT")
+      || gitsync_req_set(req->ca_file, sizeof(req->ca_file),
+                         ca ? ca : "", "GITSYNC_CA_FILE"))
+    return -1;
+#ifdef USE_SSL
+  if (gitsync_req_set(req->cert_tag, sizeof(req->cert_tag),
+                      cert_tag ? cert_tag : "", "GITSYNC_CERT_TAG"))
+    return -1;
+#endif
+  req->connect_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_CONNECT_TIMEOUT);
+  req->io_timeout_ms = gitsync_timeout_ms(FEAT_GITSYNC_TIMEOUT);
+  req->deadline_s = 0;          /* in-process: no backstop of its own */
+  req->repair = 0;
+  return 0;
 }
 
 /** Run a sync.
@@ -2163,7 +1308,9 @@ gitsync_run(struct Client *cptr, struct Client *sptr, int force, int *killed)
   const char *repo_url;
   const char *branch;
   char repo_path[1024];
-  git_repository *repo = NULL;
+  struct gitsync_req req;
+  struct gitsync_res res;
+  const struct gitsync_hooks hooks = { NULL, gitsync_replay_note, NULL };
   char *content = NULL;
   size_t len = 0;
   enum GitsyncStatus status = GITSYNC_OK;
@@ -2171,7 +1318,6 @@ gitsync_run(struct Client *cptr, struct Client *sptr, int force, int *killed)
   char local_path[512];
   const char *why;
   int interval;
-  int error;
 
   gitsync_stats.last_attempt = now;
   gitsync_applied = 0;
@@ -2234,126 +1380,51 @@ gitsync_run(struct Client *cptr, struct Client *sptr, int force, int *killed)
     git_initialized = 1;
   }
 
-  gitsync_set_timeouts();
-  gitsync_set_ca_file();
-
-  /* The checkout.  GitSync never deletes or replaces an existing
-   * directory: a missing or empty one gets a first clone; a git
-   * repository is fetched into and reset (a changed GITSYNC_REPOSITORY
-   * re-points it in place) when its origin is the configured repository
-   * or it is marked as GitSync's, and is left alone otherwise; anything
-   * else is refused.  (libgit2's owner validation, on by default, refuses
-   * to open a repository another user owns.) */
-  {
-    struct stat st;
-    int exists = (0 == lstat(repo_path, &st));
-
-    if (exists && !S_ISDIR(st.st_mode)) {
-      ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                    "%s exists and is not a directory; not touched", repo_path);
-      status = GITSYNC_CLONE_ERROR;
-    } else if (!exists || gitsync_dir_empty(repo_path)) {
-      status = gitsync_first_clone(repo_url, repo_path, branch, &repo);
-      if (status == GITSYNC_OK)
-        gitsync_note_head(repo);
-    } else if (git_repository_open_ext(&repo, repo_path,
-                                       GIT_REPOSITORY_OPEN_NO_SEARCH,
-                                       NULL) < 0) {
-      const git_error *e = git_error_last();
-
-      repo = NULL;
-      ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                    "%s exists and is not a GitSync checkout (%s); not "
-                    "touched", repo_path,
-                    e && e->message ? e->message : "not a git repository");
-      status = GITSYNC_CLONE_ERROR;
-    } else {
-      char old_url[512];
-
-      gitsync_origin_url(repo, old_url, sizeof(old_url));
-      switch (gitsync_checkout_action(0 == strcmp(old_url, repo_url),
-                                      gitsync_checkout_marked(repo_path))) {
-      case GITSYNC_CHECKOUT_FETCH:
-        gitsync_checkout_private(repo_path);
-        status = gitsync_fetch_and_reset(repo, repo_url, branch, repo_path);
-        break;
-      case GITSYNC_CHECKOUT_FETCH_ADOPT:
-        status = gitsync_fetch_and_reset(repo, repo_url, branch, repo_path);
-        if (status == GITSYNC_OK
-            && gitsync_checkout_mark(repo_path, "adopted", repo_url) == 0)
-          gitsync_checkout_private(repo_path);
-        break;
-      case GITSYNC_CHECKOUT_REPOINT:
-        /* GITSYNC_REPOSITORY changed: point origin at it (for the record;
-         * the fetch goes to the configured URL anyway), fetch, reset -- in
-         * place; untracked files stay.  On any failure the old URL goes
-         * back and the working tree is as it was. */
-        if (git_remote_set_url(repo, "origin", repo_url) < 0) {
-          const git_error *e = git_error_last();
-
-          ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                        "Cannot set origin: %s", e ? e->message : "unknown error");
-          status = GITSYNC_FETCH_ERROR;
-          break;
-        }
-        status = gitsync_fetch_and_reset(repo, repo_url, branch, repo_path);
-        if (status != GITSYNC_OK) {
-          git_remote_set_url(repo, "origin", old_url);
-          ircd_snprintf(0, gitsync_stats.last_error + strlen(gitsync_stats.last_error),
-                        sizeof(gitsync_stats.last_error) - strlen(gitsync_stats.last_error),
-                        " (GITSYNC_REPOSITORY changed: origin put back; the "
-                        "checkout and the configuration in force are "
-                        "unchanged)");
-        } else {
-          gitsync_checkout_mark(repo_path, "cloned", repo_url);
-          gitsync_checkout_private(repo_path);
-          log_write(LS_SYSTEM, L_NOTICE, 0, "GitSync: GITSYNC_REPOSITORY "
-                    "changed: the checkout %s now follows it", repo_path);
-          sendto_opmask_butone(0, SNO_OLDSNO, "GitSync: GITSYNC_REPOSITORY "
-                               "changed: the checkout %s now follows it",
-                               repo_path);
-        }
-        break;
-      case GITSYNC_CHECKOUT_REFUSE_FOREIGN:
-        ircd_snprintf(0, gitsync_stats.last_error, sizeof(gitsync_stats.last_error),
-                      "%s is not a GitSync checkout (a repository of another "
-                      "origin); not touched -- move it away or point "
-                      "GITSYNC_LOCAL_PATH elsewhere", repo_path);
-        status = GITSYNC_CLONE_ERROR;
-        break;
-      }
-    }
-    if (status != GITSYNC_OK) {
-      if (repo)
-        git_repository_free(repo);
-      gitsync_stats.failures++;
-      gitsync_stats.last_status = status;
-      if (sptr) {
-        sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
-                      sptr, gitsync_stats.last_error);
-      }
-      return status;
-    }
+  /* The git half (gitsync_git.c): the checkout cloned, or fetched into
+   * and reset, the certificate tag's blob read.  Everything it would read
+   * from the configuration goes in the request. */
+  if (gitsync_fill_req(&req, repo_url, branch, repo_path) != 0) {
+    gitsync_stats.failures++;
+    gitsync_stats.last_status = GITSYNC_CLONE_ERROR;
+    if (sptr)
+      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
+                    sptr, gitsync_stats.last_error);
+    return GITSYNC_CLONE_ERROR;
   }
+  status = (enum GitsyncStatus) gitsync_git_sync(&req, &hooks, &res);
+  gitsync_host_key_seen(&res, req.host_fp);
+  if (status != GITSYNC_OK) {
+    ircd_strncpy(gitsync_stats.last_error, res.error,
+                 sizeof(gitsync_stats.last_error));
+    gitsync_git_res_free(&res);
+    gitsync_stats.failures++;
+    gitsync_stats.last_status = status;
+    if (sptr) {
+      sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :GitSync failed: %s",
+                    sptr, gitsync_stats.last_error);
+    }
+    return status;
+  }
+  if (res.commit[0])
+    ircd_strncpy(gitsync_stats.last_commit, res.commit,
+                 sizeof(gitsync_stats.last_commit));
+  gitsync_stats.stash_entries = res.stash_entries;
 
   /* Check for certificate update */
 #ifdef USE_SSL
   {
-    const char *cert_tag = feature_str(FEAT_GITSYNC_CERT_TAG);
     const char *cert_path = feature_str(FEAT_GITSYNC_CERT_PATH);
-    if (cert_tag && *cert_tag) {
-      gitsync_update_cert(repo, cert_tag, force);    /* Legacy blob-tag mode */
+    if (req.cert_tag[0]) {
+      gitsync_update_cert(&res, req.cert_tag, force);    /* Legacy blob-tag mode */
     } else if (cert_path && *cert_path) {
       gitsync_update_cert_from_file(repo_path, cert_path, force); /* File-based */
     }
   }
 #endif
+  gitsync_git_res_free(&res);
 
   /* Read linesync.data */
   status = gitsync_read_data(repo_path, &content, &len);
-  gitsync_stats.stash_entries = 0;
-  git_stash_foreach(repo, gitsync_stash_count_cb, &gitsync_stats.stash_entries);
-  git_repository_free(repo);
 
   if (status != GITSYNC_OK) {
     gitsync_stats.failures++;

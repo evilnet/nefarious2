@@ -166,6 +166,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_timer_cmocka \
 	replay_slot_cmocka \
 	gitsync_content_cmocka \
+	gitsync_git_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
@@ -334,6 +335,8 @@ DEP_SRC = \
 	gitsync_timer_cmocka.c \
 	replay_slot_cmocka.c \
 	gitsync_content_cmocka.c \
+	gitsync_git_cmocka.c \
+	gitsync_origin.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
 	md_batch_fail_cmocka.c \
@@ -1677,6 +1680,31 @@ gitsync_content_test.o: ../gitsync_content.c ../../include/gitsync_content.h
 GITSYNC_CONTENT_CMOCKA_OBJS = gitsync_content_cmocka.o gitsync_content_test.o
 gitsync_content_cmocka: $(GITSYNC_CONTENT_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_CONTENT_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# gitsync_git tests - the git half of a sync (../gitsync_git.c, no server
+# header) against bare origins gitsync_origin.c makes with libgit2, over
+# file://: the first clone, a fetch and reset, a missing branch, the
+# certificate tag's blob and its cap, an existing checkout followed,
+# adopted or refused, a stash, the repair after a killed sync, the
+# phases, the remote's host and port.  Links the module and the pure
+# ../gitsync_content.c, both compiled here, and libgit2 (GIT2_LIBS: the
+# -lgit2 configure added to the ircd's link line, with its -L; GIT2_CFLAGS:
+# its -I).  Empty without libgit2.
+GIT2_LIBS = $(filter -L% -lgit2,@LIBS@)
+GIT2_CFLAGS = $(filter -I%,@CFLAGS@)
+
+gitsync_git_test.o: ../gitsync_git.c ../../include/gitsync_git.h ../../include/gitsync_content.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -c -o $@ ../gitsync_git.c
+
+gitsync_origin.o: ${srcdir}/gitsync_origin.c ${srcdir}/gitsync_origin.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -c -o $@ ${srcdir}/gitsync_origin.c
+
+gitsync_git_cmocka.o: ${srcdir}/gitsync_git_cmocka.c ${srcdir}/gitsync_origin.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -c -o $@ ${srcdir}/gitsync_git_cmocka.c
+
+GITSYNC_GIT_CMOCKA_OBJS = gitsync_git_cmocka.o gitsync_origin.o gitsync_git_test.o gitsync_content_test.o
+gitsync_git_cmocka: $(GITSYNC_GIT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(GITSYNC_GIT_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
 
 # send_label tests - labeled-response (issue #216): a channel event a
 # client's own command caused (its PART, TOPIC, KICK, MODE) carries the
