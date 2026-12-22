@@ -1994,7 +1994,7 @@ gitsync_done_callback(struct Event *ev)
 
 /** Start the sync process for \a req: the request written to it, its
  * records watched, its reap and its deadline waited for.  From the main
- * thread only (PR_SET_PDEATHSIG follows the thread that forks).
+ * thread only (PR_SET_PDEATHSIG follows the thread that starts the child).
  * @return 0 when it runs (whatever happens next comes back through the
  *   event loop), -1 when it could not start (\a why says why). */
 static int

@@ -26,7 +26,7 @@ enum conf_precheck_result {
  * for it, at most @a timeout_ms (then it is killed).  The check gets
  * no descriptor of the server's but its output: a pipe for stdout and
  * stderr, read to the end while it runs, and /dev/null for stdin.  The
- * check is a new image (exec), never a fork of the running server: one
+ * check is a new image (posix_spawn), never a fork of the running server: one
  * shares the server's sockets, poll set, TLS and store state, and a
  * parse there reaches all of them.
  * @param[in] exe        The ircd binary (what is executed).

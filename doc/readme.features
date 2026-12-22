@@ -956,9 +956,17 @@ nothing syncs, and the status says "the ircd binary on disk speaks GitSync
 protocol N; RESTART to sync".  A build from before the sync process
 answers "--gitsync-sync" with its usage text and exit status 1, and the
 status says "the sync process exited with status 1".  RESTART fixes
-either.  Starting the process costs the main loop one fork, in proportion
-to the server's memory (measured on a native run, not under valgrind:
-about 6 ms at 256 MB, 22 ms at 1 GB).
+either.  The process is started with posix_spawn(), not fork(): it costs
+the main loop about 0.5 ms whatever the server's size (measured on a
+native run, not under valgrind; a fork cost about 27 ms at 1 GB and 57 ms
+at 2 GB), and it starts under strict memory overcommit, where a fork of a
+large server can fail.  The process holds no descriptor of the server's
+but 0, 1 and 2, leads a process group of its own and is killed when the
+server dies (on Linux, also when the binary has file capabilities).  The
+server sets the environment variable IRCD_CHILD_OF in it for this; the
+variable is internal, set by the server for its own children and not
+something an operator sets.  The REHASH configuration check is started the
+same way.
 
 On the kqueue engine (the BSDs, macOS) SIGCHLD is ignored, so the kernel
 reaps every sync process and the server never learns its exit status.  A
