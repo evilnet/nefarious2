@@ -168,6 +168,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_content_cmocka \
 	gitsync_git_cmocka \
 	gitsync_proto_cmocka \
+	gitsync_child_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
@@ -338,6 +339,7 @@ DEP_SRC = \
 	gitsync_content_cmocka.c \
 	gitsync_git_cmocka.c \
 	gitsync_proto_cmocka.c \
+	gitsync_child_cmocka.c \
 	gitsync_origin.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
@@ -840,7 +842,10 @@ sasl_turn_cmocka: $(SASL_TURN_CMOCKA_OBJS)
 # conf_precheck tests - the REHASH precheck, a fresh "ircd -k" run on the
 # configuration before the running one is discarded; a shell script
 # stands in for the binary.  Standalone.
-CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o
+CONF_PRECHECK_CMOCKA_OBJS = conf_precheck_cmocka.o ../conf_precheck.o child_exec_test.o
+child_exec_test.o: ../child_exec.c ../../include/child_exec.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../child_exec.c
+
 conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CONF_PRECHECK_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # cap_offer tests - which capabilities CAP LS offers and which CAP REQ
@@ -1690,9 +1695,10 @@ gitsync_content_cmocka: $(GITSYNC_CONTENT_CMOCKA_OBJS)
 # adopted or refused, a stash, the repair after a killed sync, the
 # phases, the remote's host and port.  Links the module and the pure
 # ../gitsync_content.c, both compiled here, and libgit2 (GIT2_LIBS: the
-# -lgit2 configure added to the ircd's link line, with its -L; GIT2_CFLAGS:
+# configure's whole library list, as the server links, so a static libgit2
+# finds its own -lssh2, -lz and -lssl; GIT2_CFLAGS:
 # its -I).  Empty without libgit2.
-GIT2_LIBS = $(filter -L% -lgit2,@LIBS@)
+GIT2_LIBS = @LIBS@
 GIT2_CFLAGS = $(filter -I%,@CFLAGS@)
 
 gitsync_git_test.o: ../gitsync_git.c ../../include/gitsync_git.h ../../include/gitsync_content.h
@@ -1707,6 +1713,21 @@ gitsync_git_cmocka.o: ${srcdir}/gitsync_git_cmocka.c ${srcdir}/gitsync_origin.h
 GITSYNC_GIT_CMOCKA_OBJS = gitsync_git_cmocka.o gitsync_origin.o gitsync_git_test.o gitsync_content_test.o
 gitsync_git_cmocka: $(GITSYNC_GIT_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(GITSYNC_GIT_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
+
+# gitsync_child tests - GitSync's sync process: the built ../ircd run with
+# --gitsync-sync through ../gitsync_spawn.c (IRCD_BINARY is its path; the
+# suite fails when the server is not built), its records read with the
+# parser.  Links the same libgit2 libraries as gitsync_git_cmocka (the
+# origin fixture).  Empty without libgit2.
+gitsync_spawn_test.o: ../gitsync_spawn.c ../../include/gitsync_spawn.h ../../include/gitsync_child.h ../../include/child_exec.h
+	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../gitsync_spawn.c
+
+gitsync_child_cmocka.o: ${srcdir}/gitsync_child_cmocka.c ${srcdir}/gitsync_origin.h
+	${CC} ${CFLAGS} ${CPPFLAGS} ${GIT2_CFLAGS} -DIRCD_BINARY='"../ircd"' -c -o $@ ${srcdir}/gitsync_child_cmocka.c
+
+GITSYNC_CHILD_CMOCKA_OBJS = gitsync_child_cmocka.o gitsync_origin.o gitsync_spawn_test.o child_exec_test.o gitsync_proto_test.o gitsync_git_test.o gitsync_content_test.o
+gitsync_child_cmocka: $(GITSYNC_CHILD_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(GITSYNC_CHILD_CMOCKA_OBJS) $(CMOCKA_LIBS) $(GIT2_LIBS)
 
 # gitsync_proto tests - the request and records GitSync's sync process
 # reads and writes.  Links the pure ../gitsync_proto.c (libc only).

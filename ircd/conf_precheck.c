@@ -7,6 +7,7 @@
 #include "config.h"
 
 #include "conf_precheck.h"
+#include "child_exec.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -77,62 +78,18 @@ static long elapsed_ms(const struct timespec *t0)
 
 /* In the child, between fork() and exec: async-signal-safe calls only.
  * Every signal is blocked on entry (conf_precheck_run()). */
-/* Close every descriptor from 3 up, in the child.  One close() per
- * number up to the hard limit costs the server a blocked loop in
- * proportion to it (300 ms and more at 524288); closefrom() or Linux's
- * close_range() is one call.  The BSDs and Solaris are named here as
- * well as tested for: a configure that was not regenerated does not
- * define HAVE_CLOSEFROM. */
-static void close_from_3(void)
-{
-#if defined(HAVE_CLOSEFROM) || defined(__FreeBSD__) || defined(__OpenBSD__) \
-    || defined(__NetBSD__) || defined(__DragonFly__) || defined(__sun)
-  closefrom(3);
-#else
-  int fd, max;
-
-#if defined(__linux__) && defined(SYS_close_range)
-  if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0)
-    return;
-#endif
-  max = (int)sysconf(_SC_OPEN_MAX);
-  if (max < 0 || max > 1048576)
-    max = 1048576;
-  for (fd = 3; fd < max; fd++)
-    close(fd);
-#endif
-}
-
 static void run_check(const char *exe, const char *dpath, const char *conf,
                       int wfd)
 {
-  static const struct rlimit no_core = { 0, 0 };
-  struct sigaction dfl;
   char *argv[7];
-  sigset_t none;
-  int fd, sig;
+  int fd;
 
-  /* The server's handlers write to its signal pipe: none of them may run
-   * here.  Then a process group of its own, so a timeout kills whatever
-   * the check leaves behind, and a group signal for the server does not
-   * reach the check. */
-  memset(&dfl, 0, sizeof(dfl));
-  dfl.sa_handler = SIG_DFL;
-  for (sig = 1; sig < NSIG; sig++)
-    sigaction(sig, &dfl, NULL);
-  setpgid(0, 0);
-  sigemptyset(&none);
-  sigprocmask(SIG_SETMASK, &none, NULL);
   if ((fd = open("/dev/null", O_RDONLY)) < 0
       || dup2(fd, 0) < 0 || dup2(wfd, 1) < 0 || dup2(wfd, 2) < 0)
     _exit(127);
-  /* Every descriptor of the server's goes: its sockets, its store, its
-   * poll set.  Few are marked close-on-exec. */
-  close_from_3();
-  /* A check that crashes leaves no core file: the server's limit
-   * (set_core_limit()) is inherited, and a file that crashes the parser
-   * would leave one at every try. */
-  setrlimit(RLIMIT_CORE, &no_core);
+  /* Signals, process group, core limit, the server's descriptors, and
+   * death with the server (child_exec.c). */
+  child_exec_prepare(2);
   argv[0] = (char *)exe;
   argv[1] = (char *)"-k";
   argv[2] = (char *)"-d";

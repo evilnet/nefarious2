@@ -29,6 +29,9 @@
 #include "class.h"
 #include "client.h"
 #include "conf_precheck.h"
+#ifdef USE_LIBGIT2
+#include "gitsync_child.h"
+#endif
 #include "handlers.h"
 #include "crdt_hlc.h"
 #include "crule.h"
@@ -1025,6 +1028,12 @@ static int set_userid_if_needed(void) {
  * @param[in] argv Arguments to program execution.
  */
 int main(int argc, char **argv) {
+#ifdef USE_LIBGIT2
+  /* GitSync's sync process (gitsync_spawn.c starts it): a fresh ircd that
+   * does nothing a server does, so it comes before everything. */
+  if (argc == 2 && 0 == strcmp(argv[1], GITSYNC_CHILD_ARG))
+    return gitsync_child_main();
+#endif
   CurrentTime = time(NULL);
 
   thisServer.argc = argc;

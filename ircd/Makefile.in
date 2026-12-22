@@ -120,8 +120,10 @@ IRCD_SRC = \
 	gline.c \
 	gitsync.c \
 	gitsync_content.c \
+	gitsync_child.c \
 	gitsync_git.c \
 	gitsync_proto.c \
+	gitsync_spawn.c \
 	gitsync_timer.c \
 	hash.c \
 	history.c \
@@ -135,6 +137,7 @@ IRCD_SRC = \
 	chathistory_presence.c \
 	chathistory_ref.c \
 	chathistory_recv.c \
+	child_exec.c \
 	conf_precheck.c \
 	pm_pair_index.c \
 	ircd.c \

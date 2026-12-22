@@ -1,0 +1,32 @@
+/*
+ * IRC - Internet Relay Chat, include/gitsync_spawn.h
+ *
+ * Starting GitSync's sync process (gitsync_child.h) and killing it, as
+ * the REHASH check is started (conf_precheck.c).  Standalone: no ircd
+ * header.
+ */
+#ifndef INCLUDED_gitsync_spawn_h
+#define INCLUDED_gitsync_spawn_h
+
+#include <sys/types.h>
+
+/** A running sync process and the server's ends of its two pipes. */
+struct gitsync_proc {
+  pid_t pid;
+  int req_fd;   /**< write end of the child's stdin; non-blocking, close-on-exec */
+  int rec_fd;   /**< read end of the child's stdout; non-blocking, close-on-exec */
+};
+
+/** Start \a exe with GITSYNC_CHILD_ARG: stdin and stdout are pipes, stderr
+ * is /dev/null, and nothing else of the server's is open in it.  The
+ * child is the leader of a process group of its own.  The child is not
+ * reaped here: the caller waitpid()s for it.  An exec that fails shows as
+ * exit status 127.
+ * @return 0 ok, -1 with errno set (nothing is left open) */
+extern int gitsync_spawn(const char *exe, struct gitsync_proc *proc);
+
+/** SIGKILL the child's process group.  Call it while the pid is not yet
+ * reaped, so the group is still the child's. */
+extern void gitsync_kill(const struct gitsync_proc *proc);
+
+#endif /* INCLUDED_gitsync_spawn_h */
