@@ -16,7 +16,11 @@
  * to the checkout's stash; the repair (after a sync that did not end OK)
  * removes the lock files under .git and the <checkout>.clone-*
  * directories, nothing else, a repair that cannot fails the sync, and
- * without it a stale lock fails the sync; the phases are reported;
+ * without it a stale lock fails the sync; the repair works by descriptor
+ * and follows no link (a linked clone name, a link inside a clone
+ * directory, a linked lock file, an entry swapped after it was looked at)
+ * and takes only a directory of the server's user (the owner predicate
+ * alone: another owner needs root); the phases are reported;
  * gitsync_git_remote_where() names the host and port of each URL form.
  *
  * An SSH remote (the credential and host key callbacks) needs a server
@@ -32,6 +36,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cmocka.h>
@@ -683,6 +688,167 @@ static void repair_failure_fails_the_sync(void **state)
   assert_string_equal("# test 2\n", file_in(checkout, "linesync.data"));
 }
 
+/** A directory beside the test's checkout, holding the file \a file with
+ * \a content: what a link points at, which must survive. */
+static void outside_dir(char *path, size_t len, const char *name,
+                        const char *file, const char *content)
+{
+  assert_true((size_t) snprintf(path, len, "%s/%s", top, name) < len);
+  assert_int_equal(0, mkdir(path, 0700));
+  plant(path, file, content);
+}
+
+/** A "<checkout>.clone-*" entry that is a symbolic link to a directory:
+ * not followed, the directory and its file survive, and the link itself
+ * is left (it is not a directory of GitSync's). */
+static void repair_leaves_a_linked_clone_name(void **state)
+{
+  char out[1200], link[1200];
+
+  (void)state;
+  outside_dir(out, sizeof(out), "outside", "theirs", "keep\n");
+  snprintf(link, sizeof(link), "%s.clone-lnk123", checkout);
+  assert_int_equal(0, symlink(out, link));
+  assert_int_equal(0, gitsync_git_repair(checkout, &hooks));
+  assert_string_equal("keep\n", file_in(out, "theirs"));
+  assert_true(exists("%s%s", link, ""));
+  assert_non_null(find_note(GSN_DEBUG, 1, 0, "left"));
+}
+
+/** A clone directory holding links to a directory and a file outside it:
+ * the links are unlinked, never followed; what they point at survives;
+ * the tree is removed. */
+static void repair_never_follows_a_link_in_a_clone_dir(void **state)
+{
+  char out[1200], precious[1200], clone[1200], sub[1300], link[1400];
+
+  (void)state;
+  outside_dir(out, sizeof(out), "outside", "theirs", "keep\n");
+  plant(top, "precious", "mine\n");
+  snprintf(precious, sizeof(precious), "%s/precious", top);
+  snprintf(clone, sizeof(clone), "%s.clone-in4567", checkout);
+  assert_int_equal(0, mkdir(clone, 0700));
+  snprintf(link, sizeof(link), "%s/escape", clone);
+  assert_int_equal(0, symlink(out, link));
+  snprintf(sub, sizeof(sub), "%s/sub", clone);
+  assert_int_equal(0, mkdir(sub, 0700));
+  snprintf(link, sizeof(link), "%s/escape-file", sub);
+  assert_int_equal(0, symlink(precious, link));
+  snprintf(link, sizeof(link), "%s/dangling", sub);
+  assert_int_equal(0, symlink("/nonexistent/x", link));
+
+  assert_int_equal(1, gitsync_git_repair(checkout, &hooks));
+  assert_false(exists("%s%s", clone, ""));
+  assert_string_equal("keep\n", file_in(top, "outside/theirs"));
+  assert_string_equal("mine\n", file_in(top, "precious"));
+}
+
+/** Under .git: a "*.lock" that is a link to a file outside is unlinked
+ * itself, the file survives; a directory link is not walked into (the
+ * lock file it leads to survives); a "*.lock" that is neither a regular
+ * file nor a link (a FIFO) is left. */
+static void repair_never_follows_a_link_under_git(void **state)
+{
+  struct gitsync_req req;
+  struct gitsync_res res;
+  char out[1200], link[1200], fifo[1200];
+
+  (void)state;
+  fill_req(&req);
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  plant(top, "precious", "mine\n");
+  outside_dir(out, sizeof(out), "outside", "x.lock", "theirs\n");
+  snprintf(link, sizeof(link), "%s/.git/index.lock", checkout);
+  snprintf(fifo, sizeof(fifo), "%s/precious", top);
+  assert_int_equal(0, symlink(fifo, link));
+  snprintf(link, sizeof(link), "%s/.git/refs/linked", checkout);
+  assert_int_equal(0, symlink(out, link));
+  snprintf(fifo, sizeof(fifo), "%s/.git/odd.lock", checkout);
+  assert_int_equal(0, mkfifo(fifo, 0600));
+
+  assert_int_equal(1, gitsync_git_repair(checkout, &hooks));
+  assert_false(exists("%s%s", checkout, "/.git/index.lock"));
+  assert_string_equal("mine\n", file_in(top, "precious"));
+  assert_true(exists("%s%s", checkout, "/.git/refs/linked"));
+  assert_string_equal("theirs\n", file_in(out, "x.lock"));
+  assert_true(exists("%s%s", checkout, "/.git/odd.lock"));
+  assert_int_equal(0, unlink(fifo));
+}
+
+/** The repair takes a "<checkout>.clone-*" entry only when it is a
+ * directory the server's user owns (one another local user owns, in a
+ * parent others can write, is left).  A foreign owner cannot be made
+ * without root: the predicate is tested alone. */
+static void clone_dir_ours_predicate(void **state)
+{
+  struct stat st;
+
+  (void)state;
+  memset(&st, 0, sizeof(st));
+  st.st_mode = S_IFDIR | 0700;
+  st.st_uid = 1000;
+  assert_true(gitsync_git_clone_dir_ours(&st, 1000));
+  assert_false(gitsync_git_clone_dir_ours(&st, 1001));
+  assert_false(gitsync_git_clone_dir_ours(&st, 0));
+  st.st_uid = 0;
+  assert_false(gitsync_git_clone_dir_ours(&st, 1000));
+  st.st_uid = 1000;
+  st.st_mode = S_IFLNK | 0777;
+  assert_false(gitsync_git_clone_dir_ours(&st, 1000));
+  st.st_mode = S_IFREG | 0600;
+  assert_false(gitsync_git_clone_dir_ours(&st, 1000));
+  st.st_mode = S_IFIFO | 0600;
+  assert_false(gitsync_git_clone_dir_ours(&st, 1000));
+}
+
+/** The race the descriptors close, made to happen: the entry the repair
+ * looked at is replaced before it is removed -- by another directory, or
+ * by a link to one.  Nothing of the replacement is touched.  Unswapped,
+ * the same call removes the tree. */
+static void remove_dir_at_refuses_a_swapped_entry(void **state)
+{
+  static const char name[] = "checkout.clone-swap01";
+  char a[1200], moved[1200], moved2[1200], out[1200];
+  struct stat st;
+  int dfd;
+
+  (void)state;
+  outside_dir(out, sizeof(out), "outside", "theirs", "keep\n");
+  dfd = open(top, O_RDONLY | O_DIRECTORY);
+  assert_true(dfd >= 0);
+  snprintf(a, sizeof(a), "%s/%s", top, name);
+  snprintf(moved, sizeof(moved), "%s/moved", top);
+  snprintf(moved2, sizeof(moved2), "%s/moved2", top);
+
+  /* Looked at, then swapped for another directory: left alone. */
+  assert_int_equal(0, mkdir(a, 0700));
+  plant(a, "first", "x\n");
+  assert_int_equal(0, fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW));
+  assert_int_equal(0, rename(a, moved));
+  assert_int_equal(0, mkdir(a, 0700));
+  plant(a, "other", "keep\n");
+  assert_int_equal(-1, gitsync_git_remove_dir_at(dfd, name, &st, a, &hooks));
+  assert_string_equal("keep\n", file_in(a, "other"));
+  assert_string_equal("x\n", file_in(moved, "first"));
+
+  /* Looked at, then swapped for a link to a directory: not followed. */
+  assert_int_equal(0, fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW));
+  assert_int_equal(0, rename(a, moved2));
+  assert_int_equal(0, symlink(out, a));
+  assert_int_equal(-1, gitsync_git_remove_dir_at(dfd, name, &st, a, &hooks));
+  assert_string_equal("keep\n", file_in(out, "theirs"));
+  assert_true(exists("%s%s", a, ""));
+  assert_int_equal(0, unlink(a));
+
+  /* The directory looked at, unswapped: removed, with what is in it. */
+  assert_int_equal(0, rename(moved2, a));
+  assert_int_equal(0, fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW));
+  assert_int_equal(0, gitsync_git_remove_dir_at(dfd, name, &st, a, &hooks));
+  assert_false(exists("%s%s", a, ""));
+  close(dfd);
+}
+
 /** A first clone killed before its rename leaves only the clone
  * directory: the repair removes it, and there is no checkout to look in. */
 static void repair_without_checkout(void **state)
@@ -854,6 +1020,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(repair_removes_locks_and_clone_dirs, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_flag_repairs_first, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_failure_fails_the_sync, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_leaves_a_linked_clone_name, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_never_follows_a_link_in_a_clone_dir, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_never_follows_a_link_under_git, setup, teardown),
+    cmocka_unit_test(clone_dir_ours_predicate),
+    cmocka_unit_test_setup_teardown(remove_dir_at_refuses_a_swapped_entry, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_without_checkout, setup, teardown),
     cmocka_unit_test_setup_teardown(stale_lock_without_repair_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(phases_reported, setup, teardown),

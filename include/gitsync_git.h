@@ -33,6 +33,8 @@
 #define INCLUDED_gitsync_git_h
 
 #include <stddef.h>
+#include <sys/types.h>
+#include <sys/stat.h>
 
 /** The largest certificate blob a result carries. */
 #define GITSYNC_CERT_MAX 65536   /* largest certificate blob carried */
@@ -123,6 +125,24 @@ extern int gitsync_git_sync(const struct gitsync_req *req,
                             struct gitsync_res *res);   /* returns res->status */
 extern int gitsync_git_repair(const char *repo_path,
                               const struct gitsync_hooks *hooks); /* returns how many entries it removed, -1 on an error it could not get past */
+/** Whether the repair takes a "<checkout>.clone-*" entry that fstatat()
+ * without following a link described as \a st: only a directory the
+ * server's user (\a euid, geteuid()) owns.  A file, a link, or anything
+ * another user owns is left alone. */
+extern int gitsync_git_clone_dir_ours(const struct stat *st, uid_t euid);
+/** Remove the directory \a name of the directory open at \a dfd, and all
+ * in it, by descriptor -- but only while it is the directory \a was
+ * describes (fstatat() without following a link, made before): it is
+ * opened without following a link and must have \a was's device, inode
+ * and owner, else nothing of it is touched.  Inside, nothing is followed:
+ * each entry is looked at with fstatat() (AT_SYMLINK_NOFOLLOW), a
+ * directory opened and checked the same way and removed in turn,
+ * anything else (a symbolic link among it) unlinked with unlinkat().
+ * \a shown is what the notes call it.
+ * @return 0 (removed, or gone already), -1 when something stayed. */
+extern int gitsync_git_remove_dir_at(int dfd, const char *name,
+                                     const struct stat *was, const char *shown,
+                                     const struct gitsync_hooks *hooks);
 extern int gitsync_git_remote_where(const char *url, char *buf, size_t len); /* "host:port" of an ssh, scp-style or https URL; 0 ok, -1 not parsed */
 extern int gitsync_git_url_is_ssh(const char *url); /* non-zero for an ssh:// (git+ssh://, ssh+git://) or scp-style URL: one whose sync offers the SSH key */
 extern void gitsync_git_res_free(struct gitsync_res *res);
