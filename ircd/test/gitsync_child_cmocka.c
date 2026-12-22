@@ -9,13 +9,14 @@
  * protocol is answered with a "proto" record and exit status 65; run on a
  * terminal it exits 64 and says so; a malformed or over-long request
  * exits 66 without a record; told a server that is not its parent it
- * exits CHILD_EXIT_ORPHANED before it reads its request; a binary that
- * cannot be run is one failure, posix_spawn()'s error or an exit status
- * of 127 as the C library reports it, and leaves no descriptor; against
- * a server that accepts and never answers the child is still running,
- * holds only its own descriptors, and gitsync_kill() ends it with its
- * group; the kill's guard takes no pid of 0 or less (tested as a
- * predicate: nothing here calls kill() with one); and the spawn's cost
+ * exits CHILD_EXIT_ORPHANED before it reads its request, and so does the
+ * REHASH check (-k), which run by hand without it ends as before; a
+ * binary that cannot be run is one failure (posix_spawn()'s error on
+ * glibc, else that or an exit status of 127) and leaves no descriptor;
+ * against a server that accepts and never answers the child is still
+ * running, holds only its own descriptors, and gitsync_kill() ends it
+ * with its group; the kill's guard takes no pid of 0 or less (tested as
+ * a predicate: nothing here calls kill() with one); and the spawn's cost
  * does not grow with the server's memory.
  *
  * The server must be built first: the suite fails, not skips, when the
@@ -406,48 +407,38 @@ static void child_malformed_request_exits_66(void **state)
   gitsync_parser_free(parser);
 }
 
-/** Whether posix_spawn() here reports a binary that cannot be run as its
- * own error, as child_spawn() then does (glibc: ENOENT), rather than as
- * a child's exit status 127. */
-static int exec_failure_is_reported(const char *exe)
-{
-  char *argv[2];
-  int nul, r, st;
-  pid_t pid;
+/* glibc's posix_spawn() reports a binary that cannot be run as its own
+ * error since 2.24: there the case wants that, and nothing else.  Another
+ * C library may report it as the child's exit status 127 instead. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+# if __GLIBC_PREREQ(2, 24)
+#  define SPAWN_REPORTS_EXEC_FAILURE 1
+# endif
+#endif
 
-  argv[0] = (char *)exe;
-  argv[1] = NULL;
-  nul = open("/dev/null", O_RDWR);
-  assert_true(nul >= 0);
-  r = child_spawn(&pid, exe, argv, nul, nul, nul);
-  close(nul);
-  if (r < 0)
-    return 1;
-  assert_true(reap(pid, 10000, &st));
-  return 0;
-}
-
-/* One failure, as the C library reports it: gitsync_spawn() fails with
- * posix_spawn()'s error and no child is left, or the child exits 127
- * without a record.  Either way the server's ends of both pipes are
- * closed, and no descriptor is left behind. */
+/* One failure: gitsync_spawn() fails with posix_spawn()'s error and no
+ * child is left (always on glibc), or, on a C library that reports it as
+ * an exit status, the child exits 127 without a record.  Either way the
+ * server's ends of both pipes are closed, and no descriptor is left
+ * behind. */
 static void spawn_missing_binary_is_one_failure(void **state)
 {
   struct gitsync_parser *parser = gitsync_parser_new();
   char nope[1200];
-  int st, n0, r, err, reported;
+  int st, n0, r, err;
 
   (void)state;
   assert_non_null(parser);
   snprintf(nope, sizeof(nope), "%s/no-such-binary", top);
-  reported = exec_failure_is_reported(nope);
   n0 = count_fds();
   r = gitsync_spawn(nope, &proc);
   err = errno;
   if (r == 0)
     have_proc = 1;              /* the teardown's, should a check fail */
-  if (reported) {
-    assert_int_equal(-1, r);
+#ifdef SPAWN_REPORTS_EXEC_FAILURE
+  assert_int_equal(-1, r);
+#endif
+  if (r < 0) {
     print_message("    posix_spawn() refused it: %s\n", strerror(err));
     assert_int_equal(ENOENT, err);
     assert_int_equal(-1, waitpid(-1, &st, WNOHANG));    /* no child */
@@ -467,43 +458,104 @@ static void spawn_missing_binary_is_one_failure(void **state)
   gitsync_parser_free(parser);
 }
 
+/** Run the built server by hand: fork() and execve() of \a argv with
+ * \a envp, stdin and stderr /dev/null, stdout a pipe read to its end.
+ * @return the bytes it wrote on stdout; its status in \a *st */
+static int run_ircd_by_hand(char *const argv[], char *const envp[], int *st)
+{
+  char buf[512];
+  int outp[2], got = 0;
+  long end = now_ms() + 10000;
+
+  assert_int_equal(0, pipe(outp));
+  by_hand_pid = fork();
+  assert_true(by_hand_pid >= 0);
+  if (by_hand_pid == 0) {
+    int nul = open("/dev/null", O_RDWR);
+
+    if (nul < 0 || dup2(nul, 0) < 0 || dup2(outp[1], 1) < 0
+        || dup2(nul, 2) < 0)
+      _exit(126);
+    close(outp[0]);
+    close(outp[1]);
+    execve(argv[0], argv, envp);
+    _exit(127);
+  }
+  close(outp[1]);
+  while (now_ms() < end) {
+    struct pollfd pfd = { outp[0], POLLIN, 0 };
+    ssize_t n;
+
+    if (poll(&pfd, 1, 100) <= 0)
+      continue;
+    if ((n = read(outp[0], buf, sizeof(buf))) <= 0)
+      break;
+    got += (int)n;
+  }
+  close(outp[0]);
+  assert_true(reap(by_hand_pid, 10000, st));
+  by_hand_pid = 0;
+  return got;
+}
+
+/** \a envp naming a server that is not the child's parent (this
+ * process's own parent), the variable in \a entry. */
+static void orphan_env(char *entry, size_t len, char *envp[2])
+{
+  snprintf(entry, len, "%s=%ld", CHILD_SPAWN_ENV, (long)getppid());
+  envp[0] = entry;
+  envp[1] = NULL;
+}
+
 /* Started by a server that is gone (the variable names a process that is
  * not its parent): its first statement ends it, before it reads its
  * request or writes a record.  Started by hand, with the variable set. */
 static void child_orphan_exits_at_once(void **state)
 {
-  char entry[64], *envp[2];
-  int recp[2], st = 0;
-  ssize_t n;
-  char buf[64];
+  char entry[64], *argv[3], *envp[2];
+  int st = 0;
 
   (void)state;
-  snprintf(entry, sizeof(entry), "%s=%ld", CHILD_SPAWN_ENV, (long)getppid());
-  envp[0] = entry;
-  envp[1] = NULL;
-  assert_int_equal(0, pipe(recp));
-
-  by_hand_pid = fork();
-  assert_true(by_hand_pid >= 0);
-  if (by_hand_pid == 0) {
-    int nul = open("/dev/null", O_RDONLY);
-
-    /* An empty request: without the check it is refused (66). */
-    if (nul < 0 || dup2(nul, 0) < 0 || dup2(recp[1], 1) < 0)
-      _exit(126);
-    close(recp[0]);
-    close(recp[1]);
-    execle(ircd_exe, ircd_exe, GITSYNC_CHILD_ARG, (char *)NULL, envp);
-    _exit(127);
-  }
-  close(recp[1]);
-  assert_true(reap(by_hand_pid, 10000, &st));
-  by_hand_pid = 0;
-  n = read(recp[0], buf, sizeof(buf));
-  close(recp[0]);
+  orphan_env(entry, sizeof(entry), envp);
+  argv[0] = ircd_exe;
+  argv[1] = (char *)GITSYNC_CHILD_ARG;
+  argv[2] = NULL;
+  /* An empty request (stdin /dev/null): without the check it is refused
+   * (66). */
+  assert_int_equal(0, run_ircd_by_hand(argv, envp, &st));     /* no record */
   assert_true(WIFEXITED(st));
   assert_int_equal(CHILD_EXIT_ORPHANED, WEXITSTATUS(st));
-  assert_int_equal(0, (int)n);  /* no record */
+}
+
+/* The REHASH check ("ircd -k") started by a server that is gone: its
+ * first statement after the command line is read ends it, before it
+ * reads anything.  Run by hand without the variable it ends as it always
+ * did, here at a configuration file that does not exist: exit 4 (3, the
+ * superuser refusal, before that for root).  In this suite, which runs
+ * the built server, though it is not GitSync's. */
+static void check_orphan_exits_at_once(void **state)
+{
+  char entry[64], *argv[7], *envp[2], *none[1];
+  int st = 0, root;
+
+  (void)state;
+  root = getuid() == 0 || geteuid() == 0 || getgid() == 0 || getegid() == 0;
+  argv[0] = ircd_exe;
+  argv[1] = (char *)"-k";
+  argv[2] = (char *)"-d";
+  argv[3] = top;
+  argv[4] = (char *)"-f";
+  argv[5] = (char *)"no-such.conf";
+  argv[6] = NULL;
+  orphan_env(entry, sizeof(entry), envp);
+  run_ircd_by_hand(argv, envp, &st);
+  assert_true(WIFEXITED(st));
+  assert_int_equal(CHILD_EXIT_ORPHANED, WEXITSTATUS(st));
+
+  none[0] = NULL;
+  run_ircd_by_hand(argv, none, &st);
+  assert_true(WIFEXITED(st));
+  assert_int_equal(root ? 3 : 4, WEXITSTATUS(st));
 }
 
 static void child_by_hand_exits_64(void **state)
@@ -696,8 +748,8 @@ static int cmp_long(const void *a, const void *b)
 }
 
 /* fork() copies the page tables: its cost to the server's loop grows with
- * the server's memory (about 13 ms and more at 512 MB on the host this
- * was written on).  The spawn's does not.  Each child is given no
+ * the server's memory (about 20 ms at 512 MB on the host this was
+ * written on).  The spawn's does not.  Each child is given no
  * request, refuses it and ends. */
 static void spawn_cost_flat(void **state)
 {
@@ -746,6 +798,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(spawn_missing_binary_is_one_failure, setup, teardown),
     cmocka_unit_test_setup_teardown(child_by_hand_exits_64, setup, teardown),
     cmocka_unit_test_setup_teardown(child_orphan_exits_at_once, setup, teardown),
+    cmocka_unit_test_setup_teardown(check_orphan_exits_at_once, setup, teardown),
     cmocka_unit_test_setup_teardown(kill_ends_the_group, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_cost_flat, setup, teardown),
   };

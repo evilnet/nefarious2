@@ -76,26 +76,14 @@ static int count_fds(void)
   return n;
 }
 
-/** Whether posix_spawn() here reports a binary that cannot be run as its
- * own error, as child_spawn() then does (glibc: ENOENT), rather than as
- * a child's exit status 127. */
-static int exec_failure_is_reported(const char *exe)
-{
-  char *argv[2];
-  int nul, r, st;
-  pid_t pid;
-
-  argv[0] = (char *)exe;
-  argv[1] = NULL;
-  nul = open("/dev/null", O_RDWR);
-  assert_true(nul >= 0);
-  r = child_spawn(&pid, exe, argv, nul, nul, nul);
-  close(nul);
-  if (r < 0)
-    return 1;
-  assert_int_equal(waitpid(pid, &st, 0), pid);
-  return 0;
-}
+/* glibc's posix_spawn() reports a binary that cannot be run as its own
+ * error since 2.24: there the case wants that, and nothing else.  Another
+ * C library may report it as the child's exit status 127 instead. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+# if __GLIBC_PREREQ(2, 24)
+#  define SPAWN_REPORTS_EXEC_FAILURE 1
+# endif
+#endif
 
 /* Write @a body as an executable /bin/sh script. */
 static void make_script(const char *body)
@@ -182,9 +170,9 @@ static void other_ends_fail(void **state)
 }
 
 /* A binary that cannot be run is one failure: the check could not be
- * started, and the text names posix_spawn() and its error where the C
- * library reports it so (glibc), else says how the child ended (exit
- * status 127).  No child is left, and no descriptor. */
+ * started, and the text names posix_spawn() and its error (always on
+ * glibc), or, on a C library that reports it as an exit status, says
+ * how the child ended (127).  No child is left, and no descriptor. */
 static void precheck_missing_binary_says_posix_spawn(void **state)
 {
   char out[512], want[160];
@@ -197,15 +185,17 @@ static void precheck_missing_binary_says_posix_spawn(void **state)
                    CONF_PRECHECK_FAILED);
   assert_int_equal(count_fds(), n0);
   assert_int_equal(waitpid(-1, &st, WNOHANG), -1);   /* nothing left */
-  if (exec_failure_is_reported("/nonexistent/ircd")) {
-    snprintf(want, sizeof(want), "it could not be started: posix_spawn(): "
-             "%s\n", strerror(ENOENT));
-    assert_string_equal(out, want);
-  } else {
+#ifndef SPAWN_REPORTS_EXEC_FAILURE
+  if (strstr(out, "exit status 127)")) {
     print_message("    the C library reports it as an exit status\n");
     assert_non_null(strstr(out, "it could not be run (/nonexistent/ircd: "
                                 "exit status 127)"));
+    return;
   }
+#endif
+  snprintf(want, sizeof(want), "it could not be started: posix_spawn(): "
+           "%s\n", strerror(ENOENT));
+  assert_string_equal(out, want);
 }
 
 /* A process limit: the spawn fails, and the reason is given. */
@@ -388,32 +378,13 @@ static void long_output_is_cut(void **state)
   assert_int_equal(strlen(out), sizeof(out) - 1);
 }
 
-/** The check gets none of the server's descriptors. */
-static void descriptors_are_not_inherited(void **state)
-{
-  char out[512], conf[16];
-  int p[2];
-
-  (void)state;
-  assert_int_equal(pipe(p), 0);
-  snprintf(conf, sizeof(conf), "%d", p[1]);
-  make_script("if [ -e /proc/self/fd/1 ]; then dir=/proc/self/fd\n"
-              "elif [ -e /dev/fd/1 ]; then dir=/dev/fd\n"
-              "else echo unavailable; exit 0; fi\n"
-              "if [ -e \"$dir/$5\" ]; then echo open; else echo closed; fi");
-  assert_int_equal(conf_precheck_run(script, "/tmp", conf, 5000, out, sizeof(out)),
-                   CONF_PRECHECK_OK);
-  close(p[0]);
-  close(p[1]);
-  if (!strcmp(out, "unavailable\n"))
-    skip();
-  assert_string_equal(out, "closed\n");
-}
-
-/* The check's process holds 0, 1 and 2 only (/dev/null, and the output
- * pipe twice), none of the server's: a decoy stands for them, open
- * without close-on-exec as most of the server's are.  Where the spawn
- * closes descriptors they are gone before the check's first statement. */
+/* The check gets none of the server's descriptors: its process holds 0,
+ * 1 and 2 only (/dev/null, and the output pipe twice) once its first
+ * statement has run, on every build.  A decoy stands for the server's,
+ * open without close-on-exec as most of them are.  Where the spawn
+ * closes descriptors they are gone before that statement, too.  (A shell
+ * script cannot tell this: it never runs child_after_exec(), which closes
+ * them where the spawn cannot.) */
 static void precheck_child_holds_only_its_fds(void **state)
 {
   enum conf_precheck_result res;
@@ -611,7 +582,6 @@ int main(int argc, char **argv)
     cmocka_unit_test_teardown(continuous_output_times_out, teardown),
     cmocka_unit_test_teardown(a_leftover_process_does_not_hold_the_wait, teardown),
     cmocka_unit_test_teardown(long_output_is_cut, teardown),
-    cmocka_unit_test_teardown(descriptors_are_not_inherited, teardown),
     cmocka_unit_test_teardown(precheck_child_holds_only_its_fds, teardown),
     cmocka_unit_test_teardown(a_check_leaves_no_core, teardown),
     cmocka_unit_test_setup_teardown(started_as_its_own_image_uses_self, binary_setup, binary_teardown),
