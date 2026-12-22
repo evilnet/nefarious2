@@ -105,48 +105,80 @@ struct child_dirent64 {
   char d_name[1];
 };
 
+/* The test build (CHILD_SPAWN_TEST_DIRENT) calls the record reader. */
+#ifdef CHILD_SPAWN_TEST_DIRENT
+# define CHILD_DIRENT_LINKAGE
+long child_dirent_fd(const char *rec, long left, int *fd);
+#else
+# define CHILD_DIRENT_LINKAGE static
+#endif
+
+/** The getdents64() record at \a rec, \a left bytes of the read from it
+ * on.  Nothing is read past the record, nor past \a left: its header
+ * (up to its name) must fit there before its length is read, that length
+ * must hold the header and a byte of name and fit there too, and a name
+ * that is a number must end with its NUL inside it.
+ * @return its length, with \a *fd the descriptor its name gives (-1 for
+ * none: "." and "..", a number too long for an int), or -1 for a record
+ * that is not whole there */
+CHILD_DIRENT_LINKAGE long child_dirent_fd(const char *rec, long left, int *fd)
+{
+  const long head = (long)offsetof(struct child_dirent64, d_name);
+  const char *name = rec + head, *end;
+  unsigned short len;
+  int v;
+
+  if (left < head)
+    return -1;
+  memcpy(&len, rec + offsetof(struct child_dirent64, d_reclen), sizeof(len));
+  if (len <= head || len > left)
+    return -1;
+  end = rec + len;
+  *fd = -1;
+  /* "." and "..": no digit.  A number too long for an int is no
+   * descriptor's. */
+  if (*name < '0' || *name > '9')
+    return len;
+  for (v = 0; name < end && *name >= '0' && *name <= '9'; name++) {
+    if (v > (INT_MAX - 9) / 10)
+      return len;
+    v = v * 10 + (*name - '0');
+  }
+  if (name == end)
+    return -1;
+  if (!*name)
+    *fd = v;
+  return len;
+}
+
 /** Close every descriptor from \a from up that /proc/self/fd lists, but
  * the listing's own.  System calls only (open(), getdents64(), lseek(),
  * close()), no allocation: it runs in whatever state the process is in.
  * A read that closed something starts the listing again from its
  * beginning, so nothing that closing moves is passed over; it ends with
  * a listing from its beginning to its end that closed nothing.
- * @return 0, or -1 when /proc/self/fd cannot be opened or read (what is
- * not closed is then left to the caller) */
+ * @return 0, or -1 when /proc/self/fd cannot be opened or read, or lists
+ * a record that is not whole (what is not closed is then left to the
+ * caller) */
 static int child_close_listed(int from)
 {
   union {
     uint64_t align;
     char b[4096];
   } buf;
-  long n, at;
+  long n, at, len;
   int dir, fd, closed;
 
   if ((dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
     return -1;
   while ((n = syscall(SYS_getdents64, dir, buf.b, sizeof(buf.b))) > 0) {
     closed = 0;
-    for (at = 0; at < n; ) {
-      const char *name = buf.b + at + offsetof(struct child_dirent64, d_name);
-      unsigned short len;
-
-      memcpy(&len, buf.b + at + offsetof(struct child_dirent64, d_reclen),
-             sizeof(len));
-      if (len <= offsetof(struct child_dirent64, d_name) || len > n - at) {
+    for (at = 0; at < n; at += len) {
+      if ((len = child_dirent_fd(buf.b + at, n - at, &fd)) < 0) {
         n = -1;
         break;
       }
-      at += len;
-      /* "." and "..": no digit.  A number too long for an int is no
-       * descriptor's. */
-      if (*name < '0' || *name > '9')
-        continue;
-      for (fd = 0; *name >= '0' && *name <= '9'; name++) {
-        if (fd > (INT_MAX - 9) / 10)
-          break;
-        fd = fd * 10 + (*name - '0');
-      }
-      if (*name || fd < from || fd == dir)
+      if (fd < from || fd == dir)
         continue;
       close(fd);
       closed = 1;

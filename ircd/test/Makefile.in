@@ -858,9 +858,12 @@ conf_precheck_cmocka: $(CONF_PRECHECK_CMOCKA_OBJS) child_probe
 # module built with CHILD_SPAWN_TEST_NO_CLOSEFROM, its names suffixed
 # _noclose so the suite links both: its spawn closes no descriptor and
 # its child_after_exec() closes them, as where the C library has no
-# closefrom action (child_probe_noclose is built with it).  Standalone.
+# closefrom action (child_probe_noclose is built with it).
+# child_spawn_test.o is built with CHILD_SPAWN_TEST_DIRENT, which makes
+# the reader of one /proc/self/fd record callable from the suite.
+# Standalone.
 child_spawn_test.o: ../child_spawn.c ../../include/child_spawn.h
-	${CC} ${CFLAGS} ${CPPFLAGS} -c -o $@ ../child_spawn.c
+	${CC} ${CFLAGS} ${CPPFLAGS} -DCHILD_SPAWN_TEST_DIRENT -c -o $@ ../child_spawn.c
 
 CHILD_SPAWN_NOCLOSE = -DCHILD_SPAWN_TEST_NO_CLOSEFROM \
 	-Dchild_spawn=child_spawn_noclose \

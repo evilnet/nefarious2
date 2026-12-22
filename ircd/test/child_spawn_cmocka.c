@@ -18,15 +18,16 @@
  * the spawn, the spawn leaves it out, starts the child, and
  * child_after_exec() closes them (Linux); where close_range() fails and
  * /proc is mounted, child_after_exec() closes what /proc/self/fd lists,
- * not every number up to a high descriptor limit (Linux); a seccomp
- * policy that kills a process at close_range() does not kill the server
- * at a spawn, with /proc mounted or not, and kills the child before it
- * reports anything (Linux); the server is not
- * dumpable while posix_spawn() runs, so a child killed before its exec
- * dumps no core, and is as dumpable as before once the spawn returns,
- * also after a failed one; where its dumpability cannot be read, or is a
- * value prctl() cannot set back, it is left alone (Linux); and the
- * spawn's cost does not grow with the server's memory.
+ * not every number up to a high descriptor limit, and reads each record
+ * of the listing only where it is whole within the read (Linux); a
+ * seccomp policy that kills a process at close_range() does not kill the
+ * server at a spawn, with /proc mounted or not, and kills the child
+ * before it reports anything (Linux); the server is not dumpable while
+ * posix_spawn() runs, so a child killed before its exec dumps no core,
+ * and the server is as dumpable as before once the spawn returns, also
+ * after a failed one; where its dumpability cannot be read, or is a
+ * value prctl() cannot set back, the spawn leaves it alone (Linux); and
+ * the spawn's cost does not grow with the server's memory.
  *
  * The probes must be built first (the suite's make target builds them):
  * the suite fails, not skips, when one is missing.
@@ -79,6 +80,13 @@ extern int child_spawn_noclose(pid_t *pid, const char *exe,
 extern int child_spawn_closes_fds_noclose(void);
 
 typedef int (*spawn_fn)(pid_t *, const char *, char *const [], int, int, int);
+
+/* ../child_spawn.c's reader of one getdents64() record of /proc/self/fd,
+ * callable in child_spawn_test.o (built with CHILD_SPAWN_TEST_DIRENT). */
+#if defined(__linux__) && defined(SYS_getdents64)
+# define HAVE_DIRENT_READER 1
+extern long child_dirent_fd(const char *rec, long left, int *fd);
+#endif
 
 /* glibc's posix_spawn() reports a binary that cannot be run as its own
  * error since 2.24: there missing_binary_fails wants that, and nothing
@@ -1240,6 +1248,101 @@ static void spawn_cost_flat(void **state)
   assert_true(median < 5000);
 }
 
+#ifdef HAVE_DIRENT_READER
+/* A getdents64() record as listing_reads_whole_records lays it out at the
+ * end of a read: its first \a size bytes, d_reclen \a reclen, its name
+ * (with its NUL where it has one), 'x' in the bytes after. */
+static const struct {
+  long size;
+  unsigned short reclen;
+  const char *name;
+  size_t name_len;              /* bytes of name written, NUL included */
+  long ret;
+  int fd;
+  const char *what;
+} records[] = {
+  { 10, 0, "", 0, -1, -1, "a read that ends inside a record's header" },
+  { 19, 24, "", 0, -1, -1, "a length past the read" },
+  { 24, 19, "", 0, -1, -1, "a length no longer than the header" },
+  { 24, 24, "12345", 5, -1, -1, "a name with no NUL in its record" },
+  { 24, 24, "123", 4, 24, 123, "descriptor 123" },
+  { 24, 24, ".", 2, 24, -1, "\".\"" },
+  { 24, 24, "12a", 4, 24, -1, "a name that is no number" },
+  { 32, 32, "99999999999", 12, 32, -1, "a number too long for an int" },
+};
+#endif
+
+/* child_after_exec() lists /proc/self/fd where close_range() fails.  Each
+ * record of the listing is read only where it is whole within what
+ * getdents64() read: its header, the length that header gives, and the
+ * NUL ending its name.  The kernel writes no other record, so the reader
+ * is given each one directly, laid at the end of what was read with an
+ * inaccessible page after it: a byte read past the read kills the process
+ * that reads it, a fork() per record. */
+static void listing_reads_whole_records(void **state)
+{
+#ifdef HAVE_DIRENT_READER
+  long page = sysconf(_SC_PAGESIZE);
+  char *mem;
+  size_t i;
+
+  (void)state;
+  mem = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert_true(mem != MAP_FAILED);
+  assert_int_equal(0, mprotect(mem + page, (size_t)page, PROT_NONE));
+  for (i = 0; i < sizeof(records) / sizeof(records[0]); i++) {
+    char *rec = mem + page - records[i].size;
+    char full[64];
+    long got[2];
+    int p[2], st;
+
+    /* The whole record, then as much of it as the read holds. */
+    memset(full, 'x', sizeof(full));
+    memset(full, 0, 19);
+    memcpy(full + 16, &records[i].reclen, sizeof(records[i].reclen));
+    memcpy(full + 19, records[i].name, records[i].name_len);
+    memcpy(rec, full, (size_t)records[i].size);
+    assert_int_equal(0, pipe(p));
+    middle = fork();
+    assert_true(middle >= 0);
+    if (middle == 0) {
+      int fd = -2;
+
+      /* The test runner's handler would catch the fault here. */
+      signal(SIGSEGV, SIG_DFL);
+      signal(SIGBUS, SIG_DFL);
+      close(p[0]);
+      got[0] = child_dirent_fd(rec, records[i].size, &fd);
+      got[1] = fd;
+      if (write(p[1], got, sizeof(got)) != (ssize_t)sizeof(got))
+        _exit(1);
+      _exit(0);
+    }
+    close(p[1]);
+    assert_int_equal(1, reap(middle, 10000, &st));
+    middle = 0;
+    if (WIFSIGNALED(st))
+      print_message("    %s: the reader died of signal %d (%s): it read "
+                    "past the read\n", records[i].what, WTERMSIG(st),
+                    strsignal(WTERMSIG(st)));
+    assert_true(WIFEXITED(st));
+    assert_int_equal(0, WEXITSTATUS(st));
+    assert_int_equal(sizeof(got), read(p[0], got, sizeof(got)));
+    close(p[0]);
+    print_message("    %s: %ld, descriptor %ld\n", records[i].what, got[0],
+                  got[0] < 0 ? -1L : got[1]);
+    assert_int_equal(records[i].ret, got[0]);
+    if (records[i].ret >= 0)
+      assert_int_equal(records[i].fd, got[1]);
+  }
+  munmap(mem, (size_t)page * 2);
+#else
+  (void)state;
+  skip();
+#endif
+}
+
 #ifdef HAVE_FD_FILTER
 /** In child_lists_fds_where_close_range_fails's process between: start
  * the probe with spawn \a v (0 child_spawn(), 1 the fallback build's),
@@ -1819,6 +1922,7 @@ int main(int argc, char **argv)
     cmocka_unit_test_setup_teardown(dumpable_kept_across_spawn, setup, teardown),
     cmocka_unit_test_setup_teardown(fallback_closes_fds, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_closefrom_might_fail, setup, teardown),
+    cmocka_unit_test_setup_teardown(listing_reads_whole_records, setup, teardown),
     cmocka_unit_test_setup_teardown(child_lists_fds_where_close_range_fails, setup, teardown),
     cmocka_unit_test_setup_teardown(spawn_where_close_range_kills, setup, teardown),
     cmocka_unit_test_setup_teardown(dumpable_left_where_it_cannot_be_put_back, setup, teardown),
