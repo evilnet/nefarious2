@@ -53,6 +53,10 @@
 #include <openssl/evp.h>
 #include <openssl/bio.h>
 
+/* The helpers below serve only the GitSync subcommands, which exist only
+ * in a build with libgit2 (they call into gitsync.c). */
+#ifdef USE_LIBGIT2
+
 /** Validate that a path contains only safe characters.
  * Allows alphanumeric, underscore, hyphen, dot, and forward slash.
  * Rejects paths containing ".." to prevent directory traversal.
@@ -340,6 +344,8 @@ cleanup:
 
   return result;
 }
+
+#endif /* USE_LIBGIT2 */
 
 /** Handle GITSYNC command from an operator.
  * parv[0] = sender prefix
