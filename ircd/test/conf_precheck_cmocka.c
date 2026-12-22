@@ -219,17 +219,20 @@ static void a_failed_spawn_says_why(void **state)
 }
 
 /* Closing the server's descriptors does not cost one close() per number
- * up to a large hard limit. */
+ * up to a large hard limit.  The check is child_probe: its first
+ * statement, child_after_exec(), closes them as the real check's does,
+ * on every build and after every spawn. */
 static void a_large_descriptor_limit_is_quick(void **state)
 {
-  char out[512];
+  enum conf_precheck_result res;
+  char out[4096];
   struct rlimit old, big;
   long t0;
 
   (void)state;
   assert_int_equal(getrlimit(RLIMIT_NOFILE, &old), 0);
-  /* 524288, as on the review's server, where it can be raised to (as
-   * root); else as high as the hard limit goes. */
+  /* 524288, a common hard limit, where it can be raised to (as root);
+   * else as high as the hard limit goes. */
   big.rlim_cur = big.rlim_max = 524288;
   if (setrlimit(RLIMIT_NOFILE, &big) != 0) {
     big = old;
@@ -239,13 +242,14 @@ static void a_large_descriptor_limit_is_quick(void **state)
     if (big.rlim_cur < 65536 || setrlimit(RLIMIT_NOFILE, &big) != 0)
       skip();
   }
-  make_script("exit 0");
   t0 = now_ms();
-  assert_int_equal(conf_precheck_run(script, "/tmp", "c", 5000, out,
-                                     sizeof(out)),
-                   CONF_PRECHECK_OK);
+  res = conf_precheck_run(probe, "/tmp", "c", 5000, out, sizeof(out));
   t0 = now_ms() - t0;
   setrlimit(RLIMIT_NOFILE, &old);
+  print_message("    the check with a descriptor limit of %llu: %ld ms\n",
+                (unsigned long long)big.rlim_cur, t0);
+  assert_int_equal(res, CONF_PRECHECK_OK);
+  assert_string_equal(field(out, "fds"), "0 1 2");
   assert_true(t0 < 150);
 }
 

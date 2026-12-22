@@ -36,6 +36,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -66,6 +67,25 @@ extern int child_spawn_noclose(pid_t *pid, const char *exe,
 extern int child_spawn_closes_fds_noclose(void);
 
 typedef int (*spawn_fn)(pid_t *, const char *, char *const [], int, int, int);
+
+/* glibc's posix_spawn() reports a binary that cannot be run as its own
+ * error since 2.24: there missing_binary_fails wants that, and nothing
+ * else.  Another C library may report it as the child's exit status 127
+ * instead. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+# if __GLIBC_PREREQ(2, 24)
+#  define SPAWN_REPORTS_EXEC_FAILURE 1
+# endif
+#endif
+
+/* glibc before 2.24 runs posix_spawn() as a fork() (its vfork path is
+ * not taken with the attributes and file actions child_spawn() gives):
+ * spawn_cost_flat has nothing to measure there. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+# if !__GLIBC_PREREQ(2, 24)
+#  define SPAWN_IS_A_FORK 1
+# endif
+#endif
 
 extern char **environ;
 
@@ -661,6 +681,9 @@ static void dies_with_its_server(void **state)
 #endif
 }
 
+/* One failure: child_spawn() fails with posix_spawn()'s error (always
+ * on glibc), or, on a C library that reports it as an exit status, the
+ * child exits 127.  Either way no descriptor is left behind. */
 static void missing_binary_fails(void **state)
 {
   char *argv[2];
@@ -678,16 +701,20 @@ static void missing_binary_fails(void **state)
   n0 = count_fds();
   r = child_spawn(&pid, nope, argv, nul, p[1], 2);
   err = errno;
+  if (r == 0)
+    running = pid;              /* the teardown's, should a check fail */
   n1 = count_fds();
   close(nul);
   close(p[1]);
   close(p[0]);
+#ifdef SPAWN_REPORTS_EXEC_FAILURE
+  assert_int_equal(-1, r);
+#endif
   if (r < 0) {
     print_message("    posix_spawn() refused it: %s\n", strerror(err));
     assert_int_equal(ENOENT, err);
   } else {
     print_message("    the C library reports it as an exit status\n");
-    running = pid;
     assert_int_equal(1, reap(pid, 10000, &st));
     running = 0;
     assert_true(WIFEXITED(st));
@@ -902,8 +929,28 @@ static int cmp_long(const void *a, const void *b)
   return x < y ? -1 : x > y;
 }
 
-/* fork() copies the page tables: about 13 ms at 512 MB on the host this
- * was written on, and in proportion to the memory. */
+/** Keep \a len bytes at \a mem, not yet touched, to pages of the base
+ * size (Linux: no transparent huge pages). */
+static void no_huge_pages(char *mem, size_t len)
+{
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  uintptr_t start = ((uintptr_t)mem + page - 1) & ~(page - 1);
+  uintptr_t end = ((uintptr_t)mem + len) & ~(page - 1);
+
+  if (end > start)
+    madvise((void *)start, (size_t)(end - start), MADV_NOHUGEPAGE);
+#else
+  (void)mem;
+  (void)len;
+#endif
+}
+
+/* fork() copies the page tables: about 10 ms at 512 MB of 4 KB pages on
+ * the host this was written on, and in proportion to the memory.  The
+ * memory is kept to 4 KB pages: with transparent huge pages a fork()
+ * copies one entry per 2 MB, under a millisecond at 512 MB, and could not
+ * be told from the spawn. */
 static void spawn_cost_flat(void **state)
 {
   const size_t size = (size_t)512 << 20;
@@ -915,10 +962,16 @@ static void spawn_cost_flat(void **state)
   pid_t pid;
 
   (void)state;
+#ifdef SPAWN_IS_A_FORK
+  print_message("    glibc before 2.24 runs posix_spawn() as a fork(): its "
+                "cost grows with the memory here\n");
+  skip();
+#endif
   argv[0] = probe;
   argv[1] = NULL;
   mem = malloc(size);
   assert_non_null(mem);
+  no_huge_pages((char *)mem, size);
   for (off = 0; off < size; off += 4096)
     mem[off] = (char)off;
   for (i = 0; i < 10 && ok; i++) {

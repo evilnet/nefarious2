@@ -40,6 +40,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -416,6 +417,15 @@ static void child_malformed_request_exits_66(void **state)
 # endif
 #endif
 
+/* glibc before 2.24 runs posix_spawn() as a fork() (its vfork path is
+ * not taken with the attributes and file actions child_spawn() gives):
+ * spawn_cost_flat has nothing to measure there. */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+# if !__GLIBC_PREREQ(2, 24)
+#  define SPAWN_IS_A_FORK 1
+# endif
+#endif
+
 /* One failure: gitsync_spawn() fails with posix_spawn()'s error and no
  * child is left (always on glibc), or, on a C library that reports it as
  * an exit status, the child exits 127 without a record.  Either way the
@@ -747,10 +757,29 @@ static int cmp_long(const void *a, const void *b)
   return x < y ? -1 : x > y;
 }
 
+/** Keep \a len bytes at \a mem, not yet touched, to pages of the base
+ * size (Linux: no transparent huge pages). */
+static void no_huge_pages(char *mem, size_t len)
+{
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  uintptr_t start = ((uintptr_t)mem + page - 1) & ~(page - 1);
+  uintptr_t end = ((uintptr_t)mem + len) & ~(page - 1);
+
+  if (end > start)
+    madvise((void *)start, (size_t)(end - start), MADV_NOHUGEPAGE);
+#else
+  (void)mem;
+  (void)len;
+#endif
+}
+
 /* fork() copies the page tables: its cost to the server's loop grows with
- * the server's memory (about 20 ms at 512 MB on the host this was
- * written on).  The spawn's does not.  Each child is given no
- * request, refuses it and ends. */
+ * the server's memory (about 10 ms at 512 MB of 4 KB pages on the host
+ * this was written on).  The spawn's does not.  The memory is kept to
+ * 4 KB pages: with transparent huge pages a fork() copies one entry per
+ * 2 MB, under a millisecond at 512 MB, and could not be told from the
+ * spawn.  Each child is given no request, refuses it and ends. */
 static void spawn_cost_flat(void **state)
 {
   const size_t size = (size_t)512 << 20;
@@ -760,8 +789,14 @@ static void spawn_cost_flat(void **state)
   int i, st, ok = 1;
 
   (void)state;
+#ifdef SPAWN_IS_A_FORK
+  print_message("    glibc before 2.24 runs posix_spawn() as a fork(): its "
+                "cost grows with the memory here\n");
+  skip();
+#endif
   mem = malloc(size);
   assert_non_null(mem);
+  no_huge_pages((char *)mem, size);
   for (off = 0; off < size; off += 4096)
     mem[off] = (char)off;
   for (i = 0; i < 10 && ok; i++) {
