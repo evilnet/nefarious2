@@ -493,9 +493,23 @@ gitsync_open_dir_at(int dfd, const char *name, const struct stat *was)
   return fd;
 }
 
-int
-gitsync_git_remove_dir_at(int dfd, const char *name, const struct stat *was,
-                          const char *shown, const struct gitsync_hooks *hooks)
+/** Keep \a e in \a *first unless an error is kept already (\a *first -1:
+ * none yet; 0 is kept for an entry that changed while it was looked at).
+ * @return -1, for the caller to return. */
+static int
+gitsync_first_error(int *first, int e)
+{
+  if (*first < 0)
+    *first = e;
+  return -1;
+}
+
+/** gitsync_git_remove_dir_at(), keeping the first error met in \a *first
+ * (see gitsync_first_error()). */
+static int
+gitsync_remove_dir_at(int dfd, const char *name, const struct stat *was,
+                      const char *shown, const struct gitsync_hooks *hooks,
+                      int *first)
 {
   struct dirent *d;
   struct stat st;
@@ -505,33 +519,49 @@ gitsync_git_remove_dir_at(int dfd, const char *name, const struct stat *was,
   if ((fd = gitsync_open_dir_at(dfd, name, was)) == -1)
     return 0;                           /* gone since */
   if (fd < 0) {
+    int e = errno;
+
     gitsync_note(hooks, GSN_WARNING, GSN_LOG_ONLY, "GitSync: not removing %s "
-                 "(in %s): %s", name, shown, errno ? strerror(errno)
+                 "(in %s): %s", name, shown, e ? strerror(e)
                  : "it changed while the repair looked at it");
-    return -1;
+    return gitsync_first_error(first, e);
   }
   if (!(dir = fdopendir(fd))) {
+    int e = errno;
+
     close(fd);
-    return -1;
+    return gitsync_first_error(first, e);
   }
   while ((d = readdir(dir))) {
     if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
       continue;
     if (fstatat(fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
       if (errno != ENOENT)
-        ret = -1;
+        ret = gitsync_first_error(first, errno);
       continue;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (gitsync_git_remove_dir_at(fd, d->d_name, &st, shown, hooks) != 0)
+      if (gitsync_remove_dir_at(fd, d->d_name, &st, shown, hooks, first) != 0)
         ret = -1;
     } else if (unlinkat(fd, d->d_name, 0) != 0 && errno != ENOENT)
-      ret = -1;                         /* a link is unlinked itself */
+      ret = gitsync_first_error(first, errno); /* a link is unlinked itself */
   }
   closedir(dir);                        /* closes fd */
   if (unlinkat(dfd, name, AT_REMOVEDIR) != 0 && errno != ENOENT)
-    return -1;
+    return gitsync_first_error(first, errno);
   return ret;
+}
+
+int
+gitsync_git_remove_dir_at(int dfd, const char *name, const struct stat *was,
+                          const char *shown, const struct gitsync_hooks *hooks)
+{
+  int first = -1;
+
+  if (gitsync_remove_dir_at(dfd, name, was, shown, hooks, &first) == 0)
+    return 0;
+  errno = first < 0 ? 0 : first;
+  return -1;
 }
 
 /** Split \a path into the directory that holds it (\a parent: "/" for
@@ -565,7 +595,8 @@ gitsync_split_path(const char *path, char *parent, size_t len,
  * (\a shown in the notes) when the repair may take it: a directory the
  * server's user owns (gitsync_git_clone_dir_ours()), removed by
  * descriptor; anything else is left alone, said at debug level.
- * @return 1 removed, 0 left alone or gone, -1 something stayed. */
+ * @return 1 removed, 0 left alone or gone, -1 something stayed (errno the
+ *   first error met, 0 when it changed while the repair looked at it). */
 static int
 gitsync_remove_clone_at(const struct gitsync_hooks *hooks, int pfd,
                         const char *name, const char *shown)
@@ -594,19 +625,23 @@ gitsync_remove_clone_tmp(const struct gitsync_hooks *hooks,
   char parent[1100];
   const char *base;
   size_t n = strlen(repo_path);
-  int pfd, r = -1;
+  int pfd, r = -1, e = ENAMETOOLONG;
 
   assert(0 == strncmp(tmp_path, repo_path, n)
          && 0 == strncmp(tmp_path + n, ".clone-", 7));
-  if (gitsync_split_path(tmp_path, parent, sizeof(parent), &base) == 0
-      && (pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW
-                     | O_CLOEXEC)) >= 0) {
-    r = gitsync_remove_clone_at(hooks, pfd, base, tmp_path);
-    close(pfd);
+  if (gitsync_split_path(tmp_path, parent, sizeof(parent), &base) == 0) {
+    if ((pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+                    | O_CLOEXEC)) >= 0) {
+      r = gitsync_remove_clone_at(hooks, pfd, base, tmp_path);
+      e = errno;
+      close(pfd);
+    } else
+      e = errno;
   }
   if (r < 0)
     gitsync_note(hooks, GSN_WARNING, GSN_LOG_ONLY, "GitSync: could not "
-                 "remove all of %s", tmp_path);
+                 "remove all of %s: %s", tmp_path, e ? strerror(e)
+                 : "it changed while it was removed");
 }
 
 /** Whether directory \a path is empty. */
@@ -1305,8 +1340,9 @@ gitsync_lock_name(const char *name)
  * unlinked itself (a link is never followed); directories are searched,
  * each opened without following a link and only while it is the one
  * looked at; nothing else is touched.  \a dfd is closed here.
- * @param[out] failed Set when one stayed, or a directory could not be
- *   read.
+ * @param[out] failed Set when one stayed -- one it could not remove, or
+ *   a "*.lock" entry it could not look at (fstatat() failed other than
+ *   for ENOENT) -- or a directory could not be read.
  * @return How many were removed. */
 static int
 gitsync_repair_locks_at(const struct gitsync_hooks *hooks, int dfd,
@@ -1328,10 +1364,18 @@ gitsync_repair_locks_at(const struct gitsync_hooks *hooks, int dfd,
   while ((d = readdir(dirp))) {
     if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, ".."))
       continue;
-    if (fstatat(dfd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
-      continue;                         /* gone since */
     /* For the notes only: every use is by descriptor and name. */
     snprintf(sub, sizeof(sub), "%s/%s", shown, d->d_name);
+    if (fstatat(dfd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      if (errno != ENOENT && gitsync_lock_name(d->d_name)) {
+        /* As the tree remover counts it: a lock that stays. */
+        gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: the repair "
+                     "cannot look at the lock file %s: %s", sub,
+                     strerror(errno));
+        *failed = 1;
+      }
+      continue;                         /* else gone since */
+    }
     if (S_ISDIR(st.st_mode)) {
       if ((fd = gitsync_open_dir_at(dfd, d->d_name, &st)) == -1)
         continue;                       /* gone since */
@@ -1346,12 +1390,12 @@ gitsync_repair_locks_at(const struct gitsync_hooks *hooks, int dfd,
     } else if ((S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))
                && gitsync_lock_name(d->d_name)) {
       if (unlinkat(dfd, d->d_name, 0) == 0) {
-        gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: removed %s, "
-                     "left by a sync that did not finish", sub);
+        gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: the repair "
+                     "removed the lock file %s", sub);
         removed++;
       } else if (errno != ENOENT) {
-        gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: cannot "
-                     "remove %s, left by a sync that did not finish: %s", sub,
+        gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: the repair "
+                     "cannot remove the lock file %s: %s", sub,
                      strerror(errno));
         *failed = 1;
       }
@@ -1391,11 +1435,19 @@ gitsync_repair_open(int dfd, const char *name)
  * depth: a link is unlinked itself, and a directory swapped for another
  * or for a link after it was looked at is left alone.  The next sync's
  * fetch and hard reset rewrite a half-updated working tree.  Each
- * removal is logged; what stays is said to the operators too.
+ * removal is logged.
+ *
+ * Only the lock files decide: one that stays (it cannot be removed, or
+ * looked at, or a directory under .git cannot be read) is told to the
+ * operators too and makes the repair fail -- the fetch would fail on it.
+ * A checkout that does not exist yet, or has no .git, has none.  The
+ * clone directories never make it fail (a first clone's mkdtemp() picks
+ * a fresh name): one that stays, or a parent that cannot be opened or
+ * listed, is a WARNING to the log only (it can repeat at every repair).
  * @param repo_path The checkout, resolved.
  * @param hooks Where the notes go (may be NULL).
- * @return How many lock files and directories it removed, or -1 when
- *   something stayed or could not be looked at (it removes what it can
+ * @return How many lock files and directories it removed, or -1 when a
+ *   lock file stayed or could not be looked for (it removes what it can
  *   first). */
 int
 gitsync_git_repair(const char *repo_path, const struct gitsync_hooks *hooks)
@@ -1428,23 +1480,31 @@ gitsync_git_repair(const char *repo_path, const struct gitsync_hooks *hooks)
   }
 
   /* The clone directories beside the checkout, from the parent opened
-   * once */
-  if (gitsync_split_path(repo_path, parent, sizeof(parent), &base) != 0)
-    return -1;
+   * once.  Nothing here fails the repair. */
+  if (gitsync_split_path(repo_path, parent, sizeof(parent), &base) != 0) {
+    gitsync_note(hooks, GSN_WARNING, GSN_LOG_ONLY, "GitSync: the repair "
+                 "cannot look for clone directories beside %s: %s (that "
+                 "does not fail the sync)", repo_path, strerror(ENAMETOOLONG));
+    return failed ? -1 : removed;
+  }
   baselen = strlen(base);
   if (!baselen)
     return failed ? -1 : removed;
   if ((pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW
                   | O_CLOEXEC)) < 0 || !(dirp = fdopendir(pfd))) {
+    int e = errno;
+
     if (pfd >= 0)
       close(pfd);
-    else if (errno == ENOENT)
-      return failed ? -1 : removed;     /* nothing there to repair */
-    gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: cannot look for "
-                 "clone directories in %s: %s", parent, strerror(errno));
-    return -1;
+    if (pfd >= 0 || e != ENOENT)        /* else nothing there to repair */
+      gitsync_note(hooks, GSN_WARNING, GSN_LOG_ONLY, "GitSync: the repair "
+                   "cannot look for clone directories in %s: %s (that does "
+                   "not fail the sync)", parent, strerror(e));
+    return failed ? -1 : removed;
   }
   while ((d = readdir(dirp))) {
+    int e;
+
     if (strncmp(d->d_name, base, baselen)
         || strncmp(d->d_name + baselen, ".clone-", 7))
       continue;
@@ -1453,14 +1513,16 @@ gitsync_git_repair(const char *repo_path, const struct gitsync_hooks *hooks)
              d->d_name);
     switch (gitsync_remove_clone_at(hooks, pfd, d->d_name, sub)) {
     case 1:
-      gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: removed %s, left "
-                   "by a sync that did not finish", sub);
+      gitsync_note(hooks, GSN_INFO, GSN_LOG_ONLY, "GitSync: the repair "
+                   "removed the clone directory %s", sub);
       removed++;
       break;
     case -1:
-      gitsync_note(hooks, GSN_WARNING, GSN_LOG_OPERS, "GitSync: cannot remove "
-                   "all of %s, left by a sync that did not finish", sub);
-      failed = 1;
+      e = errno;
+      gitsync_note(hooks, GSN_WARNING, GSN_LOG_ONLY, "GitSync: the repair "
+                   "cannot remove all of the clone directory %s: %s (that "
+                   "does not fail the sync)", sub, e ? strerror(e)
+                   : "it changed while the repair looked at it");
       break;
     default:                            /* left alone, or gone */
       break;
@@ -1629,12 +1691,13 @@ gitsync_git_sync(const struct gitsync_req *req,
 
   gitsync_git_options(&g);
   /* The last sync did not end with an OK result, or this process has not
-   * synced yet: what such a sync can have left is removed first.  What
-   * cannot be removed fails this sync before the fetch (the server then
-   * asks for the repair again), never a lock left for the next one. */
+   * synced yet: what such a sync can have left is removed first.  A lock
+   * file that stays fails this sync before the fetch (the server then
+   * asks for the repair again), never a lock left for the next one; a
+   * clone directory that stays is only logged. */
   if (req->repair && gitsync_git_repair(repo_path, hooks) < 0) {
-    gitsync_fmt(res->error, sizeof(res->error), "cannot repair %s after a "
-                "sync that did not finish (the log says what stayed); the "
+    gitsync_fmt(res->error, sizeof(res->error), "cannot repair %s: a lock "
+                "file under its .git may stay (the log says which); the "
                 "next sync tries again", repo_path);
     res->status = GSR_CHECKOUT_ERROR;
     return GSR_CHECKOUT_ERROR;

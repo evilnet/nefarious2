@@ -54,8 +54,8 @@ gss_request(struct gss *s, int force)
 /** The pipe's end and the reap are both in: the sync is over.  The next
  * sync repairs unless this one's result was complete and OK and it was
  * not killed: only then is nothing of it left in the checkout (its
- * repair, when it was asked for one, done -- a repair that fails fails
- * the sync).  Any other end -- a crash, the OOM killer, its own alarm(),
+ * repair, when it was asked for one, done -- a lock file the repair
+ * cannot remove fails the sync).  Any other end -- a crash, the OOM killer, its own alarm(),
  * an operator's kill, a failed status -- can have left a lock file. */
 static enum gss_act
 gss_settle(struct gss *s)

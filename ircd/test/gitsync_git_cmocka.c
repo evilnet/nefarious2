@@ -13,10 +13,13 @@
  * certificate tag's blob comes back, up to GITSYNC_CERT_MAX bytes; an
  * existing checkout is followed to a changed origin, adopted, or refused
  * as the server did it in-process; something untracked in the way goes
- * to the checkout's stash; the repair (after a sync that did not end OK)
- * removes the lock files under .git and the <checkout>.clone-*
- * directories, nothing else, a repair that cannot fails the sync, and
- * without it a stale lock fails the sync; the repair works by descriptor
+ * to the checkout's stash; the repair (at a process's first sync, and
+ * after one that did not end OK) removes the lock files under .git and
+ * the <checkout>.clone-* directories, nothing else, and logs each without
+ * a cause; a lock file it cannot remove or look at fails the sync, a
+ * clone directory it cannot remove or a parent it cannot list does not
+ * (a log-only WARNING); without it a stale lock fails the sync; the
+ * repair works by descriptor
  * and follows no link (a linked clone name, a link inside a clone
  * directory, a linked lock file, an entry swapped after it was looked at)
  * and takes only a directory of the server's user (the owner predicate
@@ -104,6 +107,16 @@ static const struct note *find_note(enum gitsync_note_level level,
         && (!logged || notes[i].tell != 2) && (!told || notes[i].tell != 0))
       return &notes[i];
   return NULL;
+}
+
+/** No note says \a s. */
+static void no_note_says(const char *s)
+{
+  int i;
+
+  for (i = 0; i < nnotes && i < 64; i++)
+    if (strstr(notes[i].text, s))
+      fail_msg("a note says \"%s\": %s", s, notes[i].text);
 }
 
 /** The test's directory, and the origin in it (with the tag cert-tag
@@ -591,7 +604,15 @@ static void repair_removes_locks_and_clone_dirs(void **state)
   snprintf(path, sizeof(path), "%s.clone-link", checkout);
   assert_int_equal(0, symlink(elsewhere, path));
 
+  nnotes = 0;
   assert_int_equal(3, gitsync_git_repair(checkout, &hooks));
+  /* Each removal is logged, saying what it was and giving no cause: the
+   * repair also runs at a process's first sync and after a failed one. */
+  assert_non_null(find_note(GSN_INFO, 1, 0, "the repair removed the lock file"));
+  assert_non_null(find_note(GSN_INFO, 1, 0, "index.lock"));
+  assert_non_null(find_note(GSN_INFO, 1, 0, "the repair removed the clone directory"));
+  no_note_says("did not finish");
+  no_note_says("left by");
   assert_false(exists("%s%s", checkout, "/.git/index.lock"));
   assert_false(exists("%s%s", checkout, "/.git/refs/heads/main.lock"));
   assert_false(exists("%s%s", checkout, ".clone-abc123"));
@@ -634,58 +655,156 @@ static void repair_flag_repairs_first(void **state)
   assert_true(exists("%s%s", checkout, ".keep"));
 }
 
-/** A repair that cannot remove what it should fails the sync, before the
+/** A checkout synced once, the origin a commit ahead, and the request
+ * asking for the repair: what each repair-failure case starts from. */
+static void synced_and_repair_owed(struct gitsync_req *req)
+{
+  struct gitsync_res res;
+
+  fill_req(req);
+  assert_int_equal(GSR_OK, run(req, &res));
+  gitsync_git_res_free(&res);
+  assert_int_equal(0, origin_commit(origin, "# test 2\n", NULL, NULL));
+  req->repair = 1;
+  nnotes = 0;
+}
+
+/** A lock file the repair cannot remove fails the sync, before the
  * fetch: the server keeps the repair owed and the next sync tries again.
- * Here a lock file in a directory the server's user cannot write (one the
+ * The lock is in a directory the server's user cannot write, one the
  * fetch never needs, so without the check the sync would go on and end
- * OK, and the repair be forgotten), then a clone directory holding one.
- * Root can remove both: skipped as root. */
-static void repair_failure_fails_the_sync(void **state)
+ * OK, and the repair be forgotten.  Root can remove it: skipped as
+ * root. */
+static void repair_lock_that_stays_fails_the_sync(void **state)
 {
   struct gitsync_req req;
   struct gitsync_res res;
-  char hooksdir[1200], clone[1200], ro[1300];
+  char hooksdir[1200];
 
   (void)state;
   if (geteuid() == 0)
     skip();                     /* permissions do not hold root */
-  fill_req(&req);
-  assert_int_equal(GSR_OK, run(&req, &res));
-  gitsync_git_res_free(&res);
-  assert_int_equal(0, origin_commit(origin, "# test 2\n", NULL, NULL));
-
+  synced_and_repair_owed(&req);
   snprintf(hooksdir, sizeof(hooksdir), "%s/.git/hooks", checkout);
   plant(hooksdir, "stale.lock", "");
   assert_int_equal(0, chmod(hooksdir, 0500));
-  req.repair = 1;
-  nnotes = 0;
+
   assert_int_equal(GSR_CHECKOUT_ERROR, gitsync_git_sync(&req, &hooks, &res));
   assert_int_equal(GSR_CHECKOUT_ERROR, res.status);
   assert_non_null(strstr(res.error, "cannot repair"));
+  assert_non_null(strstr(res.error, "a lock file under its .git may stay"));
+  assert_null(strstr(res.error, "did not finish"));
   assert_non_null(find_note(GSN_WARNING, 1, 1, "stale.lock"));
+  assert_non_null(find_note(GSN_WARNING, 1, 1, "Permission denied"));
+  no_note_says("did not finish");
   gitsync_git_res_free(&res);
   assert_string_equal(ORIGIN_DATA, file_in(checkout, "linesync.data"));
   assert_true(exists("%s%s", hooksdir, "/stale.lock"));
   assert_int_equal(0, chmod(hooksdir, 0700));
 
-  /* A clone directory that cannot be removed whole. */
+  /* Writable again: the next sync repairs and syncs. */
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  assert_false(exists("%s%s", hooksdir, "/stale.lock"));
+  assert_string_equal("# test 2\n", file_in(checkout, "linesync.data"));
+}
+
+/** A "*.lock" the repair cannot look at (fstatat() fails: its directory
+ * can be read but not searched) counts as a lock that stays: the sync
+ * fails before the fetch, as for one it cannot remove.  Root can look:
+ * skipped as root. */
+static void repair_lock_it_cannot_look_at_fails_the_sync(void **state)
+{
+  struct gitsync_req req;
+  struct gitsync_res res;
+  char hooksdir[1200];
+
+  (void)state;
+  if (geteuid() == 0)
+    skip();                     /* permissions do not hold root */
+  synced_and_repair_owed(&req);
+  snprintf(hooksdir, sizeof(hooksdir), "%s/.git/hooks", checkout);
+  plant(hooksdir, "stale.lock", "");
+  assert_int_equal(0, chmod(hooksdir, 0600));
+
+  assert_int_equal(GSR_CHECKOUT_ERROR, gitsync_git_sync(&req, &hooks, &res));
+  assert_non_null(strstr(res.error, "cannot repair"));
+  assert_non_null(find_note(GSN_WARNING, 1, 1, "stale.lock"));
+  assert_non_null(find_note(GSN_WARNING, 1, 1, "Permission denied"));
+  gitsync_git_res_free(&res);
+  assert_string_equal(ORIGIN_DATA, file_in(checkout, "linesync.data"));
+  assert_int_equal(0, chmod(hooksdir, 0700));
+  assert_true(exists("%s%s", hooksdir, "/stale.lock"));
+
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  assert_false(exists("%s%s", hooksdir, "/stale.lock"));
+}
+
+/** A clone directory the repair cannot remove never fails the sync (a
+ * first clone's mkdtemp() picks a fresh name): a WARNING to the log only,
+ * naming it and the error, and the sync goes on.  Root can remove it:
+ * skipped as root. */
+static void repair_clone_dir_that_stays_lets_the_sync_go_on(void **state)
+{
+  struct gitsync_req req;
+  struct gitsync_res res;
+  const struct note *n;
+  char clone[1200], ro[1300];
+
+  (void)state;
+  if (geteuid() == 0)
+    skip();                     /* permissions do not hold root */
+  synced_and_repair_owed(&req);
   snprintf(clone, sizeof(clone), "%s.clone-ro1234", checkout);
   assert_int_equal(0, mkdir(clone, 0700));
   snprintf(ro, sizeof(ro), "%s/sub", clone);
   assert_int_equal(0, mkdir(ro, 0700));
   plant(ro, "f", "x");
   assert_int_equal(0, chmod(ro, 0500));
-  assert_int_equal(GSR_CHECKOUT_ERROR, gitsync_git_sync(&req, &hooks, &res));
-  assert_non_null(strstr(res.error, "cannot repair"));
-  gitsync_git_res_free(&res);
-  assert_int_equal(0, chmod(ro, 0700));
 
-  /* Writable again: the next sync repairs and syncs. */
   assert_int_equal(GSR_OK, run(&req, &res));
   gitsync_git_res_free(&res);
-  assert_false(exists("%s%s", hooksdir, "/stale.lock"));
-  assert_false(exists("%s%s", clone, ""));
   assert_string_equal("# test 2\n", file_in(checkout, "linesync.data"));
+  assert_true(exists("%s%s", clone, "/sub/f"));
+  assert_non_null(n = find_note(GSN_WARNING, 1, 0, "checkout.clone-ro1234"));
+  assert_int_equal(GSN_LOG_ONLY, n->tell);
+  assert_non_null(strstr(n->text, "Permission denied"));
+  no_note_says("did not finish");
+
+  /* Removable again: the next repair takes it. */
+  assert_int_equal(0, chmod(ro, 0700));
+  assert_int_equal(1, gitsync_git_repair(checkout, &hooks));
+  assert_false(exists("%s%s", clone, ""));
+}
+
+/** A checkout's parent the server's user can search but not list (as a
+ * root-owned 0711 one is to it): the repair cannot look for clone
+ * directories there, which never fails the sync -- a WARNING to the log
+ * only, naming the directory and the error, and the sync goes on.  Root
+ * can list it: skipped as root. */
+static void repair_unlistable_parent_lets_the_sync_go_on(void **state)
+{
+  struct gitsync_req req;
+  struct gitsync_res res;
+  const struct note *n;
+
+  (void)state;
+  if (geteuid() == 0)
+    skip();                     /* permissions do not hold root */
+  synced_and_repair_owed(&req);
+  plant(checkout, ".git/index.lock", "");
+  assert_int_equal(0, chmod(top, 0311));
+
+  assert_int_equal(GSR_OK, run(&req, &res));
+  gitsync_git_res_free(&res);
+  assert_int_equal(0, chmod(top, 0700));
+  assert_string_equal("# test 2\n", file_in(checkout, "linesync.data"));
+  assert_false(exists("%s%s", checkout, "/.git/index.lock"));
+  assert_non_null(n = find_note(GSN_WARNING, 1, 0, "clone directories"));
+  assert_int_equal(GSN_LOG_ONLY, n->tell);
+  assert_non_null(strstr(n->text, top));
+  assert_non_null(strstr(n->text, "Permission denied"));
 }
 
 /** A directory beside the test's checkout, holding the file \a file with
@@ -1019,7 +1138,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(untracked_in_the_way_stashed, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_removes_locks_and_clone_dirs, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_flag_repairs_first, setup, teardown),
-    cmocka_unit_test_setup_teardown(repair_failure_fails_the_sync, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_lock_that_stays_fails_the_sync, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_lock_it_cannot_look_at_fails_the_sync, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_clone_dir_that_stays_lets_the_sync_go_on, setup, teardown),
+    cmocka_unit_test_setup_teardown(repair_unlistable_parent_lets_the_sync_go_on, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_leaves_a_linked_clone_name, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_never_follows_a_link_in_a_clone_dir, setup, teardown),
     cmocka_unit_test_setup_teardown(repair_never_follows_a_link_under_git, setup, teardown),

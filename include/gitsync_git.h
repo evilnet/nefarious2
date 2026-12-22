@@ -61,7 +61,7 @@ struct gitsync_req {
   int deadline_s;           /* for the child's own alarm() backstop */
   char ca_file[512];        /* "" = none */
   char cert_tag[256];       /* "" = no certificate tag */
-  int repair;               /* the last sync did not end OK (or none has run): gitsync_git_repair() first; a failed repair fails the sync */
+  int repair;               /* the last sync did not end OK (or none has run): gitsync_git_repair() first; a lock file it leaves fails the sync */
 };
 
 /** The level a note is logged at, the server's log level of the same
@@ -124,7 +124,7 @@ extern int gitsync_git_sync(const struct gitsync_req *req,
                             const struct gitsync_hooks *hooks,
                             struct gitsync_res *res);   /* returns res->status */
 extern int gitsync_git_repair(const char *repo_path,
-                              const struct gitsync_hooks *hooks); /* returns how many entries it removed, -1 on an error it could not get past */
+                              const struct gitsync_hooks *hooks); /* returns how many entries it removed, -1 when a lock file stayed (a clone directory that stays is only logged) */
 /** Whether the repair takes a "<checkout>.clone-*" entry that fstatat()
  * without following a link described as \a st: only a directory the
  * server's user (\a euid, geteuid()) owns.  A file, a link, or anything
@@ -139,7 +139,8 @@ extern int gitsync_git_clone_dir_ours(const struct stat *st, uid_t euid);
  * directory opened and checked the same way and removed in turn,
  * anything else (a symbolic link among it) unlinked with unlinkat().
  * \a shown is what the notes call it.
- * @return 0 (removed, or gone already), -1 when something stayed. */
+ * @return 0 (removed, or gone already), -1 when something stayed (errno
+ *   the first error met, 0 when an entry changed while it was looked at). */
 extern int gitsync_git_remove_dir_at(int dfd, const char *name,
                                      const struct stat *was, const char *shown,
                                      const struct gitsync_hooks *hooks);
