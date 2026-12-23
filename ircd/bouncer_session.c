@@ -3019,8 +3019,7 @@ static void bounce_repoint_aliases(struct Client *old, struct Client *new_primar
     if (mode != BOUNCE_REPOINT_ANNOUNCE)
       continue;
     if (take == BOUNCE_REPOINT_REMOTE) {
-      if (0 != ircd_strcmp(cli_name(c), cli_name(new_primary)))
-        ircd_strncpy(cli_name(c), cli_name(new_primary), NICKLEN + 1);
+      ircd_strncpy(cli_name(c), cli_name(new_primary), NICKLEN + 1);
       continue;
     }
     /* It takes the record's id and filing and the new primary's face (the
@@ -5505,7 +5504,7 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
   char full[6];
 
   alias_set_primary(alias, p);
-  if (0 != ircd_strcmp(cli_name(alias), cli_name(p))) {
+  if (0 != strcmp(cli_name(alias), cli_name(p))) {
     sendcmdto_one(alias, CMD_NICK, alias, "%s", cli_name(p));
     ircd_strncpy(cli_name(alias), cli_name(p), NICKLEN + 1);
   }
@@ -18372,7 +18371,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
       switch (bounce_bxc_known_alias(cli_from(alias) == cptr,
                                      cli_alias_primary(alias) == primary,
                                      target ? (in_target && !elsewhere) : !elsewhere,
-                                     0 == ircd_strcmp(cli_name(alias), cli_name(primary)),
+                                     0 == strcmp(cli_name(alias), cli_name(primary)),
                                      0 == strcmp(cli_session_id(alias), sessid))) {
       case BOUNCE_BXC_KNOWN_IGNORE:
         Debug((DEBUG_INFO, "BX C: alias %s is not behind %s: not re-filed",
@@ -18401,8 +18400,7 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
       cli_user(alias)->alias_primary = primary;   /* alias-primary-write: allowed (BX C, another server's alias) */
       /* Not ours (it is behind the line's link): no socket to tell of the
        * nick, and an alias is in no nick hash. */
-      if (0 != ircd_strcmp(cli_name(alias), cli_name(primary)))
-        ircd_strncpy(cli_name(alias), cli_name(primary), NICKLEN + 1);
+      ircd_strncpy(cli_name(alias), cli_name(primary), NICKLEN + 1);
       cli_lastnick(alias) = cli_lastnick(primary);
       /* ... and the rest of its new primary's face, as a new alias's
        * replica takes it below: its server gave the alias that face (the
