@@ -137,6 +137,11 @@ static int kc_sasl_healthy = 0;
 /** Whether sasl_local_init() succeeded. */
 static int sasl_local_initialized = 0;
 
+/** Which Keycloak settings are in use, counted up at each change.  An answer
+ * to what was asked under earlier ones says nothing about the new Keycloak
+ * (sasl_health_cb(), REGISTER's reg_ctx_stale()). */
+static uintptr_t sasl_config_gen = 0;
+
 /** Timer for periodic health retry when Keycloak is unhealthy. */
 static struct Timer sasl_health_retry_timer;
 static int sasl_health_retry_timer_active = 0;
@@ -591,6 +596,30 @@ static void authcache_init(void)
             "SASL AUTH CACHE: Initialized (neg_ttl=%d, pos_ttl=%d)",
             feature_int(FEAT_SASL_NEGCACHE_TTL),
             feature_int(FEAT_SASL_POSCACHE_TTL));
+}
+#endif /* USE_LIBKC */
+
+#ifdef USE_LIBKC
+/** Drop every entry of both login caches. */
+static void authcache_clear(void)
+{
+  unsigned int i;
+
+  for (i = 0; i < AUTHCACHE_BUCKETS; i++) {
+    struct negcache_entry *n;
+    struct poscache_entry *p;
+
+    while ((n = negcache_table[i]) != NULL) {
+      negcache_table[i] = n->next;
+      MyFree(n);
+      cache_stats.neg_invalidations++;
+    }
+    while ((p = poscache_table[i]) != NULL) {
+      poscache_table[i] = p->next;
+      MyFree(p);
+      cache_stats.pos_invalidations++;
+    }
+  }
 }
 #endif /* USE_LIBKC */
 
@@ -3467,7 +3496,7 @@ int sasl_local_init(void)
 
   /* Prime the Keycloak client credentials token (async — fires callback
    * when complete, which also validates Keycloak availability) */
-  kc_token_ensure(sasl_health_cb, NULL);
+  kc_token_ensure(sasl_health_cb, (void *)sasl_config_gen);
 
   /* Prime the JWKS cache for offline JWT validation (sync HTTP — blocks
    * briefly on first fetch, then cached for 1 hour) */
@@ -3549,7 +3578,7 @@ static void sasl_health_retry_timer_cb(struct Event *ev)
     }
     log_write(LS_SYSTEM, L_DEBUG, 0,
               "SASL LOCAL: Health retry — probing Keycloak availability");
-    kc_token_ensure(sasl_health_cb, NULL);
+    kc_token_ensure(sasl_health_cb, (void *)sasl_config_gen);
   } else if (ev_type(ev) == ET_DESTROY) {
     sasl_health_retry_timer_active = 0;
   }
@@ -3603,6 +3632,8 @@ static void sasl_mark_healthy(void)
 /** Health check callback — called from kc_token_ensure() result. */
 static void sasl_health_cb(int result, const struct kc_access_token *token, void *data)
 {
+  if ((uintptr_t)data != sasl_config_gen)
+    return;                     /* asked under settings that have changed */
   if (result == KC_SUCCESS) {
     sasl_mark_healthy();
   } else {
@@ -3611,11 +3642,50 @@ static void sasl_health_cb(int result, const struct kc_access_token *token, void
 }
 #endif
 
+uintptr_t sasl_local_config_generation(void)
+{
+#ifdef USE_LIBKC
+  return sasl_config_gen;
+#else
+  return 0;
+#endif
+}
+
+int sasl_local_started(void)
+{
+#ifdef USE_LIBKC
+  return sasl_local_initialized;
+#else
+  return 0;
+#endif
+}
+
+void sasl_local_config_changing(void)
+{
+#ifdef USE_LIBKC
+  int fd;
+
+  sasl_config_gen++;
+  if (!sasl_local_initialized)
+    return;
+  for (fd = HighestFd; fd >= 0; fd--) {
+    struct Client *cptr = LocalClientArray[fd];
+
+    if (!cptr || !cli_saslsession(cptr))
+      continue;
+    send_reply(cptr, ERR_SASLFAIL, ": Authentication settings changed, try again");
+    sasl_abort_from_kc(cptr);
+  }
+  authcache_clear();
+  sasl_client_refusals = 0;
+#endif
+}
+
 void sasl_health_check(void)
 {
 #ifdef USE_LIBKC
   if (!sasl_local_initialized || !feature_bool(FEAT_SASL_LOCAL))
     return;
-  kc_token_ensure(sasl_health_cb, NULL);
+  kc_token_ensure(sasl_health_cb, (void *)sasl_config_gen);
 #endif
 }

@@ -262,6 +262,25 @@ extern int sasl_local_available(void);
  */
 extern int sasl_local_init(void);
 
+/** Has sasl_local_init() succeeded?  (Not: is Keycloak reachable now,
+ * sasl_local_available().) */
+extern int sasl_local_started(void);
+
+/** The Keycloak settings are about to change (a rehash): what the local
+ * tier holds from the old ones goes.  Every local exchange in progress ends
+ * with 904, uncounted -- the client logs in again under the new settings,
+ * and an answer still on its way from the old Keycloak finds no exchange --
+ * and the login caches are emptied: a password the old realm accepted must
+ * not be answered from the cache for the new one.  The caller applies the
+ * new settings and then calls sasl_health_check(). */
+extern void sasl_local_config_changing(void);
+
+/** The Keycloak settings in use, as a number that each change of them
+ * (sasl_local_config_changing()) makes another: what an asynchronous
+ * request that is no SASL exchange (REGISTER's) compares, to tell an answer
+ * the old settings still owed. */
+extern uintptr_t sasl_local_config_generation(void);
+
 /** Periodic health check callback — call from a timer to probe Keycloak liveness. */
 extern void sasl_health_check(void);
 
