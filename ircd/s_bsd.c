@@ -1233,11 +1233,15 @@ void update_write(struct Client* cptr)
  * size, fragment or UTF-8 error, a receive buffer that took no more
  * data.  A fault is not an oper's verdict (user, 2026-10-27: bans end the
  * session, faults promote): a session primary's other device takes over,
- * or the session holds, as for a dead socket (bounce_forced_exit()).
+ * or the session holds, as for a dead socket (bounce_forced_exit()).  A
+ * flood closes a WebSocket with 1008 (policy violation) unless its own
+ * check set a closer status.
  * @return CPTR_KILLED, as exit_client() returns it for cptr itself. */
 static int exit_client_fault(struct Client *cptr, enum bounce_forced_exit why,
                              const char *comment)
 {
+  if (why == BOUNCE_FORCED_FLOOD && IsWebSocket(cptr))
+    websocket_set_close(cptr, 1008, comment);
   if (bounce_forced_exit(cptr, cptr, why, comment))
     return CPTR_KILLED; /* held: the ghost keeps the client, not the socket */
   return exit_client(cptr, cptr, &me, comment);
@@ -1989,10 +1993,8 @@ ssl_read_again:
           if (cli_ws_ctl_since(cptr) < CurrentTime)
             cli_ws_ctl_since(cptr) = CurrentTime;
           cli_ws_ctl_since(cptr) += WS_CONTROL_FLOOD_CHARGE;
-          if (cli_ws_ctl_since(cptr) - CurrentTime > WS_CONTROL_FLOOD_CEIL) {
-            websocket_set_close(cptr, 1008, "Excess Flood");
+          if (cli_ws_ctl_since(cptr) - CurrentTime > WS_CONTROL_FLOOD_CEIL)
             return exit_client_fault(cptr, BOUNCE_FORCED_FLOOD, "Excess Flood");
-          }
         }
 
         /* Handle control frames (always complete, can be interleaved) */
