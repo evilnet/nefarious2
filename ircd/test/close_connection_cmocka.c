@@ -288,6 +288,51 @@ static void test_unknown_server_sends_nothing(void **state)
   assert_closed(fd);
 }
 
+/* What the connection's one Close frame says, and whom a fault exits. */
+struct Client me;
+static int close_code, exits;
+void websocket_set_close(struct Client *cptr, int code, const char *reason)
+{
+  if (!close_code)
+    close_code = code;
+}
+int bounce_forced_exit(struct Client *cptr, struct Client *victim,
+                       enum bounce_forced_exit why, const char *comment)
+{
+  assert_int_equal(exits++, 0);
+  return 1;
+}
+int exit_client(struct Client *cptr, struct Client *victim,
+                struct Client *killer, const char *comment)
+{
+  fail_msg("held: not exited");
+  return 0;
+}
+
+/* A flood closes a WebSocket with 1008, unless the check that found it set
+ * a closer status (1009); another fault, and a plain socket, set none. */
+static void test_flood_closes_a_websocket_with_a_code(void **state)
+{
+  static const struct { enum bounce_forced_exit why; int ws, set, code; } c[] = {
+    { BOUNCE_FORCED_FLOOD, 1, 0, 1008 },
+    { BOUNCE_FORCED_FLOOD, 1, 1009, 1009 },
+    { BOUNCE_FORCED_FLOOD, 0, 0, 0 },
+    { BOUNCE_FORCED_BUFFER, 1, 0, 0 },
+  };
+  unsigned int i;
+
+  (void)state;
+  for (i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+    connect_client(STAT_USER, 0);
+    if (c[i].ws)
+      SetWebSocket(&client);
+    close_code = c[i].set;
+    exits = 0;
+    assert_int_equal(exit_client_fault(&client, c[i].why, "x"), CPTR_KILLED);
+    assert_int_equal(close_code, c[i].code);
+  }
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -298,6 +343,8 @@ int main(void)
     cmocka_unit_test_teardown(test_held_ghost_sends_nothing, teardown),
     cmocka_unit_test_teardown(test_server_link_sends_nothing, teardown),
     cmocka_unit_test_teardown(test_unknown_server_sends_nothing, teardown),
+    cmocka_unit_test_teardown(test_flood_closes_a_websocket_with_a_code,
+                              teardown),
   };
 
   return cmocka_run_group_tests_name("close_connection", tests, NULL, NULL);
