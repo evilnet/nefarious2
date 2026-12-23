@@ -439,7 +439,7 @@ ml_split_cmocka: $(ML_SPLIT_CMOCKA_OBJS)
 ml_notice_relay_cmocka.o: ${srcdir}/ml_notice_relay_cmocka.c ../m_batch.c ${srcdir}/ml_s2s_stubs.h
 	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_notice_relay_cmocka.c
 
-ML_NOTICE_RELAY_CMOCKA_OBJS = ml_notice_relay_cmocka.o ml_s2s_stubs.o \
+ML_NOTICE_RELAY_CMOCKA_OBJS = ml_notice_relay_cmocka.o ml_s2s_stubs.o test_stub.o \
 	../ircd_string.o ../ircd_snprintf.o ../ml_fallback.o ../ml_split.o
 ml_notice_relay_cmocka: $(ML_NOTICE_RELAY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_NOTICE_RELAY_CMOCKA_OBJS) $(CMOCKA_LIBS)
