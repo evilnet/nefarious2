@@ -3557,13 +3557,15 @@ static unsigned int compute_network_ml_max_lines(void)
 /** Global array of pending S2S multiline batches (indexed by server connection) */
 static struct S2SMultilineBatch *s2s_ml_batches[MAXCONNECTIONS];
 
-/** Find an S2S multiline batch by batch ID */
+/** Find a sender's S2S multiline batch.  The batch ID alone does not name
+ * it: users of two servers can have the same one. */
 static struct S2SMultilineBatch *
-find_s2s_multiline_batch(const char *batch_id)
+find_s2s_multiline_batch(const struct Client *sender, const char *batch_id)
 {
   int i;
   for (i = 0; i < MAXCONNECTIONS; i++) {
-    if (s2s_ml_batches[i] && strcmp(s2s_ml_batches[i]->batch_id, batch_id) == 0)
+    if (s2s_ml_batches[i] && s2s_ml_batches[i]->sender == sender
+        && strcmp(s2s_ml_batches[i]->batch_id, batch_id) == 0)
       return s2s_ml_batches[i];
   }
   return NULL;
@@ -4319,8 +4321,8 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
   /* A start line opens the batch here first (a reused reference frees
    * the old one), so a channel batch's relay route is fixed before the
    * start line goes anywhere; every later line looks the batch up. */
+  batch = find_s2s_multiline_batch(sptr, batch_ref);
   if (is_start) {
-    batch = find_s2s_multiline_batch(batch_ref);
     if (batch) {
       /* Batch ID collision - clear old one */
       free_s2s_multiline_batch(batch);
@@ -4378,8 +4380,7 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
         }
       }
     }
-  } else
-    batch = find_s2s_multiline_batch(batch_ref);
+  }
 
   /* Propagate ML tokens only to multiline-capable servers.
    * Legacy servers don't understand the ML token and silently drop it.

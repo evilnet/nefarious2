@@ -176,6 +176,7 @@ CMOCKA_TESTPROGS = \
 	md_batch_fail_cmocka \
 	md_receive_cmocka \
 	md_clear_cmocka \
+	ml_same_ref_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -351,6 +352,7 @@ DEP_SRC = \
 	md_batch_fail_cmocka.c \
 	md_receive_cmocka.c \
 	md_clear_cmocka.c \
+	ml_same_ref_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
@@ -1860,6 +1862,18 @@ md_nostore_memory_cmocka.o: ${srcdir}/md_nostore_memory_cmocka.c ../metadata_syn
 
 md_nostore_memory_cmocka: $(MD_NOSTORE_MEMORY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_NOSTORE_MEMORY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_same_ref tests - a multiline batch from another server, while another
+# with the same reference is still open.  Includes ../m_batch.c, compiled
+# and linked as for ml_discard_cmocka; ml_s2s_stubs.c is the network
+# around it.
+ml_same_ref_cmocka.o: ${srcdir}/ml_same_ref_cmocka.c ../m_batch.c ${srcdir}/ml_s2s_stubs.h
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_same_ref_cmocka.c
+
+ML_SAME_REF_CMOCKA_OBJS = ml_same_ref_cmocka.o ml_s2s_stubs.o test_stub.o \
+	../ircd_string.o ../ircd_snprintf.o ../ml_fallback.o ../ml_split.o
+ml_same_ref_cmocka: $(ML_SAME_REF_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_SAME_REF_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # md_receive tests - the stamped account receiver (ms_metadata_stamped())
 # against a peer's clock: a row up to twice the forward bound ahead is
