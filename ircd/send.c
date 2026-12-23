@@ -5952,8 +5952,9 @@ void send_netjoin_batch_start(struct Client *server, struct Client *uplink)
 }
 
 /**
- * End a netjoin batch when END_OF_BURST is received.
- * @param[in] server Server that finished bursting.
+ * End a netjoin batch when END_OF_BURST is received, or when the server
+ * leaves before it.
+ * @param[in] server Server that finished bursting, or is leaving.
  */
 void send_netjoin_batch_end(struct Client *server)
 {
@@ -5970,8 +5971,9 @@ void send_netjoin_batch_end(struct Client *server)
   if (!batch_id || !*batch_id)
     return;
 
-  /* Clear active network batch */
-  set_active_network_batch(NULL);
+  /* Not when a batch opened since (another burst's, a split's) is active */
+  if (0 == strcmp(active_network_batch_id, batch_id))
+    set_active_network_batch(NULL);
 
   /* Send batch end to each connection that has batch capability */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr)) {
