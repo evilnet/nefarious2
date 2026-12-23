@@ -596,12 +596,14 @@ static void test_presence_remote_close_union(void **state)
   presence_purge_session(anchor);
 
   /* Base closed interval. */
-  presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(100), t + SEC(200));
+  assert_int_equal(presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(100),
+                                        t + SEC(200)), 1);
   assert_true(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(150)));
   assert_false(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(250)));
 
   /* Overlapping close extends the same window (union, not append). */
-  presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(150), t + SEC(300));
+  assert_int_equal(presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(150),
+                                        t + SEC(300)), 1);
   assert_true(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(250)));
   assert_false(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(350)));
 
@@ -611,12 +613,14 @@ static void test_presence_remote_close_union(void **state)
   assert_false(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(400)));
 
   /* Out-of-order EARLIER window still lands. */
-  presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(10), t + SEC(40));
+  assert_int_equal(presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(10),
+                                        t + SEC(40)), 1);
   assert_true(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(20)));
   assert_false(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(60)));
 
-  /* Duplicate apply is idempotent (no visibility change). */
-  presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(10), t + SEC(40));
+  /* Duplicate apply is idempotent, and says so. */
+  assert_int_equal(presence_apply_close(anchor, 1, TEST_CHANNEL, t + SEC(10),
+                                        t + SEC(40)), 0);
   assert_true(presence_was_present(anchor, 1, TEST_CHANNEL, t + SEC(20)));
 
   /* Degenerate input (end < start) is clamped, not corrupting. */
