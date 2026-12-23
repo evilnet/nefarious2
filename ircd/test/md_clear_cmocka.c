@@ -16,6 +16,9 @@
  *    server kept it or not: with no store, and when the store refused
  *    it, a stamp is still all a floor is.  A CLEAR that raised nothing
  *    (a floor as high is already in force) sends none.
+ *  - The channel key history.limit is an oper's to write, as by HISTORY
+ *    SET LIMIT: a chanop's SET of it is refused, and a chanop's CLEAR
+ *    leaves it and, not clearing the whole channel, raises no floor.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections (as md_receive_cmocka does), with the
@@ -42,7 +45,7 @@
 #pragma GCC diagnostic pop
 
 /* ------------------------------------------------------------------ */
-/* The ircd around metadata_cmd_clear()                                */
+/* The ircd around metadata_cmd_clear() and metadata_cmd_set()         */
 /* ------------------------------------------------------------------ */
 
 time_t CurrentTime;
@@ -80,7 +83,7 @@ struct md_stamp metadata_floor_now(void)
 }
 
 /* What the CLEAR did, in order. */
-enum what { W_FLOOR = 1, W_DELETE, W_SEND };
+enum what { W_FLOOR = 1, W_DELETE, W_SEND, W_SET };
 struct event {
   enum what what;
   char key[METADATA_KEY_LEN];
@@ -187,6 +190,15 @@ int metadata_channel_merge(struct Channel *chptr, const char *key,
   return 1;
 }
 
+int metadata_channel_write(struct Channel *chptr, const char *key,
+                           const char *value, int vis, struct md_version *out)
+{
+  (void)chptr; (void)value; (void)vis;
+  memset(out, 0, sizeof(*out));
+  note(W_SET, key, NULL);
+  return 1;
+}
+
 /* The targets. */
 static struct Client user;
 static struct Connection user_con;
@@ -233,7 +245,8 @@ struct Membership *find_channel_member(struct Client *cptr, struct Channel *chpt
   return NULL;
 }
 
-/* The replies and the wire: nothing here reads them. */
+/* The replies and the wire: only the code of a FAIL is read. */
+static char refused[64];
 int send_batch_start(struct Client *to, const char *type)
 { (void)to; (void)type; return 0; }
 void send_batch_end(struct Client *to) { (void)to; }
@@ -243,13 +256,13 @@ void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description)
 {
   (void)to; (void)command; (void)context; (void)description;
-  fail_msg("the CLEAR failed: %s", code);
+  ircd_strncpy(refused, code, sizeof(refused));
 }
 void send_fail_ctx(struct Client *to, const char *command, const char *code,
                    const char *description, const char *ctx_pattern, ...)
 {
   (void)to; (void)command; (void)description; (void)ctx_pattern;
-  fail_msg("the CLEAR failed: %s", code);
+  ircd_strncpy(refused, code, sizeof(refused));
 }
 void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
                                      struct Client *butone, const char *chname,
@@ -281,6 +294,27 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 { (void)subsys; (void)severity; (void)flags; (void)fmt; }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
+
+/* What else a SET of a channel key asks. */
+struct MetadataEntry *metadata_get_channel(struct Channel *chptr, const char *key)
+{ (void)chptr; (void)key; return NULL; }
+int metadata_channel_get_version(struct Channel *chptr, const char *key,
+                                 struct md_version *out, char *value, size_t len)
+{ (void)chptr; (void)key; (void)out; (void)value; (void)len; return 1; }
+int metadata_key_counts(const char *key, int is_channel)
+{ (void)key; (void)is_channel; return 0; }
+int metadata_key_cap(enum md_holder who) { (void)who; return 20; }
+int metadata_count_channel(struct Channel *c) { (void)c; return 0; }
+int metadata_count_client(struct Client *c) { (void)c; return 0; }
+struct MetadataEntry *metadata_get_client(struct Client *c, const char *key)
+{ (void)c; (void)key; return NULL; }
+enum md_holder metadata_holder_of(const struct Client *c)
+{ (void)c; return MD_HOLDER_ACCOUNT; }
+int metadata_account_get(const char *a, const char *k, char *v)
+{ (void)a; (void)k; (void)v; return 1; }
+int metadata_account_count_keys(const char *a, int limit)
+{ (void)a; (void)limit; return 0; }
+int feature_int(enum Feature feat) { (void)feat; return 300; }
 
 /* ------------------------------------------------------------------ */
 
@@ -315,6 +349,7 @@ static int setup(void **state)
   floors_read = 0;
   have_store = 1;
   raise_rc = 1;
+  refused[0] = '\0';
   memset(&user, 0, sizeof(user));
   memset(&user_con, 0, sizeof(user_con));
   memset(&user_user, 0, sizeof(user_user));
@@ -352,6 +387,7 @@ static void clear(const char *target)
   parv[2] = sub;
   parv[3] = NULL;
   assert_int_equal(metadata_cmd_clear(&user, 3, parv), 0);
+  assert_string_equal(refused, "");
 }
 
 /* An account's CLEAR on a server whose HLC runs 50 s ahead of its wall
@@ -465,6 +501,58 @@ static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state
   assert_null(event_of(W_SEND, NULL));
 }
 
+/** METADATA #chan SET @a key, with a value, and without one (a delete).
+ * Whether both were @a allowed: else both are refused and nothing is
+ * written. */
+static void set(const char *key, int allowed)
+{
+  char cmd[] = "METADATA", target[] = "#chan", sub[] = "SET", vis[] = "*";
+  char k[METADATA_KEY_LEN], v[] = "50";
+  char *parv[7] = { cmd, target, sub, k, vis, v, NULL };
+  int parc;
+
+  ircd_strncpy(k, key, sizeof(k));
+  for (parc = 6; parc >= 4; parc -= 2) {
+    nevents = 0;
+    refused[0] = '\0';
+    parv[parc] = NULL;
+    assert_int_equal(metadata_cmd_set(&user, parc, parv), 0);
+    assert_string_equal(refused, allowed ? "" : "KEY_NO_PERMISSION");
+    assert_int_equal(event_of(W_SET, key) != NULL, allowed);
+  }
+}
+
+/* The user is a chanop throughout. */
+static void the_history_limit_is_set_by_an_oper(void **state)
+{
+  (void)state;
+  set("history.limit", 0);
+  set("HISTORY.Limit", 0);
+  set("history.quota", 1);
+  SetOper(&user);
+  set("history.limit", 1);
+  ClearOper(&user);
+  SetLocOp(&user);
+  set("history.limit", 1);
+}
+
+static void a_chanops_clear_leaves_the_history_limit(void **state)
+{
+  (void)state;
+  chan->metadata = row(row(NULL, "history.quota", wall_ms - 1000, 0),
+                       "history.limit", wall_ms - 1000, 0);
+  clear("#chan");
+  assert_non_null(event_of(W_DELETE, "history.quota"));
+  assert_null(event_of(W_DELETE, "history.limit"));
+  assert_null(event_of(W_FLOOR, NULL));
+
+  nevents = 0;
+  SetOper(&user);
+  clear("#chan");
+  assert_non_null(event_of(W_DELETE, "history.limit"));
+  assert_non_null(event_of(W_FLOOR, NULL));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -477,6 +565,10 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_floor_is_still_sent_and_one_not_raised_is_not,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(the_history_limit_is_set_by_an_oper,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_chanops_clear_leaves_the_history_limit,
                                     setup, teardown),
   };
 
