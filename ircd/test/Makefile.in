@@ -173,6 +173,7 @@ CMOCKA_TESTPROGS = \
 	gitsync_sched_cmocka \
 	send_label_cmocka \
 	ml_discard_cmocka \
+	ml_legacy_relay_cmocka \
 	md_batch_fail_cmocka \
 	md_receive_cmocka \
 	md_clear_cmocka \
@@ -348,6 +349,7 @@ DEP_SRC = \
 	gitsync_sched_cmocka.c \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
+	ml_legacy_relay_cmocka.c \
 	md_batch_fail_cmocka.c \
 	md_receive_cmocka.c \
 	md_clear_cmocka.c \
@@ -1818,6 +1820,17 @@ ml_discard_cmocka.o: ${srcdir}/ml_discard_cmocka.c ../m_batch.c
 ML_DISCARD_CMOCKA_OBJS = ml_discard_cmocka.o ../ircd_string.o ../ircd_snprintf.o batch_meter_parse.o
 ml_discard_cmocka: $(ML_DISCARD_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_DISCARD_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_legacy_relay tests - a multiline batch from another server, passed on
+# to a link without multiline.  Includes ../m_batch.c, compiled and linked
+# as for ml_discard_cmocka; ml_s2s_stubs.c is the network around it.
+ml_legacy_relay_cmocka.o: ${srcdir}/ml_legacy_relay_cmocka.c ../m_batch.c ${srcdir}/ml_s2s_stubs.h
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_legacy_relay_cmocka.c
+
+ML_LEGACY_RELAY_CMOCKA_OBJS = ml_legacy_relay_cmocka.o ml_s2s_stubs.o \
+	../ircd_string.o ../ircd_snprintf.o ../ml_fallback.o ../ml_split.o
+ml_legacy_relay_cmocka: $(ML_LEGACY_RELAY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_LEGACY_RELAY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # md_batch_fail tests - a client metadata batch that is not applied: the
 # whole-batch failures, the line and byte limits (tested before a line is
