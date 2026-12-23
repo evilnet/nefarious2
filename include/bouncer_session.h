@@ -1588,8 +1588,9 @@ extern enum bounce_end_route bounce_member_end_route(struct BouncerSession *sess
 
 /** Force-destroy a session because its primary was network-KILLed
  * (invariant #12: KILL ends the whole session).  Exits every alias
- * with the provided comment, broadcasts BX X for peer cleanup, then
- * calls bounce_destroy.
+ * with the provided comment, broadcasts BS X for peer cleanup, then
+ * calls bounce_destroy.  Every other record that names the same primary
+ * (left by a split) ends with it.
  *
  * Used by m_kill.c to plug the FLAG_KILLED gap for local-cptr-local-
  * victim KILLs, where m_kill skips FLAG_KILLED so the existing
@@ -1604,6 +1605,11 @@ extern enum bounce_end_route bounce_member_end_route(struct BouncerSession *sess
  */
 extern void bounce_kill_session(struct BouncerSession *session,
                                 const char *comment);
+
+/** End a held session whose Keycloak account was replaced, and its ghost:
+ * this record alone.  Another record that names the ghost can have devices
+ * in use, and goes on with one of them as at any exit of the ghost. */
+extern void bounce_end_replaced_session(struct BouncerSession *session);
 
 /** Before a KILL of @a victim by @a killer, the client whose KILL line is
  * being handled: when @a killer is a device of ours in the session whose

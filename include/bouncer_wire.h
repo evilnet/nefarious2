@@ -937,7 +937,8 @@ enum bounce_device_kill {
 /** What a KILL of a device does to its session's primary here.
  *
  * @param[in] primary_ours    The device's primary is a user of ours (live
- *                            or a held ghost).
+ *                            or a held ghost), and the device is in its
+ *                            session, not left from one that ended.
  * @param[in] primary_leaving That primary is already leaving: FLAG_KILLED,
  *                            or mid-exit (FLAG_CLOSING).
  */

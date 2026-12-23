@@ -514,25 +514,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
      * dispatched from exit_client below — see the IsBouncerHold check
      * there mirroring the IsBouncerAlias one. */
     if (IsBouncerHold(bcptr)) {
-      /* Invariant #12 (extended for held ghosts): a network KILL that
-       * lands on a held ghost must destroy the entire bouncer session
-       * record, not just the Client.  Without this, S2S-relayed /KILLs
-       * (where do_kill's local hook at m_kill.c:168 was skipped because
-       * !IsServer(cptr) was false) leave the session orphaned in
-       * HOLDING state with hs_client=NULL — every subsequent reconnect
-       * fires bounce_auto_resume's "HELD remote alias unavailable" log
-       * and falls through, with the held session unrescuable until
-       * hold-expiry.  Drive the destroy at the universal exit point so
-       * future KILL paths can't miss it.  The local-cptr-local-victim
-       * hook at m_kill.c:168 is subsumed by this (kept harmless — its
-       * pre-emptive bounce_kill_session leaves hs_client=NULL and the
-       * FLAG_KILLED gate below sees the session already gone via
-       * bounce_get_session returning NULL).
-       *
-       * Gating on FLAG_KILLED keeps clean-exit paths (hold expiry
-       * timer, BX H teardown, BX R yield) on their existing session
-       * lifecycle — only NETWORK KILL of a held ghost destroys the
-       * record. */
+      /* Invariant #12: a network KILL of a held ghost ends its session
+       * (do_kill() did already, for one of ours KILLed by one of ours).
+       * The bouncer's own ghost exits carry no FLAG_KILLED and leave the
+       * record to their callers. */
       if (HasFlag(bcptr, FLAG_KILLED)) {
         struct BouncerSession *bsess = bounce_get_session(bcptr);
         if (bsess && bsess->hs_client == bcptr)
@@ -758,35 +743,16 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
   if (IsUser(bcptr) && IsAccount(bcptr)) {
     struct BouncerSession *bsess = bounce_get_session(bcptr);
     if (bsess && bsess->hs_client == bcptr) {
-      if (bsess->hs_state == BOUNCE_HOLDING) {
+      if (HasFlag(bcptr, FLAG_KILLED)) {
+        /* A network KILL ends the entire session, live or held (invariant
+         * #12), whatever devices it has: KILL is an oper assertion of
+         * "off the network", not just for the connection that received it. */
+        bounce_kill_session(bsess, comment);
+      } else if (bsess->hs_state == BOUNCE_HOLDING) {
         if (t_active(&bsess->hs_hold_timer))
           timer_del(&bsess->hs_hold_timer);
-        if (HasFlag(bcptr, FLAG_KILLED)) {
-          /* KILL of held ghost: per design intent invariant #12, network
-           * KILL ends the entire session.  Aliases on other servers do
-           * not survive a KILL of the held ghost — KILL is an oper
-           * assertion of "off the network" and applies to the whole
-           * session, not just the connection that received the KILL.
-           * Mirrors the ACTIVE-killed branch below. */
-          Debug((DEBUG_INFO, "Bouncer: destroy@exit-holding-killed sess=%s "
-                 "client=%s aliases=%d",
-                 bsess->hs_sessid, cli_name(bcptr), bsess->hs_alias_count));
-          bsess->hs_client = NULL;
-          if (bsess->hs_alias_count > 0) {
-            int i;
-            for (i = bsess->hs_alias_count - 1; i >= 0; i--) {
-              struct Client *alias = findNUser(bsess->hs_aliases[i].ba_numeric);
-              /* Only aliases, and never the client being exited here: a
-               * roster entry that names it would exit it twice. */
-              if (alias && alias != bcptr && IsBouncerAlias(alias))
-                exit_client(alias, alias, &me,
-                            comment && *comment ? comment : "Session killed");
-            }
-          }
-          bounce_broadcast(bsess, 'X', NULL);
-          bounce_destroy(bsess);
-        } else if (bounce_session_has_live_alias(bsess)
-                   && bounce_promote_alias(bsess, 0) == 0) {
+        if (bounce_session_has_live_alias(bsess)
+            && bounce_promote_alias(bsess, 0) == 0) {
           /* Ghost exited via a clean path while a live device of its own
            * copy remains: promoted before we lose the ghost reference --
            * promote needs hs_client to remove the ghost from channels
@@ -808,25 +774,7 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
         }
       } else if (bsess->hs_state == BOUNCE_ACTIVE) {
         bsess->hs_client = NULL;
-        if (HasFlag(bcptr, FLAG_KILLED)) {
-          /* KILL: force-destroy session regardless of aliases */
-          Debug((DEBUG_INFO, "Bouncer: destroy@exit-active-killed sess=%s "
-                 "client=%s aliases=%d",
-                 bsess->hs_sessid, cli_name(bcptr), bsess->hs_alias_count));
-          if (bsess->hs_alias_count > 0) {
-            int i;
-            for (i = bsess->hs_alias_count - 1; i >= 0; i--) {
-              struct Client *alias = findNUser(bsess->hs_aliases[i].ba_numeric);
-              /* Only aliases, and never the client being exited here: a
-               * roster entry that names it would exit it twice. */
-              if (alias && alias != bcptr && IsBouncerAlias(alias))
-                exit_client(alias, alias, &me,
-                            comment && *comment ? comment : "Session killed");
-            }
-          }
-          bounce_broadcast(bsess, 'X', NULL);
-          bounce_destroy(bsess);
-        } else if (MyUser(bcptr) && bounce_enabled_for(bcptr)
+        if (MyUser(bcptr) && bounce_enabled_for(bcptr)
             && bsess->hs_alias_count == 0) {
           /* Local client, no aliases — session is orphaned, destroy it */
           Debug((DEBUG_INFO, "Bouncer: destroy@exit-active-orphan sess=%s "

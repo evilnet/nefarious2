@@ -178,25 +178,10 @@ static int do_kill(struct Client* cptr, struct Client* sptr,
 		  victim, "%C :%s %s", victim, feature_bool(FEAT_HIS_KILLWHO)
 		  ? feature_str(FEAT_HIS_SERVERNAME) : cli_name(sptr), msg);
 
-  /* Invariant #12 — network KILL ends the entire bouncer session.
-   *
-   * Split coverage by victim shape:
-   *   - IsBouncerHold victim: handled by the FLAG_KILLED gate in
-   *     exit_one_client's IsBouncerHold branch (see s_misc.c).
-   *     Covers BOTH local-cptr-local-victim and S2S-relayed kills.
-   *   - IsUser victim (live primary) with local-cptr-local-victim:
-   *     no FLAG_KILLED is set (do_kill at line 134-144 above skipped
-   *     it because no S2S relay was needed), so exit_one_client can't
-   *     tell this exit is a KILL — fire the session destroy here.
-   *
-   * The S2S-relayed case for live primaries is covered by the same
-   * FLAG_KILLED-gated cleanup in exit_one_client (which DOES destroy
-   * the session for IsUser when FLAG_KILLED is set — that's been
-   * correct since invariant #12 was introduced).
-   *
-   * bounce_kill_session clears hs_client so the upcoming
-   * exit_one_client pass sees the session as already unanchored and
-   * skips its own bouncer branch cleanly. */
+  /* Invariant #12: a KILL ends the whole bouncer session.  Where the KILL
+   * went to other servers the victim carries FLAG_KILLED and
+   * exit_one_client() ends it; a client of ours killed by one of ours does
+   * not, so the session ends here. */
   if (!IsServer(cptr) && MyConnect(victim)
       && (IsUser(victim) || IsBouncerHold(victim))
       && IsAccount(victim)) {
