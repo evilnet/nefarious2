@@ -63,9 +63,18 @@ int need_more_params(struct Client *cptr, const char *cmd) { return 0; }
 void sendto_opmask_butone(struct Client *one, unsigned int mask,
                           const char *pattern, ...) {}
 void add_isupport(const char *name) {}
-void add_isupport_i(const char *name, int value) {}
+static int relocate_token = -1;       /* RELOCATE's value; -1: not there */
+void add_isupport_i(const char *name, int value)
+{
+  if (!strcmp(name, "RELOCATE"))
+    relocate_token = value;
+}
 void add_isupport_s(const char *name, const char *value) {}
-void del_isupport(const char *name) {}
+void del_isupport(const char *name)
+{
+  if (!strcmp(name, "RELOCATE"))
+    relocate_token = -1;
+}
 void send_isupport_update(void) {}
 int authtoken_service_count(void) { return 0; }
 void bounce_dirty_persist_restart_timer(void) {}
@@ -240,6 +249,68 @@ static void webpush_manage_follows_both_switches(void **state)
                       "-draft/webpush -evilnet.github.io/webpush-manage");
 }
 
+/** Read a configuration that sets booleans @a a and @a b (NULL: a line it
+ * does not have), and return the CAP NEW / DEL it sent. */
+static const char *load_conf(const char *a, const char *a_value,
+                             const char *b, const char *b_value)
+{
+  const char *fields[2];
+
+  cap_notes[0] = '\0';
+  feature_unmark();
+  if ((fields[0] = a)) {
+    fields[1] = a_value;
+    feature_set(NULL, fields, 2);
+  }
+  if ((fields[0] = b)) {
+    fields[1] = b_value;
+    feature_set(NULL, fields, 2);
+  }
+  feature_mark();
+  return cap_notes;
+}
+
+/** A capability two settings decide is judged when the whole configuration
+ * is read: one that is offered neither before nor after is not named,
+ * though the settings pass through a state that offers it. */
+static void a_reload_judges_both_switches_at_the_end(void **state)
+{
+  (void)state;
+
+  load_conf("RENAME", "FALSE", "RENAME_CONSENT", "TRUE");
+  assert_string_equal(load_conf(NULL, NULL, NULL, NULL),
+                      "+draft/channel-rename");
+  assert_string_equal(load_conf("RENAME_CONSENT", "TRUE", NULL, NULL),
+                      "+evilnet.github.io/channel-relocate");
+  assert_string_equal(load_conf(NULL, NULL, NULL, NULL),
+                      "-evilnet.github.io/channel-relocate");
+
+  load_conf("CAP_draft_webpush", "TRUE", "CAP_evilnet_webpush_manage",
+            "FALSE");
+  assert_string_equal(load_conf("CAP_evilnet_webpush_manage", "TRUE",
+                                NULL, NULL), "-draft/webpush");
+}
+
+/** The ISUPPORT token RELOCATE follows a runtime SET of each setting it
+ * reads. */
+static void relocate_token_follows_a_set(void **state)
+{
+  const char *grace[2] = { "RELOCATE_GRACE", "60" };
+  (void)state;
+
+  load_conf(NULL, NULL, NULL, NULL);
+  set_bool("RENAME_CONSENT", 1);
+  assert_int_equal(relocate_token, 900);
+  feature_set(NULL, grace, 2);
+  assert_int_equal(relocate_token, 60);
+  set_bool("RENAME", 0);
+  assert_int_equal(relocate_token, -1);
+  set_bool("RENAME", 1);
+  assert_int_equal(relocate_token, 60);
+  set_bool("RENAME_CONSENT", 0);
+  assert_int_equal(relocate_token, -1);
+}
+
 /** Subscriptions do not expire unless WEBPUSH_EXPIRE is configured: its
  * default is 0, which webpush_expired() and the sweep read as never. */
 static void webpush_expiry_is_off_unless_configured(void **state)
@@ -256,6 +327,8 @@ int main(void)
     cmocka_unit_test(same_value_notifies_nothing),
     cmocka_unit_test(other_setting_notifies_nothing),
     cmocka_unit_test(webpush_manage_follows_both_switches),
+    cmocka_unit_test(a_reload_judges_both_switches_at_the_end),
+    cmocka_unit_test(relocate_token_follows_a_set),
     cmocka_unit_test(webpush_expiry_is_off_unless_configured),
   };
 
