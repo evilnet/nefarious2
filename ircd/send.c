@@ -29,6 +29,7 @@
 #include "client.h"
 #include "hash.h"
 #include "ircd.h"
+#include "ircd_events.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_snprintf.h"
@@ -58,13 +59,35 @@ struct SLink *opsarray[32];     /* don't use highest bit unless you change
 static struct Connection *send_queues;
 char *GlobalForwards[256];
 
+/** Runs reap_dead_links() at the end of this pass of the event loop. */
+static struct Timer dead_link_timer;
+
+/** Exit every local client marked dead.  An exit can kill further links (its
+ * QUITs overflow another sendQ): that arms the timer again, for this pass.
+ * @param[in] ev Timer event.
+ */
+static void reap_dead_links(struct Event *ev)
+{
+  int i;
+
+  if (ev_type(ev) != ET_EXPIRE)
+    return;
+
+  for (i = 0; i <= HighestFd; i++) {
+    struct Client *cptr = LocalClientArray[i];
+
+    if (cptr && IsDead(cptr))
+      exit_client(cptr, cptr, &me, cli_info(cptr));
+  }
+}
+
 /*
  * dead_link
  *
  * An error has been detected. The link *must* be closed,
  * but *cannot* call ExitClient (m_bye) from here.
- * Instead, mark it with FLAG_DEADSOCKET. This should
- * generate ExitClient from the main loop.
+ * Instead, mark it with FLAG_DEADSOCKET and have
+ * reap_dead_links() exit it from the main loop.
  *
  * If 'notice' is not NULL, it is assumed to be a format
  * for a message to local opers. It can contain only one
@@ -76,13 +99,16 @@ char *GlobalForwards[256];
  */
 /** Mark a client as dead, even if they are not the current message source.
  * This is done by setting the DEADSOCKET flag on the user and letting the
- * main loop perform the actual exit logic.
+ * main loop perform the actual exit logic, in the same pass: a dead link
+ * sends nothing more, so its socket would raise a write event in every one.
  * @param[in,out] to Client being killed.
  * @param[in] notice Message for local opers.
  */
 static void dead_link(struct Client *to, char *notice)
 {
   SetFlag(to, FLAG_DEADSOCKET);
+  if (!t_onqueue(&dead_link_timer))
+    timer_add(&dead_link_timer, reap_dead_links, 0, TT_RELATIVE, 0);
   /*
    * If because of BUFFERPOOL problem then clean dbuf's now so that
    * notices don't hurt operators below.
