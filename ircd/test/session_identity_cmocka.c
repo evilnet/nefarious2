@@ -7150,6 +7150,44 @@ static void nothing_is_ended_over_a_dead_link(void **state)
   assert_int_equal(line_count(DEVICE_KILL), 0);
 }
 
+/** The paste URL a batch without multiline is shown with. */
+static char shown_url[PASTE_URL_MAX];
+void send_multiline_fallback(struct Client *sptr, struct Client *to,
+                             struct Client *acptr, const char *msgid,
+                             struct SLink *messages, int total_lines,
+                             int is_channel, struct Channel *chptr,
+                             const char *paste_url_str, const char *client_tags,
+                             int is_notice, uint64_t time_ms)
+{
+  ircd_strncpy(shown_url, paste_url_str ? paste_url_str : "", sizeof(shown_url));
+}
+
+int sendcmdto_stash_is_current(struct Client *cptr) { return 0; }
+struct Client *hSeekClient(const char *name, int TMask) { return NULL; }
+
+/** The paste URL another server ends a batch with is shown whole, however
+ * long that server's PASTE_URL_BASE. */
+static void a_long_paste_url_is_kept_whole(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *device = local_user("dave", 5, "xavier");
+  char url[401], to[6], from[6];
+  char *start[] = { "", "M", "+b1", to, from, "P", "erin", "", "", NULL };
+  char *end[] = { "", "M", "-b1", to, url, NULL };
+
+  (void)state;
+  make_device(session_of(dave), device, dave);
+  CapSet(cli_active(device), CAP_ECHOMSG);
+  strcpy(to, numeric_of(device));
+  strcpy(from, numeric_of(dave));
+  memset(url, 'u', sizeof(url) - 1);
+  url[sizeof(url) - 1] = '\0';
+
+  bounce_alias_multiline_echo(far, far, 9, start);
+  bounce_alias_multiline_echo(far, far, 5, end);
+  assert_string_equal(shown_url, url);
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -7354,6 +7392,7 @@ int main(void)
     T(the_merging_servers_bx_c_settles_the_pair),
     T(a_bx_c_convert_with_no_pair_retracts_the_face),
     T(the_yielding_servers_bx_x_settles_the_pair),
+    T(a_long_paste_url_is_kept_whole),
   };
 #undef T
 
