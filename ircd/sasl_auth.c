@@ -759,17 +759,11 @@ static const char *sasl_id_for(const char *login_as, const char *verified,
  * variants, unchanged from SASL step 7 (which a REGISTER's success reaches
  * too: sasl_register_login()).
  *
- * Under FEAT_EXTENDED_ACCOUNTS both types always carry the timestamp slot,
- * "0" when the login brings none (a local Keycloak login stamps none:
- * step 1): a stock server keeps the timestamp it last had for the user on
- * a line without one, where this server sets 0, and the two would then
- * disagree about the user.  That holds for a login ('R') as for a change
- * ('M'): the user may have been logged in before, and a stock server does
- * not clear the timestamp on a logout (AC U).  With the slot, every server
- * holds what was sent: master and the fork store atoi() of it, and X3
- * binds "account:0" without comparing a timestamp (handle_account(): only
- * a non-zero one is checked).  The line without EXTENDED_ACCOUNTS has no
- * logout to follow and keeps its short form.
+ * Under FEAT_EXTENDED_ACCOUNTS the timestamp slot is always sent, "0" when
+ * the login brings none (a local Keycloak login stamps none: step 1): a
+ * stock server keeps the timestamp it last had for the user on a line
+ * without one, a logout (AC U) in between or not, where this server sets
+ * 0.  X3 reads "0" as none.
  *
  * @param[in] cptr Client whose account just changed.
  * @param[in] type 'R' (register/first login) or 'M' (modify).

@@ -1469,24 +1469,9 @@ static const char *ac_line(struct Client *c, char type)
   return "";
 }
 
-/** What a stock server keeps as the user's timestamp after the parameters
- * \a ac of an AC line: ms_account() on master sets it when a fourth
- * parameter is there and leaves it alone when not, and AC U leaves it. */
-static long stock_ts_after(const char *ac, long had)
-{
-  char nick[32], type[8], account[64];
-  long ts;
-
-  return sscanf(ac, "%31s %7s %63s %ld", nick, type, account, &ts) == 4
-         ? ts : had;
-}
-
 /** An AC always carries the timestamp slot, "0" when the login brings
  * none: a stock server keeps the timestamp it had on a line without one,
- * where the fork sets 0 -- the two would hold different values for the
- * same user.  A change ('M') has the previous account's to leave behind; a
- * login ('R') may follow a logout, which a stock server does not clear the
- * timestamp on. */
+ * a logout in between or not, where the fork sets 0. */
 static void ac_change_carries_the_timestamp_slot(void **state)
 {
   struct Client *c = new_client(12, "xav", 1, REG_KEEPS);
@@ -1500,8 +1485,6 @@ static void ac_change_carries_the_timestamp_slot(void **state)
   cli_user(c)->kc_id[0] = '\0';
   assert_string_equal(ac_line(c, 'M'), "xav M yvonne 0");
   assert_string_equal(ac_line(c, 'R'), "xav R yvonne 0");
-  assert_int_equal(stock_ts_after(ac_line(c, 'M'), 1500000000), 0);
-  assert_int_equal(stock_ts_after(ac_line(c, 'R'), 1500000000), 0);
 
   cli_user(c)->acc_create = 1600000000;     /* X3's stamp, relayed */
   assert_string_equal(ac_line(c, 'M'), "xav M yvonne 1600000000");
