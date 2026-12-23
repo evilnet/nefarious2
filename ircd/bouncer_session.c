@@ -16910,6 +16910,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
 {
   struct Client *old_client;
   struct Client *new_client;
+  struct BouncerSession *cs;   /* whose noted crossed face the old one is */
   int face_ours = 0;   /* the line names our record's own primary as new */
   const char *old_numeric;
   const char *new_numeric;
@@ -16934,9 +16935,14 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   old_client = bx_find_user_strict(old_numeric);
   new_client = bx_find_user_strict(new_numeric);
 
+  /* A device kept here since its exit crossed its promote (BX X) is the
+   * noted face and the kept primary at once: read as the face. */
+  cs = crossed_record_for(old_numeric);
+  if (cs && cs->hs_client == old_client)
+    old_client = NULL;
+
   if (!old_client || !new_client) {
     struct BouncerSession *os = NULL;
-    struct BouncerSession *cs = NULL;
 
     Debug((DEBUG_INFO, "BX P: client not found - old=%s new=%s",
            old_numeric, new_numeric));
@@ -16953,8 +16959,6 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
       if (os && os->hs_client != old_client)
         os = NULL;
     }
-    if (!old_client)
-      cs = crossed_record_for(old_numeric);
     /* The device's server's side of a promote that crossed its device's
      * exit (user, 2026-10-27: clean up and accept the loss). */
     switch (bounce_bxp_unknown_action(old_client != NULL, new_client != NULL,
@@ -19007,8 +19011,8 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
    * accept the loss): another device of the session's own copy takes
    * over -- now, while the face legacy links hold is still here to be
    * renumbered -- else the session ends, and the device leaves here as
-   * a session's end does.  Any other server leaves its record to that
-   * one. */
+   * a session's end does.  A server the two lines crossed at keeps the
+   * device until that one decides; any other leaves its record to it. */
   if (!was_alias) {
     struct BouncerSession *ps = bounce_get_session(target);
 
@@ -19032,7 +19036,10 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
                   member_end_name(ps->hs_end_note_how));
         noted = 0;
       }
-      switch (bounce_crossed_bxx_action(handed, active,
+      switch (bounce_crossed_bxx_action(handed,
+                                        ps->hs_renumbered_from[0]
+                                          && cli_from(target) == cptr,
+                                        active,
                                         session_own_alias_count(ps), noted)) {
       case BOUNCE_CROSSED_END_NOTED:
       {
@@ -19111,6 +19118,15 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
                                   "Bouncer session ended");
         SetFlag(target, FLAG_KILLED);
         exit_client(cptr, target, sptr, "Bouncer session ended");
+        goto forward;
+      case BOUNCE_CROSSED_KEEP:
+        log_write(LS_USER, L_INFO, 0, "BX X: %s removes %s (%s), the device "
+                  "a promote made the primary of %s's session %s: its exit "
+                  "crossed the promote; it stays until the session's holder "
+                  "decides", cli_name(sptr), target_numeric,
+                  cli_name(target), ps->hs_account, ps->hs_sessid);
+        /* Our legacy links know it under its own numeric. */
+        crossed_note(ps, target_numeric, target_numeric);
         goto forward;
       case BOUNCE_CROSSED_LEAVE:
         log_write(LS_USER, L_INFO, 0, "BX X: %s removes %s (%s), the primary "

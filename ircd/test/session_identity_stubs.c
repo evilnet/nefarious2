@@ -185,7 +185,6 @@ QUIET(fakelag_grant)
 QUIET(hRemClient)
 QUIET(client_input_wake)
 QUIET(send_reply)
-QUIET(sendrawto_one)
 
 /* A revive: the socket and the queues that move from the new connection
  * to the ghost, and what the new connection leaves behind. */

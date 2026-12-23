@@ -1943,19 +1943,20 @@ static void a_kept_session_is_announced_again_to_a_hold_mark_link(void **s)
   assert_false(bounce_bsx_keep_reannounces(0, 0));
 }
 
-/* bounce_crossed_bxx_action(handed_to_it, active, own_devices, noted) */
+/* bounce_crossed_bxx_action(handed_to_it, installed, active,
+ *                            own_devices, noted) */
 
 static void crossed_promote_another_device_takes_over(void **s)
 {
   (void)s;
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 1, 0), BOUNCE_CROSSED_PROMOTE);
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 3, 0), BOUNCE_CROSSED_PROMOTE);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 1, 0), BOUNCE_CROSSED_PROMOTE);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 3, 0), BOUNCE_CROSSED_PROMOTE);
 }
 
 static void crossed_promote_with_no_device_left_ends(void **s)
 {
   (void)s;
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 0, 0), BOUNCE_CROSSED_END);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 0, 0), BOUNCE_CROSSED_END);
 }
 
 static void crossed_promote_is_only_the_promoters(void **s)
@@ -1963,8 +1964,8 @@ static void crossed_promote_is_only_the_promoters(void **s)
   int n;
   (void)s;
   for (n = 0; n < 2; n++) {
-    assert_int_equal(bounce_crossed_bxx_action(0, 1, 0, n), BOUNCE_CROSSED_LEAVE);
-    assert_int_equal(bounce_crossed_bxx_action(0, 1, 2, n), BOUNCE_CROSSED_LEAVE);
+    assert_int_equal(bounce_crossed_bxx_action(0, 0, 1, 0, n), BOUNCE_CROSSED_LEAVE);
+    assert_int_equal(bounce_crossed_bxx_action(0, 0, 1, 2, n), BOUNCE_CROSSED_LEAVE);
   }
 }
 
@@ -1975,9 +1976,25 @@ static void crossed_promote_needs_an_active_record(void **s)
   /* A hand-off noted earlier, on a record that went held since: not the
    * promote whose BX X this is. */
   for (n = 0; n < 2; n++) {
-    assert_int_equal(bounce_crossed_bxx_action(1, 0, 0, n), BOUNCE_CROSSED_LEAVE);
-    assert_int_equal(bounce_crossed_bxx_action(1, 0, 2, n), BOUNCE_CROSSED_LEAVE);
+    assert_int_equal(bounce_crossed_bxx_action(1, 0, 0, 0, n), BOUNCE_CROSSED_LEAVE);
+    assert_int_equal(bounce_crossed_bxx_action(1, 0, 0, 2, n), BOUNCE_CROSSED_LEAVE);
   }
+}
+
+/* Between the promoter and the device's server: the device is kept for the
+ * promoter to decide, whatever devices are left here. */
+static void crossed_promote_seen_from_the_middle_keeps_the_device(void **s)
+{
+  int n;
+  (void)s;
+  for (n = 0; n < 2; n++) {
+    assert_int_equal(bounce_crossed_bxx_action(0, 1, 1, 0, n), BOUNCE_CROSSED_KEEP);
+    assert_int_equal(bounce_crossed_bxx_action(0, 1, 1, 2, n), BOUNCE_CROSSED_KEEP);
+    /* a held record is not the promote's any more */
+    assert_int_equal(bounce_crossed_bxx_action(0, 1, 0, 2, n), BOUNCE_CROSSED_LEAVE);
+  }
+  /* our own promote decides here, however the slot was filled before */
+  assert_int_equal(bounce_crossed_bxx_action(1, 1, 1, 1, 0), BOUNCE_CROSSED_PROMOTE);
 }
 
 /* W3 12c-4: an end returned to the device the promote handed the session
@@ -1985,9 +2002,9 @@ static void crossed_promote_needs_an_active_record(void **s)
 static void crossed_promote_noted_end_takes_precedence(void **s)
 {
   (void)s;
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 0, 1), BOUNCE_CROSSED_END_NOTED);
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 1, 1), BOUNCE_CROSSED_END_NOTED);
-  assert_int_equal(bounce_crossed_bxx_action(1, 1, 3, 1), BOUNCE_CROSSED_END_NOTED);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 0, 1), BOUNCE_CROSSED_END_NOTED);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 1, 1), BOUNCE_CROSSED_END_NOTED);
+  assert_int_equal(bounce_crossed_bxx_action(1, 0, 1, 3, 1), BOUNCE_CROSSED_END_NOTED);
 }
 
 /* bounce_bxp_unknown_action(old_known, new_known, old_is_lines_primary,
@@ -5384,6 +5401,7 @@ int main(void)
     cmocka_unit_test(crossed_promote_with_no_device_left_ends),
     cmocka_unit_test(crossed_promote_is_only_the_promoters),
     cmocka_unit_test(crossed_promote_needs_an_active_record),
+    cmocka_unit_test(crossed_promote_seen_from_the_middle_keeps_the_device),
     cmocka_unit_test(crossed_promote_noted_end_takes_precedence),
     cmocka_unit_test(bxp_to_a_departed_device_keeps_the_old_face),
     cmocka_unit_test(bxp_keeps_only_the_lines_own_recorded_face),
