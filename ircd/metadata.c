@@ -588,6 +588,7 @@ struct trim_row {
   struct md_stamp st;
   char key[160];   /* as the walks below: a draft/persistence/ key is longer
                     * than METADATA_KEY_LEN */
+  size_t klen;
 };
 
 /** qsort: newest first; records of one stamp (a wipe's) in key order, so
@@ -614,21 +615,20 @@ static void metadata_tombstones_trim(const char *account)
   int max = metadata_key_ceiling(IsChannelName(account) ? MD_HOLDER_CHANNEL
                                                         : MD_HOLDER_ACCOUNT);
   int left = 2 * max + METADATA_TRIM_VISIT;
-  struct trim_row *rows;
+  struct trim_row *rows = NULL;
   struct db_iter *it;
   struct db_writebatch *wb;
-  int count = 0, rc;
+  int count = 0, size = 0, rc;
 
   if (prefixlen < 0)
     return;
   it = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
   if (!it)
     return;
-  rows = (struct trim_row *)MyMalloc(left * sizeof(*rows));
   for (rc = db_iter_seek(it, keybuf, (size_t)prefixlen);
        rc == DB_OK && db_iter_valid(it) && left-- > 0;
        rc = db_iter_next(it)) {
-    struct trim_row *row = &rows[count];
+    struct trim_row *row;
     size_t klen, vlen;
     const char *kbuf = (const char *)db_iter_key(it, &klen);
     const char *vbuf = (const char *)db_iter_value(it, &vlen);
@@ -639,6 +639,12 @@ static void metadata_tombstones_trim(const char *account)
     klen -= prefixlen;
     if (klen >= sizeof(row->key))
       continue;
+    if (count == size) {
+      size = size ? 2 * size : 64;
+      rows = (struct trim_row *)MyRealloc(rows, size * sizeof(*rows));
+    }
+    row = &rows[count];
+    row->klen = klen;
     memcpy(row->key, kbuf + prefixlen, klen);
     row->key[klen] = '\0';
     /* The CLEAR floor is no key's record: it stays. */
@@ -653,10 +659,9 @@ static void metadata_tombstones_trim(const char *account)
   if (count > max && (wb = db_writebatch_new(metadata_db_env))) {
     qsort(rows, count, sizeof(*rows), trim_row_cmp);
     while (count-- > max) {
-      int keylen = build_lmdb_key(keybuf, sizeof(keybuf), account,
-                                  rows[count].key);
-
-      db_writebatch_del(wb, metadata_clock_cf, keybuf, (size_t)keylen);
+      memcpy(keybuf + prefixlen, rows[count].key, rows[count].klen);
+      db_writebatch_del(wb, metadata_clock_cf, keybuf,
+                        prefixlen + rows[count].klen);
     }
     db_writebatch_commit(wb, /*sync_durably=*/0);
     db_writebatch_destroy(wb);

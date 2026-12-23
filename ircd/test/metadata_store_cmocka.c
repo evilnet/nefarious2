@@ -2209,7 +2209,8 @@ static void live_keys_do_not_hide_the_tombstones(void **state)
 static void a_wipes_tombstones_are_bounded(void **state)
 {
   struct db_cf *clock = cf_named("metadata_clock");
-  char key[16];
+  struct md_version v;
+  char key[16], valbuf[METADATA_VALUE_LEN];
   int i, k;
 
   (void)state;
@@ -2223,6 +2224,11 @@ static void a_wipes_tombstones_are_bounded(void **state)
     assert_int_equal(metadata_account_clear("ivy"), 0);
   }
   assert_int_equal(fake_db_rows(clock), 80);
+  /* Of the oldest wipe left, four of one stamp: the first in key order. */
+  assert_int_equal(metadata_account_get_version("ivy", "k5-11", &v, valbuf,
+                                                sizeof(valbuf)), 0);
+  assert_int_equal(metadata_account_get_version("ivy", "k5-12", &v, valbuf,
+                                                sizeof(valbuf)), 1);
 }
 
 /* ------------------------------------------------------------------ */
