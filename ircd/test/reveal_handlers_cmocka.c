@@ -227,6 +227,7 @@ int feature_int(enum Feature feat)
   case FEAT_MAXBANS:   return 50;
   case FEAT_AVBANLEN:  return 100;
   case FEAT_NICKLEN:   return 30;
+  case FEAT_NICKDELAY: return 30;
   default:             return 0;
   }
 }
@@ -1160,6 +1161,26 @@ static void nick_row_only_where_the_member_was_seen(void **state)
   assert_int_equal(nrows, 1);
   nick_line = line_with("before!", " NICK :after", 0);
   assert_string_equal(rows[0].msgid, id_of(nick_line));
+}
+
+/** A user inside NICKDELAY is refused a nick change of its own, but not one
+ * services force: every other server has made it. */
+static void a_forced_nick_is_not_held_to_nickdelay(void **state)
+{
+  char oldnick[] = "before", newnick[] = "after";
+  char *parv[] = { oldnick, newnick, NULL };
+
+  user_init(&actor, &me, "before", "AAB");
+  seen_in_v_hidden_in_h(&actor);
+  cli_nextnick(&actor.cli) = CurrentTime + 100;
+
+  set_nick_name(&actor.cli, &actor.cli, newnick, 2, parv, 0);
+  sendcmdto_reset_s2s_overrides();
+  assert_string_equal(cli_name(&actor.cli), "before");
+
+  set_nick_name(&actor.cli, &actor.cli, newnick, 2, parv, 1);
+  sendcmdto_reset_s2s_overrides();
+  assert_string_equal(cli_name(&actor.cli), "after");
 }
 
 /** Another server's user changes nick, its line tagged: the same -- the
@@ -3500,6 +3521,7 @@ int main(void)
     cmocka_unit_test_setup(member_event_rows_skip_hidden_and_zombie, setup),
     cmocka_unit_test_setup(quit_row_only_where_the_member_was_seen, setup),
     cmocka_unit_test_setup(nick_row_only_where_the_member_was_seen, setup),
+    cmocka_unit_test_setup(a_forced_nick_is_not_held_to_nickdelay, setup),
     cmocka_unit_test_setup(remote_nick_row_only_where_the_member_was_seen, setup),
     cmocka_unit_test_setup(kick_of_a_hidden_member_tells_its_device, setup),
     cmocka_unit_test_setup(relayed_kick_of_a_hidden_member_tells_its_device, setup),

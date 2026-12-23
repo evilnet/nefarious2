@@ -1799,9 +1799,12 @@ int set_nick_name_device(struct Client* cptr, struct Client* sptr,
        * cptr can be the incoming server link rather than the user when
        * an alias-source NICK was rewritten to its local primary (see
        * m_nick.c:401), or under SVSNICK / oper-forced rename paths.
+       *
+       * Not for SVSNICK: every other server has applied it.
        */
-      if (nick_delay_refuses(&cli_nextnick(sptr), CurrentTime,
-                             feature_int(FEAT_NICKDELAY))) {
+      if (!svsnick
+          && nick_delay_refuses(&cli_nextnick(sptr), CurrentTime,
+                                feature_int(FEAT_NICKDELAY))) {
         if (!device || NICK_REFUSAL_TELLS_PRIMARY) {
           send_reply(sptr, ERR_NICKTOOFAST, parv[1],
                      cli_nextnick(sptr) - CurrentTime);
