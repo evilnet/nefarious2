@@ -2456,6 +2456,19 @@ void bounce_walk_sessions(void (*cb)(struct BouncerSession *, void *),
   }
 }
 
+/** Take entry @a i off @a s's roster.  Its activity stays the session's:
+ * last_present and the WHOIS idle do not go back when a device leaves. */
+static void roster_remove(struct BouncerSession *s, int i)
+{
+  s->hs_last_active =
+      (time_t)bounce_la_merge((long)s->hs_last_active,
+                              (long)s->hs_aliases[i].ba_last_active,
+                              (long)CurrentTime);
+  s->hs_alias_count--;
+  memmove(&s->hs_aliases[i], &s->hs_aliases[i + 1],
+          (s->hs_alias_count - i) * sizeof(struct BounceAlias));
+}
+
 /** Prune alias entries whose ba_numeric no longer resolves to a Client.
  *
  * Stale alias entries accumulate when:
@@ -2492,11 +2505,7 @@ void bounce_prune_stale_aliases(void)
                    s->hs_aliases[i].ba_numeric,
                    s->hs_aliases[i].ba_server,
                    s->hs_account, s->hs_sessid));
-            if (i < s->hs_alias_count - 1)
-              memmove(&s->hs_aliases[i], &s->hs_aliases[i + 1],
-                      (s->hs_alias_count - 1 - i)
-                      * sizeof(struct BounceAlias));
-            s->hs_alias_count--;
+            roster_remove(s, i);
             /* don't advance i — shifted entry now at i */
           } else {
             i++;
@@ -2661,10 +2670,7 @@ static int session_roster_drop(struct BouncerSession *s, struct Client *c,
     return 0;
   for (k = 0; k < s->hs_alias_count; ) {
     if (findNUser(s->hs_aliases[k].ba_numeric) == c) {
-      if (k < s->hs_alias_count - 1)
-        memmove(&s->hs_aliases[k], &s->hs_aliases[k + 1],
-                (s->hs_alias_count - 1 - k) * sizeof(struct BounceAlias));
-      s->hs_alias_count--;
+      roster_remove(s, k);
       dropped = 1;
     } else {
       k++;
@@ -10387,11 +10393,7 @@ void bounce_prepare_squit_promotions(struct Client *server)
       while (j < session->hs_alias_count) {
         if (bounce_server_behind(FindNServer(session->hs_aliases[j].ba_server),
                                  server)) {
-          /* Shift remaining entries down */
-          if (j < session->hs_alias_count - 1)
-            memmove(&session->hs_aliases[j], &session->hs_aliases[j + 1],
-                    (session->hs_alias_count - 1 - j) * sizeof(struct BounceAlias));
-          session->hs_alias_count--;
+          roster_remove(session, j);
           /* Don't increment j — shifted entry now at j */
         } else {
           j++;
@@ -12548,8 +12550,7 @@ static void bounce_announce_alias(struct BouncerSession *session,
    * no activity, so a receiver that already holds the device below this
    * time is raised to it.  A receiver that did not know the device filed
    * it at its own session clock and keeps that when it is later (the
-   * merge only raises): its roster clock can then be ahead of ours.  Only
-   * the promote ranking reads it; WHOIS idle and last_present do not. */
+   * merge only raises): its roster clock can then be ahead of ours. */
   if (cli_user(alias))
     bounce_emit_last_active(alias_full,
                             (time_t)bounce_la_clamp((long)cli_user(alias)->last,
@@ -18146,10 +18147,8 @@ static int bxc_mirror_primary_channels(struct Client *alias,
  * once more what only it keeps current:
  *
  * - its clock (BX U <primary> :la=), so the device's server and every
- *   other copy -- which never heard its activity while it had no device
- *   (ordinary activity of a primary with no device is not sent) -- hold
- *   the same last_present from this attach on.  A restatement at the
- *   attach, not replication of ordinary activity.  A held ghost too
+ *   other copy -- told of its activity once per quiet period only -- hold
+ *   the same last_present from this attach on.  A held ghost too
  *   (bounce_attach_restates_primary()): the session move that follows
  *   does not always promote, and when it does, this line names the
  *   ghost and the receivers only raise the same clock one line before
@@ -18908,11 +18907,7 @@ void bounce_alias_untrack(struct Client *alias)
   for (session = as->as_sessions; session; session = session->hs_anext) {
     for (i = 0; i < session->hs_alias_count; i++) {
       if (0 == strcmp(session->hs_aliases[i].ba_numeric, full_numeric)) {
-        /* Shift remaining entries down */
-        if (i < session->hs_alias_count - 1)
-          memmove(&session->hs_aliases[i], &session->hs_aliases[i + 1],
-                  (session->hs_alias_count - 1 - i) * sizeof(struct BounceAlias));
-        session->hs_alias_count--;
+        roster_remove(session, i);
         /* Persist the updated (shrunk) roster.  Alias is no longer
          * tracked; on next restart the session won't expect it. */
         bounce_db_put(session);
@@ -21731,7 +21726,7 @@ static void record_activity(struct Client *from, int forced)
            * session idle, webpush attention) reads the replicated
            * value; before this it was frozen at link-burst time. */
           if (MyConnect(from)
-              && bounce_activity_emit_due(forced, 1, (long)CurrentTime,
+              && bounce_activity_emit_due(forced, (long)CurrentTime,
                                           (long)sess->hs_aliases[i].ba_last_active_emitted,
                                           (long)bounce_activity_quiet(cli_user(from)->account))) {
             sess->hs_aliases[i].ba_last_active_emitted = CurrentTime;
@@ -21747,13 +21742,10 @@ static void record_activity(struct Client *from, int forced)
     for (sess = as->as_sessions; sess; sess = sess->hs_anext) {
       if (sess->hs_client == from) {
         sess->hs_last_active = CurrentTime;
-        /* Same transition rule as aliases; only worth a line when the
-         * session has other connections whose servers may read it --
-         * unless forced (a withheld connect's comeback: the other
-         * servers' last_present reads this clock). */
+        /* Same transition rule as aliases, with devices or without: the
+         * other servers' last_present reads this clock. */
         if (MyConnect(from) && cli_user(from) && cli_user(from)->server
-            && bounce_activity_emit_due(forced, sess->hs_alias_count > 0,
-                                        (long)CurrentTime,
+            && bounce_activity_emit_due(forced, (long)CurrentTime,
                                         (long)sess->hs_last_active_emitted,
                                         (long)bounce_activity_quiet(cli_user(from)->account))) {
           char full_numeric[6];

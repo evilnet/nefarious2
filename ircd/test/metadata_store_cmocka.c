@@ -1605,6 +1605,33 @@ static void a_refused_client_write_is_not_applied(void **state)
   assert_null(cli_metadata(&cli));
 }
 
+/* The session bounce_get_session() gives (NULL: a test must not ask), and
+ * the latest activity of any of its connections. */
+static struct BouncerSession *the_session;
+static time_t session_active;
+
+/* last_present is the latest activity of any of the session's connections,
+ * not the primary's alone. */
+static void last_present_counts_every_connection(void **state)
+{
+  struct Client cli;
+  struct User user;
+  struct MetadataEntry *e;
+
+  (void)state;
+  memset(&cli, 0, sizeof(cli));
+  memset(&user, 0, sizeof(user));
+  cli_user(&cli) = &user;
+  ircd_strncpy(user.account, "lou", sizeof(user.account));
+  SetAccount(&cli);
+  the_session = (struct BouncerSession *)&cli;  /* never read here */
+  session_active = 1700000500;
+  e = metadata_get_client(&cli, "last_present");
+  the_session = NULL;
+  assert_non_null(e);
+  assert_string_equal(e->value, "1700000500");
+}
+
 /* M5 fix round 2: a key no tombstone can beat (its clock at the last
  * stamp) is left by the wipe, not deleted under a tombstone below it. */
 static void a_wipe_leaves_a_key_it_cannot_beat(void **state)
@@ -3039,6 +3066,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_wipe_leaves_a_key_it_cannot_beat, setup, teardown),
     cmocka_unit_test_setup_teardown(a_taken_stamp_moves_the_clock_as_a_rows_does, setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_client_write_is_not_applied, setup, teardown),
+    cmocka_unit_test_setup_teardown(last_present_counts_every_connection, setup, teardown),
     cmocka_unit_test_setup_teardown(a_row_at_the_edge_does_not_take_the_clock_past_it, setup, teardown),
     cmocka_unit_test_setup_teardown(a_delete_or_rewrite_beats_a_far_row, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_floor_says_when_it_rose, setup, teardown),
@@ -3100,7 +3128,13 @@ static void never(const char *what)
 
 struct Client *GlobalClientList;
 const char *batch_current_id(struct Client *cli) { never("batch_current_id"); }
-struct BouncerSession *bounce_get_session(struct Client *cptr) { never("bounce_get_session"); }
+struct BouncerSession *bounce_get_session(struct Client *cptr)
+{
+  if (!the_session)
+    never("bounce_get_session");
+  return the_session;
+}
+time_t bounce_session_last_active(struct BouncerSession *session) { return session_active; }
 int bounce_umode_flag_synced(int flag) { never("bounce_umode_flag_synced"); }
 const char *get_visibility_str(struct MetadataEntry *entry) { never("get_visibility_str"); }
 void mdsync_on_attach(struct Client *cptr, const char *account) { never("mdsync_on_attach"); }

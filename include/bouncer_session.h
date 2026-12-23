@@ -1809,11 +1809,9 @@ extern void ephemeral_purge_session(struct Client *cli);
  */
 extern void bounce_record_activity(struct Client *from);
 /** As bounce_record_activity(), and the time is sent to the other servers
- * whatever the quiet period, also for a primary with no device
- * (bounce_activity_emit_due() forced): the comeback of a connection whose
- * connect was withheld (away_apply(), con_connect_unstamped), which
- * otherwise never left its server for a primary with no device, so the
- * other servers kept the old last_present.
+ * whatever the quiet period (bounce_activity_emit_due() forced): the
+ * comeback of a connection whose connect was withheld (away_apply(),
+ * con_connect_unstamped).
  * @param[in] from Source client (ours) whose activity to record. */
 extern void bounce_record_activity_forced(struct Client *from);
 /** A local session connection's own away state changed (0 present, 1 away,
