@@ -2,8 +2,8 @@
  * burst_relay_t.c - the BURST lines ms_burst() relays for one it received.
  *
  * What ms_burst() (m_burst.c) relays can be longer than what came in: a
- * short ban mask is expanded ("aa" becomes "aa!*@*") and a member's mode
- * field can grow.  The relay must go on as many lines as it needs, each
+ * short ban mask is expanded ("aa" becomes "aa!*@*").
+ * The relay must go on as many lines as it needs, each
  * a complete BURST of at most 510 bytes, with every ban, exception and
  * member on one of them and the modes on the first.
  *
@@ -427,26 +427,49 @@ int main(void)
   CHECK(n_oplevel == 1 && !strcmp(oplevel_lines[0], "AC B #relay 1000 :%ba!*@*"),
         "exceptions without EXCEPTS: only the ban", oplevel_lines[0]);
 
-  /* 64 members.  The first 30 alternate ":5h", whose mode field grows
-   * (it leaves the op-level at -1, relayed as ":h4294967295"), and ":v";
-   * the other 34 have no mode field of their own, so they keep +v, and
-   * the relay has to go to a new line in the middle of them. */
+  /* An op-level that "h" follows, and one too long for an int, become the
+   * weakest; without op-levels a new level alone says nothing: ":o" would
+   * take the voice. */
+  burst("ACABA:5h,ACABB:2");
+  CHECK(!strcmp(oplevel_lines[0], "AC B #relay 1000 ACABA:ho")
+        && !strcmp(oplevel_lines[1], "AC B #relay 1000 ACABB:2"),
+        "a level before h is the weakest, the next one's is its own",
+        oplevel_lines[0]);
+  burst("ACABA:4294967297");
+  CHECK(!strcmp(oplevel_lines[0], "AC B #relay 1000 ACABA:o"),
+        "an overlong level is the weakest", oplevel_lines[0]);
+  burst("ACABA:v1,ACABB:2");
+  CHECK(!strcmp(oplevel_lines[0], "AC B #relay 1000 ACABA:v1,ACABB:2")
+        && !strcmp(plain_lines[0], "AC B #relay 1000 ACABA:vo,ACABB"),
+        "a voiced op with another level keeps its voice", plain_lines[0]);
+
+  /* A second member list starts with no mode, relayed too. */
+  burst("ACABA:v ACABB");
+  CHECK(n_oplevel == 2
+        && !strcmp(oplevel_lines[0], "AC B #relay 1000 ACABA:v")
+        && !strcmp(oplevel_lines[1], "AC B #relay 1000 ACABB"),
+        "a second member list does not take the first one's mode",
+        oplevel_lines[0]);
+
+  /* 64 members, more than fit a line.  The first 50 alternate ":h5" and
+   * ":v"; the other 14 have no mode field of their own, so they keep +v,
+   * and the relay has to go to a new line in the middle of them. */
   pos = 0;
   for (i = 0; i < 64; i++)
     pos += ircd_snprintf(0, rest + pos, sizeof(rest) - pos, "%sACAB%c%s",
                          i ? "," : "", b64[i],
-                         i >= 30 ? "" : (i & 1) ? ":v" : ":5h");
+                         i >= 50 ? "" : (i & 1) ? ":v" : ":h5");
   burst(rest);
   CHECK(lines_ok(oplevel_lines, n_oplevel) && n_oplevel > 1,
-        "growing members: several lines of at most 510 bytes",
+        "many members: several lines of at most 510 bytes",
         oplevel_lines[0]);
   CHECK(lines_ok(plain_lines, n_plain) && n_plain == n_oplevel,
-        "growing members: the same number without op-levels", plain_lines[0]);
+        "many members: the same number without op-levels", plain_lines[0]);
   for (i = 0; i < 64; i++) {
     ircd_snprintf(0, word, sizeof(word), "ACAB%c", b64[i]);
     CHECK(count_word(oplevel_lines, n_oplevel, word, " ,:") == 1
           && count_word(plain_lines, n_plain, word, " ,:") == 1,
-          "growing members: each relayed once", word);
+          "many members: each relayed once", word);
   }
   /* A line's first member states its mode, though in the BURST it had
    * none of its own: a receiver starts each line with no mode. */
@@ -454,10 +477,10 @@ int main(void)
     const char *first = strstr(oplevel_lines[i], " ACAB");
     const char *firsto = strstr(plain_lines[i], " ACAB");
 
-    CHECK(first && strchr(b64, first[5]) - b64 >= 30
+    CHECK(first && strchr(b64, first[5]) - b64 >= 50
           && !strncmp(first + 6, ":v,", 3)
           && firsto && !strncmp(firsto + 6, ":v,", 3),
-          "growing members: the first member of a later line states its +v",
+          "many members: the first member of a later line states its +v",
           oplevel_lines[i]);
   }
 
