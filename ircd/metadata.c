@@ -48,6 +48,7 @@
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
+#include "markread_wire.h"
 #include "metadata.h"
 #include "metadata_lww.h"
 #include "metadata_prereg.h"
@@ -1399,6 +1400,10 @@ int metadata_account_fingerprint(const char *account, struct md_fp *out)
  * Value: Unix timestamp string (seconds.milliseconds)
  */
 
+/** Room for a marker's timestamp and its NUL: what the callers of
+ * metadata_readmarker_get() give it. */
+#define READMARKER_TS_LEN 32
+
 /** Build a readmarker LMDB key.
  * @param[out] key Output buffer.
  * @param[in] keysize Size of output buffer.
@@ -1428,16 +1433,40 @@ static int build_readmarker_key(char *key, int keysize,
   return pos;
 }
 
+/** Read a stored marker's value.
+ * @param[in] val The value's bytes.
+ * @param[in] len How many.
+ * @param[out] ts Its timestamp, READMARKER_TS_LEN bytes, set on 1 only.
+ * @param[out] ms The same in Unix milliseconds, set on 1 only.
+ * @return 1, or 0 for a row that is no marker (markread_ts_usable()): a
+ *   build that did not check them could store one. */
+static int readmarker_value(const void *val, size_t len, char *ts, int64_t *ms)
+{
+  char buf[READMARKER_TS_LEN];
+
+  if (len >= sizeof(buf))
+    return 0;
+  memcpy(buf, val, len);
+  buf[len] = '\0';
+  if (!markread_ts_usable(buf, CurrentTime, ms))
+    return 0;
+  memcpy(ts, buf, len + 1);
+  return 1;
+}
+
 /** Get the read marker timestamp for an account and target.
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
- * @param[out] timestamp Buffer for timestamp (at least 32 bytes).
- * @return 0 on success, 1 if not found, -1 on error.
+ * @param[out] timestamp Buffer for timestamp (at least READMARKER_TS_LEN
+ *   bytes).
+ * @return 0 on success, 1 if not found (or the row is no marker), -1 on
+ *   error.
  */
 int metadata_readmarker_get(const char *account, const char *target, char *timestamp)
 {
   struct db_val val = { NULL, 0 };
   char keybuf[ACCOUNTLEN + CHANNELLEN + 4];
+  int64_t ms;
   int keylen;
   int rc;
 
@@ -1455,33 +1484,35 @@ int metadata_readmarker_get(const char *account, const char *target, char *times
   if (rc != DB_OK)
     return -1;
 
-  if (val.len >= 32) {
-    db_val_free(&val);
-    return -1;
-  }
-  memcpy(timestamp, val.base, val.len);
-  timestamp[val.len] = '\0';
+  rc = readmarker_value(val.base, val.len, timestamp, &ms) ? 0 : 1;
   db_val_free(&val);
-  return 0;
+  return rc;
 }
 
 /** Set the read marker timestamp for an account and target.
- * Only updates if the new timestamp is greater than the stored one.
+ * Only updates if the new timestamp is greater than the stored one, as a
+ * number.  A stored row that is no marker (readmarker_value()) gives way
+ * to any.
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
  * @param[in] timestamp Unix timestamp (seconds.milliseconds as string).
- * @return 0 on success (updated), 1 if not updated (older timestamp), -1 on error.
+ * @return 0 on success (updated), 1 if not updated (older timestamp), -1 on
+ *   error, a timestamp that is no marker (markread_ts_usable()) included.
  */
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp)
 {
   struct db_writebatch *wb;
   struct db_val cur = { NULL, 0 };
   char keybuf[ACCOUNTLEN + CHANNELLEN + 4];
-  char existing_ts[32];
+  char existing_ts[READMARKER_TS_LEN];
+  int64_t ms, existing_ms;
   int keylen;
   int rc;
 
   if (!metadata_lmdb_available)
+    return -1;
+
+  if (!markread_ts_usable(timestamp, CurrentTime, &ms))
     return -1;
 
   keylen = build_readmarker_key(keybuf, sizeof(keybuf), account, target);
@@ -1492,15 +1523,12 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
   rc = db_get(metadata_db_env, readmarkers_cf, keybuf, (size_t)keylen,
               /*snap=*/NULL, &cur);
   if (rc == DB_OK) {
-    if (cur.len < sizeof existing_ts) {
-      memcpy(existing_ts, cur.base, cur.len);
-      existing_ts[cur.len] = '\0';
-      if (strcmp(timestamp, existing_ts) <= 0) {
-        db_val_free(&cur);
-        return 1;
-      }
-    }
+    int kept = readmarker_value(cur.base, cur.len, existing_ts, &existing_ms)
+               && ms <= existing_ms;
+
     db_val_free(&cur);
+    if (kept)
+      return 1;
   } else if (rc != DB_NOTFOUND) {
     return -1;
   }
@@ -1526,13 +1554,12 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
  * same "iterate everything, caller bounds/selects" shape as
  * metadata_account_foreach_version.
  *
- * A row that is no marker -- a timestamp of 32 bytes or more, a target
- * longer than CHANNELLEN -- is handed to @a cb too, with @a target and
- * @a ts both NULL: the caller bounds the walk by counting its calls, so
- * a row passed over here in silence would be a row read that no bound
- * counts.  Only a server can store one: ms_markread() stores the
- * timestamp of an MR line as it came, and metadata_readmarker_set() does
- * not look at its length.
+ * A row that is no marker -- a timestamp readmarker_value() refuses, a
+ * target longer than CHANNELLEN -- is handed to @a cb too, with @a target
+ * and @a ts both NULL: the caller bounds the walk by counting its calls,
+ * so a row passed over here in silence would be a row read that no bound
+ * counts.  Nothing stores one now; a build that did not check an MR
+ * line's timestamp could.
  * @param[in] account Account name.
  * @param[in] cb Called once per row; a nonzero return stops the walk.
  * @param[in] arg Opaque pointer passed through to @a cb.
@@ -1568,7 +1595,8 @@ int metadata_readmarker_foreach(const char *account,
     const void *kbuf = db_iter_key(it, &klen);
     const void *vbuf = db_iter_value(it, &vlen);
     char targetbuf[CHANNELLEN + 1];
-    char tsbuf[32];
+    char tsbuf[READMARKER_TS_LEN];
+    int64_t ms;
     size_t tpartlen;
     int readable;
 
@@ -1576,16 +1604,14 @@ int metadata_readmarker_foreach(const char *account,
       break;
 
     /* No marker: a target no channel or nick has (no handler stores
-     * one), or a timestamp too long to be one (a server's MR line can
-     * store that: nothing on the way checks it).  Counted and handed
-     * over as such, not passed over. */
+     * one), or a timestamp that is none.  Counted and handed over as
+     * such, not passed over. */
     tpartlen = klen - (size_t)prefixlen;
-    readable = tpartlen < sizeof(targetbuf) && vlen < sizeof(tsbuf);
+    readable = tpartlen < sizeof(targetbuf)
+               && readmarker_value(vbuf, vlen, tsbuf, &ms);
     if (readable) {
       memcpy(targetbuf, (const char *)kbuf + prefixlen, tpartlen);
       targetbuf[tpartlen] = '\0';
-      memcpy(tsbuf, vbuf, vlen);
-      tsbuf[vlen] = '\0';
     }
 
     visited++;

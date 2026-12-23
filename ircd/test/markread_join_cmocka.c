@@ -1,5 +1,5 @@
 /*
- * markread_join_cmocka.c - the MARKREAD of a JOIN.
+ * markread_join_cmocka.c - the MARKREAD of a JOIN, and setting a marker.
  *
  * Links the REAL m_markread.o (with the ircd's own printf and string
  * helpers) and stubs what is underneath it: the marker store is a small
@@ -9,6 +9,9 @@
  * - The MARKREAD sent after a JOIN goes out as one of the JOIN's replies
  *   (send_reply_line()), which tags it as the TOPIC and NAMES around it
  *   are, @time included -- never as a bare line, never as an event.
+ * - A session's marker moves forward by its time as a number.
+ * - A server's MR that carries no marker (markread_ts_usable()) is
+ *   neither stored, told to clients nor relayed.
  */
 #include "config.h"
 
@@ -28,7 +31,10 @@
 #include "ircd_reply.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
+#include "markread_wire.h"
+#include "metadata.h"
 #include "send.h"
+#include "session_markread.h"
 #include "struct.h"
 
 /* ====================================================================
@@ -51,10 +57,15 @@ static char replies[MAXREC][LINE];      /* send_reply_line() */
 static struct Client *reply_to[MAXREC];
 static int nreplies;
 static int nevents;                     /* sendcmdto_one_event() */
+static char event[LINE];                /* the last of them */
+static int nrelays;                     /* sendcmdto_serv_butone_v3() */
+static char relay[LINE];                /* the last of them */
+static int npushes;                     /* webpush_notify_read() */
+static int nlogs;                       /* log_write() */
 
 static void forget(void)
 {
-  nreplies = nevents = 0;
+  nreplies = nevents = nrelays = npushes = nlogs = 0;
 }
 
 void send_reply_line(struct Client *to, const char *pattern, ...)
@@ -73,7 +84,13 @@ void sendcmdto_one_event(struct Client *from, const char *cmd,
                          const char *tok, struct Client *to, int respond,
                          const char *pattern, ...)
 {
-  (void)from; (void)cmd; (void)tok; (void)to; (void)respond; (void)pattern;
+  struct VarData vd;
+
+  (void)from; (void)cmd; (void)tok; (void)to; (void)respond;
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  ircd_snprintf(0, event, LINE, "%v", &vd);
+  va_end(vd.vd_args);
   nevents++;
 }
 
@@ -81,7 +98,14 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
                               const char *tok, struct Client *one,
                               const char *pattern, ...)
 {
-  (void)from; (void)cmd; (void)tok; (void)one; (void)pattern;
+  struct VarData vd;
+
+  (void)from; (void)cmd; (void)tok; (void)one;
+  vd.vd_format = pattern;
+  va_start(vd.vd_args, pattern);
+  ircd_snprintf(0, relay, LINE, "%v", &vd);
+  va_end(vd.vd_args);
+  nrelays++;
 }
 
 int send_reply(struct Client *to, int reply, ...)
@@ -106,6 +130,7 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
   (void)subsys; (void)severity; (void)flags; (void)fmt;
+  nlogs++;
 }
 
 void debug(int level, const char *form, ...)
@@ -117,6 +142,7 @@ void webpush_notify_read(const char *account, const char *target,
                          const char *timestamp)
 {
   (void)account; (void)target; (void)timestamp;
+  npushes++;
 }
 
 void presence_apply_close(const char *anchor, int anchor_is_session,
@@ -130,8 +156,8 @@ int64_t presence_norm_time(int64_t v)
   return v;
 }
 
-/* "2025-01-01T00:00:00.000Z" <-> "1735689600.000" and nothing else is
- * needed: the timestamps below are the unix form, the ISO form is shown
+/* "2025-01-01T00:00:00.000Z" <-> "1735689600.000", and nine seconds past
+ * 1970, are all that is needed: the timestamps below are the unix form, the ISO form is shown
  * as "iso(<unix>)" so a line says which marker it carries. */
 int history_unix_to_iso(const char *unix_ts, char *iso_buf, size_t iso_buflen)
 {
@@ -141,9 +167,12 @@ int history_unix_to_iso(const char *unix_ts, char *iso_buf, size_t iso_buflen)
 
 int history_iso_to_unix(const char *iso_ts, char *unix_buf, size_t unix_buflen)
 {
-  if (strcmp(iso_ts, "2025-01-01T00:00:00.000Z") != 0)
+  if (strcmp(iso_ts, "2025-01-01T00:00:00.000Z") == 0)
+    snprintf(unix_buf, unix_buflen, "1735689600.000");
+  else if (strcmp(iso_ts, "1970-01-01T00:00:09.000Z") == 0)
+    snprintf(unix_buf, unix_buflen, "9.000");
+  else
     return -1;
-  snprintf(unix_buf, unix_buflen, "1735689600.000");
   return 0;
 }
 
@@ -190,9 +219,12 @@ int metadata_readmarker_set(const char *account, const char *target,
                             const char *timestamp)
 {
   int i = mark_find(account, target);
+  int64_t ms, have;
 
+  if (!markread_ts_parse(timestamp, &ms))
+    return -1;
   if (i >= 0) {
-    if (strcmp(timestamp, marks[i].ts) <= 0)
+    if (markread_ts_parse(marks[i].ts, &have) && ms <= have)
       return 1;
   } else {
     assert_true(nmarks < MAXMARK);
@@ -287,11 +319,119 @@ static void join_markread_unknown_is_star(void **state)
   assert_int_equal(nevents, 0);
 }
 
+/* ====================================================================
+ * Setting a marker: a client's MARKREAD, a server's MR
+ * ==================================================================== */
+
+/** "MARKREAD <target> timestamp=<iso>" from \a c, or with \a iso NULL the
+ * get; what it was answered is in event. */
+static void markread(struct Client *c, const char *target, const char *iso)
+{
+  char t[64], ts[64];
+  char *parv[4] = { cli_name(c), t, NULL, NULL };
+
+  snprintf(t, sizeof(t), "%s", target);
+  if (iso) {
+    snprintf(ts, sizeof(ts), "timestamp=%s", iso);
+    parv[2] = ts;
+  }
+  event[0] = '\0';
+  m_markread(c, c, iso ? 3 : 2, parv);
+}
+
+/** A session's markers (no account) move forward by the number too: one
+ * from 1970 gives way to a later one, and does not displace it. */
+static void a_session_marker_moves_forward_by_number(void **state)
+{
+  struct Client *anon = local_user("anon", NULL, "sess-anon");
+
+  (void)state;
+  markread(anon, "#c", "1970-01-01T00:00:09.000Z");
+  assert_string_equal(event, "#c timestamp=iso(9.000)");
+  markread(anon, "#c", "2025-01-01T00:00:00.000Z");
+  assert_string_equal(event, "#c timestamp=iso(1735689600.000)");
+  markread(anon, "#c", "1970-01-01T00:00:09.000Z");
+  assert_string_equal(event, "#c timestamp=iso(1735689600.000)");
+  markread(anon, "#c", NULL);
+  assert_string_equal(event, "#c timestamp=iso(1735689600.000)");
+  readmarker_ephemeral_purge("sess-anon");
+}
+
+static struct Client peer;
+
+/** "MR <account> <target> <ts>" from another server. */
+static void mr(const char *account, const char *target, const char *ts)
+{
+  char a[32], t[64], v[128];
+  char *parv[5] = { cli_name(&peer), a, t, v, NULL };
+
+  snprintf(a, sizeof(a), "%s", account);
+  snprintf(t, sizeof(t), "%s", target);
+  snprintf(v, sizeof(v), "%s", ts);
+  ms_markread(&peer, &peer, 4, parv);
+}
+
+/** A server's marker is stored, told and relayed when it is newer. */
+static void a_servers_marker_is_taken(void **state)
+{
+  char got[32];
+
+  (void)state;
+  local_user("alice", "alice", NULL);
+  mr("alice", "#c", "1735689600.000");
+  assert_int_equal(metadata_readmarker_get("alice", "#c", got), 0);
+  assert_string_equal(got, "1735689600.000");
+  assert_int_equal(nevents, 1);
+  assert_int_equal(npushes, 1);
+  assert_int_equal(nrelays, 1);
+  assert_string_equal(relay, "alice #c 1735689600.000");
+
+  forget();
+  mr("alice", "#c", "9.000");
+  assert_int_equal(nevents + npushes + nrelays + nlogs, 0);
+}
+
+/** One that is no marker is neither stored, told nor relayed, with a
+ * store and without one, and a peer that sends many gets one log line a
+ * minute. */
+static void a_servers_line_that_is_no_marker_is_dropped(void **state)
+{
+  static const char *const bad[] = {
+    "*", "x", "1735689600", "2025-01-01T00:00:00.000Z",
+    "99999999999999999999999999999999999999.000",
+    "2000000121.000",         /* CurrentTime is 2000000000 */
+  };
+  unsigned int i;
+
+  (void)state;
+  local_user("alice", "alice", NULL);
+  for (store_up = 0; store_up < 2; store_up++)
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+      mr("alice", "#c", bad[i]);
+  assert_int_equal(nmarks, 0);
+  assert_int_equal(nevents + npushes + nrelays, 0);
+  assert_int_equal(nlogs, 1);
+
+  CurrentTime += 60;
+  mr("alice", "#c", "x");
+  mr("alice", "#c", "x");
+  assert_int_equal(nlogs, 2);
+  CurrentTime -= 60;
+
+  /* A clock a little ahead of this one's is no fault. */
+  mr("alice", "#c", "2000000120.000");
+  assert_int_equal(nmarks, 1);
+  assert_int_equal(nrelays, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(join_markread_is_a_reply_line, setup),
     cmocka_unit_test_setup(join_markread_unknown_is_star, setup),
+    cmocka_unit_test_setup(a_session_marker_moves_forward_by_number, setup),
+    cmocka_unit_test_setup(a_servers_marker_is_taken, setup),
+    cmocka_unit_test_setup(a_servers_line_that_is_no_marker_is_dropped, setup),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
