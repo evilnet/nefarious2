@@ -99,7 +99,8 @@ static int muted;
 void log_thread_mute(int on) { muted = on; }
 int log_thread_muted(void) { return muted; }
 int feature_int(enum Feature feat) { return 100; }  /* CHATHISTORY_MAX */
-static int fed_on;                /**< FEAT_CHATHISTORY_FEDERATION */
+static int fed_on;                /**< FEAT_CHATHISTORY_FEDERATION: the asking side,
+                                       whose peers' rows all pass the presence check */
 int feature_bool(enum Feature feat)
 {
   return fed_on && feat == FEAT_CHATHISTORY_FEDERATION;
@@ -1426,6 +1427,39 @@ static void a_search_is_asked_under_the_store_s_own_id(void **state)
   the_request_goes(req);
 }
 
+/** The requester's page is a copy of the rows it was merged from: those,
+ * its own and the store's, go with the request (#354: they were lost). */
+static void a_search_s_source_rows_go_with_it(void **state)
+{
+  struct FedRequest *req;
+  struct SearchMatch sm;
+  struct HistoryMessage *merged;
+  char text[] = "needle";
+
+  a_store_is_linked();
+  memset(&sm, 0, sizeof(sm));
+  sm.text = text;
+  req = start_fed_search(&requester, "#chan", "#chan", "1700000100.000", NULL,
+                         50, &sm, NULL, 0);
+  assert_non_null(req);
+  assert_null(req->local_msgs);
+  strcpy(req->client_yxx, "CDAAB");     /* still here (findNUser) */
+  req->local_msgs = calloc(1, sizeof(struct HistoryMessage));
+  row_fill(req->local_msgs, 0);
+  req->leg.msgs = calloc(1, sizeof(struct HistoryMessage));
+  row_fill(req->leg.msgs, 1);
+  req->leg.rows = 1;
+
+  merged = search_fed_rows(req);
+  assert_non_null(merged);
+  assert_non_null(merged->next);
+  assert_null(merged->next->next);
+  history_free_messages(merged);
+  assert_int_equal(freed_rows, 2);
+  the_request_goes(req);
+  assert_int_equal(freed_rows, 4);
+}
+
 /** The bouncer's replay asks each channel's page the same way. */
 static void the_autoreplay_page_is_asked_under_the_store_s_own_id(void **state)
 {
@@ -1601,6 +1635,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_redact_lookup_is_addressed_to_the_store, setup, teardown),
     cmocka_unit_test_setup_teardown(a_targets_query_is_asked_under_the_store_s_own_id, setup, teardown),
     cmocka_unit_test_setup_teardown(a_search_is_asked_under_the_store_s_own_id, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_search_s_source_rows_go_with_it, setup, teardown),
     cmocka_unit_test_setup_teardown(the_autoreplay_page_is_asked_under_the_store_s_own_id, setup, teardown),
     cmocka_unit_test_setup_teardown(without_a_requester_the_walk_is_unfiltered, setup, teardown),
     cmocka_unit_test_setup_teardown(the_limit_is_cut_to_what_a_requester_keeps, setup, teardown),
@@ -1768,7 +1803,7 @@ const char *inttobase64(char *buf, unsigned int v, unsigned int count)
   return buf;
 }
 const char *presence_anchor_for(const struct Client *p0, int *p1) { never("presence_anchor_for"); }
-int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { never("presence_filter_messages"); }
+int presence_filter_messages(struct Client *p0, const char *p1, struct HistoryMessage **p2, int p3, int p4) { if (fed_on) return p3; never("presence_filter_messages"); }
 int presence_was_present(const char *p0, int p1, const char *p2, int64_t p3) { never("presence_was_present"); }
 int rdx_reply_parse(int p0, char **p1, struct rdx_reply *p2) { never("rdx_reply_parse"); }
 enum rdx_retry rdx_retry_decide(enum rdx_wm p0, int p1) { never("rdx_retry_decide"); }
