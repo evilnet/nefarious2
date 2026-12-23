@@ -839,6 +839,7 @@ void timer_add(struct Timer *timer, EventCallBack call, void *data,
 }
 void timer_del(struct Timer *timer) { timer->t_header.gh_flags &= ~GEN_ACTIVE; }
 
+#ifdef USE_LIBKC
 /** The armed \a timer expires: its callback runs with ET_EXPIRE. */
 static void fire_timer(struct Timer *timer)
 {
@@ -855,6 +856,7 @@ static void fire_timer(struct Timer *timer)
   ev.ev_gen.gen_timer = timer;
   timers[i].cb(&ev);
 }
+#endif /* USE_LIBKC */
 void free_connection(struct Connection *con) {}
 
 /* Logging */
@@ -1304,7 +1306,6 @@ static int has_numeric(const struct fake *f, int numeric)
   return 0;
 }
 
-#ifdef USE_LIBKC
 /** One AUTHENTICATE line from \a cptr, through the real handler. */
 static int authenticate(struct Client *cptr, const char *arg)
 {
@@ -1318,6 +1319,15 @@ static int authenticate(struct Client *cptr, const char *arg)
   return m_authenticate(cptr, cptr, 2, parv);
 }
 
+/** The exchange is gone: no local session, no cookie, no hold. */
+static void assert_no_exchange(struct Client *c)
+{
+  assert_null(cli_saslsession(c));
+  assert_int_equal(cli_saslcookie(c), 0);
+  assert_int_equal(fake_of(c)->hold, 0);
+}
+
+#ifdef USE_LIBKC
 /** "REGISTER <account> <email> <password>" from \a cptr, through the real
  * handler. */
 static int register_as(struct Client *cptr, const char *account,
@@ -1382,12 +1392,12 @@ static int setup(void **state)
   msgid_on = 0;
   reauth_setting = "refresh";
   max_failures = 0;
-  jwt_local_forbidden = 0;
   in_session_too = NULL;
   ntlog = 0;
   sasl_notifies = told_tells = 0;
   ircd_strncpy(cli_name(&me), "irc.test", sizeof(me.cli_name));
 #ifdef USE_LIBKC
+  jwt_local_forbidden = 0;
   token_ensure_fail = 0;
   kc_mode = KC_LATER;
   reap_ok = 0;
@@ -4484,14 +4494,6 @@ static const char *too_long(void)
   memset(line, 'A', 401);
   line[401] = '\0';
   return line;
-}
-
-/** The exchange is gone: no local session, no cookie, no hold. */
-static void assert_no_exchange(struct Client *c)
-{
-  assert_null(cli_saslsession(c));
-  assert_int_equal(cli_saslcookie(c), 0);
-  assert_int_equal(fake_of(c)->hold, 0);
 }
 
 /** Local tier: 905, the exchange ended (no 906 then or later), and the
