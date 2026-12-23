@@ -746,6 +746,11 @@ int has_pm_optout(struct Client *cptr)
   if (!cptr || !IsUser(cptr))
     return 0;
 
+  /* +y set before a login stays set, although the login replaces the
+   * client's metadata with the account's, which may have no such entry. */
+  if (IsPMOptout(cptr))
+    return 1;
+
   entry = metadata_get_client(cptr, "chathistory.pm");
   if (!entry)
     return 0;
@@ -852,20 +857,13 @@ static void store_private_row(struct Client *sptr, struct Client *acptr,
   if (!feature_bool(FEAT_CHATHISTORY_PRIVATE))
     return;
 
-  /* Opt-out check: honored regardless of which storage backend would
-   * receive the message.  Previously this only gated the LMDB path
-   * below — the ephemeral-ring path skipped past it and stored
-   * unconditionally, leaking PMs that an opted-out party hadn't
-   * consented to keep.  Now: if EITHER party opts out (chathistory.pm
-   * = "0" or "" via metadata), drop storage entirely; for the LMDB
-   * path we still write a gap marker so the conversation pair-key
-   * has a presence-witness, but for the ephemeral path there's no
-   * gap marker concept — we just don't store. */
+  /* Either party's opt-out (has_pm_optout()) keeps the message out of both
+   * backends.  The store below gets a gap marker for it; the ephemeral
+   * ring, which has none, gets nothing. */
   {
     int either_optout = has_pm_optout(sptr) || has_pm_optout(acptr);
 
-    /* Fully-ephemeral pair: in-memory ring only.  Skip both opt-out
-     * and the LMDB path. */
+    /* Fully-ephemeral pair: in-memory ring only. */
     if (!IsAccount(sptr) && !IsAccount(acptr)) {
       if (feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH))
         return;  /* nobody can query an account-less storage anyway */

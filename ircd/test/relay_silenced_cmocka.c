@@ -825,15 +825,24 @@ static void an_opted_out_pair_is_remembered_as_its_gap(void **state)
   history_free_messages(row);
   chathistory_ephemeral_purge(&sender.cli);
 
-  /* +Y on the sender */
+  /* +y alone: set before a login, whose account has no chathistory.pm */
   opted_out = NULL;
+  SetPMOptout(&target.cli);
+  silenced = 0;
+  relay_private_message(&sender.cli, "target", "hello");
+  assert_int_equal(nstored, 2);
+  assert_int_equal(stored[1].type, HISTORY_GAP);
+  ClearPMOptout(&target.cli);
+  silenced = 1;
+
+  /* +Y on the sender */
   SetNoStorage(&sender.cli);
   relay_private_message(&sender.cli, "target", "hello");
   row = remembered("sacct:tacct");
   assert_int_equal(row->type, HISTORY_GAP);
   assert_string_equal(row->content, "");
   history_free_messages(row);
-  assert_int_equal(nstored, 1);
+  assert_int_equal(nstored, 2);
 }
 
 /* A sender with no account writing to a user with one: the pair's rows
