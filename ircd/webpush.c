@@ -801,16 +801,15 @@ static int create_vapid_header(const char *endpoint, const struct wp_key *key,
     return -1;
 
   /* ---- Extract audience (origin) from endpoint URL ---- */
-  /* Expects https://host[:port]/... */
+  /* Expects https://host[:port], then a path, a query, a fragment or
+   * nothing (webpush_endpoint_url_ok() ends the host there too). */
   scheme_end = strstr(endpoint, "://");
   if (!scheme_end)
     return -1;
   scheme_end += 3;  /* skip "://" */
 
   /* Find end of host[:port] */
-  host_end = strchr(scheme_end, '/');
-  if (!host_end)
-    host_end = scheme_end + strlen(scheme_end);
+  host_end = scheme_end + strcspn(scheme_end, "/?#");
 
   aud_len = (size_t)(host_end - endpoint);
   if (aud_len >= sizeof(audience))
@@ -956,9 +955,9 @@ static void webpush_http_callback(struct kc_http_response *resp, void *data)
 
 /** The HTTP client's question before it connects a delivery to \a addr
  * (each address the endpoint's name resolved to): only a public one
- * (webpush_endpoint_address_ok()).  The registered URL was checked, but a
- * name can lead anywhere, and a subscription from another server was not
- * checked on this one. */
+ * (webpush_endpoint_address_ok()).  The URL was checked when it was
+ * registered here or came from another server, but a name can lead
+ * anywhere, and a record stored before servers' were checked was not. */
 static int webpush_connect_check(const struct sockaddr *addr, size_t len,
                                  void *data)
 {
@@ -979,6 +978,19 @@ static int webpush_connect_check(const struct sockaddr *addr, size_t len,
   }
   log_write(LS_SYSTEM, L_WARNING, 0,
             "WebPush: not connecting to %s: not a public address", ip);
+  return 0;
+}
+
+/** Append \a line to the header list \a *headers.  When there is no memory
+ * for it the list stays as it was, for the caller to free.
+ * @return 0 on success, -1 on error. */
+static int webpush_add_header(struct curl_slist **headers, const char *line)
+{
+  struct curl_slist *longer = curl_slist_append(*headers, line);
+
+  if (!longer)
+    return -1;
+  *headers = longer;
   return 0;
 }
 
@@ -1033,27 +1045,23 @@ int webpush_send_async(const struct webpush_subscription *sub,
   }
 
   /* Build HTTP headers */
-  headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
-  if (!headers)
+  if (webpush_add_header(&headers, "Content-Type: application/octet-stream") != 0)
     goto error;
 
-  headers = curl_slist_append(headers, "Content-Encoding: aes128gcm");
-  if (!headers)
+  if (webpush_add_header(&headers, "Content-Encoding: aes128gcm") != 0)
     goto error;
 
   if (ttl == 0)
     ttl = 86400;
   snprintf(ttl_header, sizeof(ttl_header), "TTL: %lu", ttl);
-  headers = curl_slist_append(headers, ttl_header);
-  if (!headers)
+  if (webpush_add_header(&headers, ttl_header) != 0)
     goto error;
 
   {
     char auth_hdr_full[1100];
     snprintf(auth_hdr_full, sizeof(auth_hdr_full),
              "Authorization: %s", auth_header);
-    headers = curl_slist_append(headers, auth_hdr_full);
-    if (!headers)
+    if (webpush_add_header(&headers, auth_hdr_full) != 0)
       goto error;
   }
 
