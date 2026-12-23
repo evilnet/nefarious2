@@ -1825,6 +1825,93 @@ static void refused_login_cached_per_address(void **state)
   assert_string_equal(cli_saslaccount(b), "ron");
 }
 
+/** One PLAIN exchange with a password of any length, its answer sent in
+ * 400-byte pieces as a client does.  \a requests: what Keycloak is asked
+ * by the last piece. */
+static struct fake *long_plain(int fd, const char *user, const char *pass,
+                               int requests)
+{
+  struct Client *c = new_client(fd, user, 0, REG_KEEPS);
+  unsigned char raw[2048];
+  char data[3000], piece[401];
+  size_t ul = strlen(user), pl = strlen(pass), at, n;
+  int before = kc_requests;
+
+  assert_true(2 + ul + pl <= sizeof(raw));
+  raw[0] = '\0';
+  memcpy(raw + 1, user, ul + 1);
+  memcpy(raw + 2 + ul, pass, pl);
+  b64(raw, 2 + ul + pl, data);
+
+  client_at(c, "203.0.113.9");
+  kc_mode = KC_LATER;
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  for (at = 0, n = 400; n == 400; at += n) {
+    n = strlen(data + at);
+    if (n > 400)
+      n = 400;
+    memcpy(piece, data + at, n);
+    piece[n] = '\0';
+    assert_int_equal(authenticate(c, n ? piece : "+"), 0);
+  }
+  assert_int_equal(kc_requests, before + requests);
+  return fake_of(c);
+}
+
+/** The caches keep an answer for the whole password: another one of the
+ * same length that differs only in its last byte is asked of Keycloak,
+ * after a yes and after a no. */
+static void cached_answer_is_for_the_whole_password(void **state)
+{
+  static const size_t lengths[] = { 512, 513, 700, 1500 };
+  char pass[1501], other[1501], user[ACCOUNTLEN + 1];
+  struct fake *f;
+  unsigned int i;
+
+  (void)state;
+  sasl_init_once();
+  for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+    size_t len = lengths[i];
+
+    memset(pass, 'p', len);
+    pass[len] = '\0';
+    memcpy(other, pass, len + 1);
+    other[len - 1] = 'q';
+
+    /* A yes: the same password is answered from the cache, the other is
+     * asked, and refused. */
+    snprintf(user, sizeof(user), "longyes%u", i);
+    f = long_plain(30, user, pass, 1);
+    pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+    run_event_loop();
+    assert_true(has_numeric(f, RPL_SASLSUCCESS));
+    f = long_plain(31, user, pass, 0);
+    assert_true(has_numeric(f, RPL_SASLSUCCESS));
+    f = long_plain(32, user, other, 1);
+    assert_false(has_numeric(f, RPL_SASLSUCCESS));
+    pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+    run_event_loop();
+    assert_true(has_numeric(f, ERR_SASLFAIL));
+
+    /* A no: the same password is refused from the cache, the other is
+     * asked, and logs in. */
+    snprintf(user, sizeof(user), "longno%u", i);
+    f = long_plain(33, user, pass, 1);
+    pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+    run_event_loop();
+    assert_true(has_numeric(f, ERR_SASLFAIL));
+    f = long_plain(34, user, pass, 0);
+    assert_true(has_numeric(f, ERR_SASLFAIL));
+    f = long_plain(35, user, other, 1);
+    pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+    run_event_loop();
+    assert_true(has_numeric(f, RPL_SASLSUCCESS));
+
+    /* The next length's connections take the same descriptors. */
+    setup(NULL);
+  }
+}
+
 /** A login Keycloak accepted but gave no id for (no ID token in the grant
  * reply, or a sub that is no UUID) logs in, and is not kept in the positive
  * cache: a removed credential, an admin reset and a delete name the user
@@ -6904,6 +6991,7 @@ int main(void)
     cmocka_unit_test_setup(plain_passes_client_address, setup),
     cmocka_unit_test_setup(plain_unspecified_address_sends_none, setup),
     cmocka_unit_test_setup(refused_login_cached_per_address, setup),
+    cmocka_unit_test_setup(cached_answer_is_for_the_whole_password, setup),
     cmocka_unit_test_setup(login_without_an_id_is_not_cached, setup),
     cmocka_unit_test_setup(oauthbearer_local_check_registration_exits, setup),
     cmocka_unit_test_setup(ecdsa_response_registration_exits, setup),
