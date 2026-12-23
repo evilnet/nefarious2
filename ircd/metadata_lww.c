@@ -499,6 +499,10 @@ enum md_target_kind md_target_classify(const char *parv1)
     return len == 1 ? MD_T_PULL : MD_T_INVALID;
   if (parv1[0] == '.')
     return len == 1 ? MD_T_PULL_END : MD_T_INVALID;
+  /* Exactly "+": no nick is "+", so the line was never one of the nick
+   * form's. */
+  if (parv1[0] == '+' && len == 1)
+    return MD_T_PULL_MORE;
 
   return MD_T_NICK;
 }

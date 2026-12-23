@@ -101,6 +101,7 @@ CMOCKA_TESTPROGS = \
 	chathistory_fed_timer_cmocka \
 	mdsync_pull_cmocka \
 	mdsync_sweep_cmocka \
+	mdsync_page_cmocka \
 	md_nostore_cmocka \
 	md_nostore_memory_cmocka \
 	mdsync_floor_cmocka \
@@ -266,6 +267,7 @@ DEP_SRC = \
 	chathistory_fed_timer_cmocka.c \
 	mdsync_pull_cmocka.c \
 	mdsync_sweep_cmocka.c \
+	mdsync_page_cmocka.c \
 	md_nostore_cmocka.c \
 	md_nostore_memory_cmocka.c \
 	mdsync_floor_cmocka.c \
@@ -1441,6 +1443,19 @@ mdsync_sweep_cmocka.o: ${srcdir}/mdsync_sweep_cmocka.c ../metadata_sync.c
 
 mdsync_sweep_cmocka: $(MDSYNC_SWEEP_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MDSYNC_SWEEP_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# mdsync_page tests - ship 2 of the paged pull, the asking side: asks with
+# fingerprints, follows "MD +" pages, takes only the marks it asked for
+# and defers a turn that spends its page budget.  Built as
+# mdsync_sweep is: the real metadata_sync.c, included and
+# garbage-collected, with the real metadata_lww.o.
+MDSYNC_PAGE_CMOCKA_OBJS = mdsync_page_cmocka.o \
+	../ircd_string.o ../ircd_alloc.o ../metadata_lww.o
+mdsync_page_cmocka.o: ${srcdir}/mdsync_page_cmocka.c ../metadata_sync.c
+	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/mdsync_page_cmocka.c
+
+mdsync_page_cmocka: $(MDSYNC_PAGE_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MDSYNC_PAGE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # mdsync_floor tests - a CLEAR's floor travels (M4): received, raised and
 # relayed; sent only with METADATA_SEND_CLEAR_FLOOR.  Built as
