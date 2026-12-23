@@ -143,13 +143,12 @@ extern int websocket_handle_control(struct Client *cptr, int opcode,
 #define WS_FRAG_DONE      1    /**< Message complete in *msg / *msg_len */
 #define WS_FRAG_OVERFLOW (-1)  /**< Message would exceed WS_MAX_PAYLOAD */
 #define WS_FRAG_ORPHAN   (-2)  /**< CONTINUATION with no message started */
-#define WS_FRAG_BADUTF8  (-3)  /**< Reassembled TEXT message is not UTF-8 */
+#define WS_FRAG_BADUTF8  (-3)  /**< TEXT message is not UTF-8 */
 #define WS_FRAG_INTERLEAVED (-4) /**< TEXT/BINARY frame while a message is in progress */
 
-/** Add one data frame of a fragmented message to the client's
- * reassembly buffer.  Called for a non-FIN TEXT/BINARY frame (starts a
- * message), for every CONTINUATION frame, and for any TEXT/BINARY frame
- * while a message is in progress, which it refuses (RFC 6455 §5.4).
+/** Add one data frame to the client's reassembly buffer.  A TEXT/BINARY
+ * frame starts a message (and ends it, with FIN); one while a message is
+ * in progress is refused (RFC 6455 §5.4).
  * Before it returns a refusal (a negative value) it has set the
  * connection's Close (websocket_set_close()) to the status RFC 6455
  * answers it with: 1002 Protocol Error for WS_FRAG_ORPHAN and

@@ -1243,9 +1243,7 @@ static int exit_client_fault(struct Client *cptr, enum bounce_forced_exit why,
   return exit_client(cptr, cptr, &me, comment);
 }
 
-/** Queue one complete WebSocket message on a client's recvQ.  Both the
- * single-frame and the reassembled-fragment paths come through here, so
- * neither can skip the per-class recv caps.
+/** Queue one complete WebSocket message on a client's recvQ.
  * @param cptr Client the message came from.
  * @param buf Message bytes; must have room for one byte past @a len.
  * @param len Message length.
@@ -1283,8 +1281,8 @@ static int ws_deliver(struct Client *cptr, char *buf, int len)
   return 1;
 }
 
-/** Hand one data frame of a fragmented message to the reassembly
- * buffer, and queue the message once its final frame arrives.
+/** Hand one data frame to the reassembly buffer, and queue the message
+ * once its final frame arrives (the only one, usually).
  * @return 1 to carry on, or exit_client_fault()'s result (CPTR_KILLED).
  */
 static int ws_frag_feed(struct Client *cptr, int opcode, int is_fin,
@@ -2012,17 +2010,15 @@ ssl_read_again:
             return exit_client(cptr, cptr, &me, "WebSocket closed");
           }
         }
-        /* Handle continuation frame (part of fragmented message) */
-        else if (opcode == WS_OPCODE_CONTINUATION) {
-          if ((ret = ws_frag_feed(cptr, opcode, is_fin, ws_payload, ws_len)) != 1)
-            return ret;
-        }
-        /* Handle data frames (TEXT or BINARY) */
-        else if (opcode == WS_OPCODE_TEXT || opcode == WS_OPCODE_BINARY) {
+        /* Handle data frames.  A message in one frame takes the way of a
+         * fragmented one, with its rules: a text message that is not valid
+         * UTF-8 closes the connection (1007, RFC 6455 §8.1), a frame inside
+         * another message too (§5.4). */
+        else {
           /* Autodetect mode from the first incoming frame.  Text is the
            * default (set at handshake), so only a BINARY first frame
            * changes anything -- switch this client to binary. */
-          if (IsWSAutodetect(cptr)) {
+          if (IsWSAutodetect(cptr) && opcode != WS_OPCODE_CONTINUATION) {
             if (opcode == WS_OPCODE_BINARY)
               ClearWSText(cptr);
             /* TEXT: leave the default text flag set */
@@ -2030,35 +2026,8 @@ ssl_read_again:
             Debug((DEBUG_DEBUG, "WebSocket: Autodetected mode from opcode %d, text=%d",
                    opcode, IsWSText(cptr)));
           }
-          if (!is_fin || cli_ws_frag_opcode(cptr) != 0) {
-            /* A first fragment starts the reassembly buffer.  A data
-             * frame while a fragmented message is in progress goes there
-             * too, and is refused (RFC 6455 §5.4). */
-            if ((ret = ws_frag_feed(cptr, opcode, is_fin, ws_payload, ws_len)) != 1)
-              return ret;
-          } else {
-            /* Complete frame - deliver immediately */
-            if (ws_len > 0) {
-              /* RFC 6455 Section 8.1: text frames must be valid UTF-8.
-               * Sanitize invalid sequences to U+FFFD. */
-              if (opcode == WS_OPCODE_TEXT) {
-                ws_payload[ws_len] = '\0';
-                /* The whole payload: a U+0000 in it is a character, and
-                 * a check of the C string stopped there. */
-                if (!string_is_valid_utf8_len(ws_payload, ws_len)) {
-                  /* string_sanitize_utf8() reads the C string too: it
-                   * returns the length up to the first NUL, or -1 when
-                   * nothing before it needed a change.  What follows the
-                   * NUL it never saw, so it is not delivered (the parser
-                   * ends the line at a NUL anyway). */
-                  int new_len = string_sanitize_utf8(ws_payload);
-                  ws_len = new_len >= 0 ? new_len : (int)strlen(ws_payload);
-                }
-              }
-              if ((ret = ws_deliver(cptr, ws_payload, ws_len)) != 1)
-                return ret;
-            }
-          }
+          if ((ret = ws_frag_feed(cptr, opcode, is_fin, ws_payload, ws_len)) != 1)
+            return ret;
         }
 
         ws_data += consumed;
