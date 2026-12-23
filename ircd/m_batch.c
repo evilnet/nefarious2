@@ -4006,9 +4006,12 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
       if (IsMultiline(server))
         continue;  /* Multiline-capable servers already got ML tokens */
 
-      /* Send fallback PRIVMSGs to legacy server.
+      /* Send fallback PRIVMSGs to legacy server, from the sender as the
+       * link knows it: a device's primary, except toward that primary's
+       * own direction (as the originating server does).
        * Set S2S tags on first line for unified msgid. */
       {
+        struct Client *from = cli_from(face) == server ? sptr : face;
         const struct SLink *fl;
         int sent = 0, units = 0;
 
@@ -4018,9 +4021,9 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
           if (sent == 0)
             sendcmdto_set_s2s_tags(batch->time_ms, batch_base_msgid);
           if (is_notice)
-            sendcmdto_one(sptr, CMD_NOTICE, server, "%H :%s", chptr, ftext);
+            sendcmdto_one(from, CMD_NOTICE, server, "%H :%s", chptr, ftext);
           else
-            sendcmdto_one(sptr, CMD_PRIVATE, server, "%H :%s", chptr, ftext);
+            sendcmdto_one(from, CMD_PRIVATE, server, "%H :%s", chptr, ftext);
           sent++;
         }
 
