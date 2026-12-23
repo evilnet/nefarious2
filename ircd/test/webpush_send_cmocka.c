@@ -21,7 +21,6 @@
 #include <cmocka.h>
 
 #include <curl/curl.h>
-#include <openssl/evp.h>
 #include <kc/kc.h>
 #include <kc/kc_http.h>
 
@@ -126,22 +125,16 @@ static int send_to(const char *endpoint)
 static const char *token_payload(void)
 {
   static char out[600];
-  char b64[600];
   const char *p = strchr(authorization, '.');
-  size_t n, i;
-  int len;
+  size_t len;
 
   assert_int_equal(strncmp(authorization, "vapid t=", 8), 0);
   assert_non_null(p);
-  n = strcspn(++p, ".");
-  assert_true(n + 4 < sizeof(b64));
-  for (i = 0; i < n; i++)
-    b64[i] = p[i] == '-' ? '+' : p[i] == '_' ? '/' : p[i];
-  while (i % 4)
-    b64[i++] = '=';
-  len = EVP_DecodeBlock((unsigned char *)out, (const unsigned char *)b64, (int)i);
-  assert_true(len > 0);
-  out[len] = '\0';        /* the padding decodes to NULs before it */
+  p++;
+  assert_int_equal(webpush_b64url_decode(p, strcspn(p, "."),
+                                         (unsigned char *)out,
+                                         sizeof(out) - 1, &len), 0);
+  out[len] = '\0';
   return out;
 }
 
