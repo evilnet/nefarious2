@@ -1214,9 +1214,9 @@ int is_half_op(struct Client *cptr, struct Channel *chptr)
   return 0;
 }
 
-void RevealDelayedJoin(struct Membership *member, const char *event_msgid)
+void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr,
+                               const char *event_msgid)
 {
-  (void)member;
 }
 
 void send_fail(struct Client *to, const char *command, const char *code,

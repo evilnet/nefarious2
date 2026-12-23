@@ -128,7 +128,7 @@ int m_wallchops(struct Client* cptr, struct Client* sptr, int parc, char* parv[]
        * here, so every member and every server gets the same text. */
       text = relay_cut_text(sptr, MSG_NOTICE, 1 + strlen(chptr->chname), 2,
                             text, cutbuf, sizeof(cutbuf));
-      RevealDelayedJoinIfNeeded(sptr, chptr);
+      RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
       sendcmdto_channel_butone(sptr, CMD_WALLCHOPS, chptr, cptr,
 			       SKIP_DEAF | SKIP_BURST | SKIP_NONOPS,
 			       '\0', "%H :@ %s", chptr, text);
