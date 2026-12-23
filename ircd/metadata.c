@@ -583,90 +583,85 @@ int metadata_account_get(const char *account, const char *key, char *value)
  * over the account's next deletions. */
 #define METADATA_TRIM_VISIT 4096
 
+/** One deletion record metadata_tombstones_trim() read. */
+struct trim_row {
+  struct md_stamp st;
+  char key[160];   /* as the walks below: a draft/persistence/ key is longer
+                    * than METADATA_KEY_LEN */
+};
+
+/** qsort: newest first; records of one stamp (a wipe's) in key order, so
+ * that every server keeps the same ones. */
+static int trim_row_cmp(const void *a, const void *b)
+{
+  const struct trim_row *x = a, *y = b;
+  int cmp = md_stamp_cmp(&y->st, &x->st);
+
+  return cmp ? cmp : strcmp(x->key, y->key);
+}
+
 /** Drop the oldest deletion records of @a account (or a channel) past its
  * key ceiling, as chan_dead_put() does for a channel in memory (#306): a
  * user could set and delete key after key, each delete a record kept for
  * tombstone_lifetime().  At worst a value deleted that long ago comes back
- * from a peer that still holds it.  Among records of one stamp (a wipe's)
- * the first in key order stay, on every server alike.  Called after each
- * write that left a record; a failure only leaves them for the next one.
+ * from a peer that still holds it.  Called after each write that left a
+ * record; a failure only leaves them for the next one.
  */
 static void metadata_tombstones_trim(const char *account)
 {
-  char prefix[CHANNELLEN + 2];
-  int prefixlen = strlen(account);
+  char keybuf[CHANNELLEN + 2 + sizeof(((struct trim_row *)0)->key)];
+  int prefixlen = build_lmdb_key(keybuf, sizeof(keybuf), account, "");
   int max = metadata_key_ceiling(IsChannelName(account) ? MD_HOLDER_CHANNEL
                                                         : MD_HOLDER_ACCOUNT);
-  struct md_stamp *kept;
-  int *slot;
-  int count = 0, over = 0, ties = 0, pass;
+  int left = 2 * max + METADATA_TRIM_VISIT;
+  struct trim_row *rows;
+  struct db_iter *it;
   struct db_writebatch *wb;
+  int count = 0, rc;
 
-  if (prefixlen > CHANNELLEN)
+  if (prefixlen < 0)
     return;
-  db_casefold_bytes(prefix, account, prefixlen);
-  prefix[prefixlen++] = KEY_SEP;
-
-  wb = db_writebatch_new(metadata_db_env);
-  if (!wb)
+  it = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
+  if (!it)
     return;
-  kept = (struct md_stamp *)MyMalloc(max * sizeof(*kept));
-  slot = (int *)MyMalloc(max * sizeof(*slot));
+  rows = (struct trim_row *)MyMalloc(left * sizeof(*rows));
+  for (rc = db_iter_seek(it, keybuf, (size_t)prefixlen);
+       rc == DB_OK && db_iter_valid(it) && left-- > 0;
+       rc = db_iter_next(it)) {
+    struct trim_row *row = &rows[count];
+    size_t klen, vlen;
+    const char *kbuf = (const char *)db_iter_key(it, &klen);
+    const char *vbuf = (const char *)db_iter_value(it, &vlen);
+    int tombstone = 0;
 
-  /* The first pass finds the newest @a max; the second, only when there
-   * are more, deletes the rest.  Whatever lies past the rows read, a
-   * record with @a max newer ones is over the ceiling. */
-  for (pass = 0; pass < 2 && (pass == 0 || over); pass++) {
-    struct db_iter *it = db_iter_open(metadata_db_env, metadata_clock_cf,
-                                      /*snap=*/NULL);
-    int left = 2 * max + METADATA_TRIM_VISIT;
-    int rc;
-
-    if (!it)
+    if (klen < (size_t)prefixlen || memcmp(kbuf, keybuf, prefixlen) != 0)
       break;
-    for (rc = db_iter_seek(it, prefix, (size_t)prefixlen);
-         rc == DB_OK && db_iter_valid(it) && left-- > 0;
-         rc = db_iter_next(it)) {
-      size_t klen, vlen;
-      const char *kbuf = (const char *)db_iter_key(it, &klen);
-      const void *vbuf = db_iter_value(it, &vlen);
-      char key[160];   /* as the walks below: a draft/persistence/ key is
-                        * longer than METADATA_KEY_LEN */
-      struct md_stamp st;
-      int tombstone = 0, cmp;
-
-      if (klen < (size_t)prefixlen || memcmp(kbuf, prefix, prefixlen) != 0)
-        break;
-      klen -= prefixlen;
-      if (klen >= sizeof(key))
-        continue;
-      memcpy(key, kbuf + prefixlen, klen);
-      key[klen] = '\0';
-      /* The CLEAR floor is no key's record: it stays. */
-      if (md_clock_decode((const char *)vbuf, vlen, &st, &tombstone) != 0
-          || !tombstone || !md_key_replicable(key))
-        continue;
-      if (pass == 0) {
-        if (count == max)
-          over = 1;
-        md_topn_insert(kept, slot, &count, max, &st);
-        continue;
-      }
-      cmp = md_stamp_cmp(&st, &kept[0]);
-      if (cmp < 0 || (cmp == 0 && ties-- <= 0))
-        db_writebatch_del(wb, metadata_clock_cf, kbuf, klen + prefixlen);
-    }
-    db_iter_close(it);
-    /* How many of the oldest kept stamp are among the kept. */
-    while (pass == 0 && ties < count
-           && md_stamp_cmp(&kept[ties], &kept[0]) == 0)
-      ties++;
+    klen -= prefixlen;
+    if (klen >= sizeof(row->key))
+      continue;
+    memcpy(row->key, kbuf + prefixlen, klen);
+    row->key[klen] = '\0';
+    /* The CLEAR floor is no key's record: it stays. */
+    if (md_clock_decode(vbuf, vlen, &row->st, &tombstone) == 0
+        && tombstone && md_key_replicable(row->key))
+      count++;
   }
-  if (over)
+  db_iter_close(it);
+
+  /* Whatever lies past the rows read, a record with @a max newer ones is
+   * over the ceiling. */
+  if (count > max && (wb = db_writebatch_new(metadata_db_env))) {
+    qsort(rows, count, sizeof(*rows), trim_row_cmp);
+    while (count-- > max) {
+      int keylen = build_lmdb_key(keybuf, sizeof(keybuf), account,
+                                  rows[count].key);
+
+      db_writebatch_del(wb, metadata_clock_cf, keybuf, (size_t)keylen);
+    }
     db_writebatch_commit(wb, /*sync_durably=*/0);
-  db_writebatch_destroy(wb);
-  MyFree(kept);
-  MyFree(slot);
+    db_writebatch_destroy(wb);
+  }
+  MyFree(rows);
 }
 
 /** Set account metadata in LMDB.
