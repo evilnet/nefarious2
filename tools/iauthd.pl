@@ -306,10 +306,12 @@ sub myresponse_event {
     my ( $kernel, $heap, $response ) = @_[ KERNEL, HEAP, ARG0 ];
     #debug("Got a response ... ");
     my @result;
+    my $answered = 0;
     if(!defined $response->{response}) {
         debug("got an empty response.. probably a timeout");
     }
     else {
+        $answered = $response->{response}->header->rcode =~ /^(NOERROR|NXDOMAIN)$/;
         foreach my $answer ($response->{response}->answer()) {
             debug( 
                "$response->{host} = ",
@@ -320,6 +322,8 @@ sub myresponse_event {
         }
     }
     handle_dnsbl_response($kernel, $heap, $response->{'host'}, \@result, 0);
+    #A lookup that timed out or failed says nothing: ask again next time.
+    delete $dnsbl_cache{$response->{'host'}} unless($answered);
 }
 
 
