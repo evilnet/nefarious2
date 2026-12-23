@@ -9617,7 +9617,7 @@ static void search_send(struct Client *sptr, struct HistoryMessage *head,
  * back, exactly as against a single server. */
 /** A finished SEARCH request's rows: the responders' rows that pass this
  * store's redaction check, merged with the local ones, newest limit kept,
- * ascending.  Copies: the request keeps its own. */
+ * ascending.  Copies: free_fed_request() frees the request's own. */
 static struct HistoryMessage *search_fed_rows(struct FedRequest *req)
 {
   struct HistoryMessage *merged;
@@ -9661,8 +9661,7 @@ static struct HistoryMessage *search_fed_rows(struct FedRequest *req)
     req->leg.msgs = NULL;
   }
   /* The union, deduplicated and sorted (hm_merge sorts its inputs), then
-   * the newest limit of it.  The merged rows are copies: the request keeps
-   * its own, freed with it (free_fed_request). */
+   * the newest limit of it. */
   merged = hm_merge(req->local_msgs, req->leg.msgs, INT_MAX, 0);
   return hm_keep_newest(merged, req->limit);
 }
