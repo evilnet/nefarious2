@@ -272,6 +272,7 @@ static int feat_rename;
 static int feat_rename_consent;
 static int feat_channellen;
 static int feat_utf8_only;
+static int feat_ircoponly;
 static int feat_relocate_grace;
 static int feat_maxchannels;
 
@@ -385,6 +386,7 @@ static int world_setup(void **state)
   feat_rename_consent = 0;
   feat_channellen = CHANNELLEN;
   feat_utf8_only = 0;
+  feat_ircoponly = 0;
   feat_relocate_grace = 900;
   feat_maxchannels = 20;
   CurrentTime = 1000000;
@@ -467,6 +469,7 @@ int feature_bool(enum Feature feat)
   case FEAT_RENAME: return feat_rename;
   case FEAT_RENAME_CONSENT: return feat_rename_consent;
   case FEAT_VALID_UTF8_CHANNELS_ONLY: return feat_utf8_only;
+  case FEAT_CHANNEL_CREATE_IRCOPONLY: return feat_ircoponly;
   default: return 0;
   }
 }
@@ -1955,6 +1958,24 @@ static void client_new_name_must_be_one_join_would_take(void **state)
   client_rename(alice, "#a", "#1234567", "x");
   assert_non_null(channel_named("#1234567"));
   assert_string_equal(sent_to(peer, 0), "ACAAB RN #a #1234567 :x");
+}
+
+static void client_needs_an_oper_where_only_opers_create(void **state)
+{
+  struct Client *peer = linked("peer.example", "Bj", "v");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  (void)state;
+
+  feat_ircoponly = 1;
+  plain_channel("#chan", alice);
+  expect_refused(alice, peer, "#chan", "#new",
+                 "Only an IRC operator may create a channel");
+  assert_null(channel_named("#new"));
+
+  SetOper(alice);
+  forget();
+  client_rename(alice, "#chan", "#new", "x");
+  assert_non_null(channel_named("#new"));
 }
 
 static void client_utf8_only_feature_is_honoured(void **state)
@@ -7479,6 +7500,7 @@ int main(void)
     T(client_cannot_rename_a_local_channel),
     T(client_cannot_rename_to_a_local_name),
     T(client_new_name_must_be_one_join_would_take),
+    T(client_needs_an_oper_where_only_opers_create),
     T(client_utf8_only_feature_is_honoured),
     T(client_bad_name_never_reaches_services),
     T(approval_does_not_carry_a_name_past_a_lowered_cap),

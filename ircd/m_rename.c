@@ -4165,6 +4165,15 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     return 0;
   }
 
+  /* The new name is a new channel: one only an oper may create, as in
+   * do_join(). */
+  if (feature_bool(FEAT_CHANNEL_CREATE_IRCOPONLY) && !IsAnOper(sptr)
+      && !IsChannelService(sptr)) {
+    send_fail(sptr, "RENAME", "CANNOT_RENAME", oldname,
+              "Only an IRC operator may create a channel");
+    return 0;
+  }
+
   /* BADCHAN-glined target: renaming onto a banned name would move the
    * whole membership into a channel none of them could have JOINed —
    * do_join() enforces this per-joiner (m_join.c, GLINE_BADCHAN branch);
