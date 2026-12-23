@@ -1813,11 +1813,9 @@ static void nth_numnick(char *buf, int i)
   sprintf(buf, "ACAA%s", digit);
 }
 
-/* Members whose mode field comes out longer than it went in (":5h" is
- * relayed as ":h" and the op-level -1 that 'h' leaves, ten digits) used to
- * overflow nickstr[512] the same way.  Every member is relayed, and a
- * continued line states the mode of its first member again. */
-static void test_burst_members_growing_past_a_line_all_relayed(void **state)
+/* More members than fit a line: every one is relayed, and a continued line
+ * states the mode of its first member again. */
+static void test_burst_members_past_a_line_all_relayed(void **state)
 {
   struct Client *ac, *ae, *ad;
   struct ReadMember got[128];
@@ -1829,24 +1827,23 @@ static void test_burst_members_growing_past_a_line_all_relayed(void **state)
   ac = linked("leafa.test", "AC", 1);
   ad = linked("leafb.test", "AD", 0);
   ae = linked("leafc.test", "AE", 1);
-  for (i = 0; i < 52; i++) {
+  for (i = 0; i < 64; i++) {
     nth_numnick(numnick, i);
     remote_user(ac, numnick, numnick);
     pos += snprintf(list + pos, sizeof(list) - pos, "%s%s:%s", i ? "," : "",
-                    numnick, (i & 1) ? "v" : "5h");
+                    numnick, (i & 1) ? "v" : "h5");
   }
-  assert_true(pos < 470);
 
   deliver(ms_burst, ac, ac, "#nn 999000 %s", list);
 
-  assert_int_equal(hSeekChannel("#nn")->users, 52);
+  assert_int_equal(hSeekChannel("#nn")->users, 64);
   assert_burst_lines(ae, "#nn", 999000);
   assert_burst_lines(ad, "#nn", 999000);
   assert_true(sent_count_to(ae) > 1);
 
   n = read_members(ae, got, 128);
-  assert_int_equal(n, 52);
-  for (i = 0; i < 52; i++) {
+  assert_int_equal(n, 64);
+  for (i = 0; i < 64; i++) {
     nth_numnick(numnick, i);
     assert_string_equal(got[i].numnick, numnick);
     if (i & 1) {
@@ -1858,11 +1855,72 @@ static void test_burst_members_growing_past_a_line_all_relayed(void **state)
     }
   }
   n = read_members(ad, got, 128);
-  assert_int_equal(n, 52);
-  for (i = 0; i < 52; i++) {
+  assert_int_equal(n, 64);
+  for (i = 0; i < 64; i++) {
     assert_int_equal(got[i].voice, i & 1);
     assert_int_equal(got[i].op, !(i & 1));
   }
+}
+
+/* An op-level that "h" follows, and one too long for an int, become the
+ * weakest; the next member's level is its own. */
+static void test_burst_level_that_cannot_be_read_is_the_weakest(void **state)
+{
+  struct Client *ac, *ae, *alice, *amy, *bob;
+  struct Channel *ch;
+  (void)state;
+
+  ac = linked("leafa.test", "AC", 1);
+  ae = linked("leafc.test", "AE", 1);
+  alice = remote_user(ac, "alice", "ACAAA");
+  amy = remote_user(ac, "amy", "ACAAB");
+  bob = remote_user(ac, "bob", "ACAAC");
+
+  deliver(ms_burst, ac, ac, "#c 999000 ACAAA:4294967297,ACAAB:v5h,ACAAC:2");
+
+  ch = hSeekChannel("#c");
+  assert_int_equal(OpLevel(find_member_link(ch, alice)), MAXOPLEVEL);
+  assert_int_equal(OpLevel(find_member_link(ch, amy)), MAXOPLEVEL);
+  assert_int_equal(OpLevel(find_member_link(ch, bob)), 2);
+  assert_string_equal(sent_to(ae, 0), "AC B #c 999000 ACAAA:o,ACAAB:vho");
+  assert_string_equal(sent_to(ae, 1), "AC B #c 999000 ACAAC:2");
+}
+
+/* A voiced op whose level alone differs from the previous one's: without
+ * op-levels nothing is said, as ":o" would take the voice. */
+static void test_burst_new_level_keeps_the_voice_without_oplevels(void **state)
+{
+  struct Client *ac, *ad, *ae;
+  (void)state;
+
+  ac = linked("leafa.test", "AC", 1);
+  ad = linked("leafb.test", "AD", 0);
+  ae = linked("leafc.test", "AE", 1);
+  remote_user(ac, "alice", "ACAAA");
+  remote_user(ac, "amy", "ACAAB");
+
+  deliver(ms_burst, ac, ac, "#c 999000 ACAAA:v1,ACAAB:2");
+
+  assert_string_equal(sent_to(ae, 0), "AC B #c 999000 ACAAA:v1,ACAAB:2");
+  assert_string_equal(sent_to(ad, 0), "AC B #c 999000 ACAAA:vo,ACAAB");
+}
+
+/* A second member list starts with no mode, relayed too. */
+static void test_burst_second_member_list_starts_afresh(void **state)
+{
+  struct Client *ac, *ae;
+  (void)state;
+
+  ac = linked("leafa.test", "AC", 1);
+  ae = linked("leafc.test", "AE", 1);
+  remote_user(ac, "alice", "ACAAA");
+  remote_user(ac, "amy", "ACAAB");
+
+  deliver(ms_burst, ac, ac, "#c 999000 ACAAA:v ACAAB");
+
+  assert_int_equal(sent_count_to(ae), 2);
+  assert_string_equal(sent_to(ae, 0), "AC B #c 999000 ACAAA:v");
+  assert_string_equal(sent_to(ae, 1), "AC B #c 999000 ACAAB");
 }
 
 /* A BURST that fits keeps its one relayed line, unchanged. */
@@ -3620,7 +3678,10 @@ int main(void)
     T(test_burst_bans_growing_past_a_line_all_relayed),
     T(test_burst_excepts_growing_past_a_line_all_relayed),
     T(test_burst_split_relay_modes_on_first_line_only),
-    T(test_burst_members_growing_past_a_line_all_relayed),
+    T(test_burst_members_past_a_line_all_relayed),
+    T(test_burst_level_that_cannot_be_read_is_the_weakest),
+    T(test_burst_new_level_keeps_the_voice_without_oplevels),
+    T(test_burst_second_member_list_starts_afresh),
     T(test_burst_that_fits_relayed_as_one_line),
     T(test_burst_netride_key_alone),
     T(test_burst_netride_hidden_member_kicked_quietly),
