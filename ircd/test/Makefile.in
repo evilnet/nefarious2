@@ -41,6 +41,7 @@ CMOCKA_TESTPROGS = \
 	ircd_string_cmocka \
 	msgq_cmocka \
 	ml_split_cmocka \
+	ml_notice_relay_cmocka \
 	numnicks_cmocka \
 	ircd_in_addr_cmocka \
 	ircd_compress_cmocka \
@@ -206,6 +207,7 @@ DEP_SRC = \
 	ircd_string_cmocka.c \
 	msgq_cmocka.c \
 	ml_split_cmocka.c \
+	ml_notice_relay_cmocka.c \
 	numnicks_cmocka.c \
 	ircd_in_addr_cmocka.c \
 	ircd_compress_cmocka.c \
@@ -430,6 +432,17 @@ ML_SPLIT_CMOCKA_OBJS = ml_split_cmocka.o test_stub.o ../ml_split.o \
 	../ircd_string.o ../ircd_alloc.o
 ml_split_cmocka: $(ML_SPLIT_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(ML_SPLIT_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_notice_relay tests - a multiline NOTICE from another server.  Includes
+# ../m_batch.c, compiled with -ffunction-sections and linked with
+# --gc-sections; ml_s2s_stubs.c is the network around it.
+ml_notice_relay_cmocka.o: ${srcdir}/ml_notice_relay_cmocka.c ../m_batch.c ${srcdir}/ml_s2s_stubs.h
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_notice_relay_cmocka.c
+
+ML_NOTICE_RELAY_CMOCKA_OBJS = ml_notice_relay_cmocka.o ml_s2s_stubs.o \
+	../ircd_string.o ../ircd_snprintf.o ../ml_fallback.o ../ml_split.o
+ml_notice_relay_cmocka: $(ML_NOTICE_RELAY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_NOTICE_RELAY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 NUMNICKS_CMOCKA_OBJS = numnicks_cmocka.o test_stub.o ../numnicks.o ../ircd_string.o ../ircd_alloc.o ../match.o
 numnicks_cmocka: $(NUMNICKS_CMOCKA_OBJS)
