@@ -737,6 +737,33 @@ static void a_cut_answer_is_logged_once_per_link_per_interval(void **state)
   assert_int_equal(n_warned, 3);
 }
 
+/** The rows a link sends that this server refuses, and the "!sessid"
+ * rows it can place on no client, are logged the same way, each kind
+ * with its own interval and count. */
+static void refused_rows_are_logged_once_per_link_per_interval(void **state)
+{
+  int i;
+
+  (void)state;
+  link_up(&b);
+  for (i = 0; i < 50; i++) {
+    mdsync_limit_notice(&b.cli, "=Ann", "key", "value is not UTF-8");
+    if (i < 30)
+      mdsync_session_miss_notice(&b.cli, &b.cli, "!sid", "key", 0, 0);
+  }
+  assert_int_equal(n_warned, 2);
+
+  CurrentTime += MDSYNC_LIMIT_NOTICE_INTERVAL_S;
+  mdsync_limit_notice(&b.cli, "=Bob", "color", "value is not UTF-8");
+  assert_int_equal(n_warned, 3);
+  assert_non_null(strstr(warned, "=Bob/color"));
+  assert_non_null(strstr(warned, "(49 more "));
+  mdsync_session_miss_notice(&b.cli, &b.cli, "!sid2", "key", 0, 0);
+  assert_int_equal(n_warned, 4);
+  assert_non_null(strstr(warned, "!sid2/key"));
+  assert_non_null(strstr(warned, "(29 more "));
+}
+
 /** The line of a walk that stopped at its bound keeps an interval of its
  * own: a cut answer just logged does not hold it back (it is the one that
  * says targets were not looked at), and it is itself written once per
@@ -800,6 +827,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_row_that_is_no_marker_counts_against_the_bound, setup, teardown),
     cmocka_unit_test_setup_teardown(rows_that_are_no_marker_are_logged, setup, teardown),
     cmocka_unit_test_setup_teardown(a_cut_answer_is_logged_once_per_link_per_interval, setup, teardown),
+    cmocka_unit_test_setup_teardown(refused_rows_are_logged_once_per_link_per_interval, setup, teardown),
     cmocka_unit_test_setup_teardown(a_stopped_walk_keeps_its_own_interval, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clock_set_back_does_not_silence_the_line, setup, teardown),
   };
