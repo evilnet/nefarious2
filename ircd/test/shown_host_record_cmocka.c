@@ -49,10 +49,12 @@ int log_inassert;
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...) {}
 
-/* Style 1: an account's hidden host; no cloak is ever asked for. */
+/* Style 1: an account's hidden host, and no cloak is asked for; the
+ * cloak's own tests set 2. */
+static int style;
 int feature_int(enum Feature feat)
 {
-  return feat == FEAT_HOST_HIDING_STYLE ? 1 : 0;
+  return feat == FEAT_HOST_HIDING_STYLE ? style : 0;
 }
 
 int feature_bool(enum Feature feat) { return 0; }
@@ -118,10 +120,10 @@ void sendcmdto_channel_capab_butserv_butone(struct Client *from,
 void away_notify_channel(struct Client *sptr, struct Channel *chptr,
                          const char *text) {}
 
-/* The cloak is never made under style 1; its makers are only named. */
-char *hidehost_ipv4(struct irc_in_addr *ip) { return NULL; }
-char *hidehost_ipv6(struct irc_in_addr *ip) { return NULL; }
-char *hidehost_normalhost(char *host, int components) { return NULL; }
+/* A cloak says which of the makers it came from. */
+char *hidehost_ipv4(struct irc_in_addr *ip) { return "cloak.of.ipv4"; }
+char *hidehost_ipv6(struct irc_in_addr *ip) { return "cloak:of:ipv6"; }
+char *hidehost_normalhost(char *host, int components) { return "cloak.of.a.name"; }
 int client_get_hidehostcomponents(const struct Client *sptr) { return 1; }
 
 /* The 396 a local user gets: counted, so "silently" can be checked. */
@@ -159,6 +161,7 @@ static int setup(void **state)
   strcpy(dave.user.account, "xavier");
   SetAccount(&dave.cli);
   ntold = replies = 0;
+  style = 1;
   memset(told, 0, sizeof(told));
   return 0;
 }
@@ -271,6 +274,47 @@ static void unhiding_that_changes_nothing_tells_nothing(void **state)
   assert_int_equal(ntold, 0);
 }
 
+/** What a cloaking server makes of a +x user with this address and real
+ * host, whose connection (its server's link, for another server's user)
+ * is from somewhere else. */
+static const char *cloaked(const char *ip, const char *realhost)
+{
+  style = 2;
+  ircd_strncpy(cli_sock_ip(&dave.cli), "192.0.2.1", SOCKIPLEN + 1);
+  assert_true(ircd_aton(&cli_ip(&dave.cli), ip));
+  ircd_strncpy(dave.user.realhost, realhost, HOSTLEN + 1);
+  ircd_strncpy(dave.user.host, realhost, HOSTLEN + 1);
+  SetHiddenHost(&dave.cli);
+  hide_hostmask(&dave.cli);
+  return dave.user.host;
+}
+
+/** An address is cloaked as an address, whole. */
+static void another_servers_user_with_no_name_is_cloaked_by_address(void **state)
+{
+  (void)state;
+  assert_string_equal(cloaked("198.51.100.7", "198.51.100.7"), "cloak.of.ipv4");
+}
+
+static void another_servers_ipv6_user_with_no_name_is_cloaked_by_address(void **state)
+{
+  (void)state;
+  assert_string_equal(cloaked("2001:db8::7", "2001:db8::7"), "cloak:of:ipv6");
+}
+
+/** IAuth gave the user another address and no host: still no name. */
+static void a_user_given_another_address_is_cloaked_by_address(void **state)
+{
+  (void)state;
+  assert_string_equal(cloaked("198.51.100.7", "203.0.113.9"), "cloak.of.ipv4");
+}
+
+static void another_servers_user_with_a_name_is_cloaked_by_name(void **state)
+{
+  (void)state;
+  assert_string_equal(cloaked("198.51.100.7", "host.isp.test"), "cloak.of.a.name");
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup(f, setup)
@@ -282,6 +326,10 @@ int main(void)
     T(a_user_who_is_not_hidden_tells_nothing),
     T(unhiding_tells_the_bouncer_once_the_real_host_is_shown),
     T(unhiding_that_changes_nothing_tells_nothing),
+    T(another_servers_user_with_no_name_is_cloaked_by_address),
+    T(another_servers_ipv6_user_with_no_name_is_cloaked_by_address),
+    T(a_user_given_another_address_is_cloaked_by_address),
+    T(another_servers_user_with_a_name_is_cloaked_by_name),
   };
 #undef T
   return cmocka_run_group_tests(tests, NULL, NULL);
