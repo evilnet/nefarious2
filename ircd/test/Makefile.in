@@ -176,6 +176,7 @@ CMOCKA_TESTPROGS = \
 	md_batch_fail_cmocka \
 	md_receive_cmocka \
 	md_clear_cmocka \
+	md_channel_oper_key_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -351,6 +352,7 @@ DEP_SRC = \
 	md_batch_fail_cmocka.c \
 	md_receive_cmocka.c \
 	md_clear_cmocka.c \
+	md_channel_oper_key_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
@@ -1882,6 +1884,17 @@ md_clear_cmocka.o: ${srcdir}/md_clear_cmocka.c ../m_metadata.c
 MD_CLEAR_CMOCKA_OBJS = md_clear_cmocka.o metadata_lww_test.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
 md_clear_cmocka: $(MD_CLEAR_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_CLEAR_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# md_channel_oper_key tests - METADATA SET and CLEAR of the channel key
+# only an oper may write, history.limit.  Includes ../m_metadata.c, as
+# md_clear_cmocka.
+md_channel_oper_key_cmocka.o: ${srcdir}/md_channel_oper_key_cmocka.c ../m_metadata.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/md_channel_oper_key_cmocka.c
+
+MD_CHANNEL_OPER_KEY_CMOCKA_OBJS = md_channel_oper_key_cmocka.o metadata_lww_test.o \
+	../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
+md_channel_oper_key_cmocka: $(MD_CHANNEL_OPER_KEY_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_CHANNEL_OPER_KEY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # persistence tests - the PERSISTENCE extras (ATTACH, DETACH, LIST, PROFILE,
 # REPLAY) are dispatched for every connection, with or without the vendor
