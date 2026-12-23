@@ -2827,6 +2827,56 @@ static void a_bx_p_to_our_device_states_the_stretch_it_opens(void **state)
   assert_true(line_is_at(ta) > line_at("all BX P ACAAB "));
 }
 
+/** A BX P whose two numerics are not faces of one session: our user stays,
+ * and the line goes no further.  Either is another account's, or our own
+ * user has no session. */
+static void a_bx_p_naming_other_users_exits_nobody(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *erin = local_user("erin", 5, "yolanda");
+
+  (void)state;
+  remote_user("theirs", far, "ACAAC", "yolanda");
+  session_of(dave);
+  nlines = 0;
+  deliver_bx(far, "P %s ACAAC " SID " dave", numeric_of(dave));
+  deliver_bx(far, "P ACAAC %s " SID " dave", numeric_of(dave));
+  deliver_bx(far, "P %s ACAAC " SID " erin", numeric_of(erin));
+
+  assert_int_equal(nexits, 0);
+  assert_int_equal(lines_starting("all BX P"), 0);
+}
+
+/** A BX C for a device of ours, said by another server: no device is made,
+ * and the line goes no further. */
+static void a_bx_c_naming_a_device_of_ours_makes_none(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+
+  (void)state;
+  nlines = 0;
+  deliver_bx(far, "C %s ABAAZ xavier " SID " + :", numeric_of(dave));
+
+  assert_null(findNUser("ABAAZ"));
+  assert_int_equal(s->hs_alias_count, 0);
+  assert_int_equal(lines_starting("v3 BX C"), 0);
+}
+
+/** A malformed Keycloak id is not passed on; a subcommand this build does
+ * not know is, whole. */
+static void a_bx_line_is_passed_on_whole_or_not_at_all(void **state)
+{
+  (void)state;
+  local_user("dave", 4, "xavier");
+  nlines = 0;
+
+  deliver_bx(far, "U ACAAB :kcid=not an id");
+  assert_int_equal(nlines, 0);
+  deliver_bx(far, "Z ACAAB one :two three");
+  assert_int_equal(line_count("v3 BX Z ACAAB one :two three"), 1);
+}
+
 /** A device of another server is filed under our primary (an attach, a
  * re-file, a face a split-merge demoted): this server says the session's
  * figures once more, with the start of the stretch its primary has been
@@ -7223,6 +7273,9 @@ int main(void)
     T(a_snapshot_keeps_no_marks),
     T(a_stored_snapshot_gives_no_marks),
     T(a_bx_p_to_our_device_states_the_stretch_it_opens),
+    T(a_bx_p_naming_other_users_exits_nobody),
+    T(a_bx_c_naming_a_device_of_ours_makes_none),
+    T(a_bx_line_is_passed_on_whole_or_not_at_all),
     T(a_device_filed_from_elsewhere_is_answered_with_the_figures),
     T(a_device_filed_under_another_servers_primary_says_nothing),
     T(a_demote_says_this_sides_figures_under_the_new_primary),
