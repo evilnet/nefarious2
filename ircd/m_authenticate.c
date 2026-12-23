@@ -726,6 +726,9 @@ static void sasl_timeout_callback(struct Event* ev)
       free_connection(con); /* client is being destroyed */
   } else if (cptr) {
     sasl_exchange_abandoned(cptr, 1);   /* counted only on the client's turn */
+    /* IAuth drops its side, as for a client's abort (authenticate_end()) */
+    if (auth_iauth_handles_sasl())
+      auth_send_sasl_abort(cptr);
     abort_sasl(cptr, 1);
     /* SASL no longer holds registration; let it continue.  This may
      * exit cptr; nothing below touches it. */

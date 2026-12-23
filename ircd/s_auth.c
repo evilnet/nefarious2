@@ -4257,6 +4257,11 @@ static int iauth_cmd_sasl_challenge(struct IAuth *iauth, struct Client *cli,
   if (EmptyString(params[0]))
     return 0;
 
+  /* No exchange (it ended here, and this came late): shown it, the client
+   * would answer with its credentials. */
+  if (!cli_saslcookie(cli) || IsSASLExchangeDone(cli))
+    return 0;
+
   /* Forward challenge to client (sasl_relay_challenge(): whose turn it is) */
   sasl_relay_challenge(cli, params[0]);
   return 0;

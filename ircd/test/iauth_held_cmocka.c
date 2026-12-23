@@ -298,6 +298,8 @@ void sasl_identity_set(struct Client *cptr, const char *account,
 int sasl_reauth_refused(struct Client *sptr, const char *account,
                         const char *kc_id) { return 0; }
 void sasl_failure_count(struct Client *cptr) {}
+static int challenges;          /**< challenges passed on to a client */
+void sasl_relay_challenge(struct Client *cptr, const char *data) { challenges++; }
 void sasl_exchange_abandoned(struct Client *cptr, int timeout) {}
 void register_child(pid_t child, SigChldCallBack call, void *datum) {}
 /* An approval naming a class (none does here). */
@@ -1239,6 +1241,29 @@ static void a_policy_with_sasl_and_a_list_tells_clients(void **state)
   drop_instance(ia);
 }
 
+/** A challenge that comes after the exchange it is for ended here (a
+ * timeout, an abort) is not shown to the client, who would answer it with
+ * its credentials. */
+static void a_late_challenge_is_dropped(void **state)
+{
+  char data[] = "+", *params[2] = { data, NULL };
+  struct IAuth *ia = new_instance();
+  struct fake *f;
+
+  iauth = ia;
+  run_instance(ia);
+  announce(ia, "RAUS");
+  f = pending_client(0);
+  cli_saslcookie(&f->cli) = 7;
+  challenges = 0;
+  assert_int_equal(iauth_cmd_sasl_challenge(ia, &f->cli, 1, params), 0);
+  assert_int_equal(challenges, 1);
+
+  EndSASLExchange(&f->cli);
+  assert_int_equal(iauth_cmd_sasl_challenge(ia, &f->cli, 1, params), 0);
+  assert_int_equal(challenges, 1);
+}
+
 /** IAuth's global mechanism list (its W line) as the stored one: */
 static void global_mechs(struct IAuth *ia, const char *list)
 {
@@ -1314,6 +1339,7 @@ int main(void)
     cmocka_unit_test(the_rule),
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),
+    cmocka_unit_test(a_late_challenge_is_dropped),
   };
 
   event_init(64);
