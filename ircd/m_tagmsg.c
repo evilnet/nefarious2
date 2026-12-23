@@ -498,6 +498,7 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
 {
   struct Channel* chptr;
   struct Client* acptr;
+  struct Client* face;   /* a device is judged as its session's primary */
   char* target;
   char* client_tags = NULL;
 
@@ -543,10 +544,20 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (!client_tags || !*client_tags)
     return 0;
 
+  face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
+         ? cli_alias_primary(sptr) : sptr;
+
   /* Check if target is a channel */
   if (IsChannelName(target)) {
     chptr = FindChannel(target);
     if (!chptr)
+      return 0;
+
+    /* The far side's check, as for a message from another server (its
+     * member is taken at that server's word).  Refused, it goes nowhere
+     * from here, without a reply; as at the origin, no delayed join is
+     * revealed. */
+    if (!client_can_send_to_channel(face, chptr, 0))
       return 0;
 
     /* Unified msgid: reuse the S2S msgid, else mint into the link
@@ -609,8 +620,7 @@ int ms_tagmsg(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
      * (is_silenced()), so both servers judge one face; a mask this
      * server sends back goes toward the primary.  A session's own
      * traffic is never judged (is_silenced_private()). */
-    if (is_silenced_private((IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
-                            ? cli_user(sptr)->alias_primary : sptr, acptr))
+    if (is_silenced_private(face, acptr))
       return 0;
 
     /* Unified msgid (see the channel arm above): reuse or mint into

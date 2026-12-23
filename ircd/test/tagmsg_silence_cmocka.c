@@ -79,7 +79,10 @@ struct Client *hSeekClient(const char *name, int TMask)
   return NULL;
 }
 struct Client *findNUser(const char *yxx) { return NULL; }
-struct Channel *hSeekChannel(const char *name) { fail(); return NULL; }
+/* The one channel, and whether the client asked about may speak there. */
+static struct Channel chan;
+static int may_speak;
+struct Channel *hSeekChannel(const char *name) { return &chan; }
 
 /* The answer for the pair asked about, and who that was. */
 static int silenced;
@@ -221,21 +224,33 @@ void store_silenced_private_history(struct Client *sptr, struct Client *acptr,
   nremembered++;
 }
 
-/* Nothing here is refused with a reply, and no case names a channel. */
+/* Nothing here is refused with a reply. */
 int send_reply(struct Client *to, int reply, ...) { fail(); return 0; }
 void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description) { fail(); }
 int protocol_violation(struct Client *cptr, const char *pattern, ...) { fail(); return 0; }
 int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr,
-                               int reveal) { fail(); return 0; }
+                               int reveal)
+{
+  assert_ptr_equal(chptr, &chan);
+  assert_int_equal(reveal, 0);
+  asked_sender = cptr;
+  return may_speak;
+}
 void sendcmdto_channel_client_tags(struct Client *from, const char *cmd,
                                    struct Channel *to, struct Client *one,
                                    unsigned int skip, const char *client_tags,
-                                   const char *pattern, ...) { fail(); }
+                                   const char *pattern, ...)
+{
+  keep(from, NULL, client_tags, armed_msgid, 0);
+}
 void sendcmdto_channel_serv_butone_v3(struct Client *from, const char *cmd,
                                       const char *tok, struct Channel *to,
                                       struct Client *one, unsigned int skip,
-                                      const char *pattern, ...) { fail(); }
+                                      const char *pattern, ...)
+{
+  keep(from, NULL, NULL, NULL, 1);
+}
 int channel_store_wanted(const struct Channel *chptr, int ours) { fail(); return 0; }
 int channel_forward_wanted(const struct Channel *chptr, int ours) { fail(); return 0; }
 void forward_history_write(struct Channel *chptr, struct Client *sptr,
@@ -322,14 +337,19 @@ static void tagmsg(struct fake_client *from, const char *tags)
 
 /** @a from, behind the link, sends "TAGMSG target" with @a tags, tagged
  * with a msgid as the link's line carries it. */
-static void relayed_tagmsg(struct fake_client *from, const char *tags)
+static void relayed_tagmsg_to(const char *to, struct fake_client *from,
+                              const char *tags)
 {
-  char nick[] = "target";
-  char *parv[] = { "", nick, NULL };
+  char *parv[] = { "", (char *)to, NULL };
 
   strcpy(cli_s2s_client_tags(&link_c.cli), tags);
   strcpy(cli_s2s_msgid(&link_c.cli), "ACAAAAAAAAAAA1");
   ms_tagmsg(&link_c.cli, &from->cli, 2, parv);
+}
+
+static void relayed_tagmsg(struct fake_client *from, const char *tags)
+{
+  relayed_tagmsg_to("target", from, tags);
 }
 
 /* ------------------------------------------------------------------ */
@@ -556,6 +576,29 @@ static void relayed_from_a_device_is_asked_about_as_its_primary(void **state)
   assert_int_equal(nstored, 0);
 }
 
+/* A channel TAGMSG from another server is held to this server's view of
+ * the channel, a device as its primary: refused, nobody here gets it and
+ * it is not passed on. */
+static void relayed_to_a_channel_needs_leave_to_speak(void **state)
+{
+  user_init(&primary, "user", &link_c);
+  user_init(&device, "user", &link_c);
+  SetFlag(&device.cli, FLAG_BOUNCER_ALIAS);
+  device.user.alias_primary = &primary.cli;
+
+  may_speak = 0;
+  relayed_tagmsg_to("#c", &device, "+typing=active");
+  assert_ptr_equal(asked_sender, &primary.cli);
+  assert_int_equal(nsent, 0);
+
+  may_speak = 1;
+  relayed_tagmsg_to("#c", &device, "+typing=active");
+  assert_int_equal(nsent, 2);
+  assert_int_equal(sent[0].s2s, 0);
+  assert_string_equal(sent[0].tags, "+typing=active");
+  assert_int_equal(sent[1].s2s, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -568,6 +611,7 @@ int main(void)
     cmocka_unit_test_setup(relayed_silenced_is_dropped, setup),
     cmocka_unit_test_setup(relayed_unsilenced_is_delivered, setup),
     cmocka_unit_test_setup(relayed_from_a_device_is_asked_about_as_its_primary, setup),
+    cmocka_unit_test_setup(relayed_to_a_channel_needs_leave_to_speak, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
