@@ -6,7 +6,6 @@
 
 #include "channel.h"
 #include "client.h"
-#include "history.h"
 #include "ircd.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
@@ -16,7 +15,6 @@
 #include "ml_s2s_stubs.h"
 #include "send.h"
 #include "struct.h"
-#include "webpush.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -229,7 +227,19 @@ void add_target(struct Client *from, void *target) { (void)from; (void)target; }
 
 /* ---- the rest: nothing stored, pushed or pasted ---- */
 
-int history_is_available(void) { return 0; }
+#define QUIET(name) \
+  int name(void) { return 0; }
+
+QUIET(history_is_available)
+QUIET(history_store_message)
+QUIET(history_store_multiline)
+QUIET(has_pm_optout)
+QUIET(webpush_store_available)
+QUIET(webpush_notify_multiline)
+QUIET(paste_listener_active)
+QUIET(paste_url)
+QUIET(paste_generate_secret)
+
 void history_format_ms(char *buf, size_t len, uint64_t ms)
 { (void)ms; snprintf(buf, len, "0"); }
 int history_unix_to_iso(const char *ts, char *buf, size_t len)
@@ -238,29 +248,6 @@ void history_pm_identity(struct Client *cli, char *buf, size_t len)
 { (void)cli; if (len) buf[0] = '\0'; }
 const char *history_owner_of(char *buf, size_t len, struct Client *cli)
 { (void)cli; if (len) buf[0] = '\0'; return buf; }
-int history_store_multiline(const char *a, const char *b, const char *c,
-                            const char *d, const char *e, const char *f,
-                            const char *g, size_t h, const char *i,
-                            const char *j)
-{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h;
-  (void)i; (void)j; return 0; }
-int history_store_message(const char *a, const char *b, const char *c,
-                          const char *d, const char *e, const char *f,
-                          enum HistoryMessageType t, const char *g,
-                          const char *h, const char *i)
-{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)t; (void)g;
-  (void)h; (void)i; return 0; }
-int has_pm_optout(struct Client *cli) { (void)cli; return 0; }
-int webpush_store_available(void) { return 0; }
-void webpush_notify_multiline(struct Client *from, struct Channel *chptr,
-                              struct Client *to,
-                              const struct webpush_batch_line *lines, int n,
-                              const char *msgid, const char *ts, int is_notice)
-{ (void)from; (void)chptr; (void)to; (void)lines; (void)n; (void)msgid;
-  (void)ts; (void)is_notice; }
-int paste_listener_active(void) { return 0; }
-const char *paste_url(const char *id) { (void)id; return NULL; }
-void paste_generate_secret(char *out, size_t len) { if (len) out[0] = '\0'; }
 char *generate_msgid(char *buf, size_t len)
 { snprintf(buf, len, "AAAAAAAAAAAAAA"); return buf; }
 const char *batch_current_id(struct Client *cli) { (void)cli; return NULL; }
