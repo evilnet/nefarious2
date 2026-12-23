@@ -5434,8 +5434,13 @@ mode_parse_client(struct ParseState *state, int *flag_p)
     if (colon != NULL) {
       *colon++ = '\0';
       /* As for local users, only an op carries an oplevel. */
-      if (*flag_p == CHFL_CHANOP && state->dir == MODE_ADD)
-        oplevel = atoi(colon);
+      if (*flag_p == CHFL_CHANOP && state->dir == MODE_ADD) {
+        char *end;
+        unsigned long level = strtoul(colon, &end, 10);
+
+        if (end != colon && level <= MAXOPLEVEL) /* else as if none came */
+          oplevel = level;
+      }
     }
     acptr = findNUser(t_str);
   }

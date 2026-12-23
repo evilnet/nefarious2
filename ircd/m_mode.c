@@ -214,6 +214,7 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (!(chptr = FindChannel(parv[1])))
   {
     struct Client *acptr;
+    char numeric[8];
 
     /* A device's (alias's) user mode line is for its session's primary,
      * whatever the nick it names resolves to here: a rename of the primary
@@ -240,7 +241,6 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * another user's numeric would have its device's modes forced onto
        * that user.  The client found here is the one that is changed: it
        * is handed on by its own numeric. */
-      char numeric[8];
       char *nparv[MAXPARA + 2];
       int ni;
       int setting_oper = 0;
@@ -330,6 +330,9 @@ ms_mode(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                               cli_name(cptr), cli_name(sptr));
       return 0;
     }
+    /* By its numeric, as above. */
+    ircd_snprintf(0, numeric, sizeof(numeric), "%s%s", NumNick(acptr));
+    parv[1] = numeric;
     return set_user_mode(cptr, sptr, parc, parv, ALLOWMODES_ANY);
   }
 

@@ -390,9 +390,16 @@ int find_mark_match(struct Client *sptr, const char *mask) { return 0; }
 const char *find_quarantine(const char *chname) { return NULL; }
 void free_link(struct SLink *lp) {}
 struct Client *get_history(const char *nick, time_t timelimit) { return NULL; }
-/* Wrapped, as exit_client is: a channel MODE never sets a user's. */
+/* Wrapped, as exit_client is, so a case sees whom a user's MODE names (the
+ * test clears umode_target first); a channel MODE never sets a user's. */
+static char umode_target[8] = "none";
 int __wrap_set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
-                         char *parv[], int allow_modes) { fail(); return 0; }
+                         char *parv[], int allow_modes)
+{
+  assert_string_equal(umode_target, "");
+  ircd_strncpy(umode_target, parv[1], sizeof(umode_target));
+  return 0;
+}
 void schedule_destruct_event_1m(struct Channel *chptr) {}
 void relocate_channel_restamped(struct Channel *chptr, time_t old_ts) {}
 void relocate_tombstone_marks_changed(struct Channel *chptr) {}
@@ -1651,6 +1658,52 @@ static void remote_device_mode_by_primary_op(void **state)
   sendcmdto_reset_s2s_overrides();
 
   assert_true(c->mode.mode & MODE_MODERATED);
+}
+
+/** A server's MODE for a user whose nick is another user's numeric is for
+ * the holder of the nick: set_user_mode() gets that user's own numeric. */
+static void user_mode_names_the_holder_of_the_nick(void **state)
+{
+  char nick[] = "ACAAB", modes[] = "+i";
+  char *parv[] = { "", nick, modes, NULL };
+
+  user_init(&prim, &peer, nick, "AAP");
+  user_init(&actor, &peer, "other", "AAB");
+
+  umode_target[0] = '\0';
+  ms_mode(&peer, &peer, 3, parv);
+  assert_string_equal(umode_target, "ACAAP");
+  ircd_strncpy(umode_target, "none", sizeof(umode_target));
+}
+
+/** The op-level a server gives with +o is kept when it is one; any other
+ * value counts as none given (65537 was kept as 1). */
+static void server_op_level_out_of_range_is_none(void **state)
+{
+  static const struct { const char *arg; int level; } rows[] = {
+    { "ACAAB:010", 10 }, { "ACAAB:65537", MAXOPLEVEL },
+    { "ACAAB:-1", MAXOPLEVEL }, { "ACAAB:x", MAXOPLEVEL },
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    struct Channel *c = chan_new("#m", 0, 0);
+    char chname[] = "#m", modes[] = "+o", arg[16];
+    char *parv[] = { "", chname, modes, arg, NULL };
+    struct Membership *m;
+
+    strcpy(arg, rows[i].arg);
+    user_init(&actor, &peer, "user", "AAB");
+    SetServerYXX(&peer, &peer, "AC]]]");
+    SetRemoteNumNick(&actor.cli, "ACAAB");
+    join(c, &watcher, 0);
+    m = join(c, &actor, 0);
+    ms_mode(&peer, &peer, 4, parv);
+    sendcmdto_reset_s2s_overrides();
+    assert_true(IsChanOp(m));
+    assert_int_equal(OpLevel(m), rows[i].level);
+    setup(state);
+  }
 }
 
 /** A KICK from another server's device ("user", ACAAD, its primary
@@ -3518,6 +3571,8 @@ int main(void)
     cmocka_unit_test_setup(device_local_channel_own_nonop_refused, setup),
     cmocka_unit_test_setup(device_local_channel_primary_member_decides, setup),
     cmocka_unit_test_setup(remote_device_mode_stale_op_bounced, setup),
+    cmocka_unit_test_setup(user_mode_names_the_holder_of_the_nick, setup),
+    cmocka_unit_test_setup(server_op_level_out_of_range_is_none, setup),
     cmocka_unit_test_setup(remote_device_mode_by_primary_op, setup),
     cmocka_unit_test_setup(remote_device_kick_stale_op_bounced, setup),
     cmocka_unit_test_setup(remote_device_kick_by_primary_op, setup),
