@@ -16507,12 +16507,19 @@ int bounce_handle_bt(struct Client *cptr, struct Client *sptr,
   case 'J': /* retired Phase 5 — silent drop */
   case 'F': /* retired Phase 5 — silent drop */
     return 0;
-  default:
+  default: {
+    char line[BUFSIZE] = "";
+    size_t pos = 0;
+    int i;
+
     Debug((DEBUG_INFO, "BX: unknown subcommand '%c' from %C", subcmd, sptr));
-    /* Forward unknown subcommands for future compatibility */
-    sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
-                          "%s", parv[1]);
+    /* Forward unknown subcommands, whole, for future compatibility */
+    for (i = 1; i < parc; i++)
+      str_appendf(line, sizeof(line), &pos, "%s%s%s", i > 1 ? " " : "",
+                  i > 1 && i == parc - 1 ? ":" : "", parv[i]);
+    sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr, "%s", line);
     return 0;
+  }
   }
 }
 
@@ -16911,6 +16918,8 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
   struct Client *old_client;
   struct Client *new_client;
   int face_ours = 0;   /* the line names our record's own primary as new */
+  int ambiguous;
+  struct BouncerSession *crossed = NULL;  /* whose note this line settles */
   const char *old_numeric;
   const char *new_numeric;
   const char *sessid;
@@ -17011,7 +17020,7 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
                   cli_yxx(cs->hs_client), cli_name(cs->hs_client),
                   new_numeric);
         old_client = cs->hs_client;
-        crossed_note_clear(cs);
+        crossed = cs;
       }
       break;
     case BOUNCE_BXP_FORWARD:
@@ -17057,6 +17066,23 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
                           "P %s %s %s %s", old_numeric, new_numeric, sessid, nick);
     return 0;
   }
+
+  /* Both are of one account, and an old one of ours belongs to a
+   * session here (its id is not asked: two servers can know a session by
+   * two).  Any other user would exit below with no QUIT, so the line stops
+   * here. */
+  if (!IsAccount(old_client) || !IsAccount(new_client)
+      || ircd_strcmp(cli_account(old_client), cli_account(new_client))
+      || (MyConnect(old_client) && !session_of_primary(old_client, &ambiguous)
+          && !ambiguous)) {
+    log_write(LS_USER, L_INFO, 0, "BX P: %s names %s (%s) as the new face of "
+              "%s (%s), not a face of the same session: dropped",
+              cli_name(sptr), new_numeric, cli_name(new_client), old_numeric,
+              cli_name(old_client));
+    return 0;
+  }
+  if (crossed)
+    crossed_note_clear(crossed);
 
   /* Every alias that followed the old client follows the new one, filed
    * on a record's roster or not (the record's own loop below re-points one
@@ -17148,8 +17174,9 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
         cli_account(old_client), sessid);
     struct BouncerSession *by_old = NULL;
     struct BouncerSession *bsess = NULL;
-    int ambiguous = 0, on_roster = 0;
+    int on_roster = 0;
 
+    ambiguous = 0;
     if (!exact) {
       by_old = session_of_primary(old_client, &ambiguous);
       if (by_old && by_old->hs_client != old_client)
@@ -18314,6 +18341,13 @@ static int bounce_alias_create(struct Client *cptr, struct Client *sptr,
   if (!alias_server) {
     Debug((DEBUG_INFO, "BX C: alias server not found for %s", alias_numeric));
     goto forward;
+  }
+  /* A device's server is behind the link that announces it: never us. */
+  if (cli_from(alias_server) != cptr) {
+    log_write(LS_USER, L_INFO, 0, "BX C: %s names %s as a device, whose "
+              "server %s is not behind %s: dropped", cli_name(sptr),
+              alias_numeric, cli_name(alias_server), cli_name(cptr));
+    return 0;
   }
 
   /* Check if alias numeric already exists */
@@ -19622,8 +19656,9 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
      * own (never re-tied, user 2026-10-23) and says so. */
     struct Client *who = bx_find_user_strict(alias_numeric);
     const char *id = field_value + 5;
-    if (who && IsUser(who) && IsAccount(who) && !IsBouncerAlias(who)
-        && account_id_valid(id)) {
+    if (!account_id_valid(id))
+      return 0;
+    if (who && IsUser(who) && IsAccount(who) && !IsBouncerAlias(who)) {
       struct AccountSessions *as = bounce_find_by_account(cli_user(who)->account);
       struct BouncerSession *sess;
       for (sess = as ? as->as_sessions : NULL; sess; sess = sess->hs_anext) {
