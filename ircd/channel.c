@@ -5438,7 +5438,7 @@ mode_parse_client(struct ParseState *state, int *flag_p)
         char *end;
         unsigned long level = strtoul(colon, &end, 10);
 
-        if (end != colon && level <= MAXOPLEVEL) /* else as if none came */
+        if (end != colon && !*end && level <= MAXOPLEVEL) /* else as if none came */
           oplevel = level;
       }
     }

@@ -1682,7 +1682,7 @@ static void server_op_level_out_of_range_is_none(void **state)
 {
   static const struct { const char *arg; int level; } rows[] = {
     { "ACAAB:010", 10 }, { "ACAAB:65537", MAXOPLEVEL },
-    { "ACAAB:-1", MAXOPLEVEL }, { "ACAAB:x", MAXOPLEVEL },
+    { "ACAAB:-1", MAXOPLEVEL }, { "ACAAB:1x", MAXOPLEVEL },
   };
   size_t i;
 
