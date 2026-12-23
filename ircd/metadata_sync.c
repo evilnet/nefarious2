@@ -835,8 +835,8 @@ struct mdsync_marker {
 
 /** Largest number of read-marker rows one pull reply's walk visits for
  * one account (M2 fix round), the rows that are no marker included
- * (mdsync_marker_cb()).  Nothing bounds how many markers an account
- * stores (MARKREAD takes any target name, and markers never expire), and
+ * (mdsync_marker_cb()).  An account stores METADATA_READMARKER_MAX, but
+ * a build from before that bound may have left it more, and
  * with every attach and every end-of-burst sweep asking scope 'A', each
  * login makes every server walk the account's markers once per direct
  * link.  The same multiple of the reply's own bound as MDSYNC_MAX_VISIT

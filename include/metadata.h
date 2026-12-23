@@ -248,6 +248,12 @@ extern int metadata_readmarker_foreach(const char *account,
                        int (*cb)(const char *target, const char *ts, void *arg),
                        void *arg);
 
+/** Most read markers an account keeps: the newest by timestamp.  Any name
+ * can be a marker's target and none expires, so without a bound a client
+ * could store as many as it can send.  metadata_readmarker_set() returns 1
+ * for a marker on a new target that is no newer than those kept. */
+#define METADATA_READMARKER_MAX 1024
+
 /** Clear all metadata for an account in LMDB.
  * @param[in] account Account name.
  * @return 0 on success, -1 on error.

@@ -119,6 +119,7 @@ CMOCKA_TESTPROGS = \
 	feature_sasl_notify_cmocka \
 	markread_wire_cmocka \
 	markread_join_cmocka \
+	markread_limit_cmocka \
 	sasl_turn_cmocka \
 	cap_offer_cmocka \
 	cap_handlers_cmocka \
@@ -294,6 +295,7 @@ DEP_SRC = \
 	feature_sasl_notify_cmocka.c \
 	markread_wire_cmocka.c \
 	markread_join_cmocka.c \
+	markread_limit_cmocka.c \
 	sasl_turn_cmocka.c \
 	cap_offer_cmocka.c \
 	cap_handlers_cmocka.c \
@@ -839,6 +841,13 @@ MARKREAD_JOIN_CMOCKA_OBJS = markread_join_cmocka.o ../m_markread.o \
 	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
 markread_join_cmocka: $(MARKREAD_JOIN_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(MARKREAD_JOIN_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# markread_limit tests - how many read markers a session keeps: the REAL
+# m_markread.o, what is underneath it stubbed in the test
+MARKREAD_LIMIT_CMOCKA_OBJS = markread_limit_cmocka.o ../m_markread.o \
+	../metadata_lww.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+markread_limit_cmocka: $(MARKREAD_LIMIT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(MARKREAD_LIMIT_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # sasl_turn tests - whose turn a SASL exchange in flight is, which
 # decides which side a SASL timeout is charged to (sasl_turn.h; pure)
 SASL_TURN_CMOCKA_OBJS = sasl_turn_cmocka.o
