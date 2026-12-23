@@ -9,12 +9,10 @@
 #ifndef INCLUDED_ml_s2s_stubs_h
 #define INCLUDED_ml_s2s_stubs_h
 
-struct Channel;
 struct Client;
 
 extern struct Client peer, legacy, fork_link;
 extern struct Client sender, device, local;
-extern struct Channel *chan;
 /* server_relay_channel_allowed(): the is_notice it was given (-1: not asked),
  * and whether it refuses. */
 extern int relay_notice, relay_refuses;

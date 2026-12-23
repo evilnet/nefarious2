@@ -8,7 +8,6 @@
 #include "client.h"
 #include "ircd.h"
 #include "ircd_features.h"
-#include "ircd_log.h"
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
@@ -21,14 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct Client me;
 struct Client *GlobalClientList;
 time_t CurrentTime = 1700000000;
-int log_inassert;
 
 struct Client peer, legacy, fork_link;
 struct Client sender, device, local;
-struct Channel *chan;
+static struct Channel *chan;
 int relay_notice, relay_refuses;
 
 char sent[64][600];
@@ -265,9 +262,6 @@ int feature_int(enum Feature f)
   }
 }
 int feature_bool(enum Feature f) { (void)f; return 0; }
-void log_write(enum LogSys sys, enum LogLevel lvl, unsigned int flags,
-               const char *fmt, ...)
-{ (void)sys; (void)lvl; (void)flags; (void)fmt; }
 int protocol_violation(struct Client *cptr, const char *pattern, ...)
 { (void)cptr; (void)pattern; return 0; }
 void *DoMalloc(size_t len, const char *type, const char *file, int line)
