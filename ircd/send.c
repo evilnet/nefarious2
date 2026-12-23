@@ -4007,7 +4007,7 @@ void sendcmdto_channel_servers_butone(struct Client *from, const char *cmd,
 
   /* send the buffer to each server */
   bump_sentalong(one);
-  cli_sentalong(from) = sentalong_marker;
+  cli_sentalong(alias_from ? alias_from : from) = sentalong_marker;
   for (member = to->members; member; member = member->next_member) {
     if (MyConnect(member->user)
         || IsZombie(member)
