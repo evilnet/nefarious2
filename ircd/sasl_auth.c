@@ -1484,15 +1484,17 @@ static int sasl_login_apply(struct Client *sptr, const char *account,
        * connection did not carry (it logged in through X3, or its session
        * was restored from a record older than the id): it adopts it, and
        * its aliases here with it -- the transition, as a revive adopts.  A
-       * DIFFERENT id never gets here (step 0).  The network learns it from
-       * the next burst -- an unmodified hop drops a same-name AC, so an
-       * announcement waits for the hops (deferred-items). */
+       * DIFFERENT id never gets here (step 0).  The network is told with
+       * BX U kcid=, not with an AC: every server ignores an AC naming the
+       * account the user already has.  Stock servers and services are not
+       * sent BX U and learn the id from the next burst. */
       struct BouncerSession *session = bounce_get_session(sptr);
 
       if (!session) {
         ircd_strncpy(cli_user(sptr)->kc_id, cli_saslkcid(sptr),
                      sizeof(cli_user(sptr)->kc_id));
         bounce_sync_alias_identity(sptr);
+        bounce_emit_user_kc_id(sptr);
       } else if (id_live && kc_id && 0 == strcmp(kc_id, cli_saslkcid(sptr))) {
         /* A session takes an id only from a login that proved it in this
          * very exchange: Keycloak confirmed it now (a grant, a lookup,

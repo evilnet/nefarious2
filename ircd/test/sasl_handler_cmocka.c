@@ -139,6 +139,7 @@ struct effects {
   int alias_updates;          /**< bounce_emit_alias_update() */
   int alias_syncs;            /**< bounce_sync_alias_identity() */
   int adopts;                 /**< bounce_session_adopt_kc_id() */
+  int kc_id_tells;            /**< bounce_emit_user_kc_id() */
   int broadcasts;             /**< sendcmdto_serv_butone(): AC */
   int notifies;               /**< account-notify to common channels */
   int metadata_loads;         /**< metadata_load_account() */
@@ -896,6 +897,8 @@ int bounce_client_in_session(struct Client *cptr)
 const char *bounce_session_kc_id(struct BouncerSession *s)
 { return s ? ((struct fake_session *)s)->kc_id : ""; }
 void bounce_session_adopt_kc_id(struct BouncerSession *s, const char *id) { fx.adopts++; }
+void bounce_emit_user_kc_id(struct Client *user)
+{ touch(user); fx.kc_id_tells++; tlog_add("kc id %s %s", tname(user), cli_user(user)->kc_id); }
 int bounce_account_kc_conflict(const char *account, const char *kc_id) { return 0; }
 void bounce_emit_alias_update(struct Client *primary, const char *field,
                               const char *value)
@@ -3686,6 +3689,7 @@ static void assert_nothing_announced(const struct effects *was)
   assert_int_equal(fx.alias_updates, was->alias_updates);
   assert_int_equal(fx.alias_syncs, was->alias_syncs);
   assert_int_equal(fx.adopts, was->adopts);
+  assert_int_equal(fx.kc_id_tells, was->kc_id_tells);
   assert_int_equal(fx.broadcasts, was->broadcasts);
   assert_int_equal(fx.notifies, was->notifies);
   assert_int_equal(fx.metadata_loads, was->metadata_loads);
@@ -3933,6 +3937,9 @@ static void reauth_id_table(void **state)
       assert_int_equal(fx.alias_syncs, fx_was.alias_syncs + 1);
     } else
       assert_string_equal(cli_user(c)->kc_id, "");
+    /* The network is told of an id taken, and of nothing else. */
+    assert_int_equal(fx.kc_id_tells - fx_was.kc_id_tells,
+                     !rows[i].cur_id && rows[i].tok_id);
   }
 }
 

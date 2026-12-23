@@ -1361,6 +1361,45 @@ static void an_adoption_elsewhere_sends_no_clear(void **state)
   assert_int_equal(mode_changes, 0);
 }
 
+/** A connection in no session that takes an id with a later login to the
+ * account it has: its server tells the others, once, and they hold the
+ * same id for it from then on.  A user known by an id already keeps it,
+ * and a session's connection is told of by the session's adoption. */
+static void a_user_in_no_session_that_takes_an_id_is_told_of(void **state)
+{
+  struct Client *kim = local_user("kim", 6, "yvonne");
+  struct Client *dave, *there;
+  char line[LINELEN];
+
+  /* Its own server. */
+  nlines = 0;
+  bounce_emit_user_kc_id(kim);                 /* no id: nothing to tell */
+  assert_int_equal(nlines, 0);
+  ircd_strncpy(cli_user(kim)->kc_id, KC_X, sizeof(cli_user(kim)->kc_id));
+  bounce_emit_user_kc_id(kim);
+  snprintf(line, sizeof(line), "v3 BX U %s :kcid=" KC_X, numeric_of(kim));
+  assert_int_equal(line_count(line), 1);
+  assert_int_equal(nlines, 1);
+
+  /* Another server, which holds that user as a remote one. */
+  there = remote_user("lee", far, "ACAAD", "yvonne");
+  assert_null(bounce_get_session(there));
+  nlines = 0;
+  deliver_bx(far, "U ACAAD :kcid=" KC_X);
+  assert_string_equal(cli_user(there)->kc_id, KC_X);
+  assert_int_equal(line_count("v3 BX U ACAAD :kcid=" KC_X), 1);  /* passed on */
+  deliver_bx(far, "U ACAAD :kcid=" KC_Y);
+  assert_string_equal(cli_user(there)->kc_id, KC_X);
+
+  /* A session's connection. */
+  dave = local_user("dave", 4, "xavier");
+  session_of(dave);
+  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
+  nlines = 0;
+  bounce_emit_user_kc_id(dave);
+  assert_int_equal(nlines, 0);
+}
+
 /** Across servers, where the primary is.  An oper whose session began
  * with a services login; a device attaches by SASL on the other server
  * and that server tells us the id.  Our record takes it and drops the
@@ -7167,6 +7206,7 @@ int main(void)
     T(a_clear_reaches_every_record_under_the_session_id),
     T(an_adoption_drops_the_stored_grant_not_the_live_oper),
     T(an_adoption_elsewhere_sends_no_clear),
+    T(a_user_in_no_session_that_takes_an_id_is_told_of),
     T(learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper),
     T(a_copy_that_hears_the_id_after_the_grant_keeps_the_grant),
     T(a_grant_of_another_user_goes_when_the_record_takes_an_id),
