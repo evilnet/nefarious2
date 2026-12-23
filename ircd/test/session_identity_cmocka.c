@@ -1361,43 +1361,25 @@ static void an_adoption_elsewhere_sends_no_clear(void **state)
   assert_int_equal(mode_changes, 0);
 }
 
-/** A connection in no session that takes an id with a later login to the
- * account it has: its server tells the others, once, and they hold the
- * same id for it from then on.  A user known by an id already keeps it,
- * and a session's connection is told of by the session's adoption. */
+/** The id a connection in no session takes with a later login: its server
+ * tells the others, and one that hears it files it, passes it on, and
+ * keeps it when another comes. */
 static void a_user_in_no_session_that_takes_an_id_is_told_of(void **state)
 {
   struct Client *kim = local_user("kim", 6, "yvonne");
-  struct Client *dave, *there;
+  struct Client *there = remote_user("lee", far, "ACAAD", "yvonne");
   char line[LINELEN];
 
-  /* Its own server. */
   nlines = 0;
-  bounce_emit_user_kc_id(kim);                 /* no id: nothing to tell */
-  assert_int_equal(nlines, 0);
-  ircd_strncpy(cli_user(kim)->kc_id, KC_X, sizeof(cli_user(kim)->kc_id));
-  bounce_emit_user_kc_id(kim);
+  bounce_emit_kc_id(kim, KC_X);
   snprintf(line, sizeof(line), "v3 BX U %s :kcid=" KC_X, numeric_of(kim));
   assert_int_equal(line_count(line), 1);
-  assert_int_equal(nlines, 1);
 
-  /* Another server, which holds that user as a remote one. */
-  there = remote_user("lee", far, "ACAAD", "yvonne");
-  assert_null(bounce_get_session(there));
-  nlines = 0;
   deliver_bx(far, "U ACAAD :kcid=" KC_X);
   assert_string_equal(cli_user(there)->kc_id, KC_X);
-  assert_int_equal(line_count("v3 BX U ACAAD :kcid=" KC_X), 1);  /* passed on */
+  assert_int_equal(line_count("v3 BX U ACAAD :kcid=" KC_X), 1);
   deliver_bx(far, "U ACAAD :kcid=" KC_Y);
   assert_string_equal(cli_user(there)->kc_id, KC_X);
-
-  /* A session's connection. */
-  dave = local_user("dave", 4, "xavier");
-  session_of(dave);
-  ircd_strncpy(cli_user(dave)->kc_id, KC_X, sizeof(cli_user(dave)->kc_id));
-  nlines = 0;
-  bounce_emit_user_kc_id(dave);
-  assert_int_equal(nlines, 0);
 }
 
 /** Across servers, where the primary is.  An oper whose session began

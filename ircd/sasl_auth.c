@@ -1494,7 +1494,7 @@ static int sasl_login_apply(struct Client *sptr, const char *account,
         ircd_strncpy(cli_user(sptr)->kc_id, cli_saslkcid(sptr),
                      sizeof(cli_user(sptr)->kc_id));
         bounce_sync_alias_identity(sptr);
-        bounce_emit_user_kc_id(sptr);
+        bounce_emit_kc_id(sptr, cli_user(sptr)->kc_id);
       } else if (id_live && kc_id && 0 == strcmp(kc_id, cli_saslkcid(sptr))) {
         /* A session takes an id only from a login that proved it in this
          * very exchange: Keycloak confirmed it now (a grant, a lookup,

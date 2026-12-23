@@ -139,7 +139,7 @@ struct effects {
   int alias_updates;          /**< bounce_emit_alias_update() */
   int alias_syncs;            /**< bounce_sync_alias_identity() */
   int adopts;                 /**< bounce_session_adopt_kc_id() */
-  int kc_id_tells;            /**< bounce_emit_user_kc_id() */
+  int kc_id_tells;            /**< bounce_emit_kc_id() */
   int broadcasts;             /**< sendcmdto_serv_butone(): AC */
   int notifies;               /**< account-notify to common channels */
   int metadata_loads;         /**< metadata_load_account() */
@@ -897,8 +897,8 @@ int bounce_client_in_session(struct Client *cptr)
 const char *bounce_session_kc_id(struct BouncerSession *s)
 { return s ? ((struct fake_session *)s)->kc_id : ""; }
 void bounce_session_adopt_kc_id(struct BouncerSession *s, const char *id) { fx.adopts++; }
-void bounce_emit_user_kc_id(struct Client *user)
-{ touch(user); fx.kc_id_tells++; tlog_add("kc id %s %s", tname(user), cli_user(user)->kc_id); }
+void bounce_emit_kc_id(struct Client *user, const char *id)
+{ touch(user); fx.kc_id_tells++; }
 int bounce_account_kc_conflict(const char *account, const char *kc_id) { return 0; }
 void bounce_emit_alias_update(struct Client *primary, const char *field,
                               const char *value)

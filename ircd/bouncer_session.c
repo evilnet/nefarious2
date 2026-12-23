@@ -1577,35 +1577,14 @@ const char *bounce_session_kc_id(struct BouncerSession *session)
   return "";
 }
 
-/** Tell the peers that the Keycloak id of @a user, or of the session it is
- * the primary of, is @a id (BX U kcid=). */
-static void bounce_emit_kc_id(struct Client *user, const char *id)
+/** See include/bouncer_session.h. */
+void bounce_emit_kc_id(struct Client *user, const char *id)
 {
-  char full_numeric[16];
-
   if (!account_id_valid(id) || !user || !cli_user(user)
       || !cli_user(user)->server || !cli_yxx(user)[0])
     return;   /* before SetLocalNumNick: the BS A after it carries it */
-  ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
-                cli_yxx(cli_user(user)->server), cli_yxx(user));
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                        "U %s :kcid=%s", full_numeric, id);
-}
-
-/** Tell the peers the Keycloak id a session belongs to (BX U kcid=), keyed
- * by its primary like cc= and ta=. */
-static void bounce_emit_session_kc_id(struct BouncerSession *session)
-{
-  bounce_emit_kc_id(session->hs_client, session->hs_kc_id);
-}
-
-/** See include/bouncer_session.h. */
-void bounce_emit_user_kc_id(struct Client *user)
-{
-  if (!user || !cli_user(user) || !IsUser(user) || !IsAccount(user)
-      || IsBouncerAlias(user) || bounce_get_session(user))
-    return;
-  bounce_emit_kc_id(user, cli_user(user)->kc_id);
+                           "U %s%s :kcid=%s", NumNick(user), id);
 }
 
 /** Give the session's members here that carry no id the session's. */
@@ -1739,7 +1718,7 @@ void bounce_session_adopt_kc_id(struct BouncerSession *session, const char *id)
     bounce_db_put(session);
   /* The id, and only the id: the other servers drop their own stored
    * copy of such a grant when they take it. */
-  bounce_emit_session_kc_id(session);
+  bounce_emit_kc_id(session->hs_client, session->hs_kc_id);
 }
 
 /** How long a live record a peer's BS C just made waits for the BS A that
@@ -7967,7 +7946,7 @@ void bounce_broadcast(struct BouncerSession *session, char subcmd,
                           session->hs_account, session->hs_sessid,
                           extra ? extra : "",
                           (unsigned long)la, caps);
-    bounce_emit_session_kc_id(session);
+    bounce_emit_kc_id(session->hs_client, session->hs_kc_id);
     /* The figures the session's hold is earned from, behind every BS A
      * of a primary of ours: a copy that learned its primary from that
      * line files the count under it, and a login that took the session
@@ -19632,8 +19611,8 @@ static int bounce_alias_update(struct Client *cptr, struct Client *sptr,
     goto forward;
   }
   if (0 == strncmp(field_value, "kcid=", 5)) {
-    /* The Keycloak user a session belongs to (bounce_emit_session_kc_id),
-     * or a user in no session (bounce_emit_user_kc_id).
+    /* The Keycloak user a session, or a user in none, belongs to
+     * (bounce_emit_kc_id).
      * A replica without one takes it; one with a different id keeps its
      * own (never re-tied, user 2026-10-23) and says so. */
     struct Client *who = bx_find_user_strict(alias_numeric);
