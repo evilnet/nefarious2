@@ -6778,8 +6778,14 @@ joinbuf_flush(struct JoinBuf *jbuf)
     sendcmdto_want_s2s_tags(1);
     sendcmdto_serv_butone(jbuf->jb_source, CMD_CREATE, jbuf->jb_connect,
 			  "%s %Tu", chanlist, jbuf->jb_create);
+    /* The automatic modes the maker's server set (get_channel()), told to
+     * the network.  The maker is our own client, or our device whose JOIN
+     * came in as its session primary's on another server (m_join): the
+     * channel is ours and has the modes then too (do_join()). */
     if (feature_bool(FEAT_AUTOCHANMODES) && feature_str(FEAT_AUTOCHANMODES_LIST)
-         && strlen(feature_str(FEAT_AUTOCHANMODES_LIST)) > 0 && MyUser(jbuf->jb_source)) {
+         && strlen(feature_str(FEAT_AUTOCHANMODES_LIST)) > 0
+         && (MyUser(jbuf->jb_source)
+             || (jbuf->jb_alias_source && MyUser(jbuf->jb_alias_source)))) {
       for (name = ircd_strtok(&p, chanlist, ","); name; name = ircd_strtok(&p, 0, ",")) {
         if (!IsLocalChannel(name))
           sendcmdto_serv_butone(&me, CMD_MODE, jbuf->jb_connect, "%s +%s", name,

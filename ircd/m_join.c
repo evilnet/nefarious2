@@ -137,7 +137,16 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
       return;
     }
 
-    if (!(chptr = get_channel(sptr, chan, CGT_CREATE)))
+    /* The channel is made for the connection whose JOIN this is: a
+     * device's JOIN came in as its session primary's (m_join), and the
+     * primary may be a client of another server.  get_channel() leaves a
+     * channel it makes for one of those without a timestamp (the S2S
+     * message that brought it fills one in) and without the automatic
+     * modes.  Made that way here, this server's copy kept timestamp 0
+     * while the CREATE told the network the time: it then refused every
+     * mode change from the network as newer and sent it back reversed,
+     * which the other servers applied (prod #ControlTower, 2026-12-22). */
+    if (!(chptr = get_channel(device ? device : sptr, chan, CGT_CREATE)))
       return;
 
     /* Try to add the new channel as a recent target for the user.
