@@ -577,6 +577,98 @@ int metadata_account_get(const char *account, const char *key, char *value)
   return metadata_account_get_vis(account, key, value, METADATA_VALUE_LEN, NULL);
 }
 
+/** Rows metadata_tombstones_trim() reads at a time, past as many live keys
+ * and deletion records as an account may hold (the ceiling, twice): a store
+ * from before the bound can hold any number for an account, and they go
+ * over the account's next deletions. */
+#define METADATA_TRIM_VISIT 4096
+
+/** One deletion record metadata_tombstones_trim() read. */
+struct trim_row {
+  struct md_stamp st;
+  char key[160];   /* as the walks below: a draft/persistence/ key is longer
+                    * than METADATA_KEY_LEN */
+  size_t klen;
+};
+
+/** qsort: newest first; records of one stamp (a wipe's) in key order, so
+ * that every server keeps the same ones. */
+static int trim_row_cmp(const void *a, const void *b)
+{
+  const struct trim_row *x = a, *y = b;
+  int cmp = md_stamp_cmp(&y->st, &x->st);
+
+  return cmp ? cmp : strcmp(x->key, y->key);
+}
+
+/** Drop the oldest deletion records of @a account (or a channel) past its
+ * key ceiling, as chan_dead_put() does for a channel in memory (#306): a
+ * user could set and delete key after key, each delete a record kept for
+ * tombstone_lifetime().  At worst a value deleted that long ago comes back
+ * from a peer that still holds it.  Called after each write that left a
+ * record; a failure only leaves them for the next one.
+ */
+static void metadata_tombstones_trim(const char *account)
+{
+  char keybuf[CHANNELLEN + 2 + sizeof(((struct trim_row *)0)->key)];
+  int prefixlen = build_lmdb_key(keybuf, sizeof(keybuf), account, "");
+  int max = metadata_key_ceiling(IsChannelName(account) ? MD_HOLDER_CHANNEL
+                                                        : MD_HOLDER_ACCOUNT);
+  int left = 2 * max + METADATA_TRIM_VISIT;
+  struct trim_row *rows = NULL;
+  struct db_iter *it;
+  struct db_writebatch *wb;
+  int count = 0, size = 0, rc;
+
+  if (prefixlen < 0)
+    return;
+  it = db_iter_open(metadata_db_env, metadata_clock_cf, /*snap=*/NULL);
+  if (!it)
+    return;
+  for (rc = db_iter_seek(it, keybuf, (size_t)prefixlen);
+       rc == DB_OK && db_iter_valid(it) && left-- > 0;
+       rc = db_iter_next(it)) {
+    struct trim_row *row;
+    size_t klen, vlen;
+    const char *kbuf = (const char *)db_iter_key(it, &klen);
+    const char *vbuf = (const char *)db_iter_value(it, &vlen);
+    int tombstone = 0;
+
+    if (klen < (size_t)prefixlen || memcmp(kbuf, keybuf, prefixlen) != 0)
+      break;
+    klen -= prefixlen;
+    if (klen >= sizeof(row->key))
+      continue;
+    if (count == size) {
+      size = size ? 2 * size : 64;
+      rows = (struct trim_row *)MyRealloc(rows, size * sizeof(*rows));
+    }
+    row = &rows[count];
+    row->klen = klen;
+    memcpy(row->key, kbuf + prefixlen, klen);
+    row->key[klen] = '\0';
+    /* The CLEAR floor is no key's record: it stays. */
+    if (md_clock_decode(vbuf, vlen, &row->st, &tombstone) == 0
+        && tombstone && md_key_replicable(row->key))
+      count++;
+  }
+  db_iter_close(it);
+
+  /* Whatever lies past the rows read, a record with @a max newer ones is
+   * over the ceiling. */
+  if (count > max && (wb = db_writebatch_new(metadata_db_env))) {
+    qsort(rows, count, sizeof(*rows), trim_row_cmp);
+    while (count-- > max) {
+      memcpy(keybuf + prefixlen, rows[count].key, rows[count].klen);
+      db_writebatch_del(wb, metadata_clock_cf, keybuf,
+                        prefixlen + rows[count].klen);
+    }
+    db_writebatch_commit(wb, /*sync_durably=*/0);
+    db_writebatch_destroy(wb);
+  }
+  MyFree(rows);
+}
+
 /** Set account metadata in LMDB.
  * @param[in] account Account name.
  * @param[in] key Metadata key.
@@ -700,6 +792,8 @@ static int metadata_write_versioned(const char *account, const char *key,
 
   rc = db_writebatch_commit(wb, /*sync_durably=*/0);
   db_writebatch_destroy(wb);
+  if (rc == DB_OK && !value)
+    metadata_tombstones_trim(account);
   return (rc == DB_OK) ? 0 : -1;
 }
 
@@ -1896,6 +1990,8 @@ int metadata_account_clear(const char *account)
 
   rc = db_writebatch_commit(wb, /*sync_durably=*/0);
   db_writebatch_destroy(wb);
+  if (rc == DB_OK)
+    metadata_tombstones_trim(account);
   if (bad)
     log_write(LS_SYSTEM, L_WARNING, 0,
               "metadata: the wipe of %s replaced %d clock row(s) that did "

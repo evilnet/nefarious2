@@ -2116,6 +2116,121 @@ static void a_channels_tombstones_are_bounded(void **state)
   drop_chan(c);
 }
 
+/** So do an account's in the store (#306): past the ceiling (80 with the
+ * default cap) the oldest go.  Live rows, the CLEAR floor and another
+ * account's records are not counted and stay. */
+static void an_accounts_tombstones_are_bounded(void **state)
+{
+  struct db_cf *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char key[16], valbuf[METADATA_VALUE_LEN];
+  int i;
+
+  (void)state;
+  put_clock("hal", MD_KEY_CLEAR_FLOOR, ago(5000), 1);
+  put_clock("halo", "avatar", ago(5000), 1);
+  v = live_at(ago(5000), "x");
+  assert_int_equal(metadata_account_merge("hal", "bio", &v), 1);
+  for (i = 0; i < 100; i++) {
+    snprintf(key, sizeof(key), "d%03d", i);
+    v = dead_at(ago(1000 - i));
+    assert_int_equal(metadata_account_merge("hal", key, &v), 2);  /* no value before */
+  }
+  assert_int_equal(fake_db_rows(clock), 80 + 3);
+  assert_int_equal(metadata_account_get_version("hal", "d019", &v, valbuf,
+                                                sizeof(valbuf)), 1);
+  assert_int_equal(metadata_account_get_version("hal", "d020", &v, valbuf,
+                                                sizeof(valbuf)), 0);
+}
+
+/** The server's own keys are longer than a client's, and count too. */
+static void long_keys_tombstones_are_bounded(void **state)
+{
+  struct db_cf *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char key[128];
+  int i;
+
+  (void)state;
+  for (i = 0; i < 100; i++) {
+    snprintf(key, sizeof(key), "draft/persistence/profile/%040d/parent", i);
+    v = dead_at(ago(1000 - i));
+    assert_int_equal(metadata_account_merge("kim", key, &v), 2);
+  }
+  assert_int_equal(fake_db_rows(clock), 80);
+}
+
+/** A store from before the bound: any number of records, here of one stamp.
+ * They go over a few deletions, a bounded number of rows read each time. */
+static void an_older_stores_tombstones_go(void **state)
+{
+  struct db_cf *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char key[16];
+  int i;
+
+  (void)state;
+  for (i = 0; i < 6000; i++) {
+    snprintf(key, sizeof(key), "d%04d", i);
+    put_clock("lee", key, ago(5000), 1);
+  }
+  v = dead_at(ago(10));
+  assert_int_equal(metadata_account_merge("lee", "a1", &v), 2);
+  assert_in_range(fake_db_rows(clock), 81, 3000);    /* not all at once */
+  assert_int_equal(metadata_account_merge("lee", "a2", &v), 2);
+  assert_int_equal(fake_db_rows(clock), 80);
+}
+
+/** Under a large key cap the live keys, read first here, leave room to reach
+ * the records past them. */
+static void live_keys_do_not_hide_the_tombstones(void **state)
+{
+  struct db_cf *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char key[16];
+  int i;
+
+  (void)state;
+  max_keys = 1100;                       /* the ceiling: 4400 */
+  for (i = 0; i < 4400; i++) {
+    snprintf(key, sizeof(key), "a%04d", i);
+    put_clock("mia", key, ago(5000), 0);
+    snprintf(key, sizeof(key), "d%04d", i);
+    put_clock("mia", key, ago(5000), 1);
+  }
+  v = dead_at(ago(10));
+  assert_int_equal(metadata_account_merge("mia", "e", &v), 2);
+  max_keys = 20;
+  assert_int_equal(fake_db_rows(clock), 4400 + 4400);
+}
+
+/** A wipe leaves a record per key too: setting keys and clearing them over
+ * and over stays bounded. */
+static void a_wipes_tombstones_are_bounded(void **state)
+{
+  struct db_cf *clock = cf_named("metadata_clock");
+  struct md_version v;
+  char key[16], valbuf[METADATA_VALUE_LEN];
+  int i, k;
+
+  (void)state;
+  hlc_init(5);
+  for (i = 0; i < 10; i++) {
+    for (k = 0; k < 19; k++) {     /* 80 is no multiple of one wipe's */
+      snprintf(key, sizeof(key), "k%d-%d", i, k);
+      assert_int_equal(metadata_account_set_permanent("ivy", key, "x",
+                                                      METADATA_VIS_PUBLIC), 0);
+    }
+    assert_int_equal(metadata_account_clear("ivy"), 0);
+  }
+  assert_int_equal(fake_db_rows(clock), 80);
+  /* Of the oldest wipe left, four of one stamp: the first in key order. */
+  assert_int_equal(metadata_account_get_version("ivy", "k5-11", &v, valbuf,
+                                                sizeof(valbuf)), 0);
+  assert_int_equal(metadata_account_get_version("ivy", "k5-12", &v, valbuf,
+                                                sizeof(valbuf)), 1);
+}
+
 /* ------------------------------------------------------------------ */
 /* metadata_account_fingerprint / metadata_account_foreach_version_from */
 /* ------------------------------------------------------------------ */
@@ -3056,6 +3171,11 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_clear_before_registration_raises_its_floor_from_the_wall_clock, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_before_registration_with_no_store_sends_its_floor, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channels_tombstones_are_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_accounts_tombstones_are_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_wipes_tombstones_are_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(long_keys_tombstones_are_bounded, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_older_stores_tombstones_go, setup, teardown),
+    cmocka_unit_test_setup_teardown(live_keys_do_not_hide_the_tombstones, setup, teardown),
     cmocka_unit_test_setup_teardown(the_count_runs_to_the_callers_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(fingerprint_same_rows_any_write_order, setup, teardown),
     cmocka_unit_test_setup_teardown(fingerprint_sees_a_delete, setup, teardown),

@@ -3908,6 +3908,12 @@ shorter value here is read as STALE_AFTER, so a server back within that
 limit can still be told of every deletion it missed.  0 keeps the
 records for ever.
 
+An account (or a registered channel) keeps the records of its newest
+deletions only, as many as its key ceiling (four times METADATA_MAX_KEYS
+or METADATA_MAX_KEYS_CHANNEL, never under 80); past that the oldest go
+early, and a value deleted that long ago can come back from a server that
+still holds it.
+
 How fork servers catch up on an account's metadata: when a direct link
 ends its burst, a fork server asks that link about every account it
 knows a user of, its own users' and the other side's; when a client logs
