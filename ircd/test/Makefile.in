@@ -30,8 +30,8 @@ TESTPROGS = \
 # are simply never requested.
 #
 # The EPOLL_CMOCKA_TESTPROGS substitution (configure.in) is
-# ircd_events_cmocka and paste_listener_cmocka when the epoll engine is
-# built, and empty otherwise: they link ../engine_epoll.o.
+# ircd_events_cmocka, paste_listener_cmocka and dead_link_cmocka when the
+# epoll engine is built, and empty otherwise: they link ../engine_epoll.o.
 CMOCKA_TESTPROGS = \
 	@KC_CMOCKA_TESTPROGS@ \
 	@EPOLL_CMOCKA_TESTPROGS@ \
@@ -324,6 +324,7 @@ DEP_SRC = \
 	kc_webhook_cmocka.c \
 	ircd_events_cmocka.c \
 	paste_listener_cmocka.c \
+	dead_link_cmocka.c \
 	close_connection_cmocka.c \
 	send_tags_cmocka.c \
 	parse_line_cmocka.c \
@@ -1269,6 +1270,19 @@ PASTE_LISTENER_CMOCKA_OBJS = paste_listener_cmocka.o ircd_events_test.o \
 	../engine_epoll.o ../ircd_string.o
 paste_listener_cmocka: $(PASTE_LISTENER_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(PASTE_LISTENER_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# dead_link tests - a link marked dead by a write error or a full sendQ is
+# exited in the event loop's pass that marked it, never inside the send, and
+# raises no more write events.  Includes ../send.c, compiled with
+# -ffunction-sections and linked with --gc-sections, and links the real
+# event core (ircd_events_test.o, as above) and epoll engine.
+dead_link_cmocka.o: ${srcdir}/dead_link_cmocka.c ../send.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/dead_link_cmocka.c
+
+DEAD_LINK_CMOCKA_OBJS = dead_link_cmocka.o ircd_events_test.o \
+	../engine_epoll.o ../ircd_snprintf.o ../ircd_string.o
+dead_link_cmocka: $(DEAD_LINK_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(DEAD_LINK_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # store_job tests - a store read run on the thread pool: where a job runs
 # (a muted worker, or the caller when there is no pool, the pool refuses it

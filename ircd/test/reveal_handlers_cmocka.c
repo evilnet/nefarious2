@@ -376,6 +376,9 @@ unsigned int get_sendq(struct Client *cptr) { return 1u << 30; }
 unsigned int deliver_it(struct Client *cptr, struct MsgQ *buf) { return 0; }
 int ws_flush_txrem(struct Client *cptr, unsigned int *wrote_out) { return 0; }
 void update_write(struct Client *cptr) {}
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value) {}
+int exit_dead_client(struct Client *cptr, const char *dflt) { return 0; }
 /* Wrapped (--wrap): the real exit_client() is in the program too
  * (s_misc.c), and no case may reach either. */
 int __wrap_exit_client(struct Client *cptr, struct Client *bcptr,

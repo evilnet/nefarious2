@@ -155,6 +155,11 @@ int feature_int(enum Feature feat) { (void)feat; return 0; }
 const char *feature_str(enum Feature feat) { (void)feat; return ""; }
 unsigned int get_sendq(struct Client *cptr) { (void)cptr; return 1u << 30; }
 void update_write(struct Client *cptr) { (void)cptr; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value)
+{ (void)timer; (void)call; (void)data; (void)type; (void)value; }
+int exit_dead_client(struct Client *cptr, const char *dflt)
+{ (void)cptr; (void)dflt; return 0; }
 int persistence_channel_visible(struct Client *cptr, const char *chname)
 {
   (void)cptr; (void)chname;
