@@ -2067,9 +2067,43 @@ static void test_cap_dependents_drop_multiline_clears_dead_ref(void **state)
   FlagClr(cli_active_own(&asker), CAP_DRAFT_MULTILINE);
 }
 
+/** A channel's INVITE by a device of ours whose primary is on another
+ * server: that server gets the line, under the device's numeric. */
+static void test_device_line_reaches_the_primarys_server(void **state)
+{
+  static struct Client primary;
+  static struct User primary_user;
+  static struct Server link;
+
+  (void)state;
+  /* other is the link to the primary's server */
+  cli_status(&other) = STAT_SERVER;
+  cli_serv(&other) = &link;
+  SetIRCv3Aware(&other);
+  strcpy(cli_yxx(&other), "AC");
+  strcpy(cli_yxx(&me), "AB");
+  cli_status(&primary) = STAT_USER;
+  cli_user(&primary) = &primary_user;
+  primary_user.server = &other;
+  primary.cli_connect = &other_con;
+  strcpy(cli_yxx(&primary), "AAP");
+  m_other.user = &primary;
+
+  asker_user.server = &me;
+  asker_user.alias_primary = &primary;
+  strcpy(cli_yxx(&asker), "AAD");
+  SetFlag(&asker, FLAG_BOUNCER_ALIAS);
+
+  sendcmdto_channel_servers_butone(&asker, NULL, "I", chan, NULL, 0, "x #c");
+  assert_non_null(line_to(&other));
+  assert_string_equal(line_to(&other), "ABAAD I x #c");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(test_device_line_reaches_the_primarys_server,
+                                    setup, teardown),
     cmocka_unit_test_setup_teardown(test_respond_fanout_labels_only_the_asker, setup, teardown),
     cmocka_unit_test_setup_teardown(test_respond_fanout_joins_labeled_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_respond_fanout_device_of_a_session, setup, teardown),
