@@ -1452,7 +1452,7 @@ static void complete_login_keeps(void **state)
 }
 
 /* ------------------------------------------------------------------ */
-/* AC on an account change keeps its timestamp slot                     */
+/* AC on a login or an account change keeps its timestamp slot          */
 /* ------------------------------------------------------------------ */
 
 /** The AC line \a c's account \a type sends the network. */
@@ -1469,11 +1469,9 @@ static const char *ac_line(struct Client *c, char type)
   return "";
 }
 
-/** An account change ('M') always carries the timestamp slot, "0" when
- * the login brings none: a stock server keeps the PREVIOUS account's
- * timestamp on an M without one (m_account.c, master), where the fork
- * sets 0 -- the two would hold different values for the same user.  A
- * first login ('R') has no previous value and keeps its short form. */
+/** An AC always carries the timestamp slot, "0" when the login brings
+ * none: a stock server keeps the timestamp it had on a line without one,
+ * a logout in between or not, where the fork sets 0. */
 static void ac_change_carries_the_timestamp_slot(void **state)
 {
   struct Client *c = new_client(12, "xav", 1, REG_KEEPS);
@@ -1486,10 +1484,11 @@ static void ac_change_carries_the_timestamp_slot(void **state)
   cli_user(c)->acc_create = 0;              /* a local Keycloak login */
   cli_user(c)->kc_id[0] = '\0';
   assert_string_equal(ac_line(c, 'M'), "xav M yvonne 0");
-  assert_string_equal(ac_line(c, 'R'), "xav R yvonne");
+  assert_string_equal(ac_line(c, 'R'), "xav R yvonne 0");
 
   cli_user(c)->acc_create = 1600000000;     /* X3's stamp, relayed */
   assert_string_equal(ac_line(c, 'M'), "xav M yvonne 1600000000");
+  assert_string_equal(ac_line(c, 'R'), "xav R yvonne 1600000000");
 
   cli_user(c)->acc_create = 0;              /* with an id: as before */
   ircd_strncpy(cli_user(c)->kc_id, "AAAAAAAAAAAAAAAAAAAAAA",
