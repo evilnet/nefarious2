@@ -260,6 +260,9 @@ int client_dopacket(struct Client *cptr, unsigned int length)
 
   rc = parse_client(cptr, cli_buffer(cptr), cli_buffer(cptr) + length);
   sendcmdto_reset_s2s_overrides();   /* see server_dopacket */
+  /* Nor does the msgid and time a handler armed for clients outlive its
+   * line: left armed, they would go on the next, unrelated one. */
+  sendcmdto_set_client_event(NULL, 0);
   if (CPTR_KILLED == rc)
     return CPTR_KILLED;
   else if (IsDead(cptr)) {
