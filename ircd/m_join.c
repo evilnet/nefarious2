@@ -516,6 +516,7 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
             if (!CapRecipientHas(alias_source, CAP_NOIMPLICITNAMES)
                 && !CapRecipientHas(alias_source, CAP_NOIMPLICITNAMES_LEGACY))
               do_names(alias_source, chptr2, NAMES_ALL|NAMES_EON);
+            metadata_send_join_notifications(alias_source, chptr2);
           }
         }
       }

@@ -17,6 +17,9 @@
  *    it, a stamp is still all a floor is.  A CLEAR that raised nothing
  *    (a floor as high is already in force) sends none.
  *
+ * And what a client put into a channel is told of it
+ * (metadata_send_join_notifications()).
+ *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections (as md_receive_cmocka does), with the
  * real metadata_lww.c; the store, the clocks and the wire are stubbed
@@ -273,9 +276,21 @@ int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
                             struct Channel *chptr, int visibility)
 { (void)viewer; (void)owner; (void)chptr; (void)visibility; return 0; }
 int metadata_sub_check(struct Client *cptr, const char *key)
-{ (void)cptr; (void)key; return 0; }
+{ (void)cptr; return !strcmp(key, "avatar"); }
 void sendrawto_one(struct Client *to, const char *pattern, ...)
 { (void)to; (void)pattern; }
+static char told[512];
+void sendrawto_one_answer(struct Client *to, const char *pattern, ...)
+{
+  size_t n = strlen(told);
+  va_list ap;
+
+  assert_ptr_equal(to, &user);
+  va_start(ap, pattern);
+  vsnprintf(told + n, sizeof(told) - n, pattern, ap);
+  va_end(ap);
+  strcat(told, "\n");
+}
 
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
@@ -465,6 +480,54 @@ static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state
   assert_null(event_of(W_SEND, NULL));
 }
 
+/** A client put into a channel is told the public keys it is subscribed to
+ * of the channel and of the members NAMES shows it: not of a hidden (+D)
+ * member, a zombie or another device, nor, as a device, of its own user. */
+static void a_join_brings_the_metadata_of_the_shown_members(void **state)
+{
+  static const struct { const char *nick; unsigned int status; } who[] = {
+    { "bob", 0 }, { "hidden", CHFL_DELAYED }, { "gone", CHFL_ZOMBIE },
+    { "device", CHFL_ALIAS }, { "ann", 0 }
+  };
+  enum { N = sizeof(who) / sizeof(who[0]) };
+  static struct Client other[N];
+  static struct Membership members[N + 1];
+  int i;
+
+  (void)state;
+  ircd_strncpy(cli_name(&me), "irc.example", sizeof(cli_name(&me)));
+  memset(other, 0, sizeof(other));
+  memset(members, 0, sizeof(members));
+  for (i = 0; i < N; i++) {
+    ircd_strncpy(cli_name(&other[i]), who[i].nick, sizeof(cli_name(&other[i])));
+    cli_metadata(&other[i]) = row(NULL, "avatar", 1, 0);
+    cli_metadata(&other[i])->value = (char *)"u";
+    members[i].user = &other[i];
+    members[i].status = who[i].status;
+    members[i].next_member = &members[i + 1];
+  }
+  members[N].user = &user;                /* itself, a device of ann's */
+  members[N].status = CHFL_ALIAS;
+  user_user.alias_primary = &other[N - 1];
+  chan->members = members;
+  chan->metadata = row(row(row(NULL, "avatar", 1, 0), "avatar", 1, 0), "topic", 1, 0);
+  chan->metadata->next->visibility = METADATA_VIS_PRIVATE;
+
+  told[0] = '\0';
+  metadata_send_join_notifications(&user, chan);
+  assert_string_equal(told, "");          /* it never asked for metadata */
+
+  CapSet(cli_active(&user), CAP_DRAFT_METADATA2);
+  CapSet(cli_active(&user), CAP_BATCH);
+  metadata_send_join_notifications(&user, chan);
+  assert_string_equal(told, ":irc.example METADATA bob avatar * :u\n"
+                            ":irc.example METADATA #chan avatar * :\n");
+
+  chan->members = NULL;
+  for (i = 0; i < N; i++)
+    free_rows(cli_metadata(&other[i]));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -475,6 +538,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(an_account_floor_is_sent_after_the_deletes,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_join_brings_the_metadata_of_the_shown_members,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_floor_is_still_sent_and_one_not_raised_is_not,
                                     setup, teardown),

@@ -419,55 +419,39 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
   }
 }
 
-/** Send metadata subscription notifications to a client joining a channel.
- * For each channel member's metadata keys that the joiner is subscribed to,
- * send a METADATA notification. Also send for channel metadata.
+/** Send one METADATA line per entry of @a entry's list that is not private
+ * and that @a to is subscribed to, in the batch of the answer it is part of. */
+static void send_join_entries(struct Client *to, const char *target,
+                              struct MetadataEntry *entry)
+{
+  for (; entry; entry = entry->next)
+    if (entry->visibility != METADATA_VIS_PRIVATE
+        && metadata_sub_check(to, entry->key))
+      sendrawto_one_answer(to, ":%s METADATA %s %s * :%s", cli_name(&me),
+                           target, entry->key, entry->value ? entry->value : "");
+}
+
+/** Send metadata subscription notifications to a client that joined a
+ * channel, or was put back into it (a revive, a device's attach): those of
+ * the members NAMES shows it, but its own user's, and the channel's.
  * @param[in] joiner Client that just joined.
  * @param[in] chptr Channel being joined.
  */
 void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr)
 {
   struct Membership *member;
-  struct MetadataEntry *entry;
 
   if (!MyUser(joiner) || !MetadataAware(joiner))
     return;
 
-  /* Send subscribed user metadata for each existing channel member */
   for (member = chptr->members; member; member = member->next_member) {
-    struct Client *target = member->user;
-    if (target == joiner)
+    if (member->user == joiner || member->user == cli_alias_primary(joiner)
+        || IsMemberAlias(member) || IsZombie(member) || IsDelayedJoin(member))
       continue;
-
-    entry = metadata_list_client(target);
-    while (entry) {
-      if (entry->visibility != METADATA_VIS_PRIVATE
-          && metadata_sub_check(joiner, entry->key)) {
-        if (entry->value && *entry->value)
-          sendrawto_one(joiner, ":%s METADATA %s %s * :%s",
-                        cli_name(&me), cli_name(target), entry->key, entry->value);
-        else
-          sendrawto_one(joiner, ":%s METADATA %s %s * :",
-                        cli_name(&me), cli_name(target), entry->key);
-      }
-      entry = entry->next;
-    }
+    send_join_entries(joiner, cli_name(member->user),
+                      metadata_list_client(member->user));
   }
-
-  /* Send subscribed channel metadata */
-  entry = metadata_list_channel(chptr);
-  while (entry) {
-    if (entry->visibility != METADATA_VIS_PRIVATE
-        && metadata_sub_check(joiner, entry->key)) {
-      if (entry->value && *entry->value)
-        sendrawto_one(joiner, ":%s METADATA %s %s * :%s",
-                      cli_name(&me), chptr->chname, entry->key, entry->value);
-      else
-        sendrawto_one(joiner, ":%s METADATA %s %s * :",
-                      cli_name(&me), chptr->chname, entry->key);
-    }
-    entry = entry->next;
-  }
+  send_join_entries(joiner, chptr->chname, metadata_list_channel(chptr));
 }
 
 /** See include/metadata.h. */
