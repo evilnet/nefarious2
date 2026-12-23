@@ -1508,16 +1508,19 @@ static uint64_t readmarker_age(const char *ts, size_t len)
 }
 
 /** Find what a marker on a new target pushes out of an account that has
- * METADATA_READMARKER_MAX already.  The newest stay, whatever order they
- * come in, so servers that hold the same markers keep the same ones.
- * @param[in] prefix The account's key prefix.
- * @param[in] prefixlen Its length.
+ * METADATA_READMARKER_MAX already.  The newest stay, and of two with the
+ * same timestamp the one whose key sorts later: whatever order they come
+ * in, so servers that are sent the same markers keep the same ones.
+ * @param[in] key The new marker's key.
+ * @param[in] keylen Its length.
+ * @param[in] prefixlen How much of it is the account's prefix.
  * @param[in] age The new marker's readmarker_age().
  * @param[out] out The rows to delete when the marker is stored.
  * @return 1 to store it, 0 if the account is full of newer ones, -1 on
  *   error. */
-static int readmarker_make_room(const char *prefix, size_t prefixlen,
-                                uint64_t age, struct readmarker_evict *out)
+static int readmarker_make_room(const char *key, size_t keylen,
+                                size_t prefixlen, uint64_t age,
+                                struct readmarker_evict *out)
 {
   struct db_iter *it;
   int visited = 0, excess, rc, i;
@@ -1526,7 +1529,7 @@ static int readmarker_make_room(const char *prefix, size_t prefixlen,
   it = db_iter_open(metadata_db_env, readmarkers_cf, /*snap=*/NULL);
   if (!it)
     return -1;
-  for (rc = db_iter_seek(it, prefix, prefixlen);
+  for (rc = db_iter_seek(it, key, prefixlen);
        rc == DB_OK && db_iter_valid(it) && visited < READMARKER_MAX_VISIT;
        rc = db_iter_next(it)) {
     size_t klen, vlen;
@@ -1534,11 +1537,13 @@ static int readmarker_make_room(const char *prefix, size_t prefixlen,
     const char *v = db_iter_value(it, &vlen);
     uint64_t row_age;
 
-    if (klen < prefixlen || memcmp(k, prefix, prefixlen) != 0)
+    if (klen < prefixlen || memcmp(k, key, prefixlen) != 0)
       break;
     visited++;
     if (klen > READMARKER_KEYLEN)
       continue;   /* no handler stores one */
+    /* The walk is in key order, so of two of one age the first is the
+     * older. */
     row_age = readmarker_age(v, vlen);
     if (out->count == READMARKER_MAX_EVICT) {
       if (row_age >= out->row[out->count - 1].age)
@@ -1565,9 +1570,14 @@ static int readmarker_make_room(const char *prefix, size_t prefixlen,
   if (out->count > excess)
     out->count = excess;
   /* The new one is itself among those to go. */
-  if (out->count == 0 || age <= out->row[out->count - 1].age)
+  if (out->count == 0)
     return 0;
-  return 1;
+  i = out->count - 1;
+  if (age != out->row[i].age)
+    return age > out->row[i].age;
+  rc = memcmp(key, out->row[i].key,
+              keylen < out->row[i].keylen ? keylen : out->row[i].keylen);
+  return rc ? rc > 0 : keylen > out->row[i].keylen;
 }
 
 /** Set the read marker timestamp for an account and target.
@@ -1575,8 +1585,9 @@ static int readmarker_make_room(const char *prefix, size_t prefixlen,
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
  * @param[in] timestamp Unix timestamp (seconds.milliseconds as string).
- * @return 0 on success (updated), 1 if not updated (older timestamp, or the
- *   account has METADATA_READMARKER_MAX newer ones), -1 on error.
+ * @return 0 on success (updated), 1 if not updated (older timestamp), 2 if the
+ *   account has METADATA_READMARKER_MAX newer ones and none for @a target,
+ *   -1 on error.
  */
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp)
 {
@@ -1616,11 +1627,11 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
   evict.count = 0;
   if (rc == DB_NOTFOUND) {
     /* The key starts with the account's prefix, "account\0". */
-    rc = readmarker_make_room(keybuf, strlen(account) + 1,
+    rc = readmarker_make_room(keybuf, (size_t)keylen, strlen(account) + 1,
                               readmarker_age(timestamp, strlen(timestamp)),
                               &evict);
     if (rc <= 0)
-      return rc < 0 ? -1 : 1;
+      return rc < 0 ? -1 : 2;
   }
 
   wb = db_writebatch_new(metadata_db_env);

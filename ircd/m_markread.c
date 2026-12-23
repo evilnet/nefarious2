@@ -478,14 +478,16 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         sendcmdto_serv_butone_v3(&me, CMD_MARKREAD, cptr, "%s %s %s",
                               account, target, timestamp);
       } else if (rc == 1) {
-        /* Timestamp was not newer - respond with current stored value,
-         * `*` when there is none (METADATA_READMARKER_MAX) */
+        /* Timestamp was not newer - respond with current stored value */
         rc = metadata_readmarker_get(account, target, stored_ts);
         if (rc == 0) {
           send_markread(sptr, target, stored_ts, 1);
         } else {
-          send_markread(sptr, target, "*", 1);
+          send_markread(sptr, target, timestamp, 1);
         }
+      } else if (rc == 2) {
+        /* Not kept: the account is full of newer markers */
+        send_markread(sptr, target, "*", 1);
       } else {
         /* Error storing */
         send_fail(sptr, "MARKREAD", "INTERNAL_ERROR", target,
@@ -592,7 +594,9 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
 
   /* metadata_readmarker_set's own return already carries the LWW
    * decision: 0 taken (newer), 1 kept (this timestamp was not newer than
-   * what's already stored), -1 error.  With no storage configured, this
+   * what's already stored), 2 not kept (the account has
+   * METADATA_READMARKER_MAX newer ones and none for this target), -1
+   * error.  With no storage configured, this
    * server has no older value to lose by it, so it behaves as "taken" --
    * the same no-store fallback every other W4 writer uses (memory and
    * peers still get it). W4 Task 9 (1.7 fix): a pull reply can deliver a
@@ -607,6 +611,11 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
      * relay to other v3 peers (not back to where it came from). */
     notify_local_clients(account, target, timestamp, NULL);
     webpush_notify_read(account, target, timestamp);
+    sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
+                          account, target, timestamp);
+  } else if (rc == 2) {
+    /* Not kept here, and nothing newer for this target either: a server
+     * further on may have room, so relay it and tell no one here. */
     sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
                           account, target, timestamp);
   } else if (rc < 0) {

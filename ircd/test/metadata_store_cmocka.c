@@ -680,8 +680,8 @@ static void a_full_account_keeps_the_newest_markers(void **state)
   assert_false(has_marker("ann", 1));
   assert_true(has_marker("ann", 2));
 
-  /* One no newer than the oldest is not kept. */
-  assert_int_equal(numbered_marker("ann", 5001, 2), 1);
+  /* One older than the oldest is not kept. */
+  assert_int_equal(numbered_marker("ann", 5001, 1), 2);
   assert_false(has_marker("ann", 5001));
   assert_true(has_marker("ann", 2));
 
@@ -692,6 +692,28 @@ static void a_full_account_keeps_the_newest_markers(void **state)
 
   assert_int_equal(markers_of("an"), 1);
   assert_int_equal(markers_of("anna"), 1);
+}
+
+/** Of markers with one timestamp the same ones stay whatever order they
+ * come in. */
+static void markers_of_one_age_have_an_order(void **state)
+{
+  static const char *const accounts[] = { "ann", "bob" };
+  unsigned int n, i;
+
+  (void)state;
+  for (i = 0; i < 2; i++)
+    for (n = 1; n < METADATA_READMARKER_MAX; n++)
+      assert_int_equal(numbered_marker(accounts[i], n, n), 0);
+  assert_int_equal(numbered_marker("ann", 5000, 0), 0);
+  assert_int_equal(numbered_marker("ann", 5001, 0), 0);
+  assert_int_equal(numbered_marker("bob", 5001, 0), 0);
+  assert_int_equal(numbered_marker("bob", 5000, 0), 2);
+  for (i = 0; i < 2; i++) {
+    assert_false(has_marker(accounts[i], 5000));
+    assert_true(has_marker(accounts[i], 5001));
+    assert_int_equal(markers_of(accounts[i]), METADATA_READMARKER_MAX);
+  }
 }
 
 /** An account with more, from before the bound, gets down to it, and the
@@ -3100,6 +3122,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_marker_walk_hands_over_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(a_full_account_keeps_the_newest_markers, setup, teardown),
+    cmocka_unit_test_setup_teardown(markers_of_one_age_have_an_order, setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_with_too_many_markers_shrinks, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstones_are_purged_with_the_cache_expiry_off, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them, setup, teardown),
