@@ -152,7 +152,7 @@ static int
 do_zline(struct Client *cptr, struct Client *sptr, struct Zline *zline)
 {
   struct Client *acptr;
-  int fd, retval = 0, tval;
+  int i, retval = 0, tval;
 
   if (feature_bool(FEAT_DISABLE_ZLINES))
     return 0; /* Z-lines are disabled */
@@ -160,11 +160,11 @@ do_zline(struct Client *cptr, struct Client *sptr, struct Zline *zline)
   if (!ZlineIsActive(zline)) /* no action taken on inactive zlines */
     return 0;
 
-  for (fd = HighestFd; fd >= 0; --fd) {
+  for (i = bounce_ban_slots(); i-- > 0; ) {
     /*
      * get the users!
      */
-    if ((acptr = LocalClientArray[fd])) {
+    if ((acptr = bounce_ban_slot(i))) {
       if (!cli_user(acptr))
 	continue;
 

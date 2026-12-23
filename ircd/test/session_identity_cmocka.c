@@ -3618,6 +3618,7 @@ static void a_ghost_built_from_its_record_is_hidden_from_the_start(void **state)
 
   assert_non_null(ghost);
   assert_string_equal(cli_name(ghost), "dave");
+  assert_string_equal(cli_username(ghost), "dave");     /* a ban exception's */
   assert_true(IsHiddenHost(ghost));
   assert_string_equal(cli_user(ghost)->realhost, "host.isp.test");
   assert_string_equal(cli_user(ghost)->host, "xavier.users.test");
@@ -7150,6 +7151,33 @@ static void nothing_is_ended_over_a_dead_link(void **state)
   assert_int_equal(line_count(DEVICE_KILL), 0);
 }
 
+/** A ban is asked about every client of ours, each once: a held ghost has
+ * no connection, and is found all the same.  Banned, its session ends and
+ * it leaves as a user does, not as a ghost's silent BX X. */
+static void a_ban_reaches_a_held_ghost(void **state)
+{
+  struct Client *anna = local_user("anna", 4, "anna");
+  struct Client *ghost = local_user("dave", 5, "xavier");
+  int i, annas = 0, ghosts = 0;
+
+  (void)state;
+  session_of(ghost)->hs_state = BOUNCE_HOLDING;
+  LocalClientArray[5] = NULL;
+  cli_fd(ghost) = -1;
+  SetBouncerHold(ghost);
+
+  for (i = bounce_ban_slots(); i-- > 0; ) {
+    annas += bounce_ban_slot(i) == anna;
+    ghosts += bounce_ban_slot(i) == ghost;
+  }
+  assert_int_equal(annas, 1);
+  assert_int_equal(ghosts, 1);
+
+  assert_int_equal(bounce_forced_exit(NULL, ghost, BOUNCE_FORCED_BAN, "bad"), 0);
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_false(IsBouncerHold(ghost));
+}
+
 int main(void)
 {
 #define T(f) cmocka_unit_test_setup_teardown(f, world_setup, world_teardown)
@@ -7343,6 +7371,7 @@ int main(void)
     T(a_late_device_of_a_session_that_went_to_its_side_is_filed_under_its_new_primary),
     T(a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the_promoted_one),
     T(a_late_device_does_not_end_a_session_whose_primary_is_behind_the_link),
+    T(a_ban_reaches_a_held_ghost),
     T(a_device_announced_after_its_servers_pong_is_not_ended),
     T(only_the_declined_copys_own_announcements_are_answered),
     T(a_link_that_went_answers_no_late_announcement),
