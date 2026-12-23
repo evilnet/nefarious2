@@ -9,6 +9,7 @@ CC = @CC@
 TESTPROGS = \
 	ban_cache_t \
 	burst_relay_t \
+	cloak_t \
 	burst_modes_t \
 	burst_netride_t \
 	burst_exmode_t \
@@ -26,6 +27,7 @@ TESTPROGS = \
 DEP_SRC = \
 	ban_cache_t.c \
 	burst_relay_t.c \
+	cloak_t.c \
 	burst_modes_t.c \
 	burst_netride_t.c \
 	burst_exmode_t.c \
@@ -117,6 +119,12 @@ ircd_in_addr_t: $(IRCD_IN_ADDR_T_OBJS)
 IRCD_MATCH_T_OBJS = ircd_match_t.o test_stub.o ../ircd_string.o ../match.o
 ircd_match_t: $(IRCD_MATCH_T_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IRCD_MATCH_T_OBJS)
+
+CLOAK_T_OBJS = cloak_t.o test_stub.o ../ircd_string.o
+cloak_t.o: ${srcdir}/cloak_t.c ../s_user.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/cloak_t.c
+cloak_t: $(CLOAK_T_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(CLOAK_T_OBJS)
 
 IRCD_STRING_T_OBJS = ircd_string_t.o test_stub.o ../ircd_string.o
 ircd_string_t: $(IRCD_STRING_T_OBJS)

@@ -2302,11 +2302,18 @@ user_setcloaked(struct Client *cptr)
   }
 
   if (!IsCloakHost(cptr)) {
-    if (!ircd_strncmp(cli_sock_ip(cptr), cli_user(cptr)->host, HOSTLEN+1))
-      ircd_snprintf(0, cli_user(cptr)->cloakhost, HOSTLEN+1, cli_user(cptr)->cloakip);
+    struct irc_in_addr addr;
+
+    /* A real host that is an address: the client has no host name.  Not
+     * judged by the connection's address: for another server's client that
+     * is its server's link. */
+    if (irc_in_addr_valid(&cli_ip(cptr))
+        && ircd_aton(&addr, cli_user(cptr)->realhost))
+      ircd_strncpy(cli_user(cptr)->cloakhost, cli_user(cptr)->cloakip, HOSTLEN + 1);
     else
-      ircd_snprintf(0, cli_user(cptr)->cloakhost, HOSTLEN+1,
-                    hidehost_normalhost(cli_user(cptr)->realhost, components));
+      ircd_strncpy(cli_user(cptr)->cloakhost,
+                   hidehost_normalhost(cli_user(cptr)->realhost, components),
+                   HOSTLEN + 1);
     SetCloakHost(cptr);
   }
 }
