@@ -60,6 +60,7 @@ void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
 void debug(int level, const char *form, ...) {}
 int send_reply(struct Client *to, int reply, ...) { return 0; }
 int need_more_params(struct Client *cptr, const char *cmd) { return 0; }
+int conf_is_check_only(void) { return 0; }
 void sendto_opmask_butone(struct Client *one, unsigned int mask,
                           const char *pattern, ...) {}
 void add_isupport(const char *name) {}

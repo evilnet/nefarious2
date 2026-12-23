@@ -26,12 +26,15 @@
 #
 # What it checks: that each build parses the file (blocks and block items
 # a build lacks are syntax errors).
-# What it cannot check: features.  A build that lacks a feature only logs
-# "Unknown feature" and "-k" keeps its logs quiet, so the check cannot
-# tell.  When FILE sets features, a NOTE line says so; see rule 2 in
+# Features: a build that lacks a feature still loads the file, so that is
+# no failure.  Newer builds name the ones they lack under "-k" and the check
+# passes that on.  Older builds say nothing, so when FILE sets features a
+# NOTE line says that silence proves nothing; see rule 2 in
 # doc/readme.confcompat.
 #
-# Output: one line per binary, "<ircd path>: OK" or "<ircd path>: FAIL: <why>".
+# Output: one line per binary, "<ircd path>: OK" or "<ircd path>: FAIL: <why>",
+# with a line '<ircd path>: Unknown feature "<name>"' before an OK for each
+# feature it says it lacks.
 # Exit status: 0 if every binary parses FILE, 1 if any fails, or on bad
 # arguments, a missing file or a missing binary.
 
@@ -39,8 +42,8 @@ usage() {
   echo "usage: conf-compat-check.sh [-p PRELUDE] FILE IRCD [IRCD ...]" >&2
   echo "  checks that every IRCD binary parses the shared config FILE;" >&2
   echo "  PRELUDE holds what each server defines before the shared part" >&2
-  echo "  (at least the classes FILE names); it cannot see features" >&2
-  echo "  (rule 2 of doc/readme.confcompat)" >&2
+  echo "  (at least the classes FILE names); an older IRCD does not say" >&2
+  echo "  which features it lacks (rule 2 of doc/readme.confcompat)" >&2
   exit 1
 }
 
@@ -98,7 +101,7 @@ trap 'exit 130' INT TERM HUP
 # next line, so join the lines first).
 if grep -v '^[[:space:]]*#' "$file" | tr '\n' ' ' |
    grep -Eiq '(^|[;}[:space:]])features[[:space:]]*\{'; then
-  echo "NOTE: $file sets features; this check cannot tell which builds lack one (doc/readme.confcompat, rule 2)."
+  echo "NOTE: $file sets features; an older build does not say which it lacks (doc/readme.confcompat, rule 2)."
 fi
 
 # wrapper DIR [INCLUDE ...]: a fresh DIR holding check.conf, a General
@@ -169,6 +172,8 @@ for ircd in "$@"; do
     wrapper "$top/$n.file" "$file"
   fi
   if parses "$ircd" "$top/$n.file"; then
+    printf '%s\n' "$out" | grep '^Unknown feature "' | sort -u |
+      while IFS= read -r line; do printf '%s: %s\n' "$ircd" "$line"; done
     echo "$ircd: OK"
   else
     echo "$ircd: FAIL: $why"
