@@ -674,10 +674,9 @@ void mdsync_store_error_notice(struct Client *link, const char *target,
  * VISITS for one account, before stopping outright (fix round 1
  * follow-up, security review 2026-11-02): row_select_cb's own "never
  * stop early" rule (needed to find the true newest MDSYNC_MAX_ROWS
- * regardless of raw key order) made the walk unbounded -- an account
- * can carry an unlimited number of tombstones (SET then DELETE many
- * distinct key names within METADATA_TOMBSTONE_TTL, no per-account
- * tombstone cap exists), each one a full O(rows) scan step on the main
+ * regardless of raw key order) made the walk unbounded -- a store
+ * written before tombstones were bounded per account (#306) can carry
+ * any number of them, each one a full O(rows) scan step on the main
  * loop, so a user could stall a pull of their own account arbitrarily.
  * 32x MDSYNC_MAX_ROWS: generous enough that a reply is essentially
  * never actually visit-capped in practice (an account would need to
@@ -719,9 +718,9 @@ struct mdsync_row_candidate {
  * row-cap bug this replaces: a key that sorted after the 128th by raw
  * key order was never sent by any pull, ever, ranking-review 2026-11-02)
  * -- it DOES still stop, at the separate, much larger MDSYNC_MAX_VISIT
- * (security review 2026-11-02, same day): an account's tombstone count
- * has no cap of its own, so visiting every row unconditionally would
- * make the walk an unbounded, user-triggerable main-loop scan.
+ * (security review 2026-11-02, same day): an older store can hold any
+ * number of tombstones for an account, so visiting every row
+ * unconditionally would make the walk an unbounded main-loop scan.
  *
  * Memory: bounded at exactly MDSYNC_MAX_ROWS candidates
  * (~1192 bytes each -- 160 + stamp + 2 ints + size_t + 1024 -- about
@@ -762,9 +761,9 @@ static int mdsync_row_select_cb(const char *key, const struct md_version *v, voi
   /* Hard visit cap (fix round 1 follow-up, security review
    * 2026-11-02): checked and counted BEFORE anything else, so it
    * bounds the walk regardless of how many of the visited rows are
-   * actually kept -- an unbounded number of tombstones (no per-account
-   * cap exists) would otherwise make this a user-triggerable
-   * unbounded main-loop scan via "never stop early" below. Stopping
+   * actually kept -- an older store's unbounded number of tombstones
+   * would otherwise make this an unbounded main-loop scan via "never
+   * stop early" below. Stopping
    * the walk here still keeps whatever MDSYNC_MAX_ROWS newest rows
    * were found among the MDSYNC_MAX_VISIT visited -- a smaller,
    * bounded reply, not a correctness regression on top of the
