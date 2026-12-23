@@ -1472,20 +1472,6 @@ int metadata_readmarker_get(const char *account, const char *target, char *times
  * METADATA_READMARKER_MAX markers from a build that did not count them. */
 #define READMARKER_MAX_VISIT (4 * METADATA_READMARKER_MAX)
 
-/** Most rows readmarker_make_room() has deleted at once.  More than one, so
- * that an account with too many gets down to the bound. */
-#define READMARKER_MAX_EVICT 8
-
-/** Rows to delete, the oldest of an account's markers, oldest first. */
-struct readmarker_evict {
-  int count;
-  struct {
-    uint64_t age;
-    size_t keylen;
-    char key[READMARKER_KEYLEN];
-  } row[READMARKER_MAX_EVICT];
-};
-
 /** A marker's timestamp as a number, for finding the oldest.
  * @return Unix milliseconds; 0, older than any, if it is not
  *   "seconds.milliseconds". */
@@ -1507,25 +1493,27 @@ static uint64_t readmarker_age(const char *ts, size_t len)
   return v;
 }
 
-/** Find what a marker on a new target pushes out of an account that has
- * METADATA_READMARKER_MAX already.  The newest stay, and of two with the
- * same timestamp the one whose key sorts later: whatever order they come
- * in, so servers that are sent the same markers keep the same ones.
+/** Find the marker that one on a new target pushes out of an account that
+ * has METADATA_READMARKER_MAX already: the oldest, and of two with the same
+ * timestamp the one whose key sorts first, so that servers sent the same
+ * markers keep the same ones.
  * @param[in] key The new marker's key.
  * @param[in] keylen Its length.
  * @param[in] prefixlen How much of it is the account's prefix.
  * @param[in] age The new marker's readmarker_age().
- * @param[out] out The rows to delete when the marker is stored.
+ * @param[out] oldkey The key to delete when the marker is stored.
+ * @param[out] oldlen Its length, or 0 if there is room.
  * @return 1 to store it, 0 if the account is full of newer ones, -1 on
  *   error. */
 static int readmarker_make_room(const char *key, size_t keylen,
                                 size_t prefixlen, uint64_t age,
-                                struct readmarker_evict *out)
+                                char oldkey[READMARKER_KEYLEN], size_t *oldlen)
 {
   struct db_iter *it;
-  int visited = 0, excess, rc, i;
+  uint64_t oldest = 0;
+  int visited = 0, rc;
 
-  out->count = 0;
+  *oldlen = 0;
   it = db_iter_open(metadata_db_env, readmarkers_cf, /*snap=*/NULL);
   if (!it)
     return -1;
@@ -1540,44 +1528,25 @@ static int readmarker_make_room(const char *key, size_t keylen,
     if (klen < prefixlen || memcmp(k, key, prefixlen) != 0)
       break;
     visited++;
-    if (klen > READMARKER_KEYLEN)
-      continue;   /* no handler stores one */
-    /* The walk is in key order, so of two of one age the first is the
-     * older. */
     row_age = readmarker_age(v, vlen);
-    if (out->count == READMARKER_MAX_EVICT) {
-      if (row_age >= out->row[out->count - 1].age)
-        continue;
-      out->count--;
-    }
-    for (i = out->count; i > 0 && out->row[i - 1].age > row_age; i--)
-      out->row[i] = out->row[i - 1];
-    out->row[i].age = row_age;
-    out->row[i].keylen = klen;
-    memcpy(out->row[i].key, k, klen);
-    out->count++;
+    if (klen > READMARKER_KEYLEN || (*oldlen && row_age >= oldest))
+      continue;
+    oldest = row_age;
+    memcpy(oldkey, k, klen);
+    *oldlen = klen;
   }
   db_iter_close(it);
   if (rc != DB_OK && rc != DB_NOTFOUND)
     return -1;
 
-  /* How many must go for the new one to fit. */
-  excess = visited + 1 - METADATA_READMARKER_MAX;
-  if (excess <= 0) {
-    out->count = 0;
+  if (visited < METADATA_READMARKER_MAX) {
+    *oldlen = 0;
     return 1;
   }
-  if (out->count > excess)
-    out->count = excess;
-  /* The new one is itself among those to go. */
-  if (out->count == 0)
-    return 0;
-  i = out->count - 1;
-  if (age != out->row[i].age)
-    return age > out->row[i].age;
-  rc = memcmp(key, out->row[i].key,
-              keylen < out->row[i].keylen ? keylen : out->row[i].keylen);
-  return rc ? rc > 0 : keylen > out->row[i].keylen;
+  if (age != oldest)
+    return age > oldest;
+  rc = memcmp(key, oldkey, keylen < *oldlen ? keylen : *oldlen);
+  return rc ? rc > 0 : keylen > *oldlen;
 }
 
 /** Set the read marker timestamp for an account and target.
@@ -1595,8 +1564,8 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
   struct db_val cur = { NULL, 0 };
   char keybuf[ACCOUNTLEN + CHANNELLEN + 4];
   char existing_ts[32];
-  struct readmarker_evict evict;
-  int i;
+  char oldkey[READMARKER_KEYLEN];
+  size_t oldlen = 0;
   int keylen;
   int rc;
 
@@ -1624,12 +1593,11 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
     return -1;
   }
 
-  evict.count = 0;
   if (rc == DB_NOTFOUND) {
     /* The key starts with the account's prefix, "account\0". */
     rc = readmarker_make_room(keybuf, (size_t)keylen, strlen(account) + 1,
                               readmarker_age(timestamp, strlen(timestamp)),
-                              &evict);
+                              oldkey, &oldlen);
     if (rc <= 0)
       return rc < 0 ? -1 : 2;
   }
@@ -1639,9 +1607,8 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
     return -1;
   rc = db_writebatch_put(wb, readmarkers_cf, keybuf, (size_t)keylen,
                          timestamp, strlen(timestamp));
-  for (i = 0; rc == DB_OK && i < evict.count; i++)
-    rc = db_writebatch_del(wb, readmarkers_cf, evict.row[i].key,
-                           evict.row[i].keylen);
+  if (rc == DB_OK && oldlen)
+    rc = db_writebatch_del(wb, readmarkers_cf, oldkey, oldlen);
   if (rc != DB_OK) {
     db_writebatch_destroy(wb);
     return -1;

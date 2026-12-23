@@ -716,32 +716,26 @@ static void markers_of_one_age_have_an_order(void **state)
   }
 }
 
-/** An account with more, from before the bound, gets down to it, and the
+/** An account with more, from before the bound, grows no further, and the
  * rows that are no marker go first. */
-static void an_account_with_too_many_markers_shrinks(void **state)
+static void an_account_with_too_many_markers_does_not_grow(void **state)
 {
   char key[16], ts[32];
   unsigned int n;
 
   (void)state;
-  for (n = 1; n <= METADATA_READMARKER_MAX + 20; n++) {
+  for (n = 1; n <= METADATA_READMARKER_MAX + 1; n++) {
     snprintf(key, sizeof(key), "#%u", n);
     snprintf(ts, sizeof(ts), "%u.000", MARKER_T0 + n);
     put_raw("readmarkers", "ann", key, ts, strlen(ts));
   }
   put_raw("readmarkers", "ann", "#text", "zzz", 3);
-  put_raw("readmarkers", "ann", "#old", "9.000", 5);
 
   assert_int_equal(numbered_marker("ann", 5000, 5000), 0);
-  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX + 22 + 1 - 8);
   assert_int_equal(metadata_readmarker_get("ann", "#text", ts), 1);
-  assert_int_equal(metadata_readmarker_get("ann", "#old", ts), 1);
   assert_int_equal(numbered_marker("ann", 5001, 5001), 0);
-  assert_int_equal(numbered_marker("ann", 5002, 5002), 0);
-  assert_int_equal(numbered_marker("ann", 5003, 5003), 0);
-  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX);
-  assert_false(has_marker("ann", 24));
-  assert_true(has_marker("ann", 25));
+  assert_false(has_marker("ann", 1));
+  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX + 2);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3123,7 +3117,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(a_full_account_keeps_the_newest_markers, setup, teardown),
     cmocka_unit_test_setup_teardown(markers_of_one_age_have_an_order, setup, teardown),
-    cmocka_unit_test_setup_teardown(an_account_with_too_many_markers_shrinks, setup, teardown),
+    cmocka_unit_test_setup_teardown(an_account_with_too_many_markers_does_not_grow, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstones_are_purged_with_the_cache_expiry_off, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them, setup, teardown),
     cmocka_unit_test_setup_teardown(cache_rows_go_by_the_cache_ttl, setup, teardown),
