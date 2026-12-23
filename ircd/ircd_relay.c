@@ -1130,7 +1130,7 @@ void relay_channel_message(struct Client* sptr, const char* name, const char* te
   mytext = relay_cut_text(sptr, MSG_PRIVATE, strlen(chptr->chname), 0,
                           mytext, cutbuf, sizeof(cutbuf));
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   /* Generate msgid before channel broadcast so all recipients get the same one */
   {
@@ -1276,7 +1276,7 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
   mytext = relay_cut_text(sptr, MSG_NOTICE, strlen(chptr->chname), 0,
                           mytext, cutbuf, sizeof(cutbuf));
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   /* Generate msgid before channel broadcast (mirrors relay_channel_message).
    * Setting S2S msgid override ensures the same msgid is used for both
@@ -1748,7 +1748,7 @@ void relay_channel_statusmsg(struct Client *sptr, char status, const char *name,
   /* The wall line's text: the lead, then the text. */
   ircd_snprintf(0, wallbuf, sizeof(wallbuf), "%c %s", status, mytext);
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   {
     char msgid[64] = "";
