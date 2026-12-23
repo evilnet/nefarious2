@@ -567,33 +567,54 @@ int metadata_client_write(struct Client *src, struct Client *target,
   return 0;
 }
 
-/** Minimum gap between SNO_NETWORK notices for the same link's
- * over-limit MD writes (W4 plan 1.8: "at most once per link per
+/** Minimum gap between warnings and SNO_NETWORK notices for the same
+ * link's over-limit MD writes (W4 plan 1.8: "at most once per link per
  * 600 s"), and likewise for its unresolved "!sessid" rows, and between
  * two log lines of one kind about the read markers an answer to its pull
  * left out (mdsync_marker_log()). */
 #define MDSYNC_LIMIT_NOTICE_INTERVAL_S 600
+
+/** Whether a log line held to one per MDSYNC_LIMIT_NOTICE_INTERVAL_S may
+ * be written now: the first one, one a full interval after the last, or
+ * one after the clock went back past the last.  Then the time is noted,
+ * @a *before gets how many were held back since the last line and the
+ * count starts again; otherwise this one is counted.
+ * @param[in,out] last CurrentTime of the last line written, 0 = none.
+ * @param[in,out] held The lines held back since.
+ * @param[out] before On 1, the lines held back since the last one.
+ * @return 1 to write the line, 0 to hold it back. */
+static int mdsync_log_due(time_t *last, unsigned long *held,
+                          unsigned long *before)
+{
+  if (*last && CurrentTime >= *last
+      && (CurrentTime - *last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S) {
+    (*held)++;
+    return 0;
+  }
+  *before = *held;
+  *held = 0;
+  *last = CurrentTime;
+  return 1;
+}
 
 void mdsync_session_miss_notice(struct Client *link, struct Client *sptr,
                                 const char *target, const char *key,
                                 size_t total, size_t qualified)
 {
   struct MdSyncLink *st;
+  unsigned long held = 0;
 
   if (!link || !sptr || !target || !key)
+    return;
+  st = mdsync_link_state(link);
+  if (st && !mdsync_log_due(&st->sessid_notice_last, &st->sessid_held, &held))
     return;
 
   log_write(LS_SYSTEM, L_WARNING, 0,
             "ms_metadata: session target %s/%s from %C (via %C) matched "
-            "%zu client(s), %zu with no account - dropped, not relayed",
-            target, key, sptr, link, total, qualified);
-
-  st = mdsync_link_state(link);
-  if (!st)
-    return;
-  if ((CurrentTime - st->sessid_notice_last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S)
-    return;
-  st->sessid_notice_last = CurrentTime;
+            "%zu client(s), %zu with no account - dropped, not relayed "
+            "(%lu more such row(s) on this link since the last warning)",
+            target, key, sptr, link, total, qualified, held);
 
   if (total == 0)
     sendto_opmask_butone(0, SNO_NETWORK,
@@ -612,24 +633,18 @@ void mdsync_limit_notice(struct Client *link, const char *target,
                          const char *key, const char *why)
 {
   struct MdSyncLink *st;
+  unsigned long held = 0;
 
   if (!link || !target || !key || !why)
     return;
+  st = mdsync_link_state(link);
+  if (st && !mdsync_log_due(&st->limit_notice_last, &st->limit_held, &held))
+    return;
 
-  /* Logged on every hit, independent of the oper-notice throttle below:
-   * this is the line that lets a sysadmin reconstruct exactly which
-   * target/key pairs were relayed-unapplied even between two throttled
-   * notices. */
   log_write(LS_SYSTEM, L_WARNING, 0,
             "ms_metadata: %s/%s from %C exceeds this server's METADATA "
-            "limits (%s) - relayed, not applied", target, key, link, why);
-
-  st = mdsync_link_state(link);
-  if (!st)
-    return;
-  if ((CurrentTime - st->limit_notice_last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S)
-    return;
-  st->limit_notice_last = CurrentTime;
+            "limits (%s) - relayed, not applied (%lu more such row(s) on "
+            "this link since the last warning)", target, key, link, why, held);
 
   sendto_opmask_butone(0, SNO_NETWORK,
                        "METADATA from %C exceeds this server's METADATA "
@@ -929,29 +944,6 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   return 0;
 }
 
-/** Whether a log line held to one per MDSYNC_LIMIT_NOTICE_INTERVAL_S may
- * be written now: the first one, one a full interval after the last, or
- * one after the clock went back past the last.  Then the time is noted,
- * @a *before gets how many were held back since the last line and the
- * count starts again; otherwise this one is counted.
- * @param[in,out] last CurrentTime of the last line written, 0 = none.
- * @param[in,out] held The lines held back since.
- * @param[out] before On 1, the lines held back since the last one.
- * @return 1 to write the line, 0 to hold it back. */
-static int mdsync_marker_log_due(time_t *last, unsigned long *held,
-                                 unsigned long *before)
-{
-  if (*last && CurrentTime >= *last
-      && (CurrentTime - *last) < MDSYNC_LIMIT_NOTICE_INTERVAL_S) {
-    (*held)++;
-    return 0;
-  }
-  *before = *held;
-  *held = 0;
-  *last = CurrentTime;
-  return 1;
-}
-
 /** Log what the answer to @a link's pull of @a account left out of the
  * account's read markers, once its walk @a a has ended: nothing when
  * every marker was sent, else one line.  The requester is told nothing on
@@ -992,8 +984,8 @@ static void mdsync_marker_log(struct Client *link, const char *account,
   st = mdsync_link_state(link);
 
   if (a->visit_capped) {
-    if (st && !mdsync_marker_log_due(&st->marker_stop_logged,
-                                     &st->marker_stop_held, &held))
+    if (st && !mdsync_log_due(&st->marker_stop_logged,
+                             &st->marker_stop_held, &held))
       return;
     log_write(LS_SYSTEM, L_WARNING, 0,
               "mdsync_answer_pull: read-marker walk for account %s pulled "
@@ -1008,8 +1000,8 @@ static void mdsync_marker_log(struct Client *link, const char *account,
     return;
   }
 
-  if (st && !mdsync_marker_log_due(&st->marker_cut_logged,
-                                   &st->marker_cut_held, &held))
+  if (st && !mdsync_log_due(&st->marker_cut_logged,
+                           &st->marker_cut_held, &held))
     return;
   log_write(LS_SYSTEM, L_WARNING, 0,
             "mdsync_answer_pull: not every read marker of account %s was "

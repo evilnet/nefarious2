@@ -47,13 +47,15 @@ struct MdSyncLink {
    * END_OF_BURST. */
   struct Channel *burst_lost;
   time_t burst_lost_ts;
-  time_t limit_notice_last;  /**< CurrentTime of the last SNO_NETWORK
-                               *   over-limit notice sent for this link
+  time_t limit_notice_last;  /**< CurrentTime of the last over-limit
+                               *   warning and notice for this link
                                *   (0 = none yet); Task 5, W4 plan 1.8. */
-  time_t sessid_notice_last; /**< CurrentTime of the last SNO_NETWORK
+  unsigned long limit_held;  /**< such rows since that warning */
+  time_t sessid_notice_last; /**< CurrentTime of the last warning and
                                *   notice for a "!sessid" row from this
                                *   link that named no one client here
                                *   (mdsync_session_miss_notice()). */
+  unsigned long sessid_held; /**< such rows since that warning */
   time_t store_notice_last;  /**< CurrentTime of the last warning that
                                *   a row from this link was relayed and
                                *   not stored, the store failing
@@ -428,10 +430,10 @@ extern void mdsync_refused_pull_notice(struct Client *link);
  * metadata_key_ceiling()) on receipt
  * from a server link -- relayed unapplied rather than enforced
  * sender-side (W4 plan 1.8: "every form" of the MD wire table obeys
- * this same rule).  Always logs L_WARNING; throttles the oper-visible
- * SNO_NETWORK notice to once per @a link per
- * MDSYNC_LIMIT_NOTICE_INTERVAL_S (600) seconds, via state hung off the
- * same per-link struct mdsync_link_chunk() lazily allocates.
+ * this same rule).  Logged at L_WARNING and told to opers on
+ * SNO_NETWORK at most once per @a link per
+ * MDSYNC_LIMIT_NOTICE_INTERVAL_S (600) seconds: the line names this row
+ * and counts the ones since the last line.
  * @param[in] link The server link the offending MD line arrived on
  *            (the direct connection, i.e. cptr at the call site).
  * @param[in] target The MD target token as it appeared on the wire
@@ -443,20 +445,22 @@ extern void mdsync_refused_pull_notice(struct Client *link);
  *            <n> (4 x <setting> <cap>, never under 80)", the setting being
  *            the target holder's METADATA_MAX_KEYS, _CHANNEL or _UNAUTH.
  */
+extern void mdsync_limit_notice(struct Client *link, const char *target,
+                                const char *key, const char *why);
+
 /** Log a "!sessid" row from @a link that this server could not apply:
  * the id names @a qualified clients with no account here (out of @a
  * total with that id), where exactly one is needed.  The usual cause is
  * a session id this server never learned -- P10_MESSAGE_TAGS FALSE on a
  * server between the client and here, or changed at runtime without a
- * relink -- so opers on SNO_NETWORK are told too, at most once per link
- * per 600 s.  The ircd log gets every hit.
+ * relink -- so opers on SNO_NETWORK are told too.  At most once per link
+ * per 600 s; the log line counts the rows since the last one.
  */
 extern void mdsync_session_miss_notice(struct Client *link,
                                        struct Client *sptr,
                                        const char *target, const char *key,
                                        size_t total, size_t qualified);
-extern void mdsync_limit_notice(struct Client *link, const char *target,
-                                const char *key, const char *why);
+
 /** A row from @a link that this server's store failed to take (the
  * merge's -1: a clock read or a write failed) is relayed unchanged, not
  * applied here: the servers behind this one judge it by their own
