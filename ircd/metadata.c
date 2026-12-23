@@ -1448,7 +1448,8 @@ static int readmarker_value(const void *val, size_t len, char *ts, int64_t *ms)
     return 0;
   memcpy(buf, val, len);
   buf[len] = '\0';
-  if (!markread_ts_usable(buf, CurrentTime, ms))
+  /* A NUL inside would hide what follows it from the check. */
+  if (strlen(buf) != len || !markread_ts_usable(buf, CurrentTime, ms))
     return 0;
   memcpy(ts, buf, len + 1);
   return 1;

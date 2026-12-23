@@ -678,6 +678,10 @@ static void a_stored_row_that_is_no_marker_gives_way(void **state)
     assert_int_equal(metadata_readmarker_get("ann", target, got), 1);
     set_marker(target, "1699999999.000", 0, "1699999999.000");
   }
+  /* What follows a NUL counts too. */
+  put_raw("readmarkers", "ann", "#nul", "1699999999.000\0junk", 19);
+  assert_int_equal(metadata_readmarker_get("ann", "#nul", got), 1);
+  set_marker("#nul", "9.000", 0, "9.000");
 }
 
 /** The walk stops when it is told to at such a row, as at any other. */
