@@ -2862,7 +2862,7 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
 {
   struct Channel *chptr;
   size_t oldlen, newlen;
-  struct Channel *newchptr;
+  struct Channel *newchptr, *other;
   struct Membership *member;
   struct SLink *link;
   char oldname[CHANNELLEN + 1];
@@ -2876,8 +2876,9 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
   if (newlen > CHANNELLEN)
     return -1;
 
-  /* Check if new name already exists */
-  if (FindChannel(newname))
+  /* Another channel has the new name.  Not this one: the names can differ
+   * in case only. */
+  if ((other = FindChannel(newname)) && other != chptr)
     return -2;
 
   oldlen = strlen(chptr->chname);

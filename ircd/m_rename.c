@@ -557,8 +557,9 @@ void pending_rename_complete(struct PendingRename *pr)
 
   /* Relocation mode: partition instead of force-moving, and mark the RN.
    * chptr keeps its old name here, so the propagated new name comes from
-   * pr->newname rather than chptr->chname. */
-  if (rename_is_consent()) {
+   * pr->newname rather than chptr->chname.  Not for a change of case, as
+   * in m_rename(). */
+  if (rename_is_consent() && FindChannel(pr->newname) != chptr) {
     time_t expires = relocate_local_deadline();
 
     /* The requester may have used up its share during the round-trip. */
@@ -4057,7 +4058,7 @@ int ms_tombstone(struct Client *cptr, struct Client *sptr, int parc,
  */
 int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 {
-  struct Channel *chptr;
+  struct Channel *chptr, *taken;
   struct Membership *member;
   const char *oldname;
   const char *newname;
@@ -4158,8 +4159,10 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
   }
 
-  /* Check if new channel name already exists */
-  if (FindChannel(newname)) {
+  /* Check if new channel name already exists.  A change of case only is the
+   * same channel. */
+  if ((taken = FindChannel(newname))
+      && (taken != chptr || 0 == strcmp(chptr->chname, newname))) {
     send_fail(sptr, "RENAME", "CHANNEL_NAME_IN_USE", oldname,
               "Channel name already in use");
     return 0;
@@ -4199,7 +4202,7 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   /* A relocation keeps a record on every server for its grace: refuse one
    * past the bounds on them before anything is asked or moved (a
    * registered channel's is judged again when services answer). */
-  if (rename_is_consent() && !relocate_room_for(sptr, oldname))
+  if (rename_is_consent() && !taken && !relocate_room_for(sptr, oldname))
     return 0;
 
   /* Registered channels (+R): authority is the channel's founder/access list,
@@ -4312,8 +4315,9 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   ircd_strncpy(oldname_buf, chptr->chname, CHANNELLEN + 1);
 
   /* Relocation mode: partition instead of force-moving, and mark the RN so
-   * every other server does the same.  Classic mode below is untouched. */
-  if (rename_is_consent()) {
+   * every other server does the same.  Classic mode below is untouched, and
+   * serves a change of case: there is no second channel to consent to. */
+  if (rename_is_consent() && !taken) {
     time_t expires = relocate_local_deadline();
 
     /* chptr may be gone when this returns (a deadline of "now"). */
@@ -4605,17 +4609,7 @@ int ms_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                            "divergent and needs manual reconciliation.",
                            oldname, newname, sptr, oldname);
       rc = -1;
-    } else if (taken == chptr) {
-      /* The two names are one channel here (they differ in case only).
-       * m_rename refuses that at the origin, so only a server that
-       * disagrees about the channel's name can have sent it. */
-      sendto_opmask_butone(0, SNO_OLDSNO,
-                           "RENAME %s -> %s from %C NOT applied locally: "
-                           "both names are the channel %s on this server.  "
-                           "The rename has been relayed onward.",
-                           oldname, newname, sptr, chptr->chname);
-      rc = -1;
-    } else if (taken) {
+    } else if (taken && taken != chptr) {
       sendto_opmask_butone(0, SNO_OLDSNO,
                            "RENAME %s -> %s from %C NOT applied locally: %s "
                            "already exists on this server.  The rename has "
@@ -4652,10 +4646,8 @@ int ms_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
       /* Not applied HERE -- but the network renamed the channel, and its
        * tombstones' redirects with it: ours follow, or they would name a
-       * channel that is gone everywhere else (relocate_target_renamed()).
-       * Not for a case-only rename: both names are one name. */
-      if (taken != chptr || !chptr)
-        relocate_target_renamed(oldname, newname, chptr);
+       * channel that is gone everywhere else (relocate_target_renamed()). */
+      relocate_target_renamed(oldname, newname, chptr);
 
       /* The names as received: there is no local channel to take a
        * spelling from. */
