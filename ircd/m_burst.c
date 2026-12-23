@@ -930,8 +930,16 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       channel_metadata_ts_lost(chptr);
     chptr->creationtime = timestamp;
 
+    /* What this BURST changes here is shown to our members, and never
+     * stored: every server the BURST reaches makes lines of its own for
+     * it, each under a msgid of its own, and history then held one copy
+     * per server, which federation showed side by side (prod #gamedev,
+     * 2026-12-23).  A netjoin's JOINs were never stored either.  A change
+     * made behind the split is stored once, as its maker's event, where
+     * it was made; a losing copy's history goes just above. */
     modebuf_init(mbuf = &modebuf, &me, cptr, chptr,
-		 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY);
+		 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY
+		 | MODEBUF_DEST_NOHISTORY);
     modebuf_mode(mbuf, MODE_DEL | chptr->mode.mode); /* wipeout modes */
     chptr->mode.mode &= MODE_BURSTADDED | MODE_WASDELJOINS;
     /* The extended modes go with the rest (#168): the BURST's mode string
@@ -976,8 +984,10 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
                                        "%H :%s", chptr, chptr->topic);
     }
   } else if (chptr->creationtime == timestamp) {
+    /* Shown and not stored, as above. */
     modebuf_init(mbuf = &modebuf, &me, cptr, chptr,
-		 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY);
+		 MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY
+		 | MODEBUF_DEST_NOHISTORY);
 
     parse_flags |= MODE_PARSE_SET; /* set new modes */
   }

@@ -122,9 +122,10 @@ static void store_channel_event(struct Client *sptr, struct Channel *chptr,
    *
    * The storage gate (W5 Task 13), the one every channel row passes:
    * the event is ours -- a local user's own JOIN/PART/MODE/reveal, or
-   * this server's own MODE -- or a member of ours is in the channel at
-   * this moment (a remote subject never counts: a hub stores no event
-   * for a channel it only relays or merely knows); and, with
+   * this server's own MODE (never one a BURST made: modebuf_flush()) --
+   * or a member of ours is in the channel at this moment (a remote
+   * subject never counts: a hub stores no event for a channel it only
+   * relays or merely knows); and, with
    * CHATHISTORY_REQUIRE_AUTH on, the channel has an authenticated member
    * or is +H.  An unstored event's msgid still resolves to its time
    * intrinsically (2026-09 repack); no anchor row is needed.
@@ -3587,9 +3588,11 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
 
 #ifdef USE_ROCKSDB
       /* Store MODE event in history — same msgid as broadcast;
-       * receiver-side like the other event stores. */
-      store_channel_event(mbuf->mb_source, mbuf->mb_channel, mode_text, HISTORY_MODE,
-                          mode_msgid[0] ? mode_msgid : NULL, mode_time_ms);
+       * receiver-side like the other event stores.  Not what a BURST
+       * changed here (MODEBUF_DEST_NOHISTORY, ms_burst()). */
+      if (!(mbuf->mb_dest & MODEBUF_DEST_NOHISTORY))
+        store_channel_event(mbuf->mb_source, mbuf->mb_channel, mode_text, HISTORY_MODE,
+                            mode_msgid[0] ? mode_msgid : NULL, mode_time_ms);
 #endif
     }
   }

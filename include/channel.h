@@ -504,6 +504,8 @@ struct ModeBuf {
 #define MODEBUF_DEST_HACK4	0x08000	/**< Send a HACK(4) notice, TS == 0 */
 
 #define MODEBUF_DEST_NOKEY	0x10000	/**< Don't send the real key */
+#define MODEBUF_DEST_NOHISTORY	0x20000	/**< Shown, never stored in history:
+					 *   what a BURST changed here */
 
 #define MB_TYPE(mb, i)		((mb)->mb_modeargs[(i)].mbm_type)
 #define MB_UINT(mb, i)		((mb)->mb_modeargs[(i)].mbm_arg.mbma_uint)
