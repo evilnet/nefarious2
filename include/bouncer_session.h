@@ -3093,6 +3093,9 @@ extern const char *bounce_session_kc_id(struct BouncerSession *session);
  * (BX U kcid=).  A session that has one is never changed. */
 extern void bounce_session_adopt_kc_id(struct BouncerSession *session,
                                        const char *id);
+/** Tell the peers that the Keycloak id of @a user, or of the session it is
+ * the primary of, is @a id (BX U kcid=). */
+extern void bounce_emit_kc_id(struct Client *user, const char *id);
 /** Does a session of @a account belong to a Keycloak id other than
  * @a kc_id?  (A missing id on either side never conflicts.) */
 extern int bounce_account_kc_conflict(const char *account, const char *kc_id);

@@ -1361,6 +1361,27 @@ static void an_adoption_elsewhere_sends_no_clear(void **state)
   assert_int_equal(mode_changes, 0);
 }
 
+/** The id a connection in no session takes with a later login: its server
+ * tells the others, and one that hears it files it, passes it on, and
+ * keeps it when another comes. */
+static void a_user_in_no_session_that_takes_an_id_is_told_of(void **state)
+{
+  struct Client *kim = local_user("kim", 6, "yvonne");
+  struct Client *there = remote_user("lee", far, "ACAAD", "yvonne");
+  char line[LINELEN];
+
+  nlines = 0;
+  bounce_emit_kc_id(kim, KC_X);
+  snprintf(line, sizeof(line), "v3 BX U %s :kcid=" KC_X, numeric_of(kim));
+  assert_int_equal(line_count(line), 1);
+
+  deliver_bx(far, "U ACAAD :kcid=" KC_X);
+  assert_string_equal(cli_user(there)->kc_id, KC_X);
+  assert_int_equal(line_count("v3 BX U ACAAD :kcid=" KC_X), 1);
+  deliver_bx(far, "U ACAAD :kcid=" KC_Y);
+  assert_string_equal(cli_user(there)->kc_id, KC_X);
+}
+
 /** Across servers, where the primary is.  An oper whose session began
  * with a services login; a device attaches by SASL on the other server
  * and that server tells us the id.  Our record takes it and drops the
@@ -7167,6 +7188,7 @@ int main(void)
     T(a_clear_reaches_every_record_under_the_session_id),
     T(an_adoption_drops_the_stored_grant_not_the_live_oper),
     T(an_adoption_elsewhere_sends_no_clear),
+    T(a_user_in_no_session_that_takes_an_id_is_told_of),
     T(learning_of_an_adoption_drops_the_stored_grant_not_the_live_oper),
     T(a_copy_that_hears_the_id_after_the_grant_keeps_the_grant),
     T(a_grant_of_another_user_goes_when_the_record_takes_an_id),
