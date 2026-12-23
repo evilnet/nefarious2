@@ -289,12 +289,11 @@ static void kc_apply_now(void)
  * the Keycloak settings.  Not while the settings just read are incomplete
  * and an earlier Keycloak is still in use: passwords would be checked
  * against one the configuration no longer names.  Once started it stays
- * so. */
+ * so, and sasl_local_init() does nothing. */
 static void kc_start_local_sasl(void)
 {
   if (kc_is_configured(&kc_pending) && !kc_changed()
-      && feature_bool(FEAT_SASL_LOCAL)
-      && !sasl_local_started())
+      && feature_bool(FEAT_SASL_LOCAL))
     sasl_local_init();
 }
 

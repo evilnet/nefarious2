@@ -257,14 +257,11 @@ extern const char *sasl_local_mechanisms(void);
  */
 extern int sasl_local_available(void);
 
-/** Initialize the local SASL subsystem (called from ircd.c after kc_keycloak_init).
+/** Initialize the local SASL subsystem, once: later calls do nothing
+ * (called from sasl_conf.c after kc_keycloak_init()).
  *  @return 0 on success, -1 on failure.
  */
 extern int sasl_local_init(void);
-
-/** Has sasl_local_init() succeeded?  (Not: is Keycloak reachable now,
- * sasl_local_available().) */
-extern int sasl_local_started(void);
 
 /** The Keycloak settings are about to change (a rehash): what the local
  * tier holds from the old ones goes.  Every local exchange in progress ends

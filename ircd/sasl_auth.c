@@ -3473,6 +3473,8 @@ static void sasl_local_timeout_cb(struct Event *ev)
 int sasl_local_init(void)
 {
 #ifdef USE_LIBKC
+  if (sasl_local_initialized)
+    return 0;
   if (!feature_bool(FEAT_SASL_LOCAL))
     return 0;  /* Not an error — just not configured */
 
@@ -3646,15 +3648,6 @@ uintptr_t sasl_local_config_generation(void)
 {
 #ifdef USE_LIBKC
   return sasl_config_gen;
-#else
-  return 0;
-#endif
-}
-
-int sasl_local_started(void)
-{
-#ifdef USE_LIBKC
-  return sasl_local_initialized;
 #else
   return 0;
 #endif

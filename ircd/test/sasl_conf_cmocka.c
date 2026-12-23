@@ -41,16 +41,12 @@ const struct kc_event_ops *kc_get_event_ops(void) { return NULL; }
 
 static int n_requests;
 static char last_url[512], last_body[512];
-static kc_http_callback last_cb;
-static void *last_data;
 int kc_http_request(const struct kc_http_request *req, kc_http_callback cb,
                     void *data)
 {
   n_requests++;
   snprintf(last_url, sizeof(last_url), "%s", req->url);
   snprintf(last_body, sizeof(last_body), "%s", req->body ? req->body : "");
-  last_cb = cb;
-  last_data = data;
   return 0;
 }
 
@@ -73,9 +69,10 @@ static void token_cb(int result, const struct kc_access_token *token,
                      void *data) {}
 static int started;
 static char secret_read[64];        /* as sasl_auth.c reads the feature */
-int sasl_local_started(void) { return started; }
 int sasl_local_init(void)
 {
+  if (started)
+    return 0;
   if (!secret_read[0]) {
     strcat(calls, "refused ");
     return -1;

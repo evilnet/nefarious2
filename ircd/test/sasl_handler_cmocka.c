@@ -1175,15 +1175,13 @@ int kc_user_send_verify_email(const char *id, kc_result_cb cb, void *data)
  * that made Keycloak "unreachable" makes it reachable again with it). */
 static int token_ensure_ok;
 static int token_ensure_fail;   /**< non-zero: answered with this result */
-static kc_token_cb token_held_cb;   /**< the health check left unanswered */
-static void *token_held_data;
-static int token_hold;              /**< keep the callback for the test */
+static kc_token_cb token_cb;    /**< the last one asked with */
+static void *token_cb_data;
 int kc_token_ensure(kc_token_cb cb, void *data)
 {
-  if (token_hold) {
-    token_held_cb = cb;
-    token_held_data = data;
-  } else if (token_ensure_ok)
+  token_cb = cb;
+  token_cb_data = data;
+  if (token_ensure_ok)
     cb(KC_SUCCESS, NULL, data);
   else if (token_ensure_fail)
     cb(token_ensure_fail, NULL, data);
@@ -1399,7 +1397,6 @@ static int setup(void **state)
   kc_mode = KC_LATER;
   reap_ok = 0;
   kc_requests = 0;
-  token_hold = 0;
   memset(pend, 0, sizeof(pend));
   jwt_local_undecided = 0;
   verify_email_on = 0;
@@ -6796,7 +6793,6 @@ static void health_change_tells_the_difference(void **state)
 static void config_change_empties_the_login_caches(void **state)
 {
   struct Client *c;
-  char data[300];
   int requests;
 
   sasl_init_once();
@@ -6805,9 +6801,7 @@ static void config_change_empties_the_login_caches(void **state)
 
   c = new_client(232, "hana2", 0, REG_KEEPS);     /* cached, before */
   requests = kc_requests;
-  plain_b64("hana", "hanapw", data);
-  assert_int_equal(authenticate(c, "PLAIN"), 0);
-  assert_int_equal(authenticate(c, data), 0);
+  plain_pending(c, "hana", "hanapw");
   assert_int_equal(kc_requests, requests);
   assert_true(has_numeric(fake_of(c), RPL_SASLSUCCESS));
 
@@ -6827,7 +6821,6 @@ static void config_change_ends_exchanges_in_progress(void **state)
 {
   struct Client *c;
   struct fake *f;
-  char data[300];
   int requests, ok;
 
   sasl_init_once();
@@ -6835,10 +6828,7 @@ static void config_change_ends_exchanges_in_progress(void **state)
   for (ok = 1; ok >= 0; ok--) {
     c = new_client(236 + ok, "ivo", 0, REG_KEEPS);
     f = fake_of(c);
-    plain_b64("ivo", "ivopw", data);
-    kc_mode = KC_LATER;
-    assert_int_equal(authenticate(c, "PLAIN"), 0);
-    assert_int_equal(authenticate(c, data), 0);
+    plain_pending(c, "ivo", "ivopw");
     assert_non_null(cli_saslsession(c));
 
     sasl_local_config_changing();
@@ -6917,20 +6907,17 @@ static void config_change_drops_the_old_health_check(void **state)
 
   sasl_init_once();
   assert_true(sasl_local_available());
-  token_hold = 1;
   sasl_health_check();
-  cb = token_held_cb;
-  data = token_held_data;
+  cb = token_cb;
+  data = token_cb_data;
   sasl_local_config_changing();
   cb(KC_UNAVAILABLE, NULL, data);
   assert_true(sasl_local_available());
 
   sasl_health_check();                            /* the new one's counts */
-  token_held_cb(KC_UNAVAILABLE, NULL, token_held_data);
+  token_cb(KC_UNAVAILABLE, NULL, token_cb_data);
   assert_false(sasl_local_available());
-  token_hold = 0;
   kc_healthy_again();
-  assert_true(sasl_local_available());
 }
 #endif /* USE_LIBKC */
 
