@@ -1055,7 +1055,7 @@ static void pend_deliver_at(int i, int res)
     user.username = lookup_user ? (char *)lookup_user : p.user;
   } else {
     user.id = (char *)TEST_SUB;
-    user.username = "who";
+    user.username = lookup_user ? (char *)lookup_user : "who";
   }
   user.ecdsa_pubkey = user_pem[0] ? user_pem : NULL;
   if (scram_salt[0]) {
@@ -2221,6 +2221,47 @@ static void inline_introspection_registers_from_the_event_loop(void **state)
   run_event_loop();
   assert_true(f->freed);
   assert_int_equal(f->touched_after_free, 0);
+}
+
+/** A Keycloak name longer than an account name is refused (904), whichever
+ * mechanism it came by: cut, it would log in as "averyveryverylo", who may
+ * be somebody else (#329).  One of exactly ACCOUNTLEN bytes logs in whole. */
+static void a_keycloak_name_too_long_is_refused(void **state)
+{
+  static const struct { const char *name; int fits; } names[] = {
+    { "averyveryverylo", 1 }, { "averyveryverylongname", 0 }
+  };
+  const char msg[] = "n,,\001auth=Bearer opaque-token\001\001";
+  char data[300];
+  int how, i, fd = 47;
+
+  assert_int_equal(strlen(names[0].name), ACCOUNTLEN);
+  sasl_init_once();
+  b64((const unsigned char *)msg, sizeof(msg) - 1, data);
+  for (how = 0; how < 3; how++) {     /* EXTERNAL, local check, introspection */
+    for (i = 0; i < 2; i++, fd++) {
+      struct Client *c = new_client(fd, "ava", 1, REG_KEEPS);
+      struct fake *f = fake_of(c);
+
+      lookup_user = jwt_user = intro_user = (char *)names[i].name;
+      jwt_local_undecided = how == 2;
+      kc_mode = KC_INLINE_OK;
+      if (how == 0) {
+        ircd_strncpy(cli_sslclifp(c), "ab12cd34", sizeof(cli_sslclifp(c)));
+        assert_int_equal(authenticate(c, "EXTERNAL"), 0);
+        assert_int_equal(authenticate(c, "+"), 0);
+      } else {
+        assert_int_equal(authenticate(c, "OAUTHBEARER"), 0);
+        authenticate(c, data);
+        if (how == 2 && !names[i].fits)
+          authenticate(c, "AQ==");         /* after the error challenge */
+      }
+      assert_int_equal(has_numeric(f, RPL_SASLSUCCESS), names[i].fits);
+      assert_int_equal(has_numeric(f, ERR_SASLFAIL), !names[i].fits);
+      assert_string_equal(cli_saslaccount(c), names[i].fits ? names[i].name : "");
+      run_event_loop();
+    }
+  }
 }
 
 /** Another client's pending answer delivered inside this client's request
@@ -6917,6 +6958,7 @@ int main(void)
     cmocka_unit_test_setup(inline_lookup_failures_register_from_the_event_loop, setup),
     cmocka_unit_test_setup(inline_external_registers_from_the_event_loop, setup),
     cmocka_unit_test_setup(inline_introspection_registers_from_the_event_loop, setup),
+    cmocka_unit_test_setup(a_keycloak_name_too_long_is_refused, setup),
     cmocka_unit_test_setup(another_clients_answer_inside_the_call, setup),
     cmocka_unit_test_setup(register_reaps_pending_sasl_answer, setup),
     cmocka_unit_test_setup(authenticate_reaps_pending_register_answer, setup),

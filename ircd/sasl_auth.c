@@ -79,6 +79,21 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
     return session->authzid;
   return verified_id;
 }
+
+/** Whether \a name, the account a Keycloak answer logs in to, can be one
+ * here.  A longer one is refused, never cut: its first ACCOUNTLEN bytes
+ * can be another user's account (#329).  PLAIN, SCRAM, ECDSA and REGISTER
+ * check the name the client sends; this is for the mechanisms whose name
+ * comes from Keycloak (OAUTHBEARER, EXTERNAL). */
+static int sasl_account_fits(struct Client *cptr, const char *name)
+{
+  if (name && strlen(name) <= ACCOUNTLEN)
+    return 1;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "SASL: %C refused: Keycloak user %s is no account name here (at "
+            "most %d bytes)", cptr, name ? name : "(none)", ACCOUNTLEN);
+  return 0;
+}
 #endif /* USE_LIBKC */
 
 /* ==================================================================
@@ -2010,7 +2025,8 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
     return;
   }
 
-  if (result == KC_SUCCESS && count == 1) {
+  if (result == KC_SUCCESS && count == 1
+      && sasl_account_fits(acptr, users[0].username)) {
     /* Successful lookup confirms Keycloak is reachable */
     if (!kc_sasl_healthy)
       sasl_mark_healthy();
@@ -2042,7 +2058,7 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
     if (result != KC_SUCCESS && result != KC_NOT_FOUND)
       sasl_mark_unhealthy(result);
     log_write(LS_SYSTEM, L_INFO, 0,
-              "SASL EXTERNAL: No user found for fingerprint (client %C, result %d)",
+              "SASL EXTERNAL: No usable user for fingerprint (client %C, result %d)",
               acptr, result);
     if (result == KC_SUCCESS || result == KC_NOT_FOUND)
       sasl_failure_count(acptr);              /* no such certificate: counted */
@@ -2204,7 +2220,7 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
   }
 
   if (result == KC_SUCCESS && info && info->active && info->username) {
-    const char *login_as;
+    const char *login_as = sasl_resolve_login_identity(session, info->username);
 
     /* Successful introspect confirms Keycloak is reachable */
     if (!kc_sasl_healthy)
@@ -2214,8 +2230,9 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
      * path -- the introspection response carries iss/azp too, so a token from
      * the wrong issuer/client must not slip through the fallback.  Hard fail
      * (like the local path), skipped only in insecure mode. */
-    if (!feature_bool(FEAT_KEYCLOAK_INSECURE_TOKEN_VALIDATION) &&
-        !oauth_token_policy_ok(info, acptr)) {
+    if ((!feature_bool(FEAT_KEYCLOAK_INSECURE_TOKEN_VALIDATION) &&
+         !oauth_token_policy_ok(info, acptr))
+        || !sasl_account_fits(acptr, login_as)) {
       sasl_failure_count(acptr);       /* refused by policy: counted now */
       sendrawto_one(acptr, MSG_AUTHENTICATE " "
                     "eyJzdGF0dXMiOiJpbnZhbGlkX3Rva2VuIn0=");  /* {"status":"invalid_token"} */
@@ -2223,8 +2240,6 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
       return;
     }
 
-    /* Resolve authzid vs the KC-verified username per the allowlist gate (F-A1) */
-    login_as = sasl_resolve_login_identity(session, info->username);
     log_write(LS_SYSTEM, L_INFO, 0,
               "SASL OAUTHBEARER: Introspect success for %s (client %C)",
               login_as, acptr);
@@ -2360,6 +2375,12 @@ static int sasl_handle_oauthbearer(struct Client *sptr, const unsigned char *dec
     }
 
     login_as = sasl_resolve_login_identity(session, info->username);
+    if (!sasl_account_fits(sptr, login_as)) {
+      MyFree(token_nul);
+      kc_jwt_token_info_free(info);
+      sasl_fail_reply(sptr, ": username too long");
+      return -1;
+    }
     {
       char kcid[ACCOUNT_ID_LEN + 1] = "";
       if (info->sub)
