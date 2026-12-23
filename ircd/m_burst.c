@@ -486,12 +486,11 @@ static void burst_member_entry(char *ent, char *ento, int first,
       ento[poso++] = 'o';
     }
   } else if (mode & CHFL_CHANOP && oplevel != *last_oplevel) {
-    /* if just op level changed... */
-    ent[pos++] = ento[poso++] = ':'; /* add a specifier */
+    /* if just op level changed: nothing to say in the "o" form */
+    ent[pos++] = ':'; /* add a specifier */
     ircd_snprintf(0, num, sizeof(num), "%u", oplevel - *last_oplevel);
     memcpy(ent + pos, num, strlen(num));
     pos += strlen(num);
-    ento[poso++] = 'o';
     *last_oplevel = oplevel;
   }
   ent[pos] = ento[poso] = '\0';
@@ -1085,12 +1084,17 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	int current_mode, last_mode, base_mode;
 	int oplevel = -1;	/* Mark first field with digits: means the same as 'o' (but with level). */
 	int last_oplevel = 0;
+	int level;		/* what the member gets */
 	struct Membership* member;
 
         base_mode = CHFL_DEOPPED | CHFL_BURST_JOINED;
         if (chptr->mode.mode & MODE_DELJOINS)
             base_mode |= CHFL_DELAYED;
         current_mode = last_mode = base_mode;
+
+	/* Each list starts with no mode, so it is relayed on a line of its own. */
+	if (relay.nickpos)
+	  burst_relay_send(&relay);
 
 	for (nick = ircd_strtok(&p, nicklist, ","); nick;
 	     nick = ircd_strtok(&p, 0, ",")) {
@@ -1158,8 +1162,9 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 		  }
 		  current_mode = (current_mode & ~(CHFL_DEOPPED | CHFL_DELAYED)) | CHFL_CHANOP;
 		  do {
-		    level_increment = 10 * level_increment + *ptr++ - '0';
-		  } while (IsDigit(*ptr));
+		    if (level_increment <= MAXOPLEVEL)
+		      level_increment = 10 * level_increment + *ptr - '0';
+		  } while (IsDigit(*++ptr));
 		  --ptr;
 		  oplevel += level_increment;
                   if (oplevel > MAXOPLEVEL) {
@@ -1179,6 +1184,22 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	  if (!(acptr = findNUser(nick)) || cli_from(acptr) != cptr)
 	    continue; /* ignore this client */
 
+	  /* "5h": the level is not known, so it is the weakest.  oplevel stays
+	   * as it is: the next digits are still an absolute value. */
+	  level = oplevel;
+	  if (level == -1 && (current_mode & CHFL_CHANOP))
+	    level = MAXOPLEVEL;
+
+	  /* A receiver adds a level to the one before it, unless a "v" or "h"
+	   * comes first: a lower one goes on a line of its own. */
+	  if ((current_mode & CHFL_CHANOP) && level < last_oplevel
+	      && (current_mode == last_mode
+	          || !(current_mode & (CHFL_HALFOP | CHFL_VOICE)))) {
+	    burst_relay_send(&relay);
+	    last_mode = base_mode;
+	    last_oplevel = 0;
+	  }
+
 	  /* Relay the member.  One that does not fit the line goes on the
 	   * next, and states its mode there: a receiver reads each line's
 	   * mode fields from scratch. */
@@ -1187,11 +1208,11 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	    int entry_mode = last_mode, entry_oplevel = last_oplevel;
 
 	    burst_member_entry(ent, ento, !relay.nickpos, nick, current_mode,
-	                       oplevel, &entry_mode, &entry_oplevel);
+	                       level, &entry_mode, &entry_oplevel);
 	    if (burst_relay_need(&relay, IRCD_MAX(strlen(ent), strlen(ento)))) {
 	      entry_mode = base_mode;
 	      entry_oplevel = 0;
-	      burst_member_entry(ent, ento, 1, nick, current_mode, oplevel,
+	      burst_member_entry(ent, ento, 1, nick, current_mode, level,
 	                         &entry_mode, &entry_oplevel);
 	    }
 	    burst_relay_member(&relay, ent, ento);
@@ -1201,7 +1222,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
 	  if (!(member = find_member_link(chptr, acptr)))
 	  {
-	    add_user_to_channel(chptr, acptr, current_mode, oplevel);
+	    add_user_to_channel(chptr, acptr, current_mode, level);
             if (!(current_mode & CHFL_DELAYED)) {
               char burst_msgid[64] = "";
               if (feature_bool(FEAT_MSGID)) {
@@ -1292,7 +1313,7 @@ int ms_burst(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	    }
 	    /* Synchronize with the burst. */
 	    member->status |= CHFL_BURST_JOINED | (current_mode & (CHFL_CHANOP|CHFL_HALFOP|CHFL_VOICE));
-	    SetOpLevel(member, oplevel);
+	    SetOpLevel(member, level);
 	  }
 	}
       }
