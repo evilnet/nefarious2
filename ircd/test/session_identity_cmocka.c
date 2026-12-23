@@ -1586,6 +1586,44 @@ static void a_revive_adopts_a_confirmed_id(void **state)
   revive_with(1, KC_X);
 }
 
+/** What client_input_resume() (s_bsd.c) was asked to process. */
+static struct Client *resumed;
+static unsigned int resumed_queue;
+static int resumed_readable;
+
+void client_input_resume(struct Client *cptr)
+{
+  resumed = cptr;
+  resumed_queue = DBufLength(&cli_recvQ(cptr));
+  resumed_readable = !NoNewLine(cptr);
+}
+
+/** Lines a client sends in one write behind its CAP END are off the socket
+ * when the revive moves its queue to the ghost: no read event comes for
+ * them, so the revive has them processed.  A line the old socket never
+ * finished does not hold them back. */
+static void a_revive_processes_the_lines_behind_cap_end(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(ghost);
+  struct Client *temp;
+
+  LocalClientArray[4] = NULL;
+  cli_fd(ghost) = -1;
+  SetBouncerHold(ghost);
+  SetFlag(ghost, FLAG_NONL);
+  s->hs_state = BOUNCE_HOLDING;
+  temp = local_user("dave2", 5, "xavier");
+  cli_recvQ(temp).length = 12;
+  resumed = NULL;
+
+  assert_int_equal(bounce_revive(s, temp), 0);
+  assert_ptr_equal(resumed, ghost);
+  assert_int_equal(resumed_queue, 12);
+  assert_true(resumed_readable);
+  cli_recvQ(ghost).length = 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* A resume by command is no login                                     */
 /* ------------------------------------------------------------------ */
@@ -7176,6 +7214,7 @@ int main(void)
     T(a_device_attach_elsewhere_leaves_the_oper_an_oper),
     T(a_revive_adopts_only_a_confirmed_id),
     T(a_revive_adopts_a_confirmed_id),
+    T(a_revive_processes_the_lines_behind_cap_end),
     T(a_resume_by_command_adopts_nothing),
     T(a_grant_that_names_nobody_does_not_undo_the_drop),
     T(a_newer_grant_that_names_nobody_is_taken),

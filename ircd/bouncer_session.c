@@ -11707,6 +11707,7 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
     }
   }
   ClrFlag(ghost, FLAG_DEADSOCKET);
+  ClrFlag(ghost, FLAG_NONL);    /* the old socket's unfinished line went with it */
 
   /* The ghost has a live socket again (the Step 6-7 transplant): a live
    * user of ours, counted in local_clients, and its exit releases that
@@ -11821,6 +11822,11 @@ int bounce_revive(struct BouncerSession *session, struct Client *temp)
             cli_name(ghost),
             was_holding ? "revived" : "promoted to primary",
             session->hs_sessid);
+
+  /* Lines the client sent behind its CAP END came over with the recvQ
+   * (Step 7) and are already read off the socket: no read event will come
+   * for them. */
+  client_input_resume(ghost);
 
   return 0;
 }
