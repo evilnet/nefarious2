@@ -94,13 +94,14 @@ void presence_apply_close(const char *anchor, int anchor_is_session,
 int64_t presence_norm_time(int64_t v) { return v; }
 
 /* The store: there, and failing. */
+static int store_answer = -1;
 int metadata_lmdb_is_available(void) { return 1; }
 int metadata_readmarker_get(const char *account, const char *target,
                             char *timestamp)
 { (void)account; (void)target; (void)timestamp; return -1; }
 int metadata_readmarker_set(const char *account, const char *target,
                             const char *timestamp)
-{ (void)account; (void)target; (void)timestamp; return -1; }
+{ (void)account; (void)target; (void)timestamp; return store_answer; }
 
 int history_unix_to_iso(const char *unix_ts, char *iso_buf, size_t iso_buflen)
 { (void)unix_ts; (void)iso_buf; (void)iso_buflen; return -1; }
@@ -123,9 +124,20 @@ static void markers(struct Client *peer, unsigned int count)
 
 static void a_failing_store_logs_once_a_minute(void **state)
 {
-  static struct Client peer;
+  static struct Client peer, ann;
+  static struct Connection ann_con;
+  static struct User ann_user;
 
   (void)state;
+  /* A client the marker would be told to, had it been stored. */
+  cli_connect(&ann) = &ann_con;
+  con_client(&ann_con) = &ann;
+  cli_user(&ann) = &ann_user;
+  cli_status(&ann) = STAT_USER;
+  ircd_strncpy(ann_user.account, "ann", sizeof(ann_user.account));
+  CapSet(cli_active(&ann), CAP_DRAFT_READMARKER);
+  GlobalClientList = &ann;
+
   markers(&peer, 5);
   assert_int_equal(nrelays, 5);
   assert_string_equal(relay, "ann #5 1700000000.000");
@@ -144,6 +156,13 @@ static void a_failing_store_logs_once_a_minute(void **state)
   assert_non_null(strstr(logged, "ann/#1 "));
   assert_non_null(strstr(logged, "(5 more "));
   assert_int_equal(nrelays, 9);
+  assert_int_equal(nevents, 0);
+
+  /* Stored, it is told to the client and not logged. */
+  store_answer = 0;
+  markers(&peer, 1);
+  assert_int_equal(nevents, 1);
+  assert_int_equal(nlogs, 2);
 }
 
 int main(void)
