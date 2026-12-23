@@ -1617,6 +1617,43 @@ ml_channel_links(struct Channel *chptr, struct Client *skip_link,
   return n;
 }
 
+/** The multiline links a line for \a target goes on to from here, never
+ * \a skip_link: for a channel those with a member behind them, for a user
+ * the one that leads to it.
+ *
+ * @param[in] target Channel or nick.
+ * @param[in] skip_link The link the line came on.
+ * @param[out] links_p MyMalloc'd list of the links; NULL when there is none.
+ * @return The number of links.
+ */
+static int
+ml_onward_links(const char *target, struct Client *skip_link,
+                struct Client ***links_p)
+{
+  int max = ml_down_count();
+  struct Client **links = max
+      ? (struct Client **)MyMalloc(sizeof(*links) * max) : NULL;
+  int found = 0, n = 0, i;
+
+  if (IsChannelName(target))
+    found = ml_channel_links(FindChannel(target), skip_link, links, max);
+  else if (links) {
+    struct Client *acptr = FindUser(target);
+
+    if (acptr && !MyConnect(acptr) && cli_from(acptr) != skip_link)
+      links[found++] = cli_from(acptr);
+  }
+  for (i = 0; i < found; i++)
+    if (IsMultiline(links[i]))
+      links[n++] = links[i];
+  if (!n && links) {
+    MyFree(links);
+    links = NULL;
+  }
+  *links_p = links;
+  return n;
+}
+
 /** Give the sender's answers to a refused batch the batch's label.
  *
  * The label of a labeled batch rides on its BATCH + line; it is kept in
@@ -3483,7 +3520,7 @@ struct S2SMultilineBatch {
   char client_tags[512];        /**< Client-only tags from batch opener */
   char msgid[64];               /**< Base msgid from originating server */
   uint64_t time_ms;             /**< Timestamp (ms) from originating server */
-  /** A channel batch's relay route (W5 Task 13): the multiline links its
+  /** The batch's relay route (W5 Task 13, ml_onward_links()): the links its
    * start line was relayed to, fixed there so every later line of the
    * batch goes to exactly those links.  MyMalloc'd (NULL when empty),
    * freed with the batch.  Only ever compared with the live downlinks,
@@ -3491,7 +3528,6 @@ struct S2SMultilineBatch {
    * list, and nothing needs clearing on link exit. */
   struct Client **route;
   int route_count;              /**< Entries in route */
-  int routed;                   /**< 1 for a channel batch (route is set) */
   /** 1 when this server refuses the channel batch, as it refuses a
    * single line (server_relay_channel_allowed at the start line): nothing
    * of it is relayed on, delivered, stored or pushed here. */
@@ -3652,7 +3688,6 @@ create_s2s_multiline_batch(const char *batch_id, const char *target,
   batch->time_ms = time_ms;
   batch->route = NULL;
   batch->route_count = 0;
-  batch->routed = 0;
   batch->refused = 0;
 
   s2s_ml_batches[i] = batch;
@@ -4317,7 +4352,7 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
     client_tags = cli_s2s_client_tags(cptr);
 
   /* A start line opens the batch here first (a reused reference frees
-   * the old one), so a channel batch's relay route is fixed before the
+   * the old one), so the batch's relay route is fixed before the
    * start line goes anywhere; every later line looks the batch up. */
   if (is_start) {
     batch = find_s2s_multiline_batch(batch_ref);
@@ -4329,28 +4364,10 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
     batch = create_s2s_multiline_batch(batch_ref, target, sptr, cptr,
                                        client_tags,
                                        cli_s2s_msgid(cptr), cli_s2s_time_ms(cptr));
-    /* A channel batch's route (W5 Task 13): the multiline links with a
-     * member behind them now, never the source.  A channel unknown here
-     * has no member here: the route is empty and nothing is relayed. */
+    if (batch)
+      batch->route_count = ml_onward_links(target, cli_from(cptr),
+                                           &batch->route);
     if (batch && IsChannelName(target)) {
-      int max_links = ml_down_count();
-      struct Client **links = max_links
-          ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
-      int nlinks = ml_channel_links(FindChannel(target), cli_from(cptr),
-                                    links, max_links);
-      int i, n = 0;
-
-      for (i = 0; i < nlinks; i++)
-        if (IsMultiline(links[i]))
-          links[n++] = links[i];
-      if (n) {
-        batch->route = links;
-      } else if (links) {
-        MyFree(links);
-      }
-      batch->route_count = n;
-      batch->routed = 1;
-
       /* The far side's check (server_relay_channel_allowed), as for a
        * single line from another server: the sender -- an alias as its
        * primary -- may speak by this server's view of the channel.  A
@@ -4386,15 +4403,14 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
    * Fallback PRIVMSGs for legacy servers are sent from
    * deliver_s2s_multiline_batch() when the batch completes.
    *
-   * A channel batch goes only toward links with a member behind them
-   * (W5 Task 13), the WHOLE batch to the links its start line went to:
-   * recomputed per line, a link that lost its last member mid-batch would
-   * get a start and no end (a batch slot held there until it times out),
-   * and one that gained a member would get an end with no start.  A
-   * channel line of a batch this server holds no record of (the create
-   * failed: the per-link cap, a full table) goes to the links with a
-   * member now, as best effort.  A DM batch still goes to every
-   * multiline link but the source.
+   * A batch goes only toward the links ml_onward_links() names (W5 Task
+   * 13), the WHOLE batch to the links its start line went to: recomputed
+   * per line, a link that lost its last member (or the DM's target)
+   * mid-batch would get a start and no end (a batch slot held there until
+   * it times out), and one that gained it would get an end with no start.
+   * A line of a batch this server holds no record of (the create failed:
+   * the per-link cap, a full table) goes to the links it would go to now,
+   * as best effort.
    *
    * Each line carries the originating server's batch msgid and time
    * forward: the ones on this line (a start line, or a tag-framed line
@@ -4406,6 +4422,8 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
     struct DLink *lp;
     const char *fwd_msgid = NULL;
     uint64_t fwd_time_ms = 0;
+    struct Client **links;
+    int nlinks, i;
     char flag = is_start ? '+' : (is_end ? '-' : (is_concat ? 'c' : '.'));
 
     if (cli_s2s_msgid(cptr)[0]) {
@@ -4416,51 +4434,28 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
       fwd_time_ms = batch->time_ms;
     }
 
-    if (batch && batch->routed) {
-      /* The route fixed at the start line, compared with the live
-       * downlinks only. */
-      for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-        struct Client *srv = lp->value.cptr;
-        int i;
+    if (batch) {
+      links = batch->route;
+      nlinks = batch->route_count;
+    } else
+      nlinks = ml_onward_links(target, cli_from(cptr), &links);
 
-        for (i = 0; i < batch->route_count; i++)
-          if (batch->route[i] == srv)
-            break;
-        if (i == batch->route_count)
-          continue;
-        if (srv == cli_from(cptr) || !IsMultiline(srv))
-          continue;  /* never in a route; a new link at a freed address */
-        ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
-                     fwd_time_ms, fwd_msgid);
-      }
-    } else if (IsChannelName(target)) {
-      /* No record of this batch here: the links with a member now. */
-      int max_links = ml_down_count();
-      struct Client **links = max_links
-          ? (struct Client **)MyMalloc(sizeof(*links) * max_links) : NULL;
-      int nlinks = ml_channel_links(FindChannel(target), cli_from(cptr),
-                                    links, max_links);
-      int i;
+    /* A route is only ever compared with the live downlinks. */
+    for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
+      struct Client *srv = lp->value.cptr;
 
-      for (i = 0; i < nlinks; i++) {
-        if (!IsMultiline(links[i]))
-          continue;  /* Legacy server — handled by fallback at batch end */
-        ml_send_line(sptr, links[i], flag, batch_ref, target, client_tags,
-                     text, fwd_time_ms, fwd_msgid);
-      }
-      if (links)
-        MyFree(links);
-    } else {
-      for (lp = cli_serv(&me)->down; lp; lp = lp->next) {
-        struct Client *srv = lp->value.cptr;
-        if (srv == cli_from(cptr))
-          continue;  /* Don't send back to source */
-        if (!IsMultiline(srv))
-          continue;  /* Legacy server — handled by fallback at batch end */
-        ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
-                     fwd_time_ms, fwd_msgid);
-      }
+      for (i = 0; i < nlinks; i++)
+        if (links[i] == srv)
+          break;
+      if (i == nlinks)
+        continue;
+      if (srv == cli_from(cptr) || !IsMultiline(srv))
+        continue;  /* never in a route; a new link at a freed address */
+      ml_send_line(sptr, srv, flag, batch_ref, target, client_tags, text,
+                   fwd_time_ms, fwd_msgid);
     }
+    if (!batch && links)
+      MyFree(links);
     /* ml_send_line arms the batch's time for its S2S tags, and with it
      * the client-facing event time, which no relay send consumes: left
      * armed, it stamped the next client line anything here sent with
