@@ -1616,7 +1616,8 @@ nickask_cmocka: $(NICKASK_CMOCKA_OBJS)
 listener_rehash_cmocka.o: ${srcdir}/listener_rehash_cmocka.c ../listener.c
 	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/listener_rehash_cmocka.c
 
-LISTENER_REHASH_CMOCKA_OBJS = listener_rehash_cmocka.o
+LISTENER_REHASH_CMOCKA_OBJS = listener_rehash_cmocka.o ../ircd_string.o \
+	../match.o
 listener_rehash_cmocka: $(LISTENER_REHASH_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=free $(LISTENER_REHASH_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

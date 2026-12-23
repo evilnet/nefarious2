@@ -93,6 +93,9 @@ extern int log_thread_muted(void);
 /** Descriptor 2 is (@a ours nonzero) or is no longer the process's
  * stderr or debug log: a daemon closes it, and the number is reused. */
 extern void log_stderr_is_ours(int ours);
+/** Write @a text as a line on descriptor 2 while that is ours
+ * (log_stderr_is_ours); otherwise nothing. */
+extern void log_stderr_line(const char *text);
 /** Say @a text as the process dies, from any thread, muted or not: the
  * one line of a failed assert() or a failed allocation on a thread that
  * may not log.  It goes to descriptor 2 while that is ours

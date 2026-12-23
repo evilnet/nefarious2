@@ -95,15 +95,22 @@ static void free_listener(struct Listener* listener)
 /** Maximum length for a port number. */
 #define PORTNAMELEN 10  /* ":31337" */
 
-/** Return displayable listener name and port.
+/** Return displayable listener port, and the address it is bound to.
+ * (Not the server's name: it has none yet while it first reads its
+ * configuration, which is when most listeners are opened.)
  * @param[in] listener %Listener to format as a text string.
- * @return Pointer to a static buffer that contains "server.name:6667".
+ * @return Pointer to a static buffer that contains "port 6667", or
+ * "port 6667 on 192.0.2.1" when it is bound to one address.
  */
 const char* get_listener_name(const struct Listener* listener)
 {
-  static char buf[HOSTLEN + PORTNAMELEN + 4];
+  static char buf[PORTNAMELEN + SOCKIPLEN + 12];
   assert(0 != listener);
-  ircd_snprintf(0, buf, sizeof(buf), "%s:%u", cli_name(&me), listener->addr.port);
+  if (irc_in_addr_unspec(&listener->addr.addr))
+    ircd_snprintf(0, buf, sizeof(buf), "port %u", listener->addr.port);
+  else
+    ircd_snprintf(0, buf, sizeof(buf), "port %u on %s", listener->addr.port,
+                  ircd_ntoa(&listener->addr.addr));
   return buf;
 }
 

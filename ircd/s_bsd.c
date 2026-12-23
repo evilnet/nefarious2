@@ -130,7 +130,8 @@ static void client_timer_callback(struct Event* ev);
 
 /** Replacement for perror(). Record error to log.  Send a copy to all
  * *LOCAL* opers, but only if no errors were sent to them in the last
- * 20 seconds.
+ * 20 seconds.  While the server starts, also say it on stderr: no oper is
+ * on yet, and a container shows only that.
  * @param text A *format* string for outputting error. It must contain
  * only two '%s', the first will be replaced by the sockhost from the
  * cptr, and the latter will be taken from sys_errlist[errno].
@@ -151,6 +152,12 @@ void report_error(const char* text, const char* who, int err)
 
   sendto_opmask_butone_ratelimited(0, SNO_OLDSNO, &last_notice, text, who, errmsg);
   log_write(LS_SOCKET, L_ERROR, 0, text, who, errmsg);
+  if (!server_boot_complete) {
+    char line[BUFSIZE];
+
+    ircd_snprintf(0, line, sizeof(line), text, who, errmsg);
+    log_stderr_line(line);
+  }
   errno = errtmp;
 }
 
