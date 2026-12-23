@@ -94,6 +94,7 @@ CMOCKA_TESTPROGS = \
 	metadata_batch_cmocka \
 	metadata_prereg_cmocka \
 	metadata_store_cmocka \
+	ml_store_off_cmocka \
 	stale_cmocka \
 	chathistory_absence_cmocka \
 	chathistory_chunk_cmocka \
@@ -259,6 +260,7 @@ DEP_SRC = \
 	metadata_batch_cmocka.c \
 	metadata_prereg_cmocka.c \
 	metadata_store_cmocka.c \
+	ml_store_off_cmocka.c \
 	stale_cmocka.c \
 	chathistory_absence_cmocka.c \
 	chathistory_chunk_cmocka.c \
@@ -2124,6 +2126,17 @@ metadata_prereg_test.o: ../metadata_prereg.c ../../include/metadata_prereg.h ../
 METADATA_PREREG_CMOCKA_OBJS = metadata_prereg_cmocka.o metadata_prereg_test.o metadata_lww_test.o
 metadata_prereg_cmocka: $(METADATA_PREREG_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(METADATA_PREREG_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ml_store_off tests - no multiline batch is stored with CHATHISTORY_STORE
+# off.  Includes ../m_batch.c, compiled with -ffunction-sections and linked
+# with --gc-sections; ml_s2s_stubs.c is the network around it.
+ml_store_off_cmocka.o: ${srcdir}/ml_store_off_cmocka.c ../m_batch.c ${srcdir}/ml_s2s_stubs.h
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/ml_store_off_cmocka.c
+
+ML_STORE_OFF_CMOCKA_OBJS = ml_store_off_cmocka.o ml_s2s_stubs.o test_stub.o \
+	../ircd_string.o ../ircd_snprintf.o ../ml_fallback.o ../ml_split.o
+ml_store_off_cmocka: $(ML_STORE_OFF_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(ML_STORE_OFF_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # metadata_store tests - the metadata store's account reads (METADATA
 # GET's offline-target check against the listing) and the periodic purge,

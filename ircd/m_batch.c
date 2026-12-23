@@ -112,7 +112,8 @@ static const char *generate_paste_url(const char *msgid,
 {
   char paste_id[PASTE_ID_MAX];
 
-  if (!paste_listener_active())
+  /* A paste is served from the stored batch. */
+  if (!paste_listener_active() || !feature_bool(FEAT_CHATHISTORY_STORE))
     return NULL;
 
   paste_generate_secret(secret_out, secret_size);
@@ -2726,7 +2727,7 @@ process_multiline_batch(struct Client *sptr)
    * sender's own CHATHISTORY does not tell.  That memory has no multiline
    * storage: the row keeps all of the batch's lines when they fit one
    * entry's text, else the whole lines that do. */
-  if (history_is_available()) {
+  if (history_is_available() && feature_bool(FEAT_CHATHISTORY_STORE)) {
     /* Compute total content size from batch messages for dynamic allocation */
     size_t total_content = 0;
     char *history_content;
@@ -4055,7 +4056,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
    * The originating server may have stored it, but we store locally
    * to ensure history is available for local clients.
    */
-  if (history_is_available() && sptr) {
+  if (history_is_available() && feature_bool(FEAT_CHATHISTORY_STORE) && sptr) {
     /* Compute total content size from batch messages for dynamic allocation */
     size_t total_content = 0;
     char *history_content;
