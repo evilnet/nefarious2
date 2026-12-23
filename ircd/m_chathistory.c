@@ -323,7 +323,7 @@ const char *msg_type_cmd[] = {
   "PRIVMSG", "NOTICE", "JOIN", "PART", "QUIT",
   "KICK", "MODE", "TOPIC", "TAGMSG", "PRIVMSG", /* GAP rendered as PRIVMSG */
   "NICK", "REDACT",
-  "PRIVMSG" /* MULTILINE rendered as PRIVMSG */
+  "PRIVMSG" /* MULTILINE; a NOTICE one: send_history_message() */
 };
 
 /** Parse a message reference (timestamp= or msgid=).
@@ -691,7 +691,8 @@ static void send_split_line(struct Client *sptr, const char *pfx_first,
  * @param[in] target Target name.
  * @param[in] outer_batchid Outer chathistory batch ID (or NULL if no batch).
  * @param[in] time_str ISO timestamp string.
- * @param[in] cmd Command name (PRIVMSG, NOTICE, etc.).
+ * @param[in] cmd Command name (PRIVMSG, NOTICE, etc.); a multiline row's
+ *                says itself when it is a NOTICE.
  */
 void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
                            const char *target, const char *outer_batchid,
@@ -699,6 +700,10 @@ void send_history_message(struct Client *sptr, struct HistoryMessage *msg,
 {
   char *separator;
   char *content = msg->dyn_content ? msg->dyn_content : msg->content;
+
+  if (msg->type == HISTORY_MULTILINE
+      && !strcmp(msg->client_tags, HISTORY_ML_NOTICE_TAG))
+    cmd = "NOTICE";
 
   /* A context row (a reaction or REDACT hung on its parent) "MUST be
    * tagged with the draft/chathistory-context tag" (chathistory spec), and

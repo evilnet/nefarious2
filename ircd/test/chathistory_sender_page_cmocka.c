@@ -1946,6 +1946,25 @@ static void a_multiline_row_reads_the_same(void **state)
   assert_true(was_sent(&cl[ANN], "PRIVMSG bob :ann line four"));
 }
 
+/* A multiline NOTICE is replayed as one, from the store and from the
+ * sender's own rows, and what marks its row is sent to nobody. */
+static void a_multiline_notice_reads_as_a_notice(void **state)
+{
+  static const struct said lines[] = {
+    { "m1", BOB, HISTORY_MULTILINE, "bob line one\x1F" "bob line two",
+      HISTORY_ML_NOTICE_TAG, 0 },
+    { "m2", ANN, HISTORY_MULTILINE, "ann line one\x1F" "ann line two",
+      HISTORY_ML_NOTICE_TAG, 1 },
+  };
+
+  ann_reads_every_page_the_same(lines, 2, NO_PEER);
+  ann_reads_the_same(lines, 2, "LATEST bob * 10", PEER_HOLDS_NOTHING);
+  assert_true(was_sent(&cl[ANN], "NOTICE ann :bob line two"));
+  assert_true(was_sent(&cl[ANN], "NOTICE bob :ann line two"));
+  assert_false(was_sent(&cl[ANN], "PRIVMSG"));
+  assert_false(was_sent(&cl[ANN], HISTORY_ML_NOTICE_TAG));
+}
+
 /* A conversation nothing of which was delivered, and one whose silenced
  * messages are its oldest and its newest. */
 static void conversations_silenced_at_their_ends_read_the_same(void **state)
@@ -2004,6 +2023,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(reactions_read_in_the_order_they_were_made, setup, teardown),
     cmocka_unit_test_setup_teardown(a_message_with_full_tags_reads_the_same, setup, teardown),
     cmocka_unit_test_setup_teardown(a_multiline_row_reads_the_same, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_multiline_notice_reads_as_a_notice, setup, teardown),
     cmocka_unit_test_setup_teardown(conversations_silenced_at_their_ends_read_the_same, setup, teardown),
   };
 

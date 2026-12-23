@@ -293,6 +293,11 @@ extern int history_store_message(const char *msgid, const char *timestamp,
                                   const char *content, const char *client_tags,
                                   const char *owner);
 
+/** The client_tags of a multiline NOTICE's row, whose type says only that it
+ * is multiline.  In the namespace every build keeps from clients, both ways
+ * (ircd_reserved_vendor_tag()). */
+#define HISTORY_ML_NOTICE_TAG "+afternet.org/notice"
+
 /** Store a multiline message with content in the unified content store.
  * Content is stored separately in ml_content, and the history entry stores
  * a compact reference (\x1Eml sentinel). Both are written atomically.
@@ -303,6 +308,7 @@ extern int history_store_message(const char *msgid, const char *timestamp,
  * @param[in] account      Sender's account name (may be NULL).
  * @param[in] content      Multiline content (\x1F-separated lines).
  * @param[in] content_len  Length of content.
+ * @param[in] is_notice    The batch was of NOTICEs.
  * @param[in] paste_secret Paste secret for URL access (NULL to skip).
  * @param[in] owner The row's trim owner key (as history_store_message).
  * @return 0 on success, -1 on error.
@@ -311,7 +317,8 @@ extern int history_store_multiline(const char *msgid, const char *timestamp,
                                    const char *target, const char *original_target,
                                    const char *sender, const char *account,
                                    const char *content,
-                                   size_t content_len, const char *paste_secret,
+                                   size_t content_len, int is_notice,
+                                   const char *paste_secret,
                                    const char *owner);
 
 /** The trim owner key of a row @a sptr sends: "-" for NULL; a server

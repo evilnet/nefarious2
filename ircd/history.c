@@ -1896,19 +1896,21 @@ static int history_store_multiline_row(const char *msgid, const char *timestamp,
                                        const char *target, const char *original_target,
                                        const char *sender,
                                        const char *account, const char *content,
-                                       size_t content_len, const char *paste_secret,
+                                       size_t content_len, int is_notice,
+                                       const char *paste_secret,
                                        const char *owner);
 
 int history_store_multiline(const char *msgid, const char *timestamp,
                             const char *target, const char *original_target,
                             const char *sender,
                             const char *account, const char *content,
-                            size_t content_len, const char *paste_secret,
+                            size_t content_len, int is_notice,
+                            const char *paste_secret,
                             const char *owner)
 {
   int rc = history_store_multiline_row(msgid, timestamp, target, original_target,
                                        sender, account, content, content_len,
-                                       paste_secret, owner);
+                                       is_notice, paste_secret, owner);
 
   if (rc != 0 && history_available)
     history_recv_store_lost(target, timestamp);
@@ -1921,7 +1923,8 @@ static int history_store_multiline_row(const char *msgid, const char *timestamp,
                                        const char *target, const char *original_target,
                                        const char *sender,
                                        const char *account, const char *content,
-                                       size_t content_len, const char *paste_secret,
+                                       size_t content_len, int is_notice,
+                                       const char *paste_secret,
                                        const char *owner)
 {
   struct db_writebatch *wb = NULL;
@@ -1953,7 +1956,8 @@ static int history_store_multiline_row(const char *msgid, const char *timestamp,
   if (idx_keylen < 0) return -1;
 
   vallen = history_serialize_record(valbuf, sizeof(valbuf), HISTORY_MULTILINE,
-                             sender, account, ML_CONTENT_SENTINEL, NULL,
+                             sender, account, ML_CONTENT_SENTINEL,
+                             is_notice ? HISTORY_ML_NOTICE_TAG : NULL,
                              original_target, history_live_incarnation(target));
   if (vallen < 0) return -1;
   if ((size_t)vallen >= sizeof(valbuf)) vallen = sizeof(valbuf) - 1;
@@ -1972,8 +1976,8 @@ static int history_store_multiline_row(const char *msgid, const char *timestamp,
   vlen = (size_t)vallen;
 #endif
 
-  /* A multiline row names no parent (no client tags are stored).  The
-   * prepare runs again on the retry after an emergency eviction, as in
+  /* A multiline row names no parent (the client's tags are not stored).
+   * The prepare runs again on the retry after an emergency eviction, as in
    * history_store_message. */
 store_ml_retry:
   rc = history_trim_row_prepare(&trow, timestamp, target, msgid, owner,
