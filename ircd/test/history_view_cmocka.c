@@ -1644,6 +1644,29 @@ static void a_redact_of_a_reaction_whose_entry_is_gone_puts_no_link(void **state
   assert_string_equal(links, "CU");
 }
 
+/** A multiline row says whether it was of NOTICEs. */
+static void a_multiline_row_keeps_its_kind(void **state)
+{
+  int is_notice;
+
+  (void)state;
+  for (is_notice = 0; is_notice < 2; is_notice++) {
+    const char *msgid = is_notice ? "mlnotice" : "mlprivmsg";
+    char ts[HISTORY_TIMESTAMP_LEN];
+    struct HistoryMessage *m = NULL;
+
+    row_stamp(next_row++, ts, sizeof ts);
+    assert_int_equal(history_store_multiline(msgid, ts, TARGET, NULL,
+                                             "nick!user@host", "acct",
+                                             "one\x1Ftwo", 7, is_notice,
+                                             NULL, NULL), 0);
+    assert_int_equal(history_lookup_message(TARGET, msgid, &m), 0);
+    assert_int_equal(m->type, HISTORY_MULTILINE);
+    assert_string_equal(m->client_tags, is_notice ? HISTORY_ML_NOTICE_TAG : "");
+    history_free_messages(m);
+  }
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -1678,6 +1701,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_cuts_are_counted,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(a_redact_of_a_reaction_whose_entry_is_gone_puts_no_link,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_multiline_row_keeps_its_kind,
                                     case_setup, case_teardown),
   };
 

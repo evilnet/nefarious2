@@ -2827,7 +2827,8 @@ process_multiline_batch(struct Client *sptr)
                                       sender_mask,
                                       cli_user(sptr)->account[0] ? cli_user(sptr)->account : NULL,
                                       dm_gap ? HISTORY_GAP : HISTORY_MULTILINE,
-                                      dm_gap ? "" : history_content, NULL,
+                                      dm_gap ? "" : history_content,
+                                      is_notice && !dm_gap ? HISTORY_ML_NOTICE_TAG : NULL,
                                       batch_base_msgid, timestamp);
       } else if (dm_gap) {
         history_store_message(batch_base_msgid, timestamp, pm_pairkey,
@@ -2840,7 +2841,7 @@ process_multiline_batch(struct Client *sptr)
                             is_channel ? NULL : cli_name(acptr),
                             sender_mask,
                             cli_user(sptr)->account[0] ? cli_user(sptr)->account : NULL,
-                            history_content, content_len,
+                            history_content, content_len, is_notice,
                             batch_paste_secret[0] ? batch_paste_secret : NULL,
                             owner);
         (void)store_result;
@@ -4160,7 +4161,7 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
                             is_channel ? NULL : cli_name(acptr),
                             sender_mask,
                             cli_user(sptr)->account[0] ? cli_user(sptr)->account : NULL,
-                            history_content, content_len,
+                            history_content, content_len, is_notice,
                             s2s_paste_secret[0] ? s2s_paste_secret : NULL,
                             owner);
         (void)store_result;
