@@ -1873,8 +1873,10 @@ static void cached_answer_is_for_the_whole_password(void **state)
   assert_true(has_numeric(f, RPL_SASLSUCCESS));
   f = long_plain(31, "longyes", pass, 0);
   assert_true(has_numeric(f, RPL_SASLSUCCESS));
-  long_plain(32, "longyes", other, 1);
+  f = long_plain(32, "longyes", other, 1);
   pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
+  run_event_loop();
+  assert_true(has_numeric(f, ERR_SASLFAIL));
 
   f = long_plain(33, "longno", pass, 1);
   pend_deliver_kind(P_TOKEN, KC_FORBIDDEN);
@@ -1882,7 +1884,10 @@ static void cached_answer_is_for_the_whole_password(void **state)
   assert_true(has_numeric(f, ERR_SASLFAIL));
   f = long_plain(34, "longno", pass, 0);
   assert_true(has_numeric(f, ERR_SASLFAIL));
-  long_plain(35, "longno", other, 1);
+  f = long_plain(35, "longno", other, 1);
+  pend_deliver_kind(P_TOKEN, KC_SUCCESS);
+  run_event_loop();
+  assert_true(has_numeric(f, RPL_SASLSUCCESS));
 }
 
 /** A login Keycloak accepted but gave no id for (no ID token in the grant
