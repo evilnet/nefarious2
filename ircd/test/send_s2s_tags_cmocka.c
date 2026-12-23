@@ -150,6 +150,11 @@ unsigned int get_sendq(struct Client *cptr) { (void)cptr; return 1u << 30; }
 unsigned int deliver_it(struct Client *cptr, struct MsgQ *buf) { (void)cptr; (void)buf; return 0; }
 int ws_flush_txrem(struct Client *cptr, unsigned int *wrote_out) { (void)cptr; (void)wrote_out; return 0; }
 void update_write(struct Client *cptr) { (void)cptr; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value)
+{ (void)timer; (void)call; (void)data; (void)type; (void)value; }
+int exit_dead_client(struct Client *cptr, const char *dflt)
+{ (void)cptr; (void)dflt; return 0; }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
