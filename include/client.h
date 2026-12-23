@@ -699,7 +699,7 @@ struct Connection
   int                 con_ml_cost; /**< The open batch's price for the client-batch meter: the sum of its members' con_line_cost, each added as multiline_add_message() is given it (the member that fails the batch included); judged and charged at the batch's close */
   int                 con_ml_dead_cost; /**< The sum of its members' dead price, batch_meter_dead_price() of each member's con_line_bytes with the class's lag factor */
   char                con_ml_label[64];   /**< The label of the batch's BATCH + line: the batch's whole answer goes under it (the echo, a WARN, a refusal, a FAIL), never the label of the line being handled */
-  char                con_ml_client_tags[512]; /**< Client-only tags from BATCH open command */
+  char                con_ml_client_tags[4096]; /**< Client-only tags from BATCH open command (as con_client_tags) */
   /* Batch rate limiting (FEAT_BATCH_RATE_LIMIT) */
   time_t              con_batch_minute;   /**< Start of current rate limit window */
   int                 con_batch_count;    /**< Number of batches in current window: ONE count for multiline and metadata openings (batch_open_rate_limited()), per device -- a bouncer revive gives the held client the reviving connection's, with its minute (metadata_batch_state_move()) */
