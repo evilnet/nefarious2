@@ -267,7 +267,7 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
      * PING behind our burst, now that the link's end of burst has come and
      * our own burst to it is fully out (a gated link: at its release).  At
      * its PONG, after every line the link made reading our burst, the
-     * holder restates its sessions' away decisions to it. */
+     * holder restates the sessions' away decisions to it. */
     if (!was_gated)
       bounce_away_restate_to(sptr);
 

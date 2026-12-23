@@ -495,11 +495,9 @@ int server_finish_burst(struct Client *cptr)
        * far side shows every user it learns in this burst as present
        * until the next AWAY change (and m_burst's away-notify on the
        * netjoin never fires).  A user in a bouncer session is left out
-       * (aliases never reach here): the session's away is decided and
-       * sent by the server holding it, which restates it to its own links
-       * at their away barrier (bounce_away_restate_to()).  A session held
-       * elsewhere and learned through this burst is therefore not told
-       * to this link, as before.  The pre-away star goes as a star to an
+       * (aliases never reach here): the session's away is restated at the
+       * link's away barrier (bounce_away_restate_to()), whichever server
+       * holds the session.  The pre-away star goes as a star to an
        * IRCv3-aware link and as the configured text to a legacy one, as
        * away_send_to_servers() does for a fork user's star. */
       if (!EmptyString(cli_user(acptr)->away) && !bounce_get_session(acptr)) {

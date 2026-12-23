@@ -1916,7 +1916,7 @@ extern int bounce_member_away_report(struct Client *c, const char *away,
  * (struct Server away_barrier) and send the link a PING whose origin is
  * the barrier token (bounce_away_barrier_token()), on the normal queue.
  * The far side's merge lines -- made while it reads our burst -- come
- * ahead of its PONG; bounce_away_barrier_pong() restates our decisions
+ * ahead of its PONG; bounce_away_barrier_pong() restates the decisions
  * then (W3 Task 16 fix round 4; AWAY is not in the P10 burst, and a relink
  * or a merge reconciles the two sides this way, user 2026-11-07).  Nothing
  * runs at a promote. */
@@ -1924,8 +1924,8 @@ extern void bounce_away_restate_to(struct Client *link);
 
 /** A PONG from @a link, a direct server link, whose destination is
  * @a token: when it ends the link's away barrier (bounce_away_barrier_match()),
- * clear the barrier and restate every session of ours whose primary is ours
- * (a held ghost included) toward the link, once: AWAY from the primary with a
+ * clear the barrier and restate every session whose primary is not behind the
+ * link (a held ghost included) toward it, once: AWAY from the primary with a
  * minted msgid and the HLC's time -- the decided state toward an IRCv3-aware
  * link, present included (a receiver showing it already does nothing,
  * ms_away), and toward a legacy link only a state that is not present (its

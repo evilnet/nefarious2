@@ -2195,7 +2195,7 @@ extern uint64_t bounce_away_report_ms(uint64_t tag_ms, int bursting,
 
 /** The holder's away barrier toward a link (W3 Task 16 fix round 4).
  *
- * At a relink the holder restates its sessions' away decisions to the link,
+ * At a relink a server restates the sessions' away decisions to the link,
  * since AWAY is not in the P10 burst.  The far side's merge lines (its D.2
  * demote or swap, the BX C convert, its re-filed devices and their aw=
  * reports, a retired held ghost's Q) are made while it reads OUR burst, so

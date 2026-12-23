@@ -6705,6 +6705,33 @@ static void a_declined_client_is_ended_only_until_its_server_answered_our_burst(
   assert_int_equal(nlines, before);
 }
 
+/** AWAY is not in the burst for a session's user.  A session held on a
+ * server the link does not reach directly is restated by us, at the link's
+ * barrier: nobody else tells it.  Not a session held behind the link. */
+static void another_servers_session_away_is_restated_to_a_new_link(void **state)
+{
+  struct two_copies w;
+  char token[BOUNCE_AWAY_BARRIER_TOKENLEN];
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  ClearBurst(w.third);
+  assert_true(bounce_away_barrier_token(token, sizeof(token), 7));
+
+  bounce_effective_away_heard(w.old, "gone fishing", 1794400000000ULL);
+  bounce_away_restate_to(w.third);
+  nlines = 0;
+  assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+  assert_int_equal(line_count("one:third.test A :gone fishing"), 1);
+  assert_int_equal(nlines, 1);
+
+  w.record->hs_client = remote_user("dave", w.third, "AEAAC", "xavier");
+  bounce_away_restate_to(w.third);
+  nlines = 0;
+  assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+  assert_int_equal(nlines, 0);
+}
+
 /** Not when the declined client is known here: its server's BX C made it
  * the kept client's device, which is the line that settles the decline.
  * The BX C marks the note answered, so a device that leaves again is not
@@ -7334,6 +7361,7 @@ int main(void)
     T(the_yielding_servers_bx_c_files_its_client_as_a_device),
     T(a_declined_client_is_ended_when_the_kept_one_leaves_first),
     T(a_declined_client_is_ended_only_until_its_server_answered_our_burst),
+    T(another_servers_session_away_is_restated_to_a_new_link),
     T(a_declined_client_its_server_made_a_device_is_not_ended),
     T(a_declined_client_is_ended_only_over_the_link_that_sent_it),
     T(a_decline_is_noted_only_for_another_servers_user_and_the_links_own_numeric),
