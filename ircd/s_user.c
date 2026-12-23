@@ -3272,8 +3272,9 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
     {
     if (IsServer(sptr)) {
       if (!MyConnect(acptr)) {
-        /* Just propagate and ignore */
+        /* Just propagate and ignore: by nick, as servers look it up */
         char bufh[BUFSIZE] = "";
+        parv[1] = cli_name(acptr);
         for (i=1;i<parc;i++) {
           strcat(bufh, " ");
           strcat(bufh, parv[i]);
