@@ -49,14 +49,16 @@ void *DoMalloc(size_t len, const char *type, const char *file, int line)
 int os_socket(const struct irc_sockaddr *local, int type, const char *port_name, int family)
 { (void)local; (void)type; (void)port_name; return family == AF_INET6 ? -1 : next_fd++; }
 int os_set_listen(int fd, int backlog) { (void)fd; (void)backlog; return 1; }
-int os_set_sockbufs(int fd, unsigned int s, unsigned int r) { (void)fd; (void)s; (void)r; return 1; }
+static int sockbufs_ok = 1;
+int os_set_sockbufs(int fd, unsigned int s, unsigned int r) { (void)fd; (void)s; (void)r; return sockbufs_ok; }
 int os_set_tos(int fd, int tos, int family) { (void)fd; (void)tos; (void)family; return 1; }
 int os_accept(int fd, struct irc_sockaddr *peer) { (void)fd; (void)peer; return -1; }
 int socket_add(struct Socket *sock, EventCallBack call, void *data,
                enum SocketState state, unsigned int events, int fd)
 { (void)sock; (void)call; (void)data; (void)state; (void)events; (void)fd; sockets_open++; return 1; }
 void socket_del(struct Socket *sock) { (void)sock; sockets_open--; }
-int close(int fd) { (void)fd; return 0; }
+static int last_closed = -1;
+int close(int fd) { last_closed = fd; return 0; }
 void report_error(const char *text, const char *who, int err) { (void)text; (void)who; (void)err; }
 void add_connection(struct Listener *l, int fd, void *ssl) { (void)l; (void)fd; (void)ssl; }
 void ssl_add_connection(struct Listener *l, int fd) { (void)l; (void)fd; }
@@ -115,6 +117,28 @@ static struct Listener *open_v4(int port)
   assert_true(l->fd_v4 >= 0);
   watched = l;
   return l;
+}
+
+/* The buffers of an open port cannot be resized on a REHASH: its socket
+ * stays open.  One that was just opened for a new port is closed. */
+static void unsizable_buffers_close_only_a_new_socket(void **state)
+{
+  struct ListenerFlags v4 = fam(1, 0);
+  struct Listener *l;
+  (void)state;
+
+  l = open_v4(16677);
+  mark_listeners_closing();
+  last_closed = -1;
+  sockbufs_ok = 0;
+  add_listener(16677, "*", NULL, &v4);
+  assert_int_equal(last_closed, -1);
+  assert_true(listener_active(l));
+
+  add_listener(16676, "*", NULL, &v4);
+  sockbufs_ok = 1;
+  assert_int_equal(last_closed, next_fd - 1);
+  assert_ptr_equal(ListenerPollList, l);
 }
 
 /* A REHASH moves a port that has a client to IPv6 only, which cannot be
@@ -176,6 +200,7 @@ static void unbindable_new_port_is_not_linked(void **state)
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup(unsizable_buffers_close_only_a_new_socket, setup),
     cmocka_unit_test_setup(unbindable_rehash_with_client_keeps_listener, setup),
     cmocka_unit_test_setup(unbindable_rehash_without_client_closes_it, setup),
     cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
