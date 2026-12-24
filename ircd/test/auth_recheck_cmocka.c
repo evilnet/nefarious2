@@ -1065,9 +1065,25 @@ static void iauth_class_stands_over_dnsbl_class(void **state)
   assert_int_equal(a->registered, 1);
 }
 
+/** An IAuth D that names a class gives it, and the DNSBL's does not
+ * replace it; one that names a class there is not gives none. */
+static void iauth_class_counts_only_when_it_exists(void **state)
+{
+  struct fake *a = new_client(0, KEEPS), *b = new_client(1, KEEPS);
+  char vip[] = "vip", none[] = "nosuch";
+  char *known[] = { vip, NULL }, *unknown[] = { none, NULL };
+
+  assert_int_equal(iauth_cmd_done_client(NULL, &a->cli, 1, known), 1);
+  assert_true(FlagHas(&a->auth->flags, AR_IAUTH_CLASS));
+
+  assert_int_equal(iauth_cmd_done_client(NULL, &b->cli, 1, unknown), 1);
+  assert_false(FlagHas(&b->auth->flags, AR_IAUTH_CLASS));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup(iauth_class_counts_only_when_it_exists, setup),
     cmocka_unit_test_setup(queued_once_checked_once, setup),
     cmocka_unit_test_setup(destroyed_request_leaves_the_queue, setup),
     cmocka_unit_test_setup(detached_request_leaves_the_queue, setup),
