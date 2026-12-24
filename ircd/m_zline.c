@@ -97,6 +97,7 @@
 #include "s_debug.h"
 #include "s_misc.h"
 #include "send.h"
+#include "sys.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <stdlib.h>
@@ -641,8 +642,10 @@ mo_zline(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	 flags & ZLINE_REASON ? "reason" : ""));
 
   if (azline) /* modifying an existing Z-line */
+    /* later than the Z-line's last change: the same time or an earlier one
+     * (its server's clock may be ahead) is taken as no news */
     return zline_modify(cptr, sptr, azline, action, reason, expire,
-			TStime(), 0, flags);
+			IRCD_MAX(TStime(), azline->zl_lastmod + 1), 0, flags);
 
   assert(action != ZLINE_LOCAL_ACTIVATE);
   assert(action != ZLINE_LOCAL_DEACTIVATE);

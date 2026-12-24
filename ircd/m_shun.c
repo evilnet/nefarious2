@@ -97,6 +97,7 @@
 #include "s_debug.h"
 #include "s_misc.h"
 #include "send.h"
+#include "sys.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <stdlib.h>
@@ -629,8 +630,10 @@ mo_shun(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	 flags & SHUN_REASON ? "reason" : ""));
 
   if (ashun) /* modifying an existing Shun */
+    /* later than the Shun's last change: the same time or an earlier one
+     * (its server's clock may be ahead) is taken as no news */
     return shun_modify(cptr, sptr, ashun, action, reason, expire,
-			TStime(), 0, flags);
+			IRCD_MAX(TStime(), ashun->sh_lastmod + 1), 0, flags);
 
   assert(action != SHUN_LOCAL_ACTIVATE);
   assert(action != SHUN_LOCAL_DEACTIVATE);

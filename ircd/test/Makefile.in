@@ -174,6 +174,7 @@ CMOCKA_TESTPROGS = \
 	send_label_cmocka \
 	ml_discard_cmocka \
 	md_batch_fail_cmocka \
+	line_edit_cmocka \
 	md_receive_cmocka \
 	md_clear_cmocka \
 	store_job_cmocka \
@@ -349,6 +350,7 @@ DEP_SRC = \
 	send_label_cmocka.c \
 	ml_discard_cmocka.c \
 	md_batch_fail_cmocka.c \
+	line_edit_cmocka.c \
 	md_receive_cmocka.c \
 	md_clear_cmocka.c \
 	store_job_cmocka.c \
@@ -1872,6 +1874,15 @@ MD_RECEIVE_CMOCKA_OBJS = md_receive_cmocka.o metadata_lww_test.o ../ircd_string.
 	../ircd_alloc.o
 md_receive_cmocka: $(MD_RECEIVE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(MD_RECEIVE_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# line_edit tests - an oper's edit of a G-line, Shun or Z-line is newer than
+# the line it edits.  Includes the three command files, as md_receive_cmocka.
+line_edit_cmocka.o: ${srcdir}/line_edit_cmocka.c ../m_gline.c ../m_shun.c ../m_zline.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/line_edit_cmocka.c
+
+LINE_EDIT_CMOCKA_OBJS = line_edit_cmocka.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
+line_edit_cmocka: $(LINE_EDIT_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(LINE_EDIT_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # md_clear tests - METADATA CLEAR on the server that runs it: the floor is
 # raised from the wall clock, the deletes are stamped from the HLC, past

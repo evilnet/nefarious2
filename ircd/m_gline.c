@@ -97,6 +97,7 @@
 #include "s_debug.h"
 #include "s_misc.h"
 #include "send.h"
+#include "sys.h"
 
 /* #include <assert.h> -- Now using assert in ircd_log.h */
 #include <stdlib.h>
@@ -637,8 +638,10 @@ mo_gline(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 	 flags & GLINE_REASON ? "reason" : ""));
 
   if (agline) /* modifying an existing G-line */
+    /* later than the G-line's last change: the same time or an earlier one
+     * (its server's clock may be ahead) is taken as no news */
     return gline_modify(cptr, sptr, agline, action, reason, expire,
-			TStime(), 0, flags);
+			IRCD_MAX(TStime(), agline->gl_lastmod + 1), 0, flags);
 
   assert(action != GLINE_LOCAL_ACTIVATE);
   assert(action != GLINE_LOCAL_DEACTIVATE);
