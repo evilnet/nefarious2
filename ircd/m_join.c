@@ -287,17 +287,10 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
 
     /* Is there some reason the user may not join? */
     if (err) {
-      switch(err) {
-        case ERR_NEEDREGGEDNICK:
-          send_reply(asker,
-                     ERR_NEEDREGGEDNICK,
-                     chptr->chname,
-                     feature_str(FEAT_URLREG));
-          break;
-        default:
-          send_reply(asker, err, chptr->chname);
-          break;
-      }
+      if (err == ERR_NEEDREGGEDNICK)
+        send_reply(asker, err, chptr->chname, feature_str(FEAT_URLREG));
+      else
+        send_reply(asker, err, chptr->chname);
       return;
     }
 

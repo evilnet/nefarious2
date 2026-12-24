@@ -3013,16 +3013,23 @@ static void test_join_refusals_answer_the_device(void **state)
   struct Channel *ch = fake_channel("#in");
   (void)state;
 
+  add_member(ch, remote_user(ac, "erin", "ACAAB"), 0, 0);
   ch->mode.mode = MODE_INVITEONLY;
+  SetPriv(dave, PRIV_CHAN_LIMIT);
   deliver(m_join, phone, phone, "nochannel,#in");
-  assert_int_equal(njoined, 0);
-  assert_int_equal(sent_count_to(phone), 2);
-  assert_int_equal(sent_count_to(dave), 0);
-
   SetRestrictJoin(dave);
   deliver(m_join, phone, phone, "#in");
-  assert_int_equal(sent_count_to(phone), 3);
+  ClearRestrictJoin(dave);
+  ClrPriv(dave, PRIV_CHAN_LIMIT);
+  deliver(m_join, phone, phone, "#in");
+
+  assert_int_equal(njoined, 0);
   assert_int_equal(sent_count_to(dave), 0);
+  assert_int_equal(sent_count_to(phone), 4);
+  assert_string_equal(sent_to(phone, 0), "numeric 403");
+  assert_string_equal(sent_to(phone, 1), "numeric 473");
+  assert_string_equal(sent_to(phone, 2), "numeric 474");
+  assert_string_equal(sent_to(phone, 3), "numeric 405");
 }
 
 /* A PART shrinks the active profile of the connection it came from, when
