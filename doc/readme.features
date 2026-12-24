@@ -899,6 +899,121 @@ This is the maximum number of seconds to wait for the ident lookup and
 the DNS query to succeed.  On older (pre 2.10.11.06) servers this was
 hard coded to 60 seconds.
 
+GITSYNC_ENABLE
+ * Type: boolean
+ * Default: FALSE
+
+Pull the shared part of the configuration from a git repository.  The
+server fetches GITSYNC_REPOSITORY, checks the file "linesync.data" in it,
+writes that to GITSYNC_CONF_FILE and rehashes; ircd.conf has to include
+that file.  The first sync runs a second after the server is up or this is
+turned on, later ones every GITSYNC_INTERVAL seconds, and /GITSYNC force
+asks for one now.  Configuration with errors is refused and the file in
+force stays.
+
+Whoever can push to the repository is trusted like the server's admin: the
+file can hold Operator and IAuth blocks.  The GITSYNC_* features do
+something only in a server built with libgit2.  The GitSync part of
+doc/example.conf says how the checkout is handled.
+
+GITSYNC_REPOSITORY
+ * Type: string
+ * Default: "" (none)
+
+The URL of the repository, over SSH ("git@host:path", "ssh://...") or
+HTTPS.  Nothing is synced while it is empty.  A change takes effect at the
+next sync.
+
+GITSYNC_BRANCH
+ * Type: string
+ * Default: "master"
+
+The branch that is fetched.
+
+GITSYNC_INTERVAL
+ * Type: integer
+ * Default: 300
+
+Seconds between syncs, at least 60.
+
+GITSYNC_LOCAL_PATH
+ * Type: string
+ * Default: "gitsync"
+
+The directory of the checkout, from the server's directory (DPATH) when it
+is not absolute.  It is GitSync's own: keep no other file in it.  A path
+that is the server's directory, one of its parents or a symbolic link is
+refused.
+
+GITSYNC_CONF_FILE
+ * Type: string
+ * Default: "gitsync.conf"
+
+The file the pulled configuration is written to.  ircd.conf includes it by
+this name.  While GitSync is enabled the file may be missing at that
+include, as it is before the first sync.
+
+GITSYNC_CONNECT_TIMEOUT
+ * Type: integer
+ * Default: 5
+
+Seconds a sync waits for the connection to the remote; 0 leaves it to the
+system.  No effect with a libgit2 older than 1.7.
+
+GITSYNC_TIMEOUT
+ * Type: integer
+ * Default: 10
+
+Seconds a sync waits for each read from or write to the remote; 0 leaves
+it to the system.  No effect with a libgit2 older than 1.7.
+
+GITSYNC_SSH_KEY
+ * Type: string
+ * Default: ""
+
+The private key file for an SSH remote.  One that does not exist is made
+with ssh-keygen before the first sync over SSH.  Empty uses the private key
+in SSL_CERTFILE.  /GITSYNC pubkey shows the public key to give to the
+repository; for the key in SSL_CERTFILE that is /GITSYNC pubkey pem.
+
+GITSYNC_HOST_FINGERPRINT
+ * Type: string
+ * Default: ""
+
+The fingerprint of an SSH remote's host key, in the form /GITSYNC hostkey
+shows.  Another key is refused and operators are warned.  Empty trusts the
+first key seen, until the server is restarted or /GITSYNC hostkey reset.
+
+GITSYNC_CA_FILE
+ * Type: string
+ * Default: ""
+
+A PEM file with the certificate authorities an HTTPS remote may use, for
+one the system does not trust.  With libgit2 on mbedTLS (Debian) it
+replaces the system's list, so put that in the file too.
+
+GITSYNC_CERT_PATH
+ * Type: string
+ * Default: ""
+
+The name of a file in the repository that holds this server's TLS
+certificate and private key (PEM).  When it changes it is installed as
+GITSYNC_CERT_FILE.  Empty: no certificate is taken from there.
+
+GITSYNC_CERT_TAG
+ * Type: string
+ * Default: ""
+
+The older way to give the certificate: the name of a tag in the repository
+that points at the PEM data itself.  When it is set, GITSYNC_CERT_PATH is
+not read.
+
+GITSYNC_CERT_FILE
+ * Type: string
+ * Default: ""
+
+Where a certificate from the repository is installed.  Empty: SSL_CERTFILE.
+
 GITSYNC_DEADLINE
  * Type: integer
  * Default: 120

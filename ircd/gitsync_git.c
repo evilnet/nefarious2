@@ -1303,8 +1303,7 @@ gitsync_cert_blob(struct gitsync_git *g, git_repository *repo,
  * certificate may be signed by, when it is set.  libgit2's TLS backend
  * decides what that means: with mbedTLS (Debian's build) the file
  * replaces the system's list (SSL_CERT_FILE and SSL_CERT_DIR are not
- * read), with OpenSSL it adds to it.  Emptying the feature again keeps
- * the file loaded until a restart. */
+ * read), with OpenSSL it adds to it. */
 static void
 gitsync_git_options(struct gitsync_git *g)
 {
