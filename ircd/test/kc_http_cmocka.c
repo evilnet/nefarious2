@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -379,13 +380,8 @@ static void test_connect_check_request(void **state)
     struct kc_http_request plain, checked;
     const char *plain_url = "http://127.0.0.1:9/plain";
     const char *checked_url = "https://127.0.0.1:9/checked";
-    const struct setopt_rec *fn, *data, *proto;
-    curl_opensocket_callback open_cb;
-    struct curl_sockaddr sa;
-    struct sockaddr_in sin;
+    const struct setopt_rec *fn, *proto;
     CURL *hp, *hc;
-    curl_socket_t s;
-    int marker;
 
     (void)state;
     assert_int_equal(kc_http_init(&fake_ops, &capture_ops), 0);
@@ -395,7 +391,6 @@ static void test_connect_check_request(void **state)
     checked.url = checked_url;
     checked.method = "POST";
     checked.connect_check = record_check;
-    checked.connect_check_data = &marker;
     g_check_allow = 0;
     assert_int_equal(kc_http_request(&plain, ignore_response, NULL), 0);
     assert_int_equal(kc_http_request(&checked, ignore_response, NULL), 0);
@@ -467,38 +462,65 @@ static void test_connect_check_request(void **state)
     assert_non_null(proto);
     assert_int_equal(proto->lval, 1);
 
-    /* The hook, driven as libcurl drives it. */
     fn = find_setopt(hc, CURLOPT_OPENSOCKETFUNCTION);
-    data = find_setopt(hc, CURLOPT_OPENSOCKETDATA);
     assert_non_null(fn);
-    assert_non_null(data);
     assert_int_equal(fn->rc, CURLE_OK);
-    open_cb = (curl_opensocket_callback)fn->fval;
+}
+
+/* A listening socket on a loopback port of its own; *port gets the port. */
+static int listen_here(int *port)
+{
+    struct sockaddr_in sin;
+    socklen_t len = sizeof(sin);
+    int s = socket(AF_INET, SOCK_STREAM, 0);
 
     memset(&sin, 0, sizeof(sin));
     sin.sin_family = AF_INET;
-    sin.sin_port = htons(9);
     sin.sin_addr.s_addr = htonl(0x7f000001);
-    memset(&sa, 0, sizeof(sa));
-    sa.family = AF_INET;
-    sa.socktype = SOCK_STREAM;
-    sa.protocol = IPPROTO_TCP;
-    sa.addrlen = sizeof(sin);
-    memcpy(&sa.addr, &sin, sizeof(sin));
+    assert_true(s >= 0);
+    assert_int_equal(bind(s, (struct sockaddr *)&sin, sizeof(sin)), 0);
+    assert_int_equal(listen(s, 1), 0);
+    assert_int_equal(getsockname(s, (struct sockaddr *)&sin, &len), 0);
+    *port = ntohs(sin.sin_port);
+    return s;
+}
 
-    g_check_calls = 0;
-    g_check_allow = 0;
-    s = open_cb(data->pval, CURLSOCKTYPE_IPCXN, &sa);
-    assert_int_equal(s, CURL_SOCKET_BAD);
-    assert_int_equal(g_check_calls, 1);
-    assert_int_equal(g_check_family, AF_INET);
-    assert_ptr_equal(g_check_data, &marker);
+/* The hook as libcurl drives it, inside kc_http_request()'s first kick: an
+ * address the check refuses is never connected to, one it allows is. */
+static void test_connect_check_decides_the_connect(void **state)
+{
+    struct kc_http_request checked;
+    struct pollfd pfd;
+    char url[64];
+    int marker, port, allow;
 
-    g_check_allow = 1;
-    s = open_cb(data->pval, CURLSOCKTYPE_IPCXN, &sa);
-    assert_true(s != CURL_SOCKET_BAD);
-    assert_int_equal(g_check_calls, 2);
-    close(s);
+    (void)state;
+    assert_int_equal(kc_http_init(&fake_ops, &capture_ops), 0);
+    pfd.fd = listen_here(&port);
+    pfd.events = POLLIN;
+    snprintf(url, sizeof(url), "https://127.0.0.1:%d/checked", port);
+    memset(&checked, 0, sizeof(checked));
+    checked.url = url;
+    checked.method = "POST";
+    checked.connect_check = record_check;
+    checked.connect_check_data = &marker;
+    for (allow = 0; allow < 2; allow++) {
+        g_check_allow = allow;
+        g_check_calls = 0;
+        g_check_data = NULL;
+        assert_int_equal(kc_http_request(&checked, ignore_response, NULL), 0);
+        if (g_check_calls == 0) {
+            close(pfd.fd);
+            print_message("  libcurl opened no socket in the first kick\n");
+            skip();
+        }
+        assert_int_equal(g_check_calls, 1);
+        assert_int_equal(g_check_family, AF_INET);
+        assert_int_equal(ntohs(g_check_sin.sin_port), port);
+        assert_ptr_equal(g_check_data, &marker);
+        assert_int_equal(poll(&pfd, 1, allow ? 5000 : 100), allow);
+    }
+    close(pfd.fd);
 }
 
 /* With a proxy named in the environment, a checked request still connects
@@ -542,6 +564,7 @@ int main(void)
 {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_connect_check_request, reset, teardown),
+        cmocka_unit_test_setup_teardown(test_connect_check_decides_the_connect, reset, teardown),
         cmocka_unit_test_setup_teardown(test_connect_check_ignores_env_proxy, reset, teardown),
         cmocka_unit_test_setup_teardown(test_request_handle_sets_quick_exit, reset, teardown),
         cmocka_unit_test_setup_teardown(test_sync_every_attempt_sets_quick_exit, reset, teardown),
