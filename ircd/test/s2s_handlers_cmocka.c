@@ -3003,6 +3003,28 @@ static void test_join_of_a_connection_kept_out_leaves_the_profile(void **state)
   assert_ptr_equal(joined[0], hSeekChannel("#new"));
 }
 
+/* A device's JOIN is its primary's, and what refuses it is told to the
+ * device: a primary on another server never asked. */
+static void test_join_refusals_answer_the_device(void **state)
+{
+  struct Client *ac = linked("leafa.test", "AC", 1);
+  struct Client *dave = remote_user(ac, "dave", "ACAAA");
+  struct Client *phone = device_of(dave, "AAC", 5);
+  struct Channel *ch = fake_channel("#in");
+  (void)state;
+
+  ch->mode.mode = MODE_INVITEONLY;
+  deliver(m_join, phone, phone, "nochannel,#in");
+  assert_int_equal(njoined, 0);
+  assert_int_equal(sent_count_to(phone), 2);
+  assert_int_equal(sent_count_to(dave), 0);
+
+  SetRestrictJoin(dave);
+  deliver(m_join, phone, phone, "#in");
+  assert_int_equal(sent_count_to(phone), 3);
+  assert_int_equal(sent_count_to(dave), 0);
+}
+
 /* A PART shrinks the active profile of the connection it came from, when
  * that profile lists channels and no other profile of the account wants
  * the channel: the PART goes out, then the channel leaves the list. */
@@ -3675,6 +3697,7 @@ int main(void)
     T(test_join_same_ts_returns_nobody),
     T(test_join_grows_the_profile_of_a_logged_in_connection),
     T(test_join_of_a_connection_kept_out_leaves_the_profile),
+    T(test_join_refusals_answer_the_device),
     T(test_part_shrinks_the_profile_of_a_logged_in_connection),
     T(test_part_another_profile_wants_is_suppressed),
     T(test_part_of_a_connection_kept_out_is_an_ordinary_part),
