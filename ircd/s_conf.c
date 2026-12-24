@@ -2122,8 +2122,8 @@ int rehash(struct Client *cptr, int sig)
       tmp = &tmp2->next;
   }
 
-  for (i = 0; i <= HighestFd; i++) {
-    if ((acptr = LocalClientArray[i])) {
+  for (i = bounce_ban_slots(); i-- > 0; ) {
+    if ((acptr = bounce_ban_slot(i))) {
       assert(!IsMe(acptr));
       /* A registered server's UWorld blocks are detached here, and
        * attach_conf_uworld() below attaches the new ones.  Its Connect

@@ -1399,6 +1399,12 @@ extern void bounce_schedule_cross_server_promote(struct BouncerSession *session)
  */
 extern int bounce_promote_or_hold(struct Client *cptr, const char *reason);
 
+/** Every client of ours a ban is asked about, by slot: each connection,
+ * and each held ghost, which has none.  Counted down from
+ * bounce_ban_slots(), a loop may exit any of them, its own included. */
+extern int bounce_ban_slots(void);
+extern struct Client *bounce_ban_slot(int i);
+
 /** Before a forced exit of @a victim, a client of ours: act for the
  * session it carries (bounce_forced_exit_action(); user, 2026-10-27:
  * bans end the session, faults promote).

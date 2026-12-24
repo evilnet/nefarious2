@@ -205,6 +205,11 @@ static int do_kill(struct Client* cptr, struct Client* sptr,
       bounce_kill_session(bsess, msg);
   }
 
+  /* A held ghost leaves as a user does, with its QUIT, not as a ghost's
+   * silent BX X. */
+  if (IsBouncerHold(victim))
+    ClearBouncerHold(victim);
+
   ircd_snprintf(0, comment, sizeof(comment), "Killed (%s %s)",
                 feature_bool(FEAT_HIS_KILLWHO) ?
                 feature_str(FEAT_HIS_SERVERNAME) : cli_name(sptr), msg);

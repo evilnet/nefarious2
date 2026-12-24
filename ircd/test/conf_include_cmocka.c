@@ -206,6 +206,8 @@ void auth_send_event(const char *event, const char *paramstring)
 int bounce_forced_exit(struct Client *cptr, struct Client *victim,
                        enum bounce_forced_exit why, const char *comment)
 { (void)cptr; (void)victim; (void)why; (void)comment; return 0; }
+int bounce_ban_slots(void) { return MAXCONNECTIONS; }
+struct Client *bounce_ban_slot(int i) { return LocalClientArray[i]; }
 void bounce_restamp_sessions(void) { }
 void class_delete_marked(void) { }
 void class_mark_delete(void) { }

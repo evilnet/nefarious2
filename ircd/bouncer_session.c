@@ -6394,6 +6394,7 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   memcpy(&cli_ip(ghost), &rec->bsr_ip, sizeof(cli_ip(ghost)));
   ircd_strncpy(cli_sock_ip(ghost), rec->bsr_sock_ip, SOCKIPLEN + 1);
   ircd_strncpy(cli_sockhost(ghost), rec->bsr_sockhost, HOSTLEN + 1);
+  geoip_apply(ghost);   /* a K-line can name a country */
 
   /* Assign local numeric */
   if (!SetLocalNumNick(ghost)) {
@@ -11009,6 +11010,24 @@ int bounce_promote_or_hold(struct Client *cptr, const char *reason)
 }
 
 /** See include/bouncer_session.h. */
+int bounce_ban_slots(void)
+{
+  return cli_serv(&me)->nn_mask + 1 + HighestFd + 1;
+}
+
+/** See include/bouncer_session.h. */
+struct Client *bounce_ban_slot(int i)
+{
+  int ghosts = cli_serv(&me)->nn_mask + 1;
+  struct Client *c;
+
+  if (i >= ghosts)
+    return LocalClientArray[i - ghosts];
+  c = cli_serv(&me)->client_list[i];
+  return c && IsBouncerHold(c) ? c : NULL;
+}
+
+/** See include/bouncer_session.h. */
 int bounce_forced_exit(struct Client *cptr, struct Client *victim,
                        enum bounce_forced_exit why, const char *comment)
 {
@@ -11034,6 +11053,11 @@ int bounce_forced_exit(struct Client *cptr, struct Client *victim,
     s = bounce_get_session(victim);
     session_primary = s && s->hs_client == victim;
   }
+
+  /* A held ghost leaves as a user does, with its QUIT, not as a ghost's
+   * silent BX X. */
+  if (bounce_forced_exit_punitive(why) && IsBouncerHold(victim))
+    ClearBouncerHold(victim);
 
   switch (bounce_forced_exit_action(why, is_alias, session_primary,
                                     primary_ours, primary_remote)) {
