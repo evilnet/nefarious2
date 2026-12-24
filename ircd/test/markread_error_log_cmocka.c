@@ -88,9 +88,13 @@ void debug(int level, const char *form, ...) { (void)level; (void)form; }
 void webpush_notify_read(const char *account, const char *target,
                          const char *timestamp)
 { (void)account; (void)target; (void)timestamp; }
-void presence_apply_close(const char *anchor, int anchor_is_session,
-                          const char *channel, int64_t start, int64_t end)
-{ (void)anchor; (void)anchor_is_session; (void)channel; (void)start; (void)end; }
+/* No window comes in here; int, for a caller that reads an answer. */
+int presence_apply_close(const char *anchor, int anchor_is_session,
+                         const char *channel, int64_t start, int64_t end)
+{
+  (void)anchor; (void)anchor_is_session; (void)channel; (void)start; (void)end;
+  return 0;
+}
 int64_t presence_norm_time(int64_t v) { return v; }
 
 /* The store: there, and failing. */
