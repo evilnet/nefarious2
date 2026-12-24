@@ -2650,17 +2650,22 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
  * unless @a c stays a member of @a s as its primary (@a into_slot): then
  * the session's members are the same connections, and nothing changed.
  *
- * @return 1 if an entry was dropped, else 0. */
-static int session_roster_drop(struct BouncerSession *s, struct Client *c,
-                               int into_slot)
+ * The whole numeric is compared: a lookup by numeric (findNUser()) keeps
+ * the part that finds the slot, and answers with @a c for one that an
+ * earlier client had. */
+static void session_roster_drop(struct BouncerSession *s, struct Client *c,
+                                int into_slot)
 {
+  char numeric[6];
   int k;
   int dropped = 0;
 
-  if (!s || !c)
-    return 0;
+  if (!s || !c || !cli_user(c))
+    return;
+  ircd_snprintf(0, numeric, sizeof(numeric), "%s%s",
+                cli_yxx(cli_user(c)->server), cli_yxx(c));
   for (k = 0; k < s->hs_alias_count; ) {
-    if (findNUser(s->hs_aliases[k].ba_numeric) == c) {
+    if (0 == strcmp(s->hs_aliases[k].ba_numeric, numeric)) {
       if (k < s->hs_alias_count - 1)
         memmove(&s->hs_aliases[k], &s->hs_aliases[k + 1],
                 (s->hs_alias_count - 1 - k) * sizeof(struct BounceAlias));
@@ -2675,7 +2680,6 @@ static int session_roster_drop(struct BouncerSession *s, struct Client *c,
     if (!into_slot)
       bounce_recompute_session_away(s);
   }
-  return dropped;
 }
 
 /** Drop @a c from the alias roster of every session of its account (see
@@ -20223,7 +20227,7 @@ void s2s_bxm_cleanup_link(struct Client *link)
  * (alias quits between BX M+ and BX M-) so the buffered slot doesn't
  * sit until the next link-drop sweep or MAXCONNECTIONS pressure.  The
  * batch's alias_numeric is the full YYXXX form built from the alias's
- * server and own numerics — same construction bounce_alias_untrack uses
+ * server and own numerics — same construction session_roster_drop() uses
  * to look up the session entry.
  */
 static void s2s_bxm_cleanup_alias(struct Client *alias)
