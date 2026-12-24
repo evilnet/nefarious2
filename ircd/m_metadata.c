@@ -1603,8 +1603,12 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
      * owner 2026-11-30): a halfop's CLEAR leaves the private ones, and --
      * not clearing the whole channel -- raises no floor, which would turn
      * a kept private key into a tombstone when an older copy of it reaches
-     * this server.  The same for a key only an oper may write. */
-    int whole = metadata_channel_writable(sptr, target_channel, 1);
+     * this server.  The same for a key only an oper may write: a non-oper
+     * chanop leaves it, so it raises no floor either -- decided from the
+     * permission, not from the rows this server happens to hold, since the
+     * key may be only on a peer and arrive here after the CLEAR. */
+    int whole = metadata_channel_writable(sptr, target_channel, 1)
+                && !md_channel_key_refused(sptr, "history.limit");
 
     for (entry = metadata_list_channel(target_channel); entry; entry = entry->next)
       n++;
@@ -1615,10 +1619,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
         if (!metadata_channel_writable(sptr, target_channel,
                                        entry->visibility == METADATA_VIS_PRIVATE))
           continue;
-        if (md_channel_key_refused(sptr, entry->key)) {
-          whole = 0;
+        if (md_channel_key_refused(sptr, entry->key))
           continue;
-        }
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
         /* Each delete its own stamp, past that key's row (M5 fix round):
