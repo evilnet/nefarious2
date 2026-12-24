@@ -552,9 +552,9 @@ static void auth_loc_timeout_callback(struct Event* ev)
       return;
 
     sendcmdto_one(&me, CMD_NOTICE, cptr, "%s :Service '%s' is not available (timeout)",
-                  (cli_name(cptr) ? cli_name(cptr) : "*"), cli_loc(cptr)->service);
+                  (cli_name(cptr)[0] ? cli_name(cptr) : "*"), cli_loc(cptr)->service);
     sendcmdto_one(&me, CMD_NOTICE, cptr, "%s :Type \002/QUOTE PASS\002 to "
-                  "connect anyway", (cli_name(cptr) ? cli_name(cptr) : "*"));
+                  "connect anyway", (cli_name(cptr)[0] ? cli_name(cptr) : "*"));
   }
 }
 
@@ -596,7 +596,7 @@ static void auth_do_loc(struct Client *client, struct Client *service)
   } while (!cli_loc(client)->cookie);
 
   sendcmdto_one(&me, CMD_NOTICE, client, "%s :Attempting service login to %s",
-                (cli_name(client) ? cli_name(client) : "*"), cli_loc(client)->service);
+                (cli_name(client)[0] ? cli_name(client) : "*"), cli_loc(client)->service);
 
   if ( feature_bool(FEAT_LOC_SENDHOST) ) {
     char realhost[HOSTLEN + 3];
@@ -694,10 +694,10 @@ static int check_auth_finished(struct AuthRequest *auth)
       return 0;
     } else {
       sendcmdto_one(&me, CMD_NOTICE, cptr, "%s :Service '%s' is not available (%s)",
-                    (cli_name(cptr) ? cli_name(cptr) : "*"), cli_loc(cptr)->service,
+                    (cli_name(cptr)[0] ? cli_name(cptr) : "*"), cli_loc(cptr)->service,
                     (acptr ? "not a service" : "no such service"));
       sendcmdto_one(&me, CMD_NOTICE, cptr, "%s :Type \002/QUOTE PASS\002 to "
-                    "connect anyway", (cli_name(cptr) ? cli_name(cptr) : "*"));
+                    "connect anyway", (cli_name(cptr)[0] ? cli_name(cptr) : "*"));
       return 0;
     }
   }
@@ -1986,6 +1986,28 @@ int auth_set_nick(struct AuthRequest *auth, const char *nickname)
   return check_auth_finished(auth);
 }
 
+/** Set the nick a client waits for (check_auth_finished() settles it).
+ * One it has already is in the hash: it gives that up now, before the new
+ * name is written. */
+static void auth_wait_for_nick(struct AuthRequest *auth, const char *nickname)
+{
+  ircd_strncpy(auth->deferred_nick, nickname, sizeof(auth->deferred_nick));
+  if (cli_name(auth->client)[0]) {
+    hRemClient(auth->client);
+    cli_name(auth->client)[0] = '\0';
+  }
+}
+
+/** Another client takes the nick of one that still registers.  What that
+ * one was waiting for ends in check_auth_finished(), which settles the nick
+ * then; run here, it would find the nick free and claim it back.
+ * @param[in] auth Authorization request for the client that had the nick.
+ */
+void auth_yield_nick(struct AuthRequest *auth)
+{
+  auth_wait_for_nick(auth, cli_name(auth->client));
+}
+
 /** Defer a nick that collides with a bouncer ghost.
  * Instead of rejecting immediately with ERR_NICKNAMEINUSE, store the
  * nick and clear AR_NEEDS_NICK so registration can proceed after SASL.
@@ -1997,7 +2019,7 @@ int auth_set_nick(struct AuthRequest *auth, const char *nickname)
 int auth_defer_nick(struct AuthRequest *auth, const char *nickname)
 {
   assert(auth != NULL);
-  ircd_strncpy(auth->deferred_nick, nickname, NICKLEN);
+  auth_wait_for_nick(auth, nickname);
   FlagClr(&auth->flags, AR_NEEDS_NICK);
 
   if (!auth->cookie && !FlagHas(&auth->flags, AR_CAP_DONE) && !FlagHas(&auth->flags, AR_CAP_PENDING)) {
