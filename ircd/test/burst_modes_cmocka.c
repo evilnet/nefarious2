@@ -245,7 +245,8 @@ static void burst_parse(struct ModeBuf *mbuf, struct Channel *ch, char *modes)
   modebuf_init(mbuf, &me, &peer, ch,
                MODEBUF_DEST_CHANNEL | MODEBUF_DEST_NOKEY);
   assert_int_equal(mode_parse(mbuf, &peer, &peer, ch, parc, parv,
-                              MODE_PARSE_SET | MODE_PARSE_BURST, NULL),
+                              MODE_PARSE_FORCE | MODE_PARSE_SET |
+                              MODE_PARSE_BURST, NULL),
                    parc);
 }
 
@@ -356,6 +357,44 @@ static void relay_parses_like_the_burst(void **state)
   }
 }
 
+/** Two servers whose keys or passwords differ only in case keep the same one
+ * after their bursts, whichever side had which. */
+static void case_only_difference_settles_alike(void **state)
+{
+  static const struct { const char *has, *burst, *keeps; } rows[] = {
+    { "Sekrit", "sekrit", "Sekrit" },
+    { "sekrit", "Sekrit", "Sekrit" },
+    { "Bravo", "alpha", "alpha" },      /* not byte order, which is Bravo */
+    { "alpha", "Bravo", "alpha" },
+  };
+  size_t i;
+
+  peer_init();
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    struct Channel *ch = chan_new("#case");
+    struct ModeBuf mbuf;
+    char line[BUFSIZE], relayed[BUFSIZE], want[BUFSIZE];
+
+    ircd_strncpy(ch->mode.key, rows[i].has, sizeof(ch->mode.key));
+    ircd_strncpy(ch->mode.apass, rows[i].has, sizeof(ch->mode.apass));
+    ircd_strncpy(ch->mode.upass, rows[i].has, sizeof(ch->mode.upass));
+    snprintf(line, sizeof(line), "+kAU %s %s %s", rows[i].burst,
+             rows[i].burst, rows[i].burst);
+    burst_parse(&mbuf, ch, line);
+    assert_string_equal(ch->mode.key, rows[i].keeps);
+    assert_string_equal(ch->mode.apass, rows[i].keeps);
+    assert_string_equal(ch->mode.upass, rows[i].keeps);
+
+    /* The next server is told exactly when ours changed. */
+    modebuf_extract(&mbuf, relayed, 1);
+    snprintf(want, sizeof(want), "+kAU %s %s %s", rows[i].keeps,
+             rows[i].keeps, rows[i].keeps);
+    assert_string_equal(relayed,
+                        strcmp(rows[i].has, rows[i].keeps) ? want : "");
+    free(ch);
+  }
+}
+
 /** One memory row of @a ch (the hook's own notify and delete take it off). */
 static void chan_row(struct Channel *ch, const char *key)
 {
@@ -402,6 +441,7 @@ int main(void)
     cmocka_unit_test(exmodes_in_both_forms),
     cmocka_unit_test(params_line_up),
     cmocka_unit_test(relay_parses_like_the_burst),
+    cmocka_unit_test(case_only_difference_settles_alike),
     cmocka_unit_test(minus_r_wipes_the_store_and_clears_memory),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
