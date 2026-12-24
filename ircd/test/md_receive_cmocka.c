@@ -234,9 +234,10 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
 struct Client *GlobalClientList;
 struct Client *LocalClientArray[MAXCONNECTIONS];
 int HighestFd = -1;
+static struct Membership *their_member;   /* the other client's */
 struct Membership *find_member_link(struct Channel *chptr,
                                     const struct Client *cptr)
-{ (void)chptr; (void)cptr; return NULL; }
+{ (void)chptr; (void)cptr; return their_member; }
 struct Membership *find_channel_member(struct Client *cptr,
                                        struct Channel *chptr)
 { (void)cptr; (void)chptr; return NULL; }
@@ -404,6 +405,32 @@ static void a_row_with_no_successor_is_dropped(void **state)
   assert_int_equal(relays, 1);
 }
 
+/** A user's key is told to those who see it in a channel: not of a member
+ * whose join is not shown yet (+D), nor from or to one who was kicked. */
+static void a_hidden_member_shares_no_channel(void **state)
+{
+  static struct Client viewer;
+  static struct User viewer_user;
+  struct Membership mine, theirs;
+
+  (void)state;
+  memset(&mine, 0, sizeof(mine));
+  memset(&theirs, 0, sizeof(theirs));
+  cli_user(&viewer) = &viewer_user;
+  viewer_user.channel = &mine;
+  assert_false(shares_channel(&viewer, &origin));
+  their_member = &theirs;
+  assert_true(shares_channel(&viewer, &origin));
+  theirs.status = CHFL_DELAYED;
+  assert_false(shares_channel(&viewer, &origin));
+  theirs.status = CHFL_ZOMBIE;
+  assert_false(shares_channel(&viewer, &origin));
+  theirs.status = 0;
+  mine.status = CHFL_ZOMBIE;
+  assert_false(shares_channel(&viewer, &origin));
+  their_member = NULL;
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -411,6 +438,7 @@ int main(void)
     cmocka_unit_test_setup(a_channel_row_65s_ahead_is_taken_and_relayed, setup),
     cmocka_unit_test_setup(a_row_past_twice_the_bound_is_dropped, setup),
     cmocka_unit_test_setup(a_row_with_no_successor_is_dropped, setup),
+    cmocka_unit_test(a_hidden_member_shares_no_channel),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
