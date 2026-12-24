@@ -3883,23 +3883,20 @@ static void n_hiding_never_takes_the_ip_for_an_argument(void **s)
   assert_null(h.cloakip);
 }
 
-/* bounce_activity_emit_due(forced, readers, now, emitted, quiet): is a
+/* bounce_activity_emit_due(forced, now, emitted, quiet): is a
  * connection's activity sent (BX U la=)?  Forced: always (a promotion's
  * restatement, a device's attach, a withheld connect's comeback).  Else
- * once per quiet period, and only when some other server reads it. */
+ * once per quiet period. */
 static void activity_emit_due_rule(void **s)
 {
   (void)s;
   /* Forced, whatever the rest. */
-  assert_int_equal(bounce_activity_emit_due(1, 0, 5000, 4999, 300), 1);
-  assert_int_equal(bounce_activity_emit_due(1, 1, 5000, 4999, 300), 1);
-  assert_int_equal(bounce_activity_emit_due(1, 0, 5000, 0, 300), 1);
-  /* Today's rule: one quiet period since the last line. */
-  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 4701, 300), 0);
-  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 4700, 300), 1);
-  assert_int_equal(bounce_activity_emit_due(0, 1, 5000, 0, 300), 1);
-  /* Nobody else reads it (a primary with no device). */
-  assert_int_equal(bounce_activity_emit_due(0, 0, 5000, 0, 300), 0);
+  assert_int_equal(bounce_activity_emit_due(1, 5000, 4999, 300), 1);
+  assert_int_equal(bounce_activity_emit_due(1, 5000, 0, 300), 1);
+  /* One quiet period since the last line. */
+  assert_int_equal(bounce_activity_emit_due(0, 5000, 4701, 300), 0);
+  assert_int_equal(bounce_activity_emit_due(0, 5000, 4700, 300), 1);
+  assert_int_equal(bounce_activity_emit_due(0, 5000, 0, 300), 1);
 }
 
 /* bounce_install_last_active(ours, session_la, device_la, now): the

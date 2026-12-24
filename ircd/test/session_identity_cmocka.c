@@ -2047,6 +2047,54 @@ static void a_devices_first_message_after_its_attach_is_told(void **state)
   assert_int_equal(nlines, 0);
 }
 
+/** A session with one connection tells the other servers of its activity
+ * too, once per quiet period: their last_present reads it. */
+static void a_lone_primarys_activity_is_told_once_per_quiet_period(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  char la[96];
+  int round;
+
+  assert_int_equal(s->hs_alias_count, 0);
+  for (round = 0; round < 2; round++) {
+    CurrentTime += BOUNCE_ACTIVITY_QUIET;
+    ircd_snprintf(0, la, sizeof(la), "v3 BX U %s :la=%lu", numeric_of(dave),
+                  (unsigned long)CurrentTime);
+    nlines = 0;
+    bounce_record_activity(dave);
+    assert_int_equal(line_count(la), 1);
+    assert_int_equal(nlines, 1);
+
+    CurrentTime += BOUNCE_ACTIVITY_QUIET - 1;
+    nlines = 0;
+    bounce_record_activity(dave);
+    assert_int_equal(nlines, 0);
+  }
+}
+
+/** A device that leaves does not move the session's own clock: replay for
+ * the next connection starts there, and what came before the device last
+ * spoke may have reached no other one. */
+static void a_device_that_leaves_does_not_move_the_replay_start(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *device = local_user("dave", 5, "xavier");
+  time_t before = s->hs_last_active;
+
+  (void)state;
+  make_device(s, device, dave);
+  CurrentTime += 100;
+  bounce_record_activity(device);
+  assert_int_equal(bounce_session_last_active(s), CurrentTime);
+
+  bounce_alias_untrack(device);
+
+  assert_int_equal(s->hs_alias_count, 0);
+  assert_int_equal(s->hs_last_active, before);
+}
+
 /** The same where the session's primary is another server's user: the
  * device's own server counts the connection on its copy and says so, and
  * it says so before the BX C -- the primary's server may hand the device
@@ -7191,6 +7239,8 @@ int main(void)
     T(a_dropped_grant_dated_after_the_taking_stays_dropped),
     T(a_device_attach_counts_toward_the_hold),
     T(a_devices_first_message_after_its_attach_is_told),
+    T(a_device_that_leaves_does_not_move_the_replay_start),
+    T(a_lone_primarys_activity_is_told_once_per_quiet_period),
     T(a_device_attach_elsewhere_counts_and_tells_the_holder),
     T(the_connection_count_only_grows),
     T(a_fresh_copy_counts_the_connection_that_made_the_session),
