@@ -512,17 +512,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
      * channels, no chathistory store.  Just channel + nick-hash + numeric
      * + client-list removal.  S2S broadcast is via BX H (instead of Q),
      * dispatched from exit_client below — see the IsBouncerHold check
-     * there mirroring the IsBouncerAlias one. */
-    if (IsBouncerHold(bcptr)) {
-      /* Invariant #12: a network KILL of a held ghost ends its session
-       * (do_kill() did already, for one of ours KILLed by one of ours).
-       * The bouncer's own ghost exits carry no FLAG_KILLED and leave the
-       * record to their callers. */
-      if (HasFlag(bcptr, FLAG_KILLED)) {
-        struct BouncerSession *bsess = bounce_get_session(bcptr);
-        if (bsess && bsess->hs_client == bcptr)
-          bounce_kill_session(bsess, comment);
-      }
+     * there mirroring the IsBouncerAlias one.
+     * One KILLed leaves as any user does, below: the channels see its
+     * QUIT, and its session ends (invariant #12). */
+    if (IsBouncerHold(bcptr) && !HasFlag(bcptr, FLAG_KILLED)) {
       /* Its counts, as the normal branch releases them: a held ghost is a
        * client of ours (the hold flag is ours alone, and a rebind to
        * another server's client clears it), but another server's client

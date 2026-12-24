@@ -188,6 +188,7 @@ static int do_kill(struct Client* cptr, struct Client* sptr,
     struct BouncerSession *bsess = bounce_get_session(victim);
     if (bsess && bsess->hs_client == victim)
       bounce_kill_session(bsess, msg);
+    ClearBouncerHold(victim);   /* a held ghost leaves with its QUIT */
   }
 
   ircd_snprintf(0, comment, sizeof(comment), "Killed (%s %s)",
