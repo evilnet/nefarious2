@@ -19166,9 +19166,15 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
   if (MyUser(target)) {
     del_list_watch(target);
     /* Its catch-up goes with it, as on exit_client's path (s_misc.c),
-     * which this one does not take. */
+     * which this one does not take; so do the history answers still out
+     * for its numeric. */
     replay_forget(target);
+    chathistory_forget_client(target);
   }
+  /* So does a multiline batch from another server that it is sending. */
+  s2s_multiline_cleanup_sender(target);
+  /* Settle a decline still pending before its numeric goes. */
+  bounce_relay_kept_left(target);
   if (MyConnect(target)) {
     /* A device of ours whose session ended elsewhere: its socket is told
      * why before it closes, as exit_client() tells every local client.
