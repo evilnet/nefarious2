@@ -6490,6 +6490,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
 /** How rdx_retry_arm picks the interval (see there). */
 enum { RDX_ARM_BACKOFF, RDX_ARM_SOON, RDX_ARM_SLOT };
 static void rdx_retry_arm(int idx, int how, const char *why);
+static int rdx_retry_at_cap(int idx);
 
 /* A CH D row -> a REDACT HistoryMessage on the request (target carried). */
 static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
@@ -6556,10 +6557,12 @@ static void complete_redact_catchup(struct FedRequest *req)
   struct RdxCatchup *rc = (struct RdxCatchup *)req->cb_data;
   struct HistoryMessage *m;
   int applied = 0, repeats = 0, tombstones = 0, pskipped = 0, unread = 0, gone = 0;
+  int malformed = 0;
   uint64_t wm = 0;
   enum rdx_wm wd;
   char gonebuf[48] = "";
   char pbuf[32] = "";
+  char badbuf[32] = "";
   char why[96];
 
   for (m = req->leg.msgs; m; m = m->next) {
@@ -6568,8 +6571,10 @@ static void complete_redact_catchup(struct FedRequest *req)
     const char *sp = strchr(m->content, ' ');
     const char *reason = NULL;
     size_t pl = sp ? (size_t)(sp - m->content) : strlen(m->content);
-    if (pl == 0 || pl >= sizeof parent)
+    if (pl == 0 || pl >= sizeof parent) {
+      malformed++;   /* names no message */
       continue;
+    }
     memcpy(parent, m->content, pl);
     parent[pl] = '\0';
     if (sp) {
@@ -6625,9 +6630,14 @@ static void complete_redact_catchup(struct FedRequest *req)
     ircd_snprintf(0, gonebuf, sizeof gonebuf, ", %d for a channel not here", gone);
   if (pskipped)
     ircd_snprintf(0, pbuf, sizeof pbuf, ", %d +P skipped", pskipped);
-  log_write(LS_SYSTEM, L_NOTICE, 0,
-            "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s; %s",
-            rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, why);
+  if (malformed)
+    ircd_snprintf(0, badbuf, sizeof badbuf, ", %d malformed", malformed);
+  /* The same failure every RDX_RETRY_MAX_S is not news (rdx_retry_arm). */
+  log_write(LS_SYSTEM,
+            wd == RDX_WM_KEEP && !applied && !tombstones
+              && rdx_retry_at_cap(base64toint(rc->store_yxx)) ? L_DEBUG : L_NOTICE, 0,
+            "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s%s; %s",
+            rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, badbuf, why);
 
   /* The store left while this was out: its return started a catch-up of
    * its own, which owns the next round and any retry. */
@@ -6823,6 +6833,13 @@ static struct Client *rdx_store_up(int idx)
   return server;
 }
 
+/** Whether store @a idx's failures already wait the longest interval. */
+static int rdx_retry_at_cap(int idx)
+{
+  return idx >= 0 && idx < MAX_AD_SERVERS && rdx_retry[idx]
+         && rdx_retry[idx]->delay == RDX_RETRY_MAX_S;
+}
+
 static void rdx_retry_cb(struct Event *ev)
 {
   struct RdxRetry *rr = (struct RdxRetry *)t_data(ev_timer(ev));
@@ -6836,7 +6853,7 @@ static void rdx_retry_cb(struct Event *ev)
     rr->armed = 0;
     if (rr->gone || !(server = rdx_store_up(rr->idx)))
       break;   /* gone, or not back yet: its next advertisement kicks */
-    log_write(LS_SYSTEM, L_NOTICE, 0,
+    log_write(LS_SYSTEM, rr->wait == RDX_RETRY_MAX_S ? L_DEBUG : L_NOTICE, 0,
               "REDACT catch-up from %s: asking again (after %d s)",
               cli_name(server), rr->wait);
     rr->in_cb = 1;
@@ -6860,10 +6877,13 @@ static void rdx_retry_cb(struct Event *ev)
  * was free for it: at the first interval, the backoff left as it is (a
  * miss is no failure of the store, however many follow one another).
  * One retry at a time per store; nothing when it is not linked (its next
- * advertisement kicks).  @a why is logged. */
+ * advertisement kicks).  @a why is logged: a store that keeps failing is
+ * reported up to its first wait of RDX_RETRY_MAX_S, and then at L_DEBUG
+ * until a round of it completes. */
 static void rdx_retry_arm(int idx, int how, const char *why)
 {
   struct RdxRetry *rr;
+  int again = how == RDX_ARM_BACKOFF && rdx_retry_at_cap(idx);
   struct Client *server = rdx_store_up(idx);
 
   if (!server)
@@ -6887,7 +6907,7 @@ static void rdx_retry_arm(int idx, int how, const char *why)
   else
     timer_add(timer_init(&rr->timer), rdx_retry_cb, (void *)rr, TT_RELATIVE, rr->wait);
   rr->armed = 1;
-  log_write(LS_SYSTEM, L_NOTICE, 0,
+  log_write(LS_SYSTEM, again ? L_DEBUG : L_NOTICE, 0,
             "REDACT catch-up from %s: %s; asking again in %d s while it stays linked",
             cli_name(server), why, rr->wait);
 }

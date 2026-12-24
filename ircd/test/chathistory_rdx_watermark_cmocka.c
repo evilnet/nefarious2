@@ -105,10 +105,19 @@ int feature_bool(enum Feature feat) { return feat == FEAT_CHATHISTORY_FEDERATION
 int feature_int(enum Feature feat) { (void)feat; return 30; }
 int history_is_available(void) { return 1; }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
+/** Lines logged above L_DEBUG, and the last line of either kind. */
+static int told;
+static char last_log[512];
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  (void)subsys; (void)severity; (void)flags; (void)fmt;
+  va_list vl;
+
+  (void)subsys; (void)flags;
+  va_start(vl, fmt);
+  vsnprintf(last_log, sizeof last_log, fmt, vl);
+  va_end(vl);
+  told += severity != L_DEBUG;
 }
 
 /* The timers are never run: a case drives the round it wants by hand.
@@ -759,9 +768,57 @@ static void a_failing_store_still_backs_off_across_a_slot_miss(void **state)
   assert_int_equal(retry_armed_for, 4 * RDX_RETRY_FIRST_S);
 }
 
+/** A store whose round fails every time is reported up to the first wait of
+ * the longest interval, then no more while it goes on failing the same way;
+ * a round that completes is reported again. */
+static void a_store_that_keeps_failing_is_reported_until_the_longest_wait(void **state)
+{
+  int idx = (int)base64toint("BB"), n = 0, before;
+
+  (void)state;
+  advertise(&store_b, 1);
+  while (retry_armed_for != RDX_RETRY_MAX_S) {
+    assert_true(n < MAX_ASKS - 3);
+    before = told;
+    request_of(n)->cut = 1;
+    answer(n++, 0, 0);
+    assert_int_equal(told, before + 2);         /* the round, the retry */
+    retry_expires(idx);
+  }
+
+  before = told;
+  request_of(n)->cut = 1;                       /* and again, 10 min on */
+  answer(n++, 0, 0);
+  assert_int_equal(retry_armed_for, RDX_RETRY_MAX_S);
+  retry_expires(idx);
+  assert_int_equal(told, before);
+
+  answer(n, 0, 0);                              /* it completes */
+  assert_int_equal(told, before + 1);
+}
+
+/** A row that names no message is not applied; the round's line says so. */
+static void a_malformed_row_is_counted(void **state)
+{
+  static struct HistoryMessage row;             /* no parent msgid */
+  struct FedRequest *req;
+
+  (void)state;
+  strcpy(row.target, "#c");
+  advertise(&store_b, 1);
+  req = request_of(0);
+  req->leg.msgs = &row;
+  complete_redact_catchup(req);
+  req->leg.msgs = NULL;
+  assert_non_null(strstr(last_log, ", 1 malformed; "));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(a_store_that_keeps_failing_is_reported_until_the_longest_wait,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_malformed_row_is_counted, setup, teardown),
     cmocka_unit_test_setup_teardown(each_store_is_asked_from_its_own_mark,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_continuing_round_and_the_retry_stay_with_their_store,
