@@ -716,6 +716,10 @@ extern int can_view_channel_metadata(struct Client *viewer,
  * a zombie, who is chanop or halfop (oplevels are not taken into
  * account).  A client with no User (a server port's) views no private
  * entry.
+ * A subscription is narrower: what is sent for one, a notification or the
+ * answer to a SYNC, takes a user's private entry to its owner's own
+ * connections only, not to opers (metadata_notify_subscribers(),
+ * m_metadata.c sync_user_entry_sent()).
  * @param[in] viewer Client the entry would be sent to.
  * @param[in] owner Client the entry belongs to (NULL for a channel's).
  * @param[in] chptr Channel the entry belongs to (NULL for a user's).
