@@ -526,7 +526,8 @@ y.tab.c: ircd_parser.y
 	${YACC} -d ${srcdir}/ircd_parser.y
 
 y.tab.h: y.tab.c
-	@test -f $@ || { rm -f y.tab.c; ${MAKE} y.tab.c; }
+	@test -f $@ || ${YACC} -d ${srcdir}/ircd_parser.y
+y.tab.o: y.tab.h
 
 umkpasswd: ${UMKPASSWD_OBJS}
 	${CC} ${LDFLAGS} ${UMKPASSWD_OBJS} ${LIBS} -o $@
