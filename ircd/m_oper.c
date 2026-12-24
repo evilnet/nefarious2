@@ -531,13 +531,15 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
     struct Client *face = sptr;
 
     /* Everyone else sees a device as its primary: the new host is the
-     * primary's, and the session's devices follow it. */
+     * primary's, and the session's devices follow it.  A local grant (+O)
+     * is known here alone: another server's user keeps its host. */
     if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
       face = cli_user(sptr)->alias_primary;
-    hide_hostmask(face);
-    if (strcmp(cli_user(sptr)->host, cli_user(face)->host)) {
+    if (MyConnect(face) || IsOper(sptr)) {
+      hide_hostmask(face);
+      if (strcmp(cli_user(sptr)->host, cli_user(face)->host))
+        send_reply(sptr, RPL_HOSTHIDDEN, cli_user(face)->host, " hidden");
       bounce_emit_alias_update(face, "host", cli_user(face)->host);
-      send_reply(sptr, RPL_HOSTHIDDEN, cli_user(face)->host, " hidden");
     }
   }
 
