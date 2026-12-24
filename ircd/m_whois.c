@@ -509,8 +509,12 @@ int m_whois(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       {
         if (!FindUser(parv[2]))
         {
+          int lb = labeled_batch_start(sptr);
+
           send_reply(sptr, ERR_NOSUCHNICK, parv[2]);
           send_reply(sptr, RPL_ENDOFWHOIS, parv[2]);
+          if (lb)
+            labeled_batch_end(sptr);
           return 0;
         }
         parv[1] = parv[2];
