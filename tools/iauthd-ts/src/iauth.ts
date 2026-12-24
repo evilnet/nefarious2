@@ -322,6 +322,7 @@ export class IAuthDaemon {
           const { config, configLines } = readConfigFile(this.configPath);
           this.config = config;
           this.configLines = configLines;
+          this.send(`O ${this.config.policy}`);
           // Reinitialize auth providers
           if (this.authManager) {
             this.authManager.reload().catch(err => {

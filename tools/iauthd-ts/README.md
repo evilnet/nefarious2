@@ -122,7 +122,9 @@ writes to its IAuth log.
 ```
 #IAUTH POLICY RTAWUwFr
 ```
-Sets the IAuth policy flags. See `doc/readme.iauth` for details.
+Sets the IAuth policy flags. See `doc/readme.iauth` for details. The server
+is told again on a rehash. Reloading on a rehash needs `e` among them: a
+server that was not asked for events does not say that it was rehashed.
 
 #### DNSTIMEOUT
 ```
@@ -132,6 +134,10 @@ Seconds to wait for DNSBL lookups. Default: 5. A list that has not answered
 by then (or whose lookup fails: SERVFAIL, REFUSED, server unreachable) counts
 as "not listed" for that client only; the failure is not cached, so the next
 connection from the address asks the list again.
+
+When the server looks up the same lists itself (its `NATIVE_DNSBL` feature),
+give this the value of the server's `DNSBL_TIMEOUT` (when that is not 0), so
+that both sides stop waiting for a list at the same time.
 
 #### CACHETIME
 ```
