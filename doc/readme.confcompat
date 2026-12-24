@@ -38,8 +38,9 @@ These four rules keep that file readable by all of them.
    file.  A newer build names each one ('<ircd path>: Unknown feature
    "<name>"'); an older one says nothing, and when the file has a features
    block the check prints a NOTE saying so.  For an older build check each
-   features line by hand against rule 2: an oper's GET <name> on a running server of each build answers
-   "<name> :No such feature" (numeric 493) when that build lacks it.
+   features line by hand against rule 2: an oper's GET <name> on a running
+   server of each build answers "<name> :No such feature" (numeric 493)
+   when that build lacks it.
 
 4. A line meant for fork servers that a legacy build cannot parse goes in
    each fork server's own config, not the shared file.
