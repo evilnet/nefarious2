@@ -104,6 +104,7 @@ static int setup(void **state)
   watched = NULL;
   watched_freed = 0;
   sockets_open = 0;
+  sockbufs_ok = 1;
   return 0;
 }
 
