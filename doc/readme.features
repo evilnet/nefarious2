@@ -1986,11 +1986,12 @@ say) can be matched by account name only.  So when a name is used again
 after its Keycloak user was deleted, a late event about the old user also
 takes a connection of the new user that carries no id.
 
-A server that links is sent the events it missed.  A disable that a later
-enable of the same user took back is not applied then, only the cached
-logins are dropped; but the two are known to be the same user only when
-both events carry the user's id, or neither does.  A disable known by name
-alone, followed by an enable that carries the id, is applied.
+A server that links is sent the events it missed, as far as the other side
+still keeps them.  A disable that a later enable of the same user took back
+is not applied then, only the cached logins are dropped; but the two are
+known to be the same user only when both events carry the user's id, or
+neither does.  A disable known by name alone, followed by an enable that
+carries the id, is applied.
 
 KEYCLOAK_ALLOWED_CLIENTS
   * Type: string
