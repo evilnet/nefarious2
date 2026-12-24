@@ -175,9 +175,9 @@ struct md_prereg_ops {
  * decision did), is refused as MD_PREREG_ERROR; nothing is told or sent.
  * A CLEAR voids every note before it (only the last CLEAR counts) and
  * becomes a delete, under its own stamp, of each key ops->clear_keys
- * names -- each through the same decision, so a row written after the
- * CLEAR stands.  A row stamped later than @a now is one from a peer whose
- * clock runs fast: the write is stamped past it, and wins.
+ * names -- each through the same decision.  A row written after the CLEAR
+ * or the write stands, unless its stamp is later than @a now: a peer with
+ * a fast clock gave it, and the write is stamped past it, and wins.
  * @param[in] list The writes.
  * @param[in] user_keys The account's user-managed key count.
  * @param[in] max_keys The key cap of the holder the client registered as
