@@ -520,8 +520,12 @@ chattr.tab.c: table_gen
 lex.yy.c: ircd_lexer.l y.tab.h
 	${LEX} ${srcdir}/ircd_lexer.l
 
-y.tab.c y.tab.h: ircd_parser.y
+# One run writes both files: a rule naming both runs once for each in a
+# parallel make, and the second run rewrites what is being compiled.
+y.tab.c: ircd_parser.y
 	${YACC} -d ${srcdir}/ircd_parser.y
+
+y.tab.h: y.tab.c ;
 
 umkpasswd: ${UMKPASSWD_OBJS}
 	${CC} ${LDFLAGS} ${UMKPASSWD_OBJS} ${LIBS} -o $@
