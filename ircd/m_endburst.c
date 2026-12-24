@@ -263,11 +263,11 @@ int ms_end_of_burst(struct Client* cptr, struct Client* sptr, int parc, char* pa
     /* Its burst is over: no channel row of it is a TS loser's now. */
     metadata_burst_mark(cptr, NULL, 0);
 
-    /* W3 Task 16 (fix rounds 2 and 4): the holder's away barrier -- a
+    /* W3 Task 16 (fix rounds 2 and 4): the link's away barrier -- a
      * PING behind our burst, now that the link's end of burst has come and
      * our own burst to it is fully out (a gated link: at its release).  At
      * its PONG, after every line the link made reading our burst, the
-     * holder restates the sessions' away decisions to it. */
+     * session decisions kept here are restated to it. */
     if (!was_gated)
       bounce_away_restate_to(sptr);
 

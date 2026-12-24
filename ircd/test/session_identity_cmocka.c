@@ -6711,6 +6711,7 @@ static void a_declined_client_is_ended_only_until_its_server_answered_our_burst(
 static void another_servers_session_away_is_restated_to_a_new_link(void **state)
 {
   struct two_copies w;
+  struct BouncerSession *other;
   char token[BOUNCE_AWAY_BARRIER_TOKENLEN];
 
   (void)state;
@@ -6724,6 +6725,14 @@ static void another_servers_session_away_is_restated_to_a_new_link(void **state)
   assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
   assert_int_equal(line_count("one:third.test A :gone fishing"), 1);
   assert_int_equal(nlines, 1);
+
+  /* A second record that names the same primary does not speak for it. */
+  other = replica_of(w.old, "AZOTHERRECORD");
+  bounce_away_restate_to(w.third);
+  nlines = 0;
+  assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+  assert_int_equal(nlines, 1);
+  other->hs_client = NULL;
 
   w.record->hs_client = remote_user("dave", w.third, "AEAAC", "xavier");
   bounce_away_restate_to(w.third);
