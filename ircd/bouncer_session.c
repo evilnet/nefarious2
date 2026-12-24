@@ -4026,15 +4026,20 @@ void bounce_end_replaced_session(struct BouncerSession *session)
   exit_client(ghost, ghost, &me, why);
 }
 
-/** Take @a cptr, the connection being handled, off the roster of every
- * record that names @a s's primary when it is a device of ours there, so
- * that bounce_kill_session(@a s) does not exit it: it can be on another
- * of them than @a s, and follow another primary. */
+/** Take @a cptr, the connection being handled, off @a s's roster and that
+ * of every other record that names its primary, so that
+ * bounce_kill_session(@a s) does not exit it.  A record of another primary
+ * goes on and keeps it. */
 static void session_spare_device(struct BouncerSession *s, struct Client *cptr)
 {
-  if (cptr && MyConnect(cptr) && IsBouncerAlias(cptr)
-      && bounce_ends_with(s, cptr))
-    session_roster_leave(s, cptr);
+  struct AccountSessions *as = bounce_find_by_account(s->hs_account);
+  struct BouncerSession *o;
+
+  if (!cptr || !MyConnect(cptr) || !IsBouncerAlias(cptr))
+    return;
+  for (o = as ? as->as_sessions : NULL; o; o = o->hs_anext)
+    if (o == s || (s->hs_client && o->hs_client == s->hs_client))
+      session_roster_drop(o, cptr, 0);
 }
 
 /** See include/bouncer_session.h. */

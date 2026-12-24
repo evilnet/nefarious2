@@ -5253,22 +5253,27 @@ static void a_kill_ends_every_record_of_its_primary(void **state)
 
 /** The device that asks for the end is its command's to exit, also when it
  * is on another record of the primary than the one it names, and follows
- * another primary. */
+ * another primary, whose session goes on with it. */
 static void a_reset_spares_its_caller_on_every_record(void **state)
 {
   struct Client *dave = local_user("dave", 4, "xavier");
   struct BouncerSession *first = session_of(dave);
   struct BouncerSession *second = replica_of(dave, "AZOTHERRECORD");
   struct Client *caller = local_user("dave", 5, "xavier");
+  struct Client *other;
+  struct BouncerSession *goes_on;
 
   (void)state;
   make_device(second, caller, dave);
-  cli_user(caller)->alias_primary = local_user("dave_", 6, "xavier");
+  other = local_user("dave_", 6, "xavier");
+  goes_on = session_of(other);
+  make_device(goes_on, caller, other);
   assert_true(bounce_ends_with(first, caller));
 
   bounce_member_end(first, caller, caller, BOUNCE_MEMBER_END_RESET, "reset");
 
-  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_true(session_roster_has(goes_on, caller));
   assert_int_equal(was_exited(caller), 0);
   assert_int_equal(was_exited(dave), 1);
 }
