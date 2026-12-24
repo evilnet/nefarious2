@@ -750,12 +750,14 @@ static int
 proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
 {
   char hostbuf[HOSTLEN + 100]; /* working buffer */
+  unsigned char name[NS_MAXCDNAME];
   unsigned char *current;      /* current position in buf */
   int type;                    /* answer type */
   int n;                       /* temp count */
   int rd_length;
 
   current = (unsigned char *)buf + sizeof(HEADER);
+  request->naddrs = 0;   /* none of a reply refused before this one */
 
   for (; header->qdcount > 0; --header->qdcount)
   {
@@ -772,8 +774,9 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
   {
     header->ancount--;
 
-    n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
-        hostbuf, sizeof(hostbuf));
+    /* The name it answers for is not looked at, but it must be one. */
+    n = irc_ns_name_unpack((unsigned char *)buf, (unsigned char *)eob,
+        current, name, sizeof(name));
 
     if (n < 0)
     {
@@ -782,15 +785,6 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
        */
       return(0);
     }
-    else if (n == 0)
-    {
-      /*
-       * no more answers left
-       */
-      return(0);
-    }
-
-    hostbuf[HOSTLEN] = '\0';
 
     /* With Address arithmetic you have to be very anal
      * this code was not working on alpha due to that
@@ -810,6 +804,9 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
 
     rd_length = irc_ns_get16(current);
     current += RDLENGTH_SIZE;
+
+    if (rd_length > (unsigned char *)eob - current)
+      return(0);   /* cut off */
 
     /*
      * Wait to set request->type until we verify this structure
