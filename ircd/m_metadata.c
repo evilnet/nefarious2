@@ -1858,7 +1858,8 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
 
     /* Sync metadata for the users in the channel NAMES would show the
      * requester (do_names()): a non-member is not told of an invisible
-     * (+i) member, nobody of a zombie but itself, and a bouncer device's
+     * (+i) member, nobody of a zombie or a member not shown yet (+D) but
+     * itself, and a bouncer device's
      * (alias) membership is passed over -- it carries its primary's nick,
      * whose own membership says it once. */
     is_member = cli_user(sptr) && find_member_link(target_channel, sptr) != NULL;
@@ -1868,7 +1869,8 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
         continue;
       if (member_client && IsUser(member_client)
           && (member_client == sptr
-              || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)))) {
+              || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)
+                  && !IsDelayedJoin(member)))) {
         count += sync_target_metadata(sptr, cli_name(member_client),
                                        member_client, NULL, 0);
       }
