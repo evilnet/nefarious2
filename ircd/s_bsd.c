@@ -1655,9 +1655,9 @@ static int input_awaits_answer(struct Client *cptr)
   return IsOperPending(cptr) || IsSetHostPending(cptr);
 }
 
-/** The off-thread answer @a cptr's input waited for has been sent
- * (input_awaits_answer()): its queued lines are parsed at the event
- * loop's next timer pass -- never here, inside the answer's callback.
+/** What @a cptr's input waited for is done (an off-thread answer has been
+ * sent, input_awaits_answer(); a revive moved the socket): its queued lines
+ * are parsed from a timer -- never here, inside the answer's callback.
  * @param[in] cptr A local client. */
 void client_input_resume(struct Client *cptr)
 {
