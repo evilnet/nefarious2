@@ -3734,12 +3734,20 @@ modebuf_flush_int(struct ModeBuf *mbuf, int all)
        * If HACK2 was set, we're bouncing; we send the MODE back to
        * the connection we got it from with the senses reversed and
        * the proper TS; origin is us
+       *
+       * A link whose burst is still held back gets no TS: it has not had
+       * our BURST of the channel, and with our older TS taken from this
+       * line that BURST would merge with its modes, not replace them.
        */
-      sendcmdto_one(&me, CMD_MODE, mbuf->mb_connect, "%H %s%s%s%s%s%s %Tu",
+      char ts[32] = "";
+
+      if (!IsBurstGated(mbuf->mb_connect))
+        ircd_snprintf(0, ts, sizeof(ts), " %Tu", mbuf->mb_channel->creationtime);
+      sendcmdto_one(&me, CMD_MODE, mbuf->mb_connect, "%H %s%s%s%s%s%s%s",
 		    mbuf->mb_channel, addbuf_i ? "-" : "", addbuf,
 		    rembuf_i ? "+" : "", rembuf,
                     IsOpLevels(mbuf->mb_connect) ? addstr : addstro,
-                    remstr, mbuf->mb_channel->creationtime);
+                    remstr, ts);
     } else {
       /*
        * We're propagating a normal (or HACK3 or HACK4) MODE command

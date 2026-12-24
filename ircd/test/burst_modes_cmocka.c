@@ -82,8 +82,16 @@ int protocol_violation(struct Client *cptr, const char *pattern, ...)
   fail_msg("protocol violation: %s", pattern);
   return 0;
 }
+static char sent_one[BUFSIZE];   /**< the last line to one server */
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
-                   struct Client *to, const char *pattern, ...) {}
+                   struct Client *to, const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(to, sent_one, sizeof(sent_one), pattern, vl);
+  va_end(vl);
+}
 void sendcmdto_flag_serv_butone(struct Client *from, const char *cmd,
                                 const char *tok, struct Client *one,
                                 int require, int forbid,
@@ -396,11 +404,36 @@ static void minus_r_wipes_the_store_and_clears_memory(void **state)
   free(ch);
 }
 
+/** A refused mode change goes back with our channel timestamp, except to a
+ * link whose burst is still held back: it takes that from our BURST, which
+ * replaces its modes only while its own timestamp is the newer. */
+static void a_bounce_ahead_of_our_burst_has_no_timestamp(void **state)
+{
+  struct Channel *ch = chan_new("#bounce");
+  struct ModeBuf mbuf;
+  int gated;
+
+  (void)state;
+  peer_init();
+  for (gated = 0; gated < 2; gated++) {
+    if (gated)
+      SetBurstGated(&peer);
+    modebuf_init(&mbuf, &peer, &peer, ch,
+                 MODEBUF_DEST_SERVER | MODEBUF_DEST_BOUNCE);
+    modebuf_mode(&mbuf, MODE_ADD | MODE_MODERATED);
+    modebuf_flush(&mbuf);
+    assert_string_equal(sent_one, gated ? "#bounce -m" : "#bounce -m 1700000000");
+  }
+  ClearBurstGated(&peer);
+  free(ch);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(exmodes_in_both_forms),
     cmocka_unit_test(params_line_up),
+    cmocka_unit_test(a_bounce_ahead_of_our_burst_has_no_timestamp),
     cmocka_unit_test(relay_parses_like_the_burst),
     cmocka_unit_test(minus_r_wipes_the_store_and_clears_memory),
   };
