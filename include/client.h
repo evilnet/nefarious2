@@ -91,42 +91,8 @@ struct SASLSession;
  * source file, or in the source file itself (when only used in that file).
  */
 
-/** Single element in a flag bitset array. */
-typedef unsigned long flagpage_t;
-
-/** Number of bits in a flagpage_t. */
-#ifndef FLAGSET_NBITS
-#define FLAGSET_NBITS (8 * sizeof(flagpage_t))
-#endif
-/** Element number for flag \a flag. */
-#ifndef FLAGSET_INDEX
-#define FLAGSET_INDEX(flag) ((flag) / FLAGSET_NBITS)
-#endif
-/** Element bit for flag \a flag. */
-#ifndef FLAGSET_MASK
-#define FLAGSET_MASK(flag) (1ul<<((flag) % FLAGSET_NBITS))
-#endif
-
-/** Declare a flagset structure of a particular size. */
-#ifndef DECLARE_FLAGSET
-#define DECLARE_FLAGSET(name,max) \
-  struct name \
-  { \
-    unsigned long bits[((max + FLAGSET_NBITS - 1) / FLAGSET_NBITS)]; \
-  }
-#endif
-
-/** Test whether a flag is set in a flagset. */
-#ifndef FlagHas
-#define FlagHas(set,flag) ((set)->bits[FLAGSET_INDEX(flag)] & FLAGSET_MASK(flag))
-#endif
-/** Set a flag in a flagset. */
-#ifndef FlagSet
-#define FlagSet(set,flag) ((set)->bits[FLAGSET_INDEX(flag)] |= FLAGSET_MASK(flag))
-#endif
-/** Clear a flag in a flagset. */
-#ifndef FlagClr
-#define FlagClr(set,flag) ((set)->bits[FLAGSET_INDEX(flag)] &= ~FLAGSET_MASK(flag))
+#ifndef INCLUDED_flagset_h
+#include "flagset.h"
 #endif
 
 /** String containing valid user modes, in no particular order. */
