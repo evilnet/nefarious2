@@ -509,11 +509,6 @@ static void test_connect_check_decides_the_connect(void **state)
         g_check_calls = 0;
         g_check_data = NULL;
         assert_int_equal(kc_http_request(&checked, ignore_response, NULL), 0);
-        if (g_check_calls == 0) {
-            close(pfd.fd);
-            print_message("  libcurl opened no socket in the first kick\n");
-            skip();
-        }
         assert_int_equal(g_check_calls, 1);
         assert_int_equal(g_check_family, AF_INET);
         assert_int_equal(ntohs(g_check_sin.sin_port), port);
