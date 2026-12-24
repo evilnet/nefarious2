@@ -4575,39 +4575,6 @@ void bounce_legacy_burst_gate_callback(struct Event *ev)
 /* Legacy-face records                                               */
 /* ---------------------------------------------------------------- */
 
-const char *bounce_session_legacy_face_for(struct BouncerSession *session,
-                                            const char *peer_yxx)
-{
-  int i;
-  if (!session || !peer_yxx || !*peer_yxx)
-    return NULL;
-  for (i = 0; i < session->hs_legacy_intro_count; i++) {
-    if (0 == strcmp(session->hs_legacy_intros[i].bli_peer, peer_yxx))
-      return session->hs_legacy_intros[i].bli_face;
-  }
-  return NULL;
-}
-
-const char *bounce_account_legacy_face_for(const char *account,
-                                            const char *peer_yxx)
-{
-  struct AccountSessions *as;
-  struct BouncerSession  *s;
-  const char             *face;
-
-  if (!account || !*account || !peer_yxx || !*peer_yxx)
-    return NULL;
-  as = bounce_find_by_account(account);
-  if (!as)
-    return NULL;
-  for (s = as->as_sessions; s; s = s->hs_anext) {
-    face = bounce_session_legacy_face_for(s, peer_yxx);
-    if (face)
-      return face;
-  }
-  return NULL;
-}
-
 void bounce_session_record_legacy_intro(struct BouncerSession *session,
                                          const char *peer_yxx,
                                          const char *face_yxx)
