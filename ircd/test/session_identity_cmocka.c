@@ -1512,6 +1512,32 @@ static void a_device_attach_adopts_only_a_confirmed_id(void **state)
   assert_int_equal(lines_with("kcid="), 0);
 }
 
+/** A device takes its primary's place in a channel the primary is hidden
+ * in (+D) as in any other: the BX C lists it, and the other servers file
+ * the device there whether or not it does. */
+static void a_device_attach_takes_a_channel_its_primary_is_hidden_in(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  static struct Channel chan;
+  static struct Membership hidden;
+
+  strcpy(chan.chname, "#d");
+  hidden.user = dave;
+  hidden.channel = &chan;
+  hidden.status = CHFL_DELAYED;
+  cli_user(dave)->channel = &hidden;
+  session_stubs_allow = 1;
+  stub_channels_given = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_int_equal(stub_channels_given, 1);
+  assert_int_equal(lines_with(":#d"), 1);
+  cli_user(dave)->channel = NULL;
+}
+
 /** An oper whose session began with a services login (no Keycloak id); a
  * device of theirs attaches by SASL on this, the other, server.  The
  * session takes the device's confirmed id and the network hears the id
@@ -7173,6 +7199,7 @@ int main(void)
     T(an_attach_adopts_only_a_confirmed_id),
     T(an_attach_adopts_a_confirmed_id),
     T(a_device_attach_adopts_only_a_confirmed_id),
+    T(a_device_attach_takes_a_channel_its_primary_is_hidden_in),
     T(a_device_attach_elsewhere_leaves_the_oper_an_oper),
     T(a_revive_adopts_only_a_confirmed_id),
     T(a_revive_adopts_a_confirmed_id),
