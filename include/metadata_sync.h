@@ -443,6 +443,9 @@ extern void mdsync_refused_pull_notice(struct Client *link);
  *            <n> (4 x <setting> <cap>, never under 80)", the setting being
  *            the target holder's METADATA_MAX_KEYS, _CHANNEL or _UNAUTH.
  */
+extern void mdsync_limit_notice(struct Client *link, const char *target,
+                                const char *key, const char *why);
+
 /** Log a "!sessid" row from @a link that this server could not apply:
  * the id names @a qualified clients with no account here (out of @a
  * total with that id), where exactly one is needed.  The usual cause is
@@ -455,8 +458,7 @@ extern void mdsync_session_miss_notice(struct Client *link,
                                        struct Client *sptr,
                                        const char *target, const char *key,
                                        size_t total, size_t qualified);
-extern void mdsync_limit_notice(struct Client *link, const char *target,
-                                const char *key, const char *why);
+
 /** A row from @a link that this server's store failed to take (the
  * merge's -1: a clock read or a write failed) is relayed unchanged, not
  * applied here: the servers behind this one judge it by their own

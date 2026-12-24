@@ -632,8 +632,8 @@ void mdsync_limit_notice(struct Client *link, const char *target,
   st->limit_notice_last = CurrentTime;
 
   sendto_opmask_butone(0, SNO_NETWORK,
-                       "METADATA from %C exceeds this server's METADATA "
-                       "limits (%s); a METADATA_MAX_KEYS* or "
+                       "METADATA from %C relayed, not applied here (%s); "
+                       "for a limit, a METADATA_MAX_KEYS* or "
                        "METADATA_MAX_VALUE_BYTES setting differs between "
                        "servers",
                        link, why);

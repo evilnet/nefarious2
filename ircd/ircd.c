@@ -832,19 +832,25 @@ void history_purge_restart_timer(void)
             TT_PERIODIC, history_purge_interval());
 }
 
+/** Seconds between metadata purges: METADATA_PURGE_FREQUENCY, at least
+ * 60. */
+static int metadata_purge_interval(void)
+{
+  int v = feature_int(FEAT_METADATA_PURGE_FREQUENCY);
+  if (v < 60)
+    v = 60;
+  return v;
+}
+
 /** Restart the metadata_purge_timer with the current FEAT_METADATA_PURGE_FREQUENCY.
  * No-op if the timer is not currently armed. */
 void metadata_purge_restart_timer(void)
 {
-  int interval;
   if (!t_active(&metadata_purge_timer))
     return;
-  interval = feature_int(FEAT_METADATA_PURGE_FREQUENCY);
-  if (interval < 60)
-    interval = 60;
   timer_del(&metadata_purge_timer);
   timer_add(timer_init(&metadata_purge_timer), metadata_purge_callback, 0,
-            TT_PERIODIC, interval);
+            TT_PERIODIC, metadata_purge_interval());
 }
 
 /** Periodic callback to purge expired metadata.
@@ -1232,7 +1238,7 @@ int main(int argc, char **argv) {
   timer_add(timer_init(&history_purge_timer), history_purge_callback, 0,
             TT_PERIODIC, history_purge_interval());
   timer_add(timer_init(&metadata_purge_timer), metadata_purge_callback, 0, TT_PERIODIC,
-            feature_int(FEAT_METADATA_PURGE_FREQUENCY)); /* Default: hourly */
+            metadata_purge_interval());
   /* 1-second tick to release expired legacy-peer burst gates per
    * design intent #135 + #254 (one face per session toward legacy). */
   timer_add(timer_init(&bouncer_gate_timer),
