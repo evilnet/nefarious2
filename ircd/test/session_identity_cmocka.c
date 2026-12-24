@@ -3621,7 +3621,6 @@ static void a_ghost_built_from_its_record_is_hidden_from_the_start(void **state)
 
   assert_non_null(ghost);
   assert_string_equal(cli_name(ghost), "dave");
-  assert_string_equal(cli_username(ghost), "dave");     /* a ban exception's */
   assert_ptr_equal(geoip_applied, ghost);               /* a K-line's country */
   assert_true(IsHiddenHost(ghost));
   assert_string_equal(cli_user(ghost)->realhost, "host.isp.test");
@@ -3632,12 +3631,6 @@ static void a_ghost_built_from_its_record_is_hidden_from_the_start(void **state)
   assert_memory_equal(&cloak_saw_ip, &restored_rec.bsr_ip,
                       sizeof(cloak_saw_ip));
   assert_string_equal(rule_saw_account, "xavier");
-
-  /* Without ident the live client had no name there. */
-  ircd_strncpy(restored_rec.bsr_username, "~dave", USERLEN + 1);
-  ghost = bounce_create_ghost(&restored_rec);
-  assert_string_equal(cli_user(ghost)->username, "~dave");
-  assert_string_equal(cli_username(ghost), "");
 }
 
 /** What @a s's record keeps after a write now. */

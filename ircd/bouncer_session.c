@@ -6378,10 +6378,6 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   /* Set identity from record */
   ircd_strncpy(cli_name(ghost), rec->bsr_nick, NICKLEN + 1);
   ircd_strncpy(user->username, rec->bsr_username, USERLEN + 1);
-  /* What ban exceptions match: the name ident gave, and none for a user
-   * without one, whose name starts with '~'. */
-  if (rec->bsr_username[0] != '~')
-    ircd_strncpy(cli_username(ghost), rec->bsr_username, USERLEN + 1);
   ircd_strncpy(user->realhost, rec->bsr_realhost, HOSTLEN + 1);
   ircd_strncpy(cli_info(ghost), rec->bsr_realname, REALLEN + 1);
 
