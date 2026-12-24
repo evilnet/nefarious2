@@ -1520,8 +1520,8 @@ int main(int argc, char **argv) {
    * from: later changes are told as the difference (sasl_mechs.c). */
   sasl_told_set_now();
 
-  server_boot_complete = 1;
   start_all_listeners();
+  server_boot_complete = 1;   /* last: a listener's error above is startup's */
 
   event_loop();
 
