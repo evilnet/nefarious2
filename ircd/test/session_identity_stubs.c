@@ -40,7 +40,6 @@ NEVER(away_send_to_servers)
 NEVER(batch_ref_make)
 NEVER(channel_recv_member_changed)
 NEVER(check_status_watch)
-NEVER(del_list_watch)
 NEVER(do_nick_name)
 NEVER(format_batch_open_tags_delivered)
 NEVER(free_link)
@@ -147,6 +146,11 @@ int add_user_to_channel(void)
   return 0;
 }
 ALLOWED(save_tunefile)
+ALLOWED(del_list_watch)
+/* What a client's end drops: whose, for the case that reads it. */
+void *stub_history_forgot, *stub_batches_dropped;
+void chathistory_forget_client(void *who) { stub_history_forgot = who; }
+void s2s_multiline_cleanup_sender(void *who) { stub_batches_dropped = who; }
 ALLOWED(user_set_away)
 ALLOWED(hAddClient)
 ALLOWED(client_set_privs)
@@ -190,7 +194,6 @@ QUIET(sendrawto_one)
 /* A revive: the socket and the queues that move from the new connection
  * to the ghost, and what the new connection leaves behind. */
 QUIET(replay_forget)
-QUIET(chathistory_forget_client)
 QUIET(fwd_label_cleanup)
 QUIET(multiline_discard_batch)
 QUIET(metadata_batch_discard)

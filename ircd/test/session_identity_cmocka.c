@@ -848,6 +848,7 @@ extern int stub_channels_given;
 /** The one membership find_member_link() finds, and whose. */
 extern void *stub_member_of;
 extern void *stub_member_found;
+extern void *stub_history_forgot, *stub_batches_dropped;
 
 static int world_setup(void **state)
 {
@@ -5651,6 +5652,28 @@ static void a_bx_x_of_a_live_client_hands_its_channels_over(void **state)
   assert_int_equal(stub_channels_given, 1);
 }
 
+/** A device of ours ended by its session's server (BX X) leaves nothing
+ * behind that names it: neither history answers still out nor a multiline
+ * batch it was sending. */
+static void a_device_ended_elsewhere_is_forgotten(void **state)
+{
+  struct Client *dave = remote_user("dave", far, "ACAAB", "xavier");
+  struct Client *phone = local_user("dave", 5, "xavier");
+  struct BouncerSession *s = replica_of(dave, "0193a5b7c2d17e4f8a6b3c");
+  char line[32];
+  (void)state;
+
+  make_device(s, phone, dave);
+  session_stubs_allow = 1;
+  stub_history_forgot = stub_batches_dropped = NULL;
+
+  ircd_snprintf(0, line, sizeof(line), "X %s", numeric_of(phone));
+  deliver_bx(far, "%s", line);
+
+  assert_ptr_equal(stub_history_forgot, phone);
+  assert_ptr_equal(stub_batches_dropped, phone);
+}
+
 /** The merging server states the session's figures under the successor
  * right behind its N, before the line that settles the pair: they are
  * this record's, which notes the successor, though its primary is still
@@ -7350,6 +7373,7 @@ int main(void)
     T(a_successor_stands_beside_the_client_it_follows),
     T(a_successor_pair_ends_with_either_client),
     T(a_bx_x_of_a_live_client_hands_its_channels_over),
+    T(a_device_ended_elsewhere_is_forgotten),
     T(figures_named_by_a_successor_are_its_records),
     T(the_merging_servers_bx_c_settles_the_pair),
     T(a_bx_c_convert_with_no_pair_retracts_the_face),
