@@ -563,8 +563,9 @@ timer_run(void)
 {
   struct Timer* ptr;
 
-  /* go through queue... */
-  while ((ptr = (struct Timer*)evInfo.gens.g_timer)) {
+  /* go through queue...  Not once server_die() cleared running: it has
+   * closed every descriptor. */
+  while (running && (ptr = (struct Timer*)evInfo.gens.g_timer)) {
     if (CurrentTime < ptr->t_expire)
       break; /* processed all pending timers */
 

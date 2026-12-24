@@ -429,10 +429,6 @@ engine_loop(struct Generators* gen)
       gen_ref_dec(sock); /* we're done with it */
     }
 
-    /* server_die() closed every descriptor and cleared running: no handler
-     * of the rest of this batch, and no timer, may run now. */
-    if (!running)
-      break;
     timer_run(); /* execute any pending timers */
   }
 }
