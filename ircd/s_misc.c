@@ -416,6 +416,7 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
    * (the matching '-' end token will never arrive; deferred entries
    * referencing a dead source can never replay correctly). */
   if (IsServer(bcptr)) {
+    send_netjoin_batch_end(bcptr);      /* open if it left in its burst */
     s2s_multiline_cleanup_link(bcptr);
     s2s_bxm_cleanup_link(bcptr);
     pending_bx_cleanup_link(bcptr);

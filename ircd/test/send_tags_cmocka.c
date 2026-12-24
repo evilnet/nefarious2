@@ -143,6 +143,7 @@ int feature_bool(enum Feature feat)
   case FEAT_CAP_account_tag:
   case FEAT_CAP_oper_tag:
   case FEAT_MSGID:
+  case FEAT_CAP_batch:
     return 1;
   case FEAT_OPERTAG_VALUE:
     return opertag_value;
@@ -581,6 +582,29 @@ static void test_away_star_sender_copy(void **state)
   }
 }
 
+struct Client *GlobalClientList;      /* no local clients: nothing is sent */
+unsigned int base64toint(const char *str) { (void)str; return 1; }
+
+/** The end of one server's netjoin batch leaves the batch another opened
+ * since as the one lines are tagged with. */
+static void test_netjoin_end_leaves_another_batch(void **state)
+{
+  static struct Client srv[2];
+  static struct Server serv[2];
+
+  (void)state;
+  cli_serv(&srv[0]) = &serv[0];
+  cli_serv(&srv[1]) = &serv[1];
+  send_netjoin_batch_start(&srv[0], NULL);
+  send_netjoin_batch_start(&srv[1], NULL);
+  send_netjoin_batch_end(&srv[0]);
+  assert_string_equal(serv[0].batch_id, "");
+  assert_string_equal(get_active_network_batch(), serv[1].batch_id);
+  assert_true(serv[1].batch_id[0]);
+  send_netjoin_batch_end(&srv[1]);
+  assert_string_equal(get_active_network_batch(), "");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -591,6 +615,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_session_form_no_channel, setup, teardown),
     cmocka_unit_test_setup_teardown(test_session_form_devices, setup, teardown),
     cmocka_unit_test_setup_teardown(test_away_star_sender_copy, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_netjoin_end_leaves_another_batch, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
