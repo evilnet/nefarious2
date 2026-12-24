@@ -243,6 +243,22 @@ static int set_listener_options(struct Listener *listener, int fd, int family)
   return 1;
 }
 
+/** Close the listening socket of \a listener for one address family, if
+ * it has one.
+ * @param[in,out] listener Listener to close a socket of.
+ * @param[in] family Socket address family.
+ */
+static void close_socket(struct Listener *listener, int family)
+{
+  int *fd = (family == AF_INET) ? &listener->fd_v4 : &listener->fd_v6;
+
+  if (*fd < 0)
+    return;
+  close(*fd);
+  socket_del((family == AF_INET) ? &listener->socket_v4 : &listener->socket_v6);
+  *fd = -1;
+}
+
 /** Open listening socket for \a listener.
  * @param[in,out] listener Listener to make a socket for.
  * @param[in] family Socket address family to use.
@@ -250,8 +266,18 @@ static int set_listener_options(struct Listener *listener, int fd, int family)
  */
 static int inetport(struct Listener* listener, int family)
 {
+  struct Listener *old;
   struct Socket *sock;
   int fd;
+
+  /* On REHASH, one that no Port block has named again (yet) still holds
+   * the port.  A socket on every address and one on a single address
+   * cannot listen side by side. */
+  for (old = ListenerPollList; old; old = old->next)
+    if (!listener_active(old) && old->addr.port == listener->addr.port
+        && (irc_in_addr_unspec(&old->addr.addr)
+            || irc_in_addr_unspec(&listener->addr.addr)))
+      close_socket(old, family);
 
   /*
    * At first, open a new socket
@@ -376,11 +402,8 @@ void add_listener(int port, const char* vhost_ip, const char* mask,
       listener->fd_v6 = fd;
       okay = 1;
     }
-  } else if (-1 < listener->fd_v6) {
-    close(listener->fd_v6);
-    socket_del(&listener->socket_v6);
-    listener->fd_v6 = -1;
-  }
+  } else
+    close_socket(listener, AF_INET6);
 #endif
 
   if (FlagHas(&listener->flags, LISTEN_IPV4)
@@ -392,11 +415,8 @@ void add_listener(int port, const char* vhost_ip, const char* mask,
       listener->fd_v4 = fd;
       okay = 1;
     }
-  } else if (-1 < listener->fd_v4) {
-    close(listener->fd_v4);
-    socket_del(&listener->socket_v4);
-    listener->fd_v4 = -1;
-  }
+  } else
+    close_socket(listener, AF_INET);
 
   if (!okay) {
     /* No socket could be opened.  A listener this Port block created is
@@ -444,16 +464,8 @@ void close_listener(struct Listener* listener)
       }
     }
   }
-  if (-1 < listener->fd_v4) {
-    close(listener->fd_v4);
-    socket_del(&listener->socket_v4);
-    listener->fd_v4 = -1;
-  }
-  if (-1 < listener->fd_v6) {
-    close(listener->fd_v6);
-    socket_del(&listener->socket_v6);
-    listener->fd_v6 = -1;
-  }
+  close_socket(listener, AF_INET);
+  close_socket(listener, AF_INET6);
   free_listener(listener);
 }
 
