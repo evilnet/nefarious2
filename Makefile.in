@@ -101,7 +101,7 @@ depend: ${IRCD_MAKEFILES}
 		cd $$i && ${MAKE} depend || exit 1; cd ..; \
 	done
 
-test: ${IRCD_MAKEFILES}
+test: build
 	cd ircd/test && ${MAKE} test
 
 install: ${IRCD_MAKEFILES}
