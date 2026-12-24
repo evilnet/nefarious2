@@ -6378,7 +6378,10 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   /* Set identity from record */
   ircd_strncpy(cli_name(ghost), rec->bsr_nick, NICKLEN + 1);
   ircd_strncpy(user->username, rec->bsr_username, USERLEN + 1);
-  ircd_strncpy(cli_username(ghost), rec->bsr_username, USERLEN + 1); /* ban exceptions match it */
+  /* What ban exceptions match: the name ident gave, and none for a user
+   * without one, whose name starts with '~'. */
+  if (rec->bsr_username[0] != '~')
+    ircd_strncpy(cli_username(ghost), rec->bsr_username, USERLEN + 1);
   ircd_strncpy(user->realhost, rec->bsr_realhost, HOSTLEN + 1);
   ircd_strncpy(cli_info(ghost), rec->bsr_realname, REALLEN + 1);
 
@@ -6395,6 +6398,7 @@ static struct Client *bounce_create_ghost(struct BounceSessionRecord *rec)
   memcpy(&cli_ip(ghost), &rec->bsr_ip, sizeof(cli_ip(ghost)));
   ircd_strncpy(cli_sock_ip(ghost), rec->bsr_sock_ip, SOCKIPLEN + 1);
   ircd_strncpy(cli_sockhost(ghost), rec->bsr_sockhost, HOSTLEN + 1);
+  geoip_apply(ghost);   /* a K-line can name a country */
 
   /* Assign local numeric */
   if (!SetLocalNumNick(ghost)) {
