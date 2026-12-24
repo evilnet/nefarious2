@@ -36,6 +36,7 @@
 #include "client.h"
 #include "destruct_event.h"
 #include "handlers.h"
+#include "gline.h"
 #include "hash.h"
 #include "history.h"
 #include "ircd.h"
