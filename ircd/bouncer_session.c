@@ -22202,12 +22202,13 @@ static void face_keeps_shown_away(struct BouncerSession *s, struct Client *from,
 
 /** Can @a link be told of session @a s's primary: ours, or one the link
  * learned from our burst (not one behind the link itself)?  Two records can
- * name one primary: the one that heard of its away last speaks for it. */
+ * name one primary: the one whose away is the newest speaks for it, the
+ * first of the account's among equals. */
 static int restate_names_primary(struct BouncerSession *s, struct Client *link)
 {
   struct Client *p = s->hs_client;
   struct AccountSessions *as;
-  struct BouncerSession *o, *speaks = s;
+  struct BouncerSession *o, *speaks = NULL;
 
   if (!p || !IsUser(p) || IsBouncerAlias(p) || !cli_user(p)
       || cli_from(p) == link)
@@ -22215,9 +22216,8 @@ static int restate_names_primary(struct BouncerSession *s, struct Client *link)
   as = bounce_find_by_account(s->hs_account);
   for (o = as ? as->as_sessions : NULL; o; o = o->hs_anext)
     if (o->hs_client == p
-        && (o->hs_effective_away_ms > speaks->hs_effective_away_ms
-            || (o->hs_effective_away_ms == speaks->hs_effective_away_ms
-                && o < speaks)))
+        && (!speaks
+            || o->hs_effective_away_ms > speaks->hs_effective_away_ms))
       speaks = o;
   return speaks == s;
 }
