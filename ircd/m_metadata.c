@@ -419,16 +419,19 @@ void metadata_notify_subscribers_change(const char *target, const char *key,
   }
 }
 
-/** Send one METADATA line per entry of @a entry's list that is not private
- * and that @a to is subscribed to, in the batch of the answer it is part of. */
+/** Send one METADATA line per entry of @a entry's list that is public, or
+ * that channel @a chptr (NULL for a user's) lets @a to view, and that @a to
+ * is subscribed to, in the batch of the answer it is part of. */
 static void send_join_entries(struct Client *to, const char *target,
-                              struct MetadataEntry *entry)
+                              struct Channel *chptr, struct MetadataEntry *entry)
 {
   for (; entry; entry = entry->next)
-    if (entry->visibility != METADATA_VIS_PRIVATE
+    if ((entry->visibility != METADATA_VIS_PRIVATE
+         || metadata_channel_key_viewable(to, chptr, entry->visibility))
         && metadata_sub_check(to, entry->key))
-      sendrawto_one_answer(to, ":%s METADATA %s %s * :%s", cli_name(&me),
-                           target, entry->key, entry->value ? entry->value : "");
+      sendrawto_one_answer(to, ":%s METADATA %s %s %s :%s", cli_name(&me),
+                           target, entry->key, get_visibility_str(entry),
+                           entry->value ? entry->value : "");
 }
 
 /** Send metadata subscription notifications to a client that joined a
@@ -448,10 +451,10 @@ void metadata_send_join_notifications(struct Client *joiner, struct Channel *chp
     if (member->user == joiner || member->user == cli_alias_primary(joiner)
         || IsMemberAlias(member) || IsZombie(member) || IsDelayedJoin(member))
       continue;
-    send_join_entries(joiner, cli_name(member->user),
+    send_join_entries(joiner, cli_name(member->user), NULL,
                       metadata_list_client(member->user));
   }
-  send_join_entries(joiner, chptr->chname, metadata_list_channel(chptr));
+  send_join_entries(joiner, chptr->chname, chptr, metadata_list_channel(chptr));
 }
 
 /** See include/metadata.h. */

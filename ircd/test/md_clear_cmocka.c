@@ -272,9 +272,10 @@ int HighestFd = -1;
 struct Membership *find_member_link(struct Channel *chptr,
                                     const struct Client *cptr)
 { (void)chptr; (void)cptr; return NULL; }
+static int may_view_private;            /* what a private entry's rule says */
 int metadata_entry_viewable(struct Client *viewer, struct Client *owner,
                             struct Channel *chptr, int visibility)
-{ (void)viewer; (void)owner; (void)chptr; (void)visibility; return 0; }
+{ (void)viewer; (void)owner; (void)chptr; (void)visibility; return may_view_private; }
 int metadata_sub_check(struct Client *cptr, const char *key)
 { (void)cptr; return !strcmp(key, "avatar"); }
 void sendrawto_one(struct Client *to, const char *pattern, ...)
@@ -482,7 +483,8 @@ static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state
 
 /** A client put into a channel is told the public keys it is subscribed to
  * of the channel and of the members NAMES shows it: not of a hidden (+D)
- * member, a zombie or another device, nor, as a device, of its own user. */
+ * member, a zombie or another device, nor, as a device, of its own user.
+ * One who may view the channel's private keys is told those as well. */
 static void a_join_brings_the_metadata_of_the_shown_members(void **state)
 {
   static const struct { const char *nick; unsigned int status; } who[] = {
@@ -521,6 +523,16 @@ static void a_join_brings_the_metadata_of_the_shown_members(void **state)
   CapSet(cli_active(&user), CAP_BATCH);
   metadata_send_join_notifications(&user, chan);
   assert_string_equal(told, ":irc.example METADATA bob avatar * :u\n"
+                            ":irc.example METADATA #chan avatar * :\n");
+
+  /* one who may view the channel's private keys is told those too, and no
+   * member's */
+  cli_metadata(&other[0])->visibility = METADATA_VIS_PRIVATE;
+  may_view_private = 1;
+  told[0] = '\0';
+  metadata_send_join_notifications(&user, chan);
+  may_view_private = 0;
+  assert_string_equal(told, ":irc.example METADATA #chan avatar private :\n"
                             ":irc.example METADATA #chan avatar * :\n");
 
   chan->members = NULL;
