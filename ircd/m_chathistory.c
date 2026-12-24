@@ -6557,12 +6557,10 @@ static void complete_redact_catchup(struct FedRequest *req)
   struct RdxCatchup *rc = (struct RdxCatchup *)req->cb_data;
   struct HistoryMessage *m;
   int applied = 0, repeats = 0, tombstones = 0, pskipped = 0, unread = 0, gone = 0;
-  int malformed = 0;
   uint64_t wm = 0;
   enum rdx_wm wd;
   char gonebuf[48] = "";
   char pbuf[32] = "";
-  char badbuf[32] = "";
   char why[96];
 
   for (m = req->leg.msgs; m; m = m->next) {
@@ -6571,10 +6569,8 @@ static void complete_redact_catchup(struct FedRequest *req)
     const char *sp = strchr(m->content, ' ');
     const char *reason = NULL;
     size_t pl = sp ? (size_t)(sp - m->content) : strlen(m->content);
-    if (pl == 0 || pl >= sizeof parent) {
-      malformed++;   /* names no message */
+    if (pl == 0 || pl >= sizeof parent)
       continue;
-    }
     memcpy(parent, m->content, pl);
     parent[pl] = '\0';
     if (sp) {
@@ -6630,14 +6626,12 @@ static void complete_redact_catchup(struct FedRequest *req)
     ircd_snprintf(0, gonebuf, sizeof gonebuf, ", %d for a channel not here", gone);
   if (pskipped)
     ircd_snprintf(0, pbuf, sizeof pbuf, ", %d +P skipped", pskipped);
-  if (malformed)
-    ircd_snprintf(0, badbuf, sizeof badbuf, ", %d malformed", malformed);
   /* The same failure every RDX_RETRY_MAX_S is not news (rdx_retry_arm). */
   log_write(LS_SYSTEM,
             wd == RDX_WM_KEEP && !applied && !tombstones
               && rdx_retry_at_cap(base64toint(rc->store_yxx)) ? L_DEBUG : L_NOTICE, 0,
-            "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s%s; %s",
-            rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, badbuf, why);
+            "REDACT catch-up from %s (round %d): applied %d, skipped %d applied, %d tombstone%s%s; %s",
+            rc->store_yxx, rc->round, applied, repeats, tombstones, pbuf, gonebuf, why);
 
   /* The store left while this was out: its return started a catch-up of
    * its own, which owns the next round and any retry. */

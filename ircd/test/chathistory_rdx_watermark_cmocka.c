@@ -105,18 +105,11 @@ int feature_bool(enum Feature feat) { return feat == FEAT_CHATHISTORY_FEDERATION
 int feature_int(enum Feature feat) { (void)feat; return 30; }
 int history_is_available(void) { return 1; }
 void debug(int level, const char *form, ...) { (void)level; (void)form; }
-/** Lines logged above L_DEBUG, and the last line of either kind. */
-static int told;
-static char last_log[512];
+static int told;                 /**< lines logged above L_DEBUG */
 void log_write(enum LogSys subsys, enum LogLevel severity, unsigned int flags,
                const char *fmt, ...)
 {
-  va_list vl;
-
-  (void)subsys; (void)flags;
-  va_start(vl, fmt);
-  vsnprintf(last_log, sizeof last_log, fmt, vl);
-  va_end(vl);
+  (void)subsys; (void)flags; (void)fmt;
   told += severity != L_DEBUG;
 }
 
@@ -797,28 +790,11 @@ static void a_store_that_keeps_failing_is_reported_until_the_longest_wait(void *
   assert_int_equal(told, before + 1);
 }
 
-/** A row that names no message is not applied; the round's line says so. */
-static void a_malformed_row_is_counted(void **state)
-{
-  static struct HistoryMessage row;             /* no parent msgid */
-  struct FedRequest *req;
-
-  (void)state;
-  strcpy(row.target, "#c");
-  advertise(&store_b, 1);
-  req = request_of(0);
-  req->leg.msgs = &row;
-  complete_redact_catchup(req);
-  req->leg.msgs = NULL;
-  assert_non_null(strstr(last_log, ", 1 malformed; "));
-}
-
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(a_store_that_keeps_failing_is_reported_until_the_longest_wait,
                                     setup, teardown),
-    cmocka_unit_test_setup_teardown(a_malformed_row_is_counted, setup, teardown),
     cmocka_unit_test_setup_teardown(each_store_is_asked_from_its_own_mark,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_continuing_round_and_the_retry_stay_with_their_store,
