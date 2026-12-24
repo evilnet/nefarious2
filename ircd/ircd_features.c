@@ -681,6 +681,14 @@ DEFINE_CAP_NOTIFY("draft/pre-away", draft_pre_away)
 DEFINE_CAP_NOTIFY("draft/event-playback", draft_event_playback)
 DEFINE_CAP_NOTIFY("draft/message-redaction", draft_message_redaction)
 DEFINE_CAP_NOTIFY("draft/read-marker", draft_read_marker)
+void set_isupport_relocate(void)
+{
+  if (feature_bool(FEAT_RENAME) && feature_bool(FEAT_RENAME_CONSENT))
+    add_isupport_i("RELOCATE", feature_int(FEAT_RELOCATE_GRACE));
+  else
+    del_isupport("RELOCATE");
+}
+
 /** evilnet.github.io/channel-relocate is offered while RENAME and its
  * sub-flag RENAME_CONSENT are both on (cap_offered_at(), m_cap.c).  The
  * hook of RENAME_CONSENT, and of RENAME after its own NEW or DEL:
@@ -688,13 +696,15 @@ DEFINE_CAP_NOTIFY("draft/read-marker", draft_read_marker)
  * switching RENAME with RENAME_CONSENT off says nothing of relocation.
  * cap_announced (m_cap.c) is not the memory for this, for the reason
  * feature_notify_metadata_batch_capvalue() gives.  Both defaults leave
- * the capability withdrawn, hence the 0. */
+ * the capability withdrawn, hence the 0.  Not while the configuration
+ * loads, when one of the two can have its new value and the other not
+ * yet: feature_mark() calls it at the end. */
 static void feature_notify_relocate_cap(void)
 {
   static int offered = 0;   /* what clients were last told */
   int now = feature_bool(FEAT_RENAME) && feature_bool(FEAT_RENAME_CONSENT);
 
-  if (now == offered)
+  if (feature_conf_loading() || now == offered)
     return;
   offered = now;
   send_cap_notify("evilnet.github.io/channel-relocate", now, NULL);
@@ -713,14 +723,14 @@ static void feature_notify_relocate_cap(void)
  * change from what they were last told, as for
  * evilnet.github.io/channel-relocate (feature_notify_relocate_cap()).
  * CAP_draft_webpush is off by default, which leaves the capability
- * withdrawn, hence the 0. */
+ * withdrawn, hence the 0.  Not while the configuration loads, as there. */
 static void feature_notify_webpush_manage_cap(void)
 {
   static int offered = 0;   /* what clients were last told */
   int now = feature_bool(FEAT_CAP_draft_webpush)
             && feature_bool(FEAT_CAP_evilnet_webpush_manage);
 
-  if (now == offered)
+  if (feature_conf_loading() || now == offered)
     return;
   offered = now;
   send_cap_notify("evilnet.github.io/webpush-manage", now, NULL);
@@ -728,6 +738,13 @@ static void feature_notify_webpush_manage_cap(void)
             "evilnet.github.io/webpush-manage: capability %s, sent CAP %s "
             "to cap-notify clients", now ? "enabled" : "disabled",
             now ? "NEW" : "DEL");
+}
+
+/** RENAME_CONSENT: the capability and the ISUPPORT token. */
+static void feature_notify_rename_consent(void)
+{
+  feature_notify_relocate_cap();
+  set_isupport_relocate();
 }
 
 /** draft/webpush: CAP NEW or DEL as for a simple capability, and then
@@ -763,7 +780,7 @@ static void feature_notify_rename(void)
     log_write(LS_SYSTEM, L_INFO, 0,
               "draft/channel-rename: capability disabled, sent CAP DEL to cap-notify clients");
   }
-  feature_notify_relocate_cap();
+  feature_notify_rename_consent();
 }
 /** draft/metadata-2: CAP NEW or DEL as for a simple capability, and then
  * evilnet.github.io/metadata-batch, which is offered only while a
@@ -1617,8 +1634,8 @@ static struct FeatureDesc {
    * see docs/specs/channel-relocate.md in the testnet repo.  A sub-flag
    * of RENAME: nothing while RENAME is off.  With RENAME on it also
    * advertises evilnet.github.io/channel-relocate. */
-  F_B(RENAME_CONSENT, 0, 0, feature_notify_relocate_cap),
-  F_I(RELOCATE_GRACE, 0, 900, 0),
+  F_B(RENAME_CONSENT, 0, 0, feature_notify_rename_consent),
+  F_I(RELOCATE_GRACE, 0, 900, set_isupport_relocate),
   F_B(CAP_draft_read_marker, 0, 0, feature_notify_cap_draft_read_marker),
   F_A(CAP_draft_channel_rename, RENAME),
   F_B(CAP_evilnet_channel_relocate, 0, 0, 0),  /* obsolete: RENAME_CONSENT advertises the cap; nothing reads it */
@@ -2236,6 +2253,10 @@ feature_mark(void)
   }
 
   features_loading = 0;
+
+  /* The capabilities that two settings decide, now that both are final. */
+  feature_notify_relocate_cap();
+  feature_notify_webpush_manage_cap();
 
   /* Flush aggregated CAP notify messages */
   cap_notify_flush();

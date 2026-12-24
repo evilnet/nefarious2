@@ -577,6 +577,11 @@ extern void feature_unmark(void);
 extern void feature_mark(void);
 extern int feature_conf_loading(void);
 
+/** Set or remove the ISUPPORT token RELOCATE=<grace seconds>, there while
+ * evilnet.github.io/channel-relocate is offered: at a rebuild of ISUPPORT
+ * (init_isupport()) and when one of its settings changes. */
+extern void set_isupport_relocate(void);
+
 extern void feature_report(struct Client* to, const struct StatDesc* sd,
                            char* param);
 
