@@ -86,6 +86,9 @@ struct HLC hlc_global_event(void);
 /** @brief Update the global HLC from a received remote timestamp, refusing
  *  it when the remote reads more than @a max_forward_ms ahead of our wall
  *  clock (0 = unbounded, matching hlc_receive's unbounded behaviour).
+ *  Never moves nearer the top of the stamp range (MD_STAMP_MS_MAX,
+ *  metadata_lww.h) than a day: past it, every later local stamp would be
+ *  one each peer drops.
  *  Returns 1 when refused (the global clock was NOT advanced toward the
  *  remote; it still took a local-event step), 0 when adopted normally.
  *  On refusal, *ahead_ms is set to how far ahead the remote read; it may

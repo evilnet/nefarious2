@@ -99,17 +99,10 @@ struct md_stamp metadata_stamp_now(void)
   return st;
 }
 
-/** How far short of MD_STAMP_MS_MAX this server's HLC stops when it
- * adopts a row's time: a day, so no run of local events (65536 a
- * millisecond) can step it past what a peer takes. */
-#define MD_HLC_ADOPT_MARGIN_MS (86400ULL * 1000)
-
 /** Move this server's HLC to a stored or received row's stamp @a st
- * (hlc_global_receive(), within @a bound), but no nearer MD_STAMP_MS_MAX
- * than MD_HLC_ADOPT_MARGIN_MS: with the forward bound 0 (unbounded) a row
- * at the last stamp would otherwise step the clock past it, and every
- * later local stamp would be one each peer drops (md_row_from_future()).
- * A local write to such a row is still stamped past it (md_stamp_beat()). */
+ * (hlc_global_receive(), within @a bound), which stops a day short of
+ * MD_STAMP_MS_MAX.  A local write to a row past that is still stamped
+ * past it (md_stamp_beat()). */
 static void md_hlc_adopt(const struct md_stamp *st, uint64_t bound)
 {
   struct HLC r;
@@ -117,10 +110,6 @@ static void md_hlc_adopt(const struct md_stamp *st, uint64_t bound)
   r.physical_ms = st->ms;
   r.logical = st->logical;
   r.node_id = st->node;
-  if (r.physical_ms > MD_STAMP_MS_MAX - MD_HLC_ADOPT_MARGIN_MS) {
-    r.physical_ms = MD_STAMP_MS_MAX - MD_HLC_ADOPT_MARGIN_MS;
-    r.logical = 0;
-  }
   hlc_global_receive(&r, bound, NULL);
 }
 
