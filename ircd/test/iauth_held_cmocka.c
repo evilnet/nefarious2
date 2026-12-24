@@ -289,8 +289,16 @@ void send_fail(struct Client *to, const char *command, const char *code,
                const char *context, const char *description) {}
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
                    struct Client *to, const char *pattern, ...) {}
+static char last_notice[512];   /**< the last notice to operators */
 void sendto_opmask_butone(struct Client *one, unsigned int mask,
-                          const char *pattern, ...) {}
+                          const char *pattern, ...)
+{
+  va_list vl;
+
+  va_start(vl, pattern);
+  ircd_vsnprintf(0, last_notice, sizeof(last_notice), pattern, vl);
+  va_end(vl);
+}
 void sendto_opmask_butone_ratelimited(struct Client *one, unsigned int mask,
                                       time_t *rate, const char *pattern, ...) {}
 void sasl_identity_set(struct Client *cptr, const char *account,
@@ -680,6 +688,37 @@ static void a_held_client_that_quits(void **state)
   assert_int_equal(cs, 1);
   assert_int_equal(g->registered, 0);           /* g waits for ia */
   assert_string_equal(g->exited, "");
+  free(old);
+  drop_instance(ia);
+}
+
+/** The operators' count of what became of the held clients names each one:
+ * two are held again as the new instance fails and are refused, one quits
+ * before the decision, one reaches its registration timeout before it. */
+static void every_held_client_is_counted(void **state)
+{
+  struct IAuth *old = new_instance(), *ia;
+  struct fake *quits, *times_out;
+
+  iauth = old;
+  run_instance(old);
+  announce(old, "R");
+  pending_client(0);
+  pending_client(1);
+  quits = pending_client(2);
+  times_out = pending_client(3);
+  instance_goes_away(old);
+  free_fake(quits);
+  assert_int_equal(auth_ping_timeout(&times_out->cli), CPTR_KILLED);
+  ia = new_instance();
+  iauth = ia;
+  run_instance(ia);
+  write_fails = 1;
+  timer_run();
+  assert_string_equal(last_notice, "IAuth: of the 4 client(s) held when an "
+                      "instance went away, 0 handed to the new instance, 2 "
+                      "refused (IAuth required), 0 released, 2 left or timed "
+                      "out first");
   free(old);
   drop_instance(ia);
 }
@@ -1293,6 +1332,7 @@ int main(void)
     cmocka_unit_test_setup(handed_to_the_new_instance, setup),
     cmocka_unit_test_setup(a_line_while_held_is_kept, setup),
     cmocka_unit_test_setup(a_held_client_that_quits, setup),
+    cmocka_unit_test_setup(every_held_client_is_counted, setup),
     cmocka_unit_test_setup(the_new_instance_fails_while_told, setup),
     cmocka_unit_test_setup(t_write_failure_finishes_the_client, setup),
     cmocka_unit_test_setup(a_held_client_times_out, setup),
