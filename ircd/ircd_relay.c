@@ -857,26 +857,21 @@ static void store_private_row(struct Client *sptr, struct Client *acptr,
   if (!feature_bool(FEAT_CHATHISTORY_PRIVATE))
     return;
 
-  /* Either party's opt-out (has_pm_optout()) keeps the message out of both
-   * backends.  The store below gets a gap marker for it; the ephemeral
-   * ring, which has none, gets nothing. */
-  {
-    int either_optout = has_pm_optout(sptr) || has_pm_optout(acptr);
-
-    /* Fully-ephemeral pair: in-memory ring only. */
-    if (!IsAccount(sptr) && !IsAccount(acptr)) {
-      if (feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH))
-        return;  /* nobody can query an account-less storage anyway */
-      if (either_optout)
-        return;  /* honor opt-out, ephemeral ring receives nothing */
-      if (silenced)
-        chathistory_ephemeral_store_silenced(sptr, acptr, text, type, msgid,
-                                             timestamp, client_tags);
-      else
-        chathistory_ephemeral_store_pair(sptr, acptr, text, type, msgid,
-                                          timestamp, client_tags);
+  /* Two parties without an account: the in-memory rings only.  Where the
+   * store below gets a gap marker (an opt-out, the sender's +Y), a ring,
+   * which has none, gets nothing. */
+  if (!IsAccount(sptr) && !IsAccount(acptr)) {
+    if (feature_bool(FEAT_CHATHISTORY_REQUIRE_AUTH))
+      return;  /* nobody can query an account-less storage anyway */
+    if (has_pm_optout(sptr) || has_pm_optout(acptr) || IsNoStorage(sptr))
       return;
-    }
+    if (silenced)
+      chathistory_ephemeral_store_silenced(sptr, acptr, text, type, msgid,
+                                           timestamp, client_tags);
+    else
+      chathistory_ephemeral_store_pair(sptr, acptr, text, type, msgid,
+                                       timestamp, client_tags);
+    return;
   }
 
   /* Build sender string: nick!user@host (needed for gap markers below) */

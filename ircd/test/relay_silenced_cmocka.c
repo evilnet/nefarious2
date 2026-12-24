@@ -903,6 +903,15 @@ static void a_pair_without_accounts_keeps_it_on_the_senders_ring(void **state)
   opted_out = &sender.cli;
   relay_private_message(&sender.cli, "target", "hello");
   assert_nothing_remembered();
+  opted_out = NULL;
+
+  /* +Y on the sender */
+  SetNoStorage(&sender.cli);
+  relay_private_message(&sender.cli, "target", "hello");
+  assert_nothing_remembered();
+  silenced = 0;
+  relay_private_message(&sender.cli, "target", "hello");
+  assert_nothing_remembered();
 }
 
 int main(void)
