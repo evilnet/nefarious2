@@ -185,12 +185,14 @@ static int can_modify_target(struct Client *sptr, const char *target, int is_cha
   }
 }
 
-/** Check if two clients share at least one common channel. */
+/** Whether @a a sees @a b in a channel both are in: neither was kicked from
+ * it, and @a b's join is not one the channel (+D) has yet to show. */
 static int shares_channel(struct Client *a, struct Client *b)
 {
-  struct Membership *chan;
+  struct Membership *chan, *member;
   for (chan = cli_user(a)->channel; chan; chan = chan->next_channel) {
-    if (find_member_link(chan->channel, b))
+    if (!IsZombie(chan) && (member = find_member_link(chan->channel, b))
+        && !IsZombie(member) && !IsDelayedJoin(member))
       return 1;
   }
   return 0;
