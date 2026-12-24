@@ -45,10 +45,11 @@ extern void relay_private_notice(struct Client* sptr, const char* name, const ch
 
 extern void server_relay_channel_message(struct Client* sptr, const char* name, const char* text);
 extern void server_relay_channel_notice(struct Client* sptr, const char* name, const char* text);
-/* PRIVMSG or NOTICE to a status target "@#chan" / "%#chan" / "+#chan" (#226) */
+/* WALLCHOPS, WALLHOPS and WALLVOICES */
 extern void relay_channel_wall(struct Client *sptr, struct Client *cptr,
                                struct Channel *chptr, char status,
                                const char *text);
+/* PRIVMSG or NOTICE to a status target "@#chan" / "%#chan" / "+#chan" (#226) */
 extern void relay_channel_statusmsg(struct Client *sptr, char status,
                                     const char *name, const char *text,
                                     int targets, int notice);
