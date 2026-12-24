@@ -2718,11 +2718,10 @@ static time_t session_roster_clock(struct Client *c)
 /** Take @a c off every roster before an end of @a s that must not exit
  * it -- the connection being handled, left to its command or the orphan
  * sweep, or a device its caller exits: every record of its account, and
- * @a s itself (the record the end walks).  bounce_alias_untrack() stops
- * at the first record that lists the client; a device on two records of
- * one primary (split-brain residue) stayed on the other, and if that was
- * @a s, bounce_kill_session(s) exited it -- freed mid-command, or exited
- * a second time by its caller (review I-3, 2026-11-06). */
+ * @a s itself (the record the end walks).  Left on one of them (a device
+ * on two records of one primary, split-brain residue), it was exited by
+ * bounce_kill_session(s) -- freed mid-command, or exited a second time by
+ * its caller (review I-3, 2026-11-06). */
 static void session_roster_leave(struct BouncerSession *s, struct Client *c)
 {
   session_roster_drop_account(c, NULL);
@@ -18876,54 +18875,17 @@ forward:
 /* BX X: Destroy alias                                               */
 /* ---------------------------------------------------------------- */
 
-/** Remove an alias from the session replica's hs_aliases[] array.
- * Walks all sessions for the primary's account to find the matching entry.
- */
+/** A device leaves: take it off the alias roster of every record of its
+ * account (a split can leave it on two), while its numeric still names it. */
 void bounce_alias_untrack(struct Client *alias)
 {
-  struct AccountSessions *as;
-  struct BouncerSession *session;
-  char full_numeric[6];
-  int i;
-
   /* Free any buffered BX M batches addressed to this alias.  Without
    * this, mid-batch alias destruction (alias quits between BX M+ and
    * BX M-) leaves the slot pinned until the next link-drop sweep or
    * MAXCONNECTIONS pressure. */
   s2s_bxm_cleanup_alias(alias);
 
-  /* Use alias's own account — avoids use-after-free on cli_alias_primary
-   * when the primary has already been freed (SQUIT ordering). */
-  if (!IsAccount(alias))
-    return;
-
-  as = bounce_find_by_account(cli_user(alias)->account);
-  if (!as)
-    return;
-
-  /* Reconstruct full YYXXX numeric: cli_yxx(server)=YY + cli_yxx(alias)=XXX */
-  ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
-                cli_yxx(cli_user(alias)->server), cli_yxx(alias));
-
-  for (session = as->as_sessions; session; session = session->hs_anext) {
-    for (i = 0; i < session->hs_alias_count; i++) {
-      if (0 == strcmp(session->hs_aliases[i].ba_numeric, full_numeric)) {
-        /* Shift remaining entries down */
-        if (i < session->hs_alias_count - 1)
-          memmove(&session->hs_aliases[i], &session->hs_aliases[i + 1],
-                  (session->hs_alias_count - 1 - i) * sizeof(struct BounceAlias));
-        session->hs_alias_count--;
-        /* Persist the updated (shrunk) roster.  Alias is no longer
-         * tracked; on next restart the session won't expect it. */
-        bounce_db_put(session);
-        /* Membership shrunk — re-aggregate effective away. A present
-         * alias departing may flip the session back to away (if all
-         * remaining connections are away). */
-        bounce_recompute_session_away(session);
-        return;
-      }
-    }
-  }
+  session_roster_drop_account(alias, NULL);
 }
 
 /** Handle BX X (Destroy Alias).

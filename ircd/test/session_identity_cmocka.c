@@ -2320,6 +2320,25 @@ static void a_registering_attach_says_the_count_with_its_bs_a(void **state)
   assert_true(line_at(cc) > line_at("v3 BS A xavier "));
 }
 
+/** A device that leaves goes from every record of its account that lists
+ * it, not from the first alone: its numeric can be another client's next. */
+static void a_leaving_device_goes_from_every_record(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *other = unnamed_record();
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("dave", 5, "xavier");
+
+  (void)state;
+  make_device(s, phone, dave);
+  session_roster_add(other, numeric_of(phone), NULL, 0);
+
+  bounce_alias_untrack(phone);
+
+  assert_int_equal(s->hs_alias_count, 0);
+  assert_int_equal(other->hs_alias_count, 0);
+}
+
 /** A resume by a client that is on the network already says the count
  * once, behind its BS A. */
 static void a_resume_says_the_count_once(void **state)
@@ -7200,6 +7219,7 @@ int main(void)
     T(a_held_sessions_announcement_says_the_count_after_its_bs_d),
     T(the_connection_count_stops_at_its_ceiling),
     T(a_registering_attach_says_the_count_with_its_bs_a),
+    T(a_leaving_device_goes_from_every_record),
     T(a_resume_says_the_count_once),
     T(the_hold_shown_counts_the_time_attached_so_far),
     T(a_copy_shows_the_active_time_it_was_told),
