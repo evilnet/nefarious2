@@ -4499,8 +4499,9 @@ void history_recv_rename(struct Channel *chptr, const char *oldname)
   int64_t was_since;
   int klen;
 
-  if (!chptr || !oldname || !chptr->recv_open)
-    return;                                     /* nothing open */
+  if (!chptr || !oldname || !chptr->recv_open
+      || 0 == ircd_strcmp(oldname, chptr->chname))
+    return;                   /* nothing open, or a change of case: one key */
   was_since = chptr->recv_open_since;
   chptr->recv_open = 0;
   chptr->recv_open_since = 0;

@@ -675,7 +675,7 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
 
   if (strlen(newname) > CHANNELLEN)
     return -1;
-  if (hSeekChannel(newname))
+  if ((ch = hSeekChannel(newname)) && ch != old)
     return -2;
 
   ch = calloc(1, sizeof(*ch) + strlen(newname));
@@ -2236,8 +2236,37 @@ static void crossing_renames_are_both_relayed(void **state)
   assert_int_equal(nopnotices, 1);
 }
 
-/* A case-only rename names one channel twice here. */
-static void server_rename_to_the_same_channel_is_relayed(void **state)
+/* A change of case is a rename of the one channel, and never a relocation:
+ * there is no second channel for anyone to move to. */
+static void client_may_change_the_case_of_a_name(void **state)
+{
+  struct Client *peer = linked("peer.example", "Bj", "v");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  int consent;
+  (void)state;
+
+  CapSet(cli_active_own(alice), CAP_DRAFT_CHANRENAME);
+  plain_channel("#chan", alice);
+  for (consent = 0; consent < 2; consent++) {
+    feat_rename_consent = consent;
+    forget();
+    client_rename(alice, consent ? "#CHAN" : "#chan",
+                  consent ? "#Chan" : "#CHAN", "case");
+    assert_non_null(channel_named(consent ? "#Chan" : "#CHAN"));
+    assert_string_equal(sent_to(peer, 0), consent ? "ACAAB RN #CHAN #Chan :case"
+                                                  : "ACAAB RN #chan #CHAN :case");
+    assert_int_equal(sent_count_to(alice), 1);
+  }
+
+  /* the very same name is no rename */
+  forget();
+  client_rename(alice, "#Chan", "#Chan", "x");
+  assert_string_equal(sent_to(alice, 0),
+                      "FAIL RENAME CHANNEL_NAME_IN_USE #Chan :Channel name already in use");
+  assert_int_equal(sent_count_to(peer), 0);
+}
+
+static void server_rename_of_case_is_applied(void **state)
 {
   struct Client *peer = linked("peer.example", "Bj", "v");
   struct Client *down = linked("down.example", "Bk", "v");
@@ -2245,11 +2274,18 @@ static void server_rename_to_the_same_channel_is_relayed(void **state)
   struct Client *alice = user_on(&me, "alice", "AAB");
   (void)state;
 
+  CapSet(cli_active_own(alice), CAP_DRAFT_CHANRENAME);
   plain_channel("#Chan", alice);
   server_rename(peer, bob, "#chan", "#CHAN", "case");
-  assert_non_null(channel_named("#Chan"));
-  assert_string_equal(sent_to(down, 0), "BjAAC RN #chan #CHAN :case");
-  assert_int_equal(nopnotices, 1);
+  assert_non_null(channel_named("#CHAN"));
+  assert_string_equal(sent_to(down, 0), "BjAAC RN #Chan #CHAN :case");
+  assert_int_equal(nopnotices, 0);
+  assert_int_equal(sent_count_to(alice), 1);
+
+  /* Another server's rename to the name it has by now: nothing to say here. */
+  server_rename(peer, bob, "#chan", "#CHAN", "case");
+  assert_int_equal(sent_count_to(down), 2);
+  assert_int_equal(sent_count_to(alice), 1);
 }
 
 /* The source rewrite for a bouncer alias still happens on the relay of a
@@ -7491,7 +7527,8 @@ int main(void)
     T(server_rename_of_a_channel_not_here_is_relayed),
     T(server_rename_onto_a_name_taken_here_is_relayed),
     T(crossing_renames_are_both_relayed),
-    T(server_rename_to_the_same_channel_is_relayed),
+    T(client_may_change_the_case_of_a_name),
+    T(server_rename_of_case_is_applied),
     T(unapplied_rename_from_an_alias_reaches_x3_as_its_primary),
 
     T(fallback_join_has_the_form_the_member_negotiated),
