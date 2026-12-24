@@ -47,6 +47,7 @@
 #include "history.h"
 #include "ircd_alloc.h"
 #include "ircd_features.h"
+#include "handlers.h"
 #include "ircd_log.h"
 #include "ircd_relay.h"
 #include "ircd_reply.h"
@@ -897,60 +898,103 @@ static void a_pair_without_accounts_keeps_it_on_the_senders_ring(void **state)
   assert_nothing_remembered();
 }
 
-/* WALLCHOPS and its kind: the line the real relay_channel_wall() sends. */
+/* WALLCHOPS and its kind: the line the real handlers and the real
+ * relay_channel_wall() send. */
 static struct Client *wall_from, *wall_alias_source;
 static char wall_line[BUFSIZE];
+static struct { struct Channel chan; char name[8]; } wall_chan;
 
+struct Channel *hSeekChannel(const char *name) { return &wall_chan.chan; }
+int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr,
+                               int reveal) { return 1; }
+void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr) {}
 void sendcmdto_set_alias_source(struct Client *alias)
 {
   wall_alias_source = alias;
 }
 void sendcmdto_set_s2s_cptr(struct Client *cptr) { (void)cptr; }
+void s2s_mint_link_event(struct Client *link) { fail(); }
+void sendcmdto_set_statusmsg(const char *text, int notice) { fail(); }
+void sendcmdto_channel_butone_with_client_tags(struct Client *from,
+     const char *cmd, const char *tok, struct Channel *to, struct Client *one,
+     unsigned int skip, unsigned char prefix, const char *client_tags,
+     const char *pattern, ...) { fail(); }
 void sendcmdto_channel_butone(struct Client *from, const char *cmd,
                               const char *tok, struct Channel *to,
                               struct Client *one, unsigned int skip,
                               unsigned char prefix, const char *pattern, ...)
 {
   va_list vl;
+  int n;
 
-  (void)tok; (void)to; (void)one; (void)skip; (void)prefix;
+  (void)to; (void)one; (void)skip; (void)prefix;
   wall_from = from;
+  n = ircd_snprintf(0, wall_line, sizeof(wall_line), "%s %s ", cmd, tok);
   va_start(vl, pattern);
-  ircd_vsnprintf(0, wall_line, sizeof(wall_line), pattern, vl);
+  ircd_vsnprintf(0, wall_line + n, sizeof(wall_line) - n, pattern, vl);
   va_end(vl);
-  assert_string_equal(cmd, "WALLCHOPS");
 }
 
-/** A device's WALLCHOPS goes out as its primary's, so a server that never
- * learned of the device takes it.  When the primary is another server's,
- * the line toward it is to name the device. */
-static void a_devices_wallchops_is_its_primarys(void **state)
+typedef int (*wall_handler)(struct Client *, struct Client *, int, char *[]);
+
+/** The line a wall command from the sender goes out as. */
+static const char *wall(wall_handler handler, char *text)
 {
-  static struct Channel chan;
-  (void)state;
+  char chan[] = "#chan", *parv[] = { "sender", chan, text, NULL };
 
-  strcpy(chan.chname, "#chan");
-  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
-  assert_ptr_equal(wall_from, &sender.cli);
-  assert_string_equal(wall_line, "#chan :@ hi");
+  wall_from = wall_alias_source = NULL;
+  wall_line[0] = '\0';
+  handler(cli_connect(&sender.cli)->con_client, &sender.cli, 3, parv);
+  return wall_line;
+}
 
-  SetBouncerAlias(&sender.cli);
-  cli_user(&sender.cli)->alias_primary = &target.cli;
-  wall_alias_source = NULL;
-  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
-  assert_ptr_equal(wall_from, &target.cli);
-  assert_null(wall_alias_source);
+/** A device's WALLCHOPS, WALLHOPS or WALLVOICES goes out as its
+ * primary's, so a server that never learned of the device takes it.  When
+ * the primary is another server's, the line toward it is to name the
+ * device. */
+static void a_devices_wall_command_is_its_primarys(void **state)
+{
+  static const struct {
+    wall_handler ours, servers;
+    const char *line;
+    char text[8];
+  } walls[] = {
+    { m_wallchops, ms_wallchops, "WALLCHOPS " TOK_WALLCHOPS " #chan :@ hi", "@ hi" },
+    { m_wallhops, ms_wallhops, "WALLHOPS " TOK_WALLHOPS " #chan :% hi", "% hi" },
+    { m_wallvoices, ms_wallvoices, "WALLVOICES " TOK_WALLVOICES " #chan :+ hi", "+ hi" },
+  };
+  char text[8];
+  int i;
 
-  behind_the_link(&target);
-  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
-  assert_ptr_equal(wall_from, &target.cli);
-  assert_ptr_equal(wall_alias_source, &sender.cli);
+  strcpy(wall_chan.chan.chname, "#chan");
+  for (i = 0; i < 3; i++) {
+    setup(state);
+    assert_string_equal(wall(walls[i].ours, "hi"), walls[i].line);
+    assert_ptr_equal(wall_from, &sender.cli);
+
+    SetBouncerAlias(&sender.cli);
+    cli_user(&sender.cli)->alias_primary = &target.cli;
+    assert_string_equal(wall(walls[i].ours, "hi"), walls[i].line);
+    assert_ptr_equal(wall_from, &target.cli);
+    assert_null(wall_alias_source);
+
+    behind_the_link(&target);
+    assert_string_equal(wall(walls[i].ours, "hi"), walls[i].line);
+    assert_ptr_equal(wall_from, &target.cli);
+    assert_ptr_equal(wall_alias_source, &sender.cli);
+
+    behind_the_link(&sender);           /* the device is another server's */
+    strcpy(text, walls[i].text);
+    assert_string_equal(wall(walls[i].servers, text), walls[i].line);
+    assert_ptr_equal(wall_from, &target.cli);
+    assert_ptr_equal(wall_alias_source, &sender.cli);
+  }
 }
 
 int main(void)
 {
   const struct CMUnitTest tests[] = {
-    cmocka_unit_test_setup(a_devices_wallchops_is_its_primarys, setup),
+    cmocka_unit_test_setup(a_devices_wall_command_is_its_primarys, setup),
     cmocka_unit_test_setup(refused_nothing_refuses, setup),
     cmocka_unit_test_setup(refused_silenced_alone, setup),
     cmocka_unit_test_setup(refused_target_limit_first, setup),
