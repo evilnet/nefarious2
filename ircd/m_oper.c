@@ -527,8 +527,19 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
   send_reply(sptr, RPL_YOUREOPER);
 
   if ((feature_int(FEAT_HOST_HIDING_STYLE) == 1) ||
-      (feature_int(FEAT_HOST_HIDING_STYLE) == 3))
-    hide_hostmask(sptr);
+      (feature_int(FEAT_HOST_HIDING_STYLE) == 3)) {
+    struct Client *face = sptr;
+
+    /* Everyone else sees a device as its primary: the new host is the
+     * primary's, and the session's devices follow it. */
+    if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary)
+      face = cli_user(sptr)->alias_primary;
+    hide_hostmask(face);
+    if (strcmp(cli_user(sptr)->host, cli_user(face)->host)) {
+      bounce_emit_alias_update(face, "host", cli_user(face)->host);
+      send_reply(sptr, RPL_HOSTHIDDEN, cli_user(face)->host, " hidden");
+    }
+  }
 
   if (!EmptyString(ajoinchan))
   {
