@@ -6729,7 +6729,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   rc->round = round;
   rc->start_ms = (uint64_t)CurrentTime * 1000ULL;
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, "*", sizeof(req->target) - 1);
+  ircd_strncpy(req->target, "*", sizeof(req->target));
   ircd_strncpy(req->client_yxx, cli_yxx(&me), sizeof(req->client_yxx));
   req->start_time = CurrentTime;
   req->limit = 200;
@@ -8108,8 +8108,8 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
   /* Create request */
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
-  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
+  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested));
   /* Store full client numeric (server + client) for safe lookup later
    * findNUser expects the full numeric like "BjAAU" not just the client part "AAU" */
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
@@ -8606,7 +8606,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   /* Create federation request with custom completion */
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = NULL;
@@ -8767,7 +8767,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     /* Create federation request */
     req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
     ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-    ircd_strncpy(req->target, channame, sizeof(req->target) - 1);
+    ircd_strncpy(req->target, channame, sizeof(req->target));
     ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                   cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
     req->local_msgs = NULL;
@@ -9841,8 +9841,8 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                 ++fed_reqid_counter);
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
-  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
+  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested));
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = local_rows;

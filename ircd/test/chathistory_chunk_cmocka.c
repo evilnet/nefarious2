@@ -1762,10 +1762,11 @@ static void the_storeless_replay_forgets_a_channel_left(void **state)
   timeout = 9;
   memset(member, 0, sizeof(member));
   for (i = 0; i < 3; i++) {
-    chan[i] = MyCalloc(1, sizeof(struct Channel) + 8);
+    chan[i] = MyCalloc(1, sizeof(struct Channel) + CHANNELLEN);
     sprintf(chan[i]->chname, "#chan%d", i);
     member[i].channel = chan[i];
   }
+  memset(chan[0]->chname + 6, 'x', CHANNELLEN - 6);   /* the longest name */
   member[0].next_channel = &member[1];
   requester_user.channel = &member[0];
 
@@ -1779,6 +1780,7 @@ static void the_storeless_replay_forgets_a_channel_left(void **state)
     if (fed_requests[i])
       req = fed_requests[i];
   assert_non_null(req);
+  assert_string_equal(req->target, chan[0]->chname);
   r_line(&store_y, req->reqid, NULL, "P", "1700000001.000", HISTORY_PRIVMSG);
   e_line(&hub, &store_x, req->reqid, NULL);
   e_line(&hub, &store_y, req->reqid, NULL);
