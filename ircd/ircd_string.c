@@ -756,23 +756,23 @@ const char *ircd_statusmsg_unlead(char status, const char *text)
  * emit_bxm_to_remote_member), whose head is longer than the client line's
  * for a short source:
  *   BX E:       "YY BX E AAAAA BBBBB T <nick> <msgid> :"           25+N+M
- *   BX M first: "YY BX M +<id> AAAAA BBBBB T <nick> <msgid> [@<ctags>] :"
- *                                                  27+I+N+M (+2+C)
+ *   BX M first: "YY BX M +<id> AAAAA BBBBB T <nick> <msgid> :"
+ *                                                  27+I+N+M
  * (YY the 2-character server numeric, AAAAA/BBBBB 5-character user
  * numerics, T the one-letter P/O token, I the BX M batch id, at most
  * BX_M_ID_MAX).  Later BX M lines ("M c<id> AAAAA :") are shorter than
- * the first.  \a multiline takes the larger of the BX M first line and
- * BX E (multiline DMs use both, BX E toward legacy bouncer servers).
+ * the first.  The first line's "@<ctags>" parameter is not counted: it is
+ * left out when the text would not fit with it.  \a multiline takes the
+ * larger of the BX M first line and BX E (multiline DMs use both, BX E
+ * toward legacy bouncer servers).
  * @return The text bytes that fit, or 0. */
 size_t ircd_bx_echo_text_room(size_t nick_len, size_t msgid_len,
-                              size_t ctags_len, int multiline,
-                              size_t body_max)
+                              int multiline, size_t body_max)
 {
   size_t head = 25 + nick_len + msgid_len;
 
   if (multiline) {
-    size_t mhead = 27 + BX_M_ID_MAX + nick_len + msgid_len
-                 + (ctags_len ? 2 + ctags_len : 0);
+    size_t mhead = 27 + BX_M_ID_MAX + nick_len + msgid_len;
     if (mhead > head)
       head = mhead;
   }

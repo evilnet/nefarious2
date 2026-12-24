@@ -54,8 +54,7 @@ extern size_t ircd_relay_face_len(const char *nick, const char *user,
 extern char ircd_statusmsg_prefix(const char *target);
 extern const char *ircd_statusmsg_unlead(char status, const char *text);
 extern size_t ircd_bx_echo_text_room(size_t nick_len, size_t msgid_len,
-                                     size_t ctags_len, int multiline,
-                                     size_t body_max);
+                                     int multiline, size_t body_max);
 extern size_t ircd_split_len(const char *text, size_t len, size_t room);
 extern size_t ircd_keyvalue_line_len(size_t server_len, size_t viewer_len,
                                      size_t target_len, size_t key_len,

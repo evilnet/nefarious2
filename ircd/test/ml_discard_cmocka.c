@@ -522,6 +522,19 @@ static void test_open_counts_on_the_connection(void **state)
   ml_batch_stopped(&cli, NULL, NULL, NULL);
 }
 
+/* An opening's client-only tags are kept whole, up to the parser's limit:
+ * cut inside a tag, the recipients' opening line could not be read. */
+static void test_open_keeps_the_tags_whole(void **state)
+{
+  (void)state;
+  memset(cli_client_tags(&cli), 'v', 4094);
+  memcpy(cli_client_tags(&cli), "+x=", 3);
+  cli_client_tags(&cli)[4094] = '\0';
+  ml_batch_begin(&cli, "r8", "#c");
+  assert_string_equal(con_ml_client_tags(&con), cli_client_tags(&cli));
+  ml_batch_stopped(&cli, NULL, NULL, NULL);
+}
+
 /* An unlabeled batch: the FAIL is unlabeled, whatever the cut line's own
  * label; none open: nothing. */
 static void test_fail_batch_unlabeled(void **state)
@@ -1254,6 +1267,7 @@ int main(void)
     cmocka_unit_test_setup(test_fail_batch_unlabeled, setup),
     cmocka_unit_test_setup(test_foreign_line_fails_the_batch, setup),
     cmocka_unit_test_setup(test_open_counts_on_the_connection, setup),
+    cmocka_unit_test_setup(test_open_keeps_the_tags_whole, setup),
     cmocka_unit_test_setup(test_stopped_charges_once, setup),
     cmocka_unit_test_setup(test_stopped_past_the_window_charges_the_ordinary_clock, setup),
     cmocka_unit_test_setup(test_stopped_partly_fitting_charges_its_share, setup),

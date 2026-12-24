@@ -1682,15 +1682,12 @@ static void test_bx_echo_room_frames(void **state)
   /* "AB BX E ADAAB ABAAA P rcvr <14> :" is 43 bytes: 467 left (the BX E
    * the bed probe saw cut a 478-byte DM to 467 before this). */
   (void)state;
-  assert_int_equal(510 - 43, ircd_bx_echo_text_room(4, 14, 0, 0, 510));
+  assert_int_equal(510 - 43, ircd_bx_echo_text_room(4, 14, 0, 510));
   /* the BX M first line: 27 + BX_M_ID_MAX + nick + msgid */
   assert_int_equal(510 - (27 + BX_M_ID_MAX + 4 + 14),
-                   ircd_bx_echo_text_room(4, 14, 0, 1, 510));
-  /* client tags ride the BX M first line: " @<ctags>" */
-  assert_int_equal(510 - (27 + BX_M_ID_MAX + 4 + 14 + 2 + 20),
-                   ircd_bx_echo_text_room(4, 14, 20, 1, 510));
-  /* tags that eat the line leave 0, not a wrapped size_t */
-  assert_int_equal(0, ircd_bx_echo_text_room(4, 14, 600, 1, 510));
+                   ircd_bx_echo_text_room(4, 14, 1, 510));
+  /* a head that eats the line leaves 0, not a wrapped size_t */
+  assert_int_equal(0, ircd_bx_echo_text_room(4, 600, 1, 510));
 }
 
 static void test_bx_echo_room_binds_for_short_sources(void **state)
@@ -1701,7 +1698,7 @@ static void test_bx_echo_room_binds_for_short_sources(void **state)
   (void)state;
   for (s = 5; s < 60; s++) {
     size_t client = ircd_relay_text_room(s, 7, n, 510);
-    size_t bx = ircd_bx_echo_text_room(n, m, 0, 0, 510);
+    size_t bx = ircd_bx_echo_text_room(n, m, 0, 510);
     if (s < 27)
       assert_true(bx < client);
     else

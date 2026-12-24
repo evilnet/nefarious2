@@ -509,19 +509,17 @@ static int relay_has_session_devices(struct Client *sptr)
  * less than the echo here.  The frame binds only for a short source
  * (under ~27 bytes for BX E, ~45 for a BX M first line).
  * @param[in] msgid_len Length of the DM's msgid (0: none, "*" goes out).
- * @param[in] ctags_len Length of the client-only tags a BX M first line
- *                      carries (multiline), else 0.
  * @param[in] multiline Non-zero for a multiline batch's lines. */
 size_t relay_dm_text_budget(struct Client *sptr, const char *cmd,
                             struct Client *acptr, size_t msgid_len,
-                            size_t ctags_len, int multiline)
+                            int multiline)
 {
   size_t nick_len = strlen(cli_name(acptr));
   size_t room = relay_text_budget(sptr, cmd, nick_len, 0);
 
   if (relay_has_session_devices(sptr)) {
     size_t bx = ircd_bx_echo_text_room(nick_len, msgid_len ? msgid_len : 1,
-                                       ctags_len, multiline, BUFSIZE - 2);
+                                       multiline, BUFSIZE - 2);
     if (bx < room)
       room = bx;
   }
@@ -2254,7 +2252,7 @@ static void relay_private_silenced(struct Client *sptr, struct Client *acptr,
   if (!IsServiceClient(acptr))
     text = relay_cut_to(text,
                         relay_dm_text_budget(sptr, msg, acptr,
-                                             strlen(pm_msgid), 0, 0),
+                                             strlen(pm_msgid), 0),
                         cutbuf, sizeof(cutbuf));
 
   if (pm_msgid[0])
@@ -2355,7 +2353,7 @@ void relay_private_message(struct Client* sptr, const char* name, const char* te
   if (!IsServiceClient(acptr))
     mytext = relay_cut_to(mytext,
                           relay_dm_text_budget(sptr, MSG_PRIVATE, acptr,
-                                               strlen(pm_msgid), 0, 0),
+                                               strlen(pm_msgid), 0),
                           cutbuf, sizeof(cutbuf));
 
   /* Alias source rewriting for S2S legacy compat.
@@ -2521,7 +2519,7 @@ void relay_private_notice(struct Client* sptr, const char* name, const char* tex
   if (!IsServiceClient(acptr))
     mytext = relay_cut_to(mytext,
                           relay_dm_text_budget(sptr, MSG_NOTICE, acptr,
-                                               strlen(pm_msgid), 0, 0),
+                                               strlen(pm_msgid), 0),
                           cutbuf, sizeof(cutbuf));
 
   /* Alias source rewriting (see relay_private_message) */
