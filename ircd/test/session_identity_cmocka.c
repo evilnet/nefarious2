@@ -6726,11 +6726,13 @@ static void another_servers_session_away_is_restated_to_a_new_link(void **state)
   assert_int_equal(line_count("one:third.test A :gone fishing"), 1);
   assert_int_equal(nlines, 1);
 
-  /* A second record that names the same primary does not speak for it. */
+  /* A second record that names the same primary, made since, has not
+   * heard of its away and does not speak for it. */
   other = replica_of(w.old, "AZOTHERRECORD");
   bounce_away_restate_to(w.third);
   nlines = 0;
   assert_int_equal(bounce_away_barrier_pong(w.third, token), 1);
+  assert_int_equal(line_count("one:third.test A :gone fishing"), 1);
   assert_int_equal(nlines, 1);
   other->hs_client = NULL;
 
