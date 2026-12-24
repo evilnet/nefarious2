@@ -64,5 +64,7 @@ int main(void)
          + cloaked("2001:db8::7", "2001:db8::7", "cloak:of:ipv6")
          /* IAuth gave it another address, and no host */
          + cloaked("198.51.100.7", "203.0.113.9", "cloak.of.ipv4")
+         /* its server gave no address for it */
+         + cloaked("::", "203.0.113.9", "cloak.of.ipv4")
          + cloaked("198.51.100.7", "host.isp.test", "cloak.of.a.name");
 }
