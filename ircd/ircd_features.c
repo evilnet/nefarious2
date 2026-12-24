@@ -52,6 +52,7 @@
 #include "numnicks.h"
 #include "random.h"	/* random_seed_set */
 #include "s_bsd.h"
+#include "s_conf.h"	/* conf_is_check_only */
 #include "s_debug.h"
 #include "s_misc.h"
 #include "s_stats.h"
@@ -1855,8 +1856,13 @@ feature_desc(struct Client* from, const char *feature)
   Debug((DEBUG_ERROR, "Unknown feature \"%s\"", feature));
   if (from) /* report an error */
     send_reply(from, ERR_NOFEATURE, feature);
-  else
+  else {
     log_write(LS_CONFIG, L_ERROR, 0, "Unknown feature \"%s\"", feature);
+    /* A configuration check writes no log.  Not an error of the file: the
+     * check still passes, as the server still starts. */
+    if (conf_is_check_only())
+      fprintf(stderr, "Unknown feature \"%s\"\n", feature);
+  }
 
   return 0; /* not found */
 }

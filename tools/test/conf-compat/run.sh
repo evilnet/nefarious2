@@ -39,7 +39,7 @@ row legacy-ok.conf    fork   "$fork"   0
 row legacy-ok.conf    legacy "$legacy" 0
 row fork-block.conf   fork   "$fork"   0
 row fork-block.conf   legacy "$legacy" 1
-# Both rows are 0: -k cannot see unknown features (see fork-feature.conf).
+# An unknown feature is no failure.
 row fork-feature.conf fork   "$fork"   0
 row fork-feature.conf legacy "$legacy" 0
 
@@ -60,6 +60,19 @@ note fork-feature.conf fork   "$fork"   1
 note fork-feature.conf legacy "$legacy" 1
 note legacy-ok.conf    fork   "$fork"   0
 note legacy-ok.conf    legacy "$legacy" 0
+
+# A build of the fork names a feature it lacks, and the check still passes.
+row unknown-feature.conf fork   "$fork"   0
+row unknown-feature.conf legacy "$legacy" 0
+if [ "$fork" != "-" ]; then
+  if sh "$check" "$here/unknown-feature.conf" "$fork" 2>&1 |
+     grep -q ': Unknown feature "NO_SUCH_FEATURE"$'; then
+    echo "PASS unknown-feature.conf fork: named"
+  else
+    echo "FAIL unknown-feature.conf fork: the unknown feature is not named"
+    rc=1
+  fi
+fi
 
 # A binary that exits 0 without parsing (it prints no "checked okay") is a FAIL.
 # /bin/true runs in whichever image this is, so the row is not per build.
