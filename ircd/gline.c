@@ -830,7 +830,7 @@ gline_modify(struct Client *cptr, struct Client *sptr, struct Gline *gline,
 
   /* Finally, let's see if the reason needs to be updated */
   if ((flags & GLINE_REASON) && reason &&
-      !ircd_strcmp(gline->gl_reason, reason))
+      !strcmp(gline->gl_reason, reason))
     flags &= ~GLINE_REASON; /* no changes to the reason */
 
   /* OK, now let's take a look at the action... */
