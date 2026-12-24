@@ -364,7 +364,7 @@ int m_nick(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
                            "Bouncer: deferring mid-auth %C on local NICK "
                            "%s collision (awaiting SASL)",
                            acptr, nick);
-      auth_defer_nick(cli_auth(acptr), nick);
+      auth_yield_nick(cli_auth(acptr));
       return set_nick_name(cptr, sptr, nick, parc, parv, 0);
     }
     /* A login whose registration the bouncer deferred (its auth is done,
@@ -432,7 +432,7 @@ static int nick_meets_unregistered(struct Client *link, struct Client *cptr,
                          "Bouncer: deferring mid-auth %C on incoming "
                          "%s from %C (nick %s, awaiting SASL)",
                          acptr, parv[parc - 2], link, nick);
-    auth_defer_nick(cli_auth(acptr), nick);
+    auth_yield_nick(cli_auth(acptr));
     return set_nick_name_device(cptr, sptr, device, nick, parc, parv, 0);
   }
   /* Post-SASL but pre-register_user: bounce_defer_registration

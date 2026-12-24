@@ -1112,8 +1112,38 @@ static void a_deferred_nick_gives_up_the_one_before(void **state)
     assert_int_equal(filed, gone);
     if (gone)
       assert_string_equal(filed_as, "mine");
+    free_fake(a);
+    free_fake(holder);
   }
   nick_holder = NULL;
+}
+
+/** Another client takes the nick of one that waits for IAuth alone: it does
+ * not claim the nick back before the other has it, and is asked for a new
+ * one when IAuth is done. */
+static void a_yielded_nick_is_not_claimed_back(void **state)
+{
+  struct fake *a = new_client(0, KEEPS), *taker = new_client(1, KEEPS);
+
+  filed = 0;
+  ircd_strncpy(cli_name(&a->cli), "a23456789012345", sizeof(cli_name(&a->cli)));
+  hAddClient(&a->cli);
+  FlagSet(&a->auth->flags, AR_IAUTH_PENDING);
+  nick_holder = NULL;
+  auth_yield_nick(a->auth);
+  assert_int_equal(filed, 0);
+  assert_string_equal(cli_name(&a->cli), "");
+  assert_string_equal(a->auth->deferred_nick, "a23456789012345");
+
+  nick_holder = &taker->cli;
+  FlagClr(&a->auth->flags, AR_IAUTH_PENDING);
+  assert_int_equal(check_auth_finished(a->auth), 0);
+  assert_int_equal(a->registered, 0);
+  assert_int_equal(filed, 0);
+  assert_true(FlagHas(&a->auth->flags, AR_NEEDS_NICK));
+  nick_holder = NULL;
+  free_fake(a);
+  free_fake(taker);
 }
 
 int main(void)
@@ -1150,6 +1180,7 @@ int main(void)
     cmocka_unit_test_setup(dnsbl_class_already_held_is_no_error, setup),
     cmocka_unit_test_setup(iauth_class_stands_over_dnsbl_class, setup),
     cmocka_unit_test_setup(a_deferred_nick_gives_up_the_one_before, setup),
+    cmocka_unit_test_setup(a_yielded_nick_is_not_claimed_back, setup),
   };
 
   event_init(64);
