@@ -442,6 +442,16 @@ static void pending_rename_remove(struct PendingRename *pr)
   }
 }
 
+/** Refused to @a c: the new name of a RENAME is a new channel, and only an
+ * oper (or a channel service) may create one, as in do_join(). */
+static int rename_needs_oper(const struct Client *c)
+{
+  return feature_bool(FEAT_CHANNEL_CREATE_IRCOPONLY) && !IsAnOper(c)
+         && !IsChannelService(c);
+}
+static const char RENAME_NEEDS_OPER[] =
+  "Only an IRC operator may create a channel";
+
 /** Complete a pending rename (called when services approves).
  * @param[in] pr Pending request to complete.
  */
@@ -531,6 +541,12 @@ void pending_rename_complete(struct PendingRename *pr)
       pending_rename_deny(pr, rename_name_error_text(bad));
       return;
     }
+  }
+
+  /* So can who may create a channel, or the requester's oper status. */
+  if (rename_needs_oper(pr->client)) {
+    pending_rename_deny(pr, RENAME_NEEDS_OPER);
+    return;
   }
 
   /* Re-run the BADCHAN check from m_rename: a badchan on the target can
@@ -4162,6 +4178,11 @@ int m_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   if (FindChannel(newname)) {
     send_fail(sptr, "RENAME", "CHANNEL_NAME_IN_USE", oldname,
               "Channel name already in use");
+    return 0;
+  }
+
+  if (rename_needs_oper(sptr)) {
+    send_fail(sptr, "RENAME", "CANNOT_RENAME", oldname, RENAME_NEEDS_OPER);
     return 0;
   }
 
