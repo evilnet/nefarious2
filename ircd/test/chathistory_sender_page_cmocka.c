@@ -1344,6 +1344,30 @@ static void a_sender_without_an_account_is_admitted_by_its_own_rows(void **state
   assert_string_equal(rows_sent(BOB), "");
 }
 
+/* Two parties without accounts talk: only their rings hold it.  The nick
+ * was another person's before, and that conversation is stored.  The name
+ * reads the live one; when nothing is held of it, the stored one. */
+static void a_live_guest_conversation_is_read_before_an_older_stored_one(void **state)
+{
+  char ts[HISTORY_TIMESTAMP_LEN];
+
+  ClrFlag(&cl[ZED], FLAG_ACCOUNT);
+  usr[ZED].account[0] = '\0';
+  store_row("GGGGGGGGGGGGGGGGGGGGG1:old", "m2", ZED, "guest", HISTORY_PRIVMSG,
+            "two", "+evilnet.github.io/sid=GGGGGGGGGGGGGGGGGGGGG1");
+  snprintf(stored[0].account, sizeof(stored[0].account), "old");
+
+  chathistory(GUEST, "LATEST zed * 10");
+  assert_string_equal(rows_sent(GUEST), "m2");
+
+  snprintf(ts, sizeof(ts), "%lu.000", (unsigned long)(T0 - 100 + 7));
+  chathistory_ephemeral_store_pair(&cl[ZED], &cl[GUEST], "seven",
+                                   HISTORY_PRIVMSG, "m7", ts, NULL);
+  chathistory(GUEST, "LATEST zed * 10");
+  assert_string_equal(rows_sent(GUEST), "m7");
+  assert_true(page_ended(GUEST));
+}
+
 /* ------------------------------------------------------------------ */
 /* Other servers                                                       */
 /* ------------------------------------------------------------------ */
@@ -1990,6 +2014,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_conversation_whose_other_party_left_is_still_reached, setup, teardown),
     cmocka_unit_test_setup_teardown(a_reused_nick_reads_the_conversation_with_its_holder_now, setup, teardown),
     cmocka_unit_test_setup_teardown(a_sender_without_an_account_is_admitted_by_its_own_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_live_guest_conversation_is_read_before_an_older_stored_one, setup, teardown),
     cmocka_unit_test_setup_teardown(a_federated_page_is_merged_with_the_senders_own_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(a_federated_page_is_cut_as_one_list, setup, teardown),
     cmocka_unit_test_setup_teardown(a_federated_page_for_anybody_else_holds_none_of_it, setup, teardown),

@@ -1283,8 +1283,10 @@ static int normalize_pm_target(struct Client *sptr, const char *target,
        * stored rows' nick, so a reused nick must still reach them
        * (audit 2026-09-06 #19).  The requester's own sender-only rows
        * are rows of the pair too: a conversation that holds nothing else
-       * is the one this name reads. */
+       * is the one this name reads.  So is one with the nick's holder now
+       * that only the requester's ring holds: neither has an account. */
       if (history_has_channel(normalized) == 0
+          && !chathistory_ephemeral_has_target(sptr, normalized)
           && !sender_rows_held(sptr, normalized)) {
         char pair[PM_PAIRKEY_BUFSIZE];
         if (names ? replay_pm_nick_map_find(names, target, pair, sizeof(pair))
