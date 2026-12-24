@@ -34,6 +34,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -681,6 +682,39 @@ static void socket_deleted_after_die_mid_batch(void **state)
   probe_close(&b);
 }
 
+/* Signals read from the pipe together: the one that stops the server is
+ * the last one handled. */
+static int signals_handled;
+
+static void stop_on_signal(struct Event *ev)
+{
+  if (ev_type(ev) == ET_SIGNAL) {
+    signals_handled++;
+    running = 0;
+  }
+}
+
+static void signal_after_die_is_not_handled(void **state)
+{
+  static struct Signal term, hup;
+
+  (void)state;
+  signal_add(&term, stop_on_signal, NULL, SIGTERM);
+  signal_add(&hup, stop_on_signal, NULL, SIGHUP);
+  signals_handled = 0;
+  raise(SIGTERM);
+  raise(SIGTERM);
+  raise(SIGHUP);
+
+  running = 1;
+  event_loop();
+  running = 1;
+  signal(SIGTERM, SIG_DFL);
+  signal(SIGHUP, SIG_DFL);
+
+  assert_int_equal(signals_handled, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest startup[] = {
@@ -699,6 +733,7 @@ int main(void)
     cmocka_unit_test(errors_raised_while_delivering_are_delivered_too),
     cmocka_unit_test(error_raised_while_deleting_is_dropped),
     cmocka_unit_test(socket_deleted_after_die_mid_batch),
+    cmocka_unit_test(signal_after_die_is_not_handled),
   };
 
   int failed = cmocka_run_group_tests_name("startup", startup, NULL, NULL);
