@@ -139,6 +139,7 @@ CMOCKA_TESTPROGS = \
 	swap_kick_cmocka \
 	session_identity_cmocka \
 	dbuf_find_line_cmocka \
+	bouncer_info_cmocka \
 	input_hold_cmocka \
 	server_flags_cmocka \
 	s2s_handlers_cmocka \
@@ -314,6 +315,7 @@ DEP_SRC = \
 	swap_kick_cmocka.c \
 	session_identity_cmocka.c \
 	dbuf_find_line_cmocka.c \
+	bouncer_info_cmocka.c \
 	input_hold_cmocka.c \
 	server_flags_cmocka.c \
 	s2s_handlers_cmocka.c \
@@ -1153,6 +1155,16 @@ session_identity_cmocka.o: ${srcdir}/session_identity_cmocka.c ../bouncer_sessio
 
 session_identity_cmocka: $(SESSION_IDENTITY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SESSION_IDENTITY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# BOUNCER INFO - whose session it shows, with two records of one account: the
+# REAL m_bouncer.c, included, the session lookups stubbed.
+BOUNCER_INFO_CMOCKA_OBJS = bouncer_info_cmocka.o ../ircd_snprintf.o ../ircd_string.o \
+	../ircd_alloc.o ../match.o
+bouncer_info_cmocka.o: ${srcdir}/bouncer_info_cmocka.c ../m_bouncer.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/bouncer_info_cmocka.c
+
+bouncer_info_cmocka: $(BOUNCER_INFO_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BOUNCER_INFO_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # dbuf_find_line tests - a receive queue's first complete line a matcher
 # accepts, found without removing anything (the orphan hold's QUIT scan):
