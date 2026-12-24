@@ -807,6 +807,25 @@ static void the_storage_peer_mark_is_forgotten_after_the_limit(void **state)
   stale_after = 1209600;
 }
 
+/** A channel's receive window stays open over a change of its name's case:
+ * its rows keep their key. */
+static void a_change_of_case_keeps_the_receive_window(void **state)
+{
+  union {
+    struct Channel ch;
+    char room[sizeof(struct Channel) + CHANNELLEN + 1];
+  } u;
+
+  (void)state;
+  memset(&u, 0, sizeof(u));
+  strcpy(u.ch.chname, "#CASE");
+  u.ch.recv_open = 1;
+  u.ch.recv_open_since = 1700000000000LL;
+  history_recv_rename(&u.ch, "#case");
+  assert_int_equal(u.ch.recv_open, 1);
+  assert_true(u.ch.recv_open_since == 1700000000000LL);
+}
+
 /** H4: the REDACT catch-up watermark is one per store.  One store's
  * catch-up does not move another's; each is kept across a restart, under
  * the store's name in any case; a store with none starts from 0 (a full
@@ -1656,6 +1675,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_worker_walk_returns_what_the_main_thread_walk_did,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_store_closes_after_the_walks_under_way,
+                                    case_setup, case_teardown),
+    cmocka_unit_test_setup_teardown(a_change_of_case_keeps_the_receive_window,
                                     case_setup, case_teardown),
     cmocka_unit_test_setup_teardown(the_storage_peer_mark_is_forgotten_after_the_limit,
                                     case_setup, case_teardown),

@@ -4660,8 +4660,9 @@ int ms_rename(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
     }
   }
 
-  /* Send to local channel members */
-  send_rename_to_members(sptr, chptr, oldname_buf, reason);
+  /* Send to local channel members, unless it had this very name */
+  if (strcmp(oldname_buf, chptr->chname))
+    send_rename_to_members(sptr, chptr, oldname_buf, reason);
 
   /* Propagate to other servers */
   sendcmdto_serv_butone_v3(sptr, CMD_RENAME, cptr, "%s %s :%s",

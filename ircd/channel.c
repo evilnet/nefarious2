@@ -2886,7 +2886,7 @@ int rename_channel(struct Channel **chptr_p, const char *newname)
    * under the old one, and so must what it says was received.  Strict
    * presence is kept by name too: the members' open intervals close
    * under the old name and open under the new one
-   * (presence_on_channel_rename). */
+   * (presence_on_channel_rename).  Neither for a change of case. */
   ircd_strncpy(oldname, chptr->chname, sizeof(oldname));
 
   /* If new name fits in existing allocation, just update in place */

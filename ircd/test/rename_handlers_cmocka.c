@@ -2274,11 +2274,18 @@ static void server_rename_of_case_is_applied(void **state)
   struct Client *alice = user_on(&me, "alice", "AAB");
   (void)state;
 
+  CapSet(cli_active_own(alice), CAP_DRAFT_CHANRENAME);
   plain_channel("#Chan", alice);
   server_rename(peer, bob, "#chan", "#CHAN", "case");
   assert_non_null(channel_named("#CHAN"));
   assert_string_equal(sent_to(down, 0), "BjAAC RN #Chan #CHAN :case");
   assert_int_equal(nopnotices, 0);
+  assert_int_equal(sent_count_to(alice), 1);
+
+  /* Another server's rename to the name it has by now: nothing to say here. */
+  server_rename(peer, bob, "#chan", "#CHAN", "case");
+  assert_int_equal(sent_count_to(down), 2);
+  assert_int_equal(sent_count_to(alice), 1);
 }
 
 /* The source rewrite for a bouncer alias still happens on the relay of a
