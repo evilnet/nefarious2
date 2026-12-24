@@ -1723,8 +1723,8 @@ void replay_start_bouncer_at(struct Client *sptr, const char *since_timestamp,
   if (since_time == 0)
     return;
 
-  /* Cancel any existing replay */
-  if (cli_replay(sptr))
+  /* Cancel any existing replay: a cancel may reinstall a suspended catch-up */
+  while (cli_replay(sptr))
     replay_cancel(sptr);
 
   /* Count channels */

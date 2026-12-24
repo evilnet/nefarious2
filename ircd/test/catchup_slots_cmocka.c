@@ -85,7 +85,8 @@ int feature_int(enum Feature feat)
 
 int feature_bool(enum Feature feat)
 {
-  return feat == FEAT_CHATHISTORY_FEDERATION;
+  return feat == FEAT_CHATHISTORY_FEDERATION
+      || feat == FEAT_BOUNCER_AUTO_REPLAY;
 }
 
 /* A server numeric is its index in three hex digits here: only this
@@ -755,6 +756,26 @@ static void a_head_is_run_for_its_waiting_leg_alone(void **state)
   assert_int_equal(fed_legs_unasked, 0);     /* nobody to ask: not for want of a slot */
 }
 
+static struct HistoryTarget *targets_freed;   /**< the last list freed */
+void history_free_targets(struct HistoryTarget *list) { targets_freed = list; }
+
+/** A new catch-up ends the one a page had suspended too, not the page
+ * alone (that puts the suspended one back in the slot). */
+static void a_new_catchup_frees_a_suspended_one(void **state)
+{
+  static struct HistoryTarget list;
+  struct ReplayState *page = MyCalloc(1, sizeof(*page));
+
+  page->resume = MyCalloc(1, sizeof(*page));
+  page->resume->phase = REPLAY_PHASE_PMS;
+  page->resume->pm_targets = &list;
+  cli_replay(&cl[0]) = page;
+  usr[0].channel = NULL;                     /* nothing new to catch up */
+  replay_start_bouncer_at(&cl[0], "1699990000.000", NULL, 0);
+  assert_ptr_equal(targets_freed, &list);
+  assert_null(cli_replay(&cl[0]));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -766,6 +787,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(unasked_legs_with_rows_here_are_their_rows, setup, teardown),
     cmocka_unit_test_setup_teardown(a_pass_runs_no_catchup_that_got_no_slot, setup, teardown),
     cmocka_unit_test_setup_teardown(a_head_is_run_for_its_waiting_leg_alone, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_new_catchup_frees_a_suspended_one, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
@@ -786,7 +808,6 @@ int chathistory_ephemeral_has_target(struct Client *p0, const char *p1) { never(
 int chathistory_sender_rows(struct Client *p0, const char *p1, unsigned int p2, enum hm_page_op p3, const struct hm_pos *p4, const struct hm_pos *p5, int p6, struct HistoryMessage **p7, int *p8) { never("chathistory_sender_rows"); }
 size_t client_find_by_session_id(const char *p0, struct Client **p1, size_t p2) { never("client_find_by_session_id"); }
 int history_query_latest(const char *p0, enum HistoryRefType p1, const char *p2, int p3, struct HistoryMessage **p4, struct HistoryRowFilter *p5) { never("history_query_latest"); }
-void history_free_targets(struct HistoryTarget *p0) { never("history_free_targets"); }
 void history_pm_identity(struct Client *p0, char *p1, size_t p2) { never("history_pm_identity"); }
 int history_pm_identity_matches(struct Client *p0, const char *p1, size_t p2) { never("history_pm_identity_matches"); }
 int history_identity_pm_targets(const char *p0, uint64_t p1, uint64_t p2, int p3, int p4, struct HistoryTarget **p5, history_target_filter_fn p6, void *p7) { never("history_identity_pm_targets"); }
