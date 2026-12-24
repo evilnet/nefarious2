@@ -675,7 +675,6 @@ DEFINE_CAP_NOTIFY("batch", batch)
 DEFINE_CAP_NOTIFY("setname", setname)
 DEFINE_CAP_NOTIFY("standard-replies", standard_replies)
 DEFINE_CAP_NOTIFY("message-tags", message_tags)
-DEFINE_CAP_NOTIFY("no-implicit-names", no_implicit_names)
 DEFINE_CAP_NOTIFY("draft/extended-isupport", draft_extended_isupport)
 DEFINE_CAP_NOTIFY("draft/pre-away", draft_pre_away)
 DEFINE_CAP_NOTIFY("draft/event-playback", draft_event_playback)
@@ -745,6 +744,19 @@ static void feature_notify_cap_draft_webpush(void)
               "draft/webpush: capability disabled, sent CAP DEL to cap-notify clients");
   }
   feature_notify_webpush_manage_cap();
+}
+
+/** no-implicit-names is offered under its draft name as well: CAP NEW or
+ * DEL of both. */
+static void feature_notify_cap_no_implicit_names(void)
+{
+  int now = feature_bool(FEAT_CAP_no_implicit_names);
+
+  send_cap_notify("no-implicit-names", now, NULL);
+  send_cap_notify("draft/no-implicit-names", now, NULL);
+  log_write(LS_SYSTEM, L_INFO, 0, "no-implicit-names: capability %s, sent "
+            "CAP %s to cap-notify clients", now ? "enabled" : "disabled",
+            now ? "NEW" : "DEL");
 }
 
 /** RENAME: draft/channel-rename is offered while it is on, and only then
