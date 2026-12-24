@@ -2298,6 +2298,17 @@ static void mdsync_legacy_remember(struct Client *s)
   e->link = cli_serv(s)->timestamp;
 }
 
+/** @a s is reached without a stock server on the way: it is told of again
+ * if a stock path takes it later, at whatever link.  Its entry stays, for
+ * the name's next one. */
+static void mdsync_legacy_forget(struct Client *s)
+{
+  struct mdsync_legacy_told *e = mdsync_legacy_find(cli_name(s));
+
+  if (e)
+    e->link = 0;
+}
+
 struct mdsync_legacy_walk {
   int logging;               /**< second pass: log and remember */
   unsigned int n;            /**< servers behind a stock one, not yet told */
@@ -2346,8 +2357,11 @@ static void mdsync_legacy_walk(struct Client *s, struct Client *via,
       w->n++;
     }
   }
-  if (!via && !IsIRCv3Aware(s))
-    via = s;
+  if (!via) {
+    mdsync_legacy_forget(s);
+    if (!IsIRCv3Aware(s))
+      via = s;
+  }
   for (lp = cli_serv(s)->down; lp; lp = lp->next)
     mdsync_legacy_walk(lp->value.cptr, via, w);
 }
