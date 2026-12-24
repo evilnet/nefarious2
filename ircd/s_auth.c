@@ -305,7 +305,10 @@ static struct Timer auth_recheck_timer;
  * that a client handed over in it and held again before it ends is not
  * counted as handed (iauth_disconnect()). */
 static unsigned int iauth_held_pass = 1;
-/** What the held clients' decisions since the last report did. */
+/** Clients held since the last report, and what the decisions did with
+ * them.  A held client that was not decided is one that left, or whose
+ * registration timeout was reached, before its decision. */
+static int iauth_held_total;
 static int iauth_held_handed, iauth_held_refused, iauth_held_released;
 /** Set while sendto_iauth() sends a line that is not the one kept for
  * its kind (the short U: auth_set_user()). */
@@ -2962,15 +2965,19 @@ static void iauth_disconnect(struct IAuth *iauth)
       } else
         FlagClr(&auth->flags, AR_IAUTH_HELD_REQ);
       /* Handed over in the decision pass running now, and held again
-       * before it ended: it is decided again, not counted as handed. */
+       * before it ended: it is decided again, not counted as handed or
+       * held twice. */
       if (auth->handed_pass && auth->handed_pass == iauth_held_pass
-          && iauth_held_handed > 0)
+          && iauth_held_handed > 0) {
         iauth_held_handed--;
+        iauth_held_total--;
+      }
       auth->handed_pass = 0;
       auth_recheck_later(auth);
       held++;
     }
   }
+  iauth_held_total += held;
 
   if (held > 0) {
     log_write(LS_IAUTH, L_NOTICE, 0, "IAuth disconnected: holding %d "
@@ -3332,17 +3339,23 @@ static void iauth_held_decide(struct AuthRequest *auth)
  * ended did with the held clients, and start the next pass. */
 static void iauth_held_report(void)
 {
-  if (iauth_held_handed || iauth_held_refused || iauth_held_released) {
-    log_write(LS_IAUTH, L_NOTICE, 0, "IAuth: of the clients held when an "
+  if (iauth_held_total) {
+    int gone = iauth_held_total - iauth_held_handed - iauth_held_refused
+               - iauth_held_released;
+
+    log_write(LS_IAUTH, L_NOTICE, 0, "IAuth: of the %d client(s) held when an "
               "instance went away, %d handed to the new instance, %d "
-              "refused (IAuth required), %d released", iauth_held_handed,
-              iauth_held_refused, iauth_held_released);
-    sendto_opmask_butone(NULL, SNO_AUTH, "IAuth: of the clients held when "
-                         "an instance went away, %d handed to the new "
+              "refused (IAuth required), %d released, %d left or timed out "
+              "first", iauth_held_total, iauth_held_handed,
+              iauth_held_refused, iauth_held_released, gone);
+    sendto_opmask_butone(NULL, SNO_AUTH, "IAuth: of the %d client(s) held "
+                         "when an instance went away, %d handed to the new "
                          "instance, %d refused (IAuth required), %d "
-                         "released", iauth_held_handed, iauth_held_refused,
-                         iauth_held_released);
+                         "released, %d left or timed out first",
+                         iauth_held_total, iauth_held_handed,
+                         iauth_held_refused, iauth_held_released, gone);
   }
+  iauth_held_total = 0;
   iauth_held_handed = iauth_held_refused = iauth_held_released = 0;
   if (++iauth_held_pass == 0)
     iauth_held_pass = 1;
