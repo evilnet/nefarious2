@@ -21,6 +21,7 @@
 #include "crdt_hlc.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
+#include "metadata_lww.h"	/* MD_STAMP_MS_MAX */
 
 #include <sys/time.h>
 
@@ -154,13 +155,23 @@ struct HLC hlc_global_event(void)
   return hlc_local_event(&global_hlc);
 }
 
+/** How far short of MD_STAMP_MS_MAX the global clock stops when it adopts
+ * a time: a day, so no run of local events (65536 a millisecond) can step
+ * it past what a peer takes. */
+#define HLC_ADOPT_MARGIN_MS (86400ULL * 1000)
+
 int hlc_global_receive(const struct HLC *remote, uint64_t max_forward_ms,
                         uint64_t *ahead_ms)
 {
   uint64_t now = hlc_wall_clock_ms();
+  struct HLC r = *remote;
   int rejected = 0;
 
-  hlc_receive_bounded(&global_hlc, remote, now, max_forward_ms, &rejected);
+  if (r.physical_ms > MD_STAMP_MS_MAX - HLC_ADOPT_MARGIN_MS) {
+    r.physical_ms = MD_STAMP_MS_MAX - HLC_ADOPT_MARGIN_MS;
+    r.logical = 0;
+  }
+  hlc_receive_bounded(&global_hlc, &r, now, max_forward_ms, &rejected);
 
   if (rejected && ahead_ms)
     *ahead_ms = remote->physical_ms - now;

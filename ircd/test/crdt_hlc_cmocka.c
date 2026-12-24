@@ -13,6 +13,7 @@
 #include <cmocka.h>
 
 #include "../../include/crdt_hlc.h"
+#include "../../include/metadata_lww.h"
 
 /* Stub for feature_int: only hlc_max_forward_ms() (W4) calls this from
  * crdt_hlc.c, reading FEAT_HLC_MAX_FORWARD_MS.  This suite tests
@@ -301,9 +302,23 @@ static void test_receive_overflow_carries(void **state)
   assert_int_equal(0, r.logical);
 }
 
+/* Whatever a peer says and with no forward bound, the global clock stays a
+ * day short of the last time a stamp may carry. */
+static void test_global_stops_short_of_the_last_stamp(void **state)
+{
+  struct HLC remote = { MD_STAMP_MS_MAX + 1000, 7, 2 };
+  (void)state;
+
+  hlc_init(1);
+  assert_int_equal(0, hlc_global_receive(&remote, 0, NULL));
+  assert_true(hlc_global()->physical_ms > remote.physical_ms - 2 * 86400000ULL);
+  assert_true(hlc_global_event().physical_ms < MD_STAMP_MS_MAX);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test(test_global_stops_short_of_the_last_stamp),
     cmocka_unit_test(test_within_bound_adopts),
     cmocka_unit_test(test_at_bound_adopts),
     cmocka_unit_test(test_beyond_bound_refuses),
