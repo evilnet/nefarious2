@@ -1998,6 +1998,12 @@ int auth_defer_nick(struct AuthRequest *auth, const char *nickname)
 {
   assert(auth != NULL);
   ircd_strncpy(auth->deferred_nick, nickname, NICKLEN);
+  /* A nick it has already is in the hash: it gives that up now, before
+   * check_auth_finished() writes the new name. */
+  if (cli_name(auth->client)[0]) {
+    hRemClient(auth->client);
+    cli_name(auth->client)[0] = '\0';
+  }
   FlagClr(&auth->flags, AR_NEEDS_NICK);
 
   if (!auth->cookie && !FlagHas(&auth->flags, AR_CAP_DONE) && !FlagHas(&auth->flags, AR_CAP_PENDING)) {
