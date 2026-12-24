@@ -496,7 +496,8 @@ void stop_listeners(void)
   }
 }
 
-/** Close all inactive listeners. */
+/** Close all inactive listeners.  One that clients still point at stays,
+ * without its sockets, until the last of them leaves. */
 void close_listeners(void)
 {
   struct Listener* listener;
@@ -506,8 +507,14 @@ void close_listeners(void)
    */
   for (listener = ListenerPollList; listener; listener = listener_next) {
     listener_next = listener->next;
-    if (!listener_active(listener) && 0 == listener->ref_count)
+    if (listener_active(listener))
+      continue;
+    if (0 == listener->ref_count)
       close_listener(listener);
+    else {
+      close_socket(listener, AF_INET);
+      close_socket(listener, AF_INET6);
+    }
   }
 }
 

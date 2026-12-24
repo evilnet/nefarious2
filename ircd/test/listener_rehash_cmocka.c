@@ -232,6 +232,26 @@ static void a_port_that_is_not_in_the_way_stays_open(void **state)
   assert_int_equal(sockets_open, 4);
 }
 
+/* A port that moves from both families to one address of IPv4, with a
+ * client on it: no socket of the old listener outlives the REHASH. */
+static void a_listener_kept_for_its_clients_has_no_sockets(void **state)
+{
+  struct ListenerFlags v4 = fam(1, 0);
+  struct Listener *old = open_v4(16684);
+
+  old->fd_v6 = 1000;            /* its IPv6 socket (none binds here) */
+  sockets_open++;
+  old->ref_count++;
+
+  mark_listeners_closing();
+  add_listener(16684, "127.0.0.1", NULL, &v4);
+  close_listeners();
+  assert_true(linked(old));
+  assert_int_equal(old->fd_v6, -1);
+  assert_int_equal(sockets_open, 1);
+  release_listener(old);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -240,6 +260,7 @@ int main(void)
     cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
     cmocka_unit_test_setup(a_moved_port_is_free_for_its_new_listener, setup),
     cmocka_unit_test_setup(a_port_that_is_not_in_the_way_stays_open, setup),
+    cmocka_unit_test_setup(a_listener_kept_for_its_clients_has_no_sockets, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
