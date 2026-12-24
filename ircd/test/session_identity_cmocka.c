@@ -7034,7 +7034,7 @@ static void a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the
   nlines = 0;
   ghosts_allowed = 1;
 
-  ircd_snprintf(0, line, sizeof(line), "C %s ACAAD xavier %s + default :",
+  ircd_snprintf(0, line, sizeof(line), "C %s ACAAD xavier %s + work :",
                 was, s->hs_sessid);
   deliver_bx(far, "%s", line);
   ghosts_allowed = 0;
@@ -7043,7 +7043,7 @@ static void a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the
   assert_non_null(late);
   assert_true(IsBouncerAlias(late));
   assert_ptr_equal(cli_user(late)->alias_primary, phone);
-  ircd_snprintf(0, sent, sizeof(sent), "v3 BX C ACAAC ACAAD xavier %s",
+  ircd_snprintf(0, sent, sizeof(sent), "v3 BX C ACAAC ACAAD xavier %s + work :",
                 s->hs_sessid);
   assert_int_equal(line_starts(sent), 1);
   ircd_snprintf(0, sent, sizeof(sent), "v3 BX C %s ACAAD", was);

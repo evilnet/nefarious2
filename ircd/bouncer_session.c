@@ -12495,8 +12495,9 @@ int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
 
 /** Tell the IRCv3-aware links that @a alias, a connection of ours, is an
  * alias of @a primary in @a session: one BX C, carrying its persistence
- * profile and the channels it is in (each with the JOIN's msgid).  A receiver files the alias
- * under the session id, else under the session @a primary holds. */
+ * profile and the channels it is in (each with the JOIN's msgid).  A
+ * receiver files the alias under the session id, else under the session
+ * @a primary holds. */
 static void bounce_announce_alias(struct BouncerSession *session,
                                   struct Client *alias, struct Client *primary)
 {
@@ -18817,8 +18818,13 @@ track_alias:
          alias_numeric, primary_numeric, cli_name(primary)));
 
 forward:
-  /* Forward to other servers — include modes if present */
-  if (alias_modes && *alias_modes)
+  /* Forward to other servers, with the modes and the profile it gave */
+  if (alias_profile)
+    sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
+                          "C %s %s %s %s %s %s :%s",
+                          primary_numeric, alias_numeric, account, sessid,
+                          alias_modes, alias_profile, chanlist);
+  else if (alias_modes && *alias_modes)
     sendcmdto_serv_butone_v3(sptr, CMD_BOUNCER_TRANSFER, cptr,
                           "C %s %s %s %s %s :%s",
                           primary_numeric, alias_numeric, account, sessid,
