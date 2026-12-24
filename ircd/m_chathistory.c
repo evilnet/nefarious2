@@ -6501,16 +6501,16 @@ static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
     return;
   }
   msg = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
-  ircd_strncpy(msg->msgid, rr->redact_msgid, sizeof(msg->msgid) - 1);
+  ircd_strncpy(msg->msgid, rr->redact_msgid, sizeof(msg->msgid));
   history_format_ms(msg->timestamp, sizeof(msg->timestamp), rr->time_ms);
-  ircd_strncpy(msg->target, rr->v.target, sizeof(msg->target) - 1);
-  ircd_strncpy(msg->sender, rr->v.sender, sizeof(msg->sender) - 1);
-  ircd_strncpy(msg->account, rr->v.account, sizeof(msg->account) - 1);
+  ircd_strncpy(msg->target, rr->v.target, sizeof(msg->target));
+  ircd_strncpy(msg->sender, rr->v.sender, sizeof(msg->sender));
+  ircd_strncpy(msg->account, rr->v.account, sizeof(msg->account));
   msg->type = HISTORY_REDACT;
   if (rr->v.reason[0])
     ircd_snprintf(0, msg->content, sizeof(msg->content), "%s :%s", rr->v.parent_msgid, rr->v.reason);
   else
-    ircd_strncpy(msg->content, rr->v.parent_msgid, sizeof(msg->content) - 1);
+    ircd_strncpy(msg->content, rr->v.parent_msgid, sizeof(msg->content));
   msg->next = NULL;
   if (!req->leg.msgs)
     req->leg.msgs = msg;
