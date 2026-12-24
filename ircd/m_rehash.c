@@ -117,7 +117,7 @@ int mo_rehash(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if ((parc == 3) && (hunt_server_cmd(sptr, CMD_REHASH, cptr, 1, "%s %C", 2, parc, parv) != HUNTED_ISME))
     return 0;
 
-  if (parc == 2) { /* special processing */
+  if (parc == 2 && *parv[1]) { /* special processing */
     if (parv[1][1] == '\0') { /* one character server name */
       if (*parv[1] == 'm') {
         send_reply(sptr, SND_EXPLICIT | RPL_REHASHING, ":Flushing MOTD cache");
@@ -176,7 +176,7 @@ int ms_rehash(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
   if (!feature_bool(FEAT_NETWORK_REHASH))
     return 0;
 
-  if (parc > 1) { /* special processing */
+  if (parc > 1 && *parv[1]) { /* special processing */
     if (parv[1][1] == '\0') { /* one character server name */
       if (*parv[1] == 'm') {
         send_reply(sptr, SND_EXPLICIT | RPL_REHASHING, ":Flushing MOTD cache");
