@@ -19173,6 +19173,8 @@ static int bounce_alias_destroy(struct Client *cptr, struct Client *sptr,
   }
   /* So does a multiline batch from another server that it is sending. */
   s2s_multiline_cleanup_sender(target);
+  /* Settle a decline still pending before its numeric goes. */
+  bounce_relay_kept_left(target);
   if (MyConnect(target)) {
     /* A device of ours whose session ended elsewhere: its socket is told
      * why before it closes, as exit_client() tells every local client.

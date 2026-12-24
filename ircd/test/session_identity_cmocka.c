@@ -6683,6 +6683,19 @@ static void a_declined_client_is_ended_when_the_kept_one_leaves_first(void **sta
   assert_int_equal(nlines, before + 1);
 }
 
+/** So it is when another server ends the kept one with a BX X. */
+static void a_declined_client_is_ended_when_the_kept_one_is_ended_elsewhere(void **state)
+{
+  struct two_copies w;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  session_stubs_allow = 1;
+  deliver_bx(cli_from(w.old), "X %s", numeric_of(w.old));
+  assert_int_equal(line_count(DECLINED_KILL), 1);
+}
+
 /** Only until its server has answered our burst: until its PONG to the
  * PING we send behind our burst (bounce_away_restate_to()), which that
  * server queues behind every line it made reading the burst.  Once the
@@ -7356,6 +7369,7 @@ int main(void)
     T(an_attach_naming_an_unknown_client_is_otherwise_as_before),
     T(the_yielding_servers_bx_c_files_its_client_as_a_device),
     T(a_declined_client_is_ended_when_the_kept_one_leaves_first),
+    T(a_declined_client_is_ended_when_the_kept_one_is_ended_elsewhere),
     T(a_declined_client_is_ended_only_until_its_server_answered_our_burst),
     T(a_declined_client_its_server_made_a_device_is_not_ended),
     T(a_declined_client_is_ended_only_over_the_link_that_sent_it),
