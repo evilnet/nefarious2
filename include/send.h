@@ -531,12 +531,6 @@ extern void cap_dependents_drop(struct Client *cptr, const struct CapSet *before
 /* Check if a client has a batch open on its current answer */
 extern int has_active_batch(struct Client *cptr);
 
-/* S2S batch functions for netjoin/netsplit coordination */
-extern void send_s2s_batch_start(struct Client *sptr, const char *type,
-                                 const char *server1, const char *server2);
-extern void send_s2s_batch_end(struct Client *sptr, const char *batch_id);
-
-/* Netjoin/netsplit batch functions for automatic batching */
 extern void send_netjoin_batch_start(struct Client *server, struct Client *uplink);
 extern void send_netjoin_batch_end(struct Client *server);
 extern void send_netsplit_batch_start(struct Client *server, struct Client *uplink,

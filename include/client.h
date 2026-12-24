@@ -663,8 +663,6 @@ struct Connection
   struct Client*      con_burst_pin_link; /**< Local client: the gated server link whose N for our nick we refused (compared only, never dereferenced) */
   char                con_burst_pin; /**< Local client: BOUNCE_HOLD_MARK_PRIMARY when that refusal was decided as a live primary, which our burst to the link then states; 0 when none */
   unsigned long       con_burst_pin_serial; /**< Local client: that link's link_serial at the refusal (struct Server) */
-  char                con_s2s_batch_id[32]; /**< Active S2S batch ID from server */
-  char                con_s2s_batch_type[16]; /**< Active S2S batch type (netjoin, netsplit) */
   unsigned char       con_pre_away;   /**< Pre-registration away state: 0=none, 1=away, 2=away-star */
   char                con_pre_away_msg[AWAYLEN + 1]; /**< Pre-registration away message */
   uint64_t            con_pre_away_ms; /**< When this connection last set its own away state (the event's HLC time, epoch ms); 0 never (W3 Task 16) */
@@ -992,10 +990,6 @@ struct Client {
 #define cli_session_id(cli)      ((cli)->cli_session_id)
 /** Get this Client's session-id index filing (sessid_index.h). */
 #define cli_sesslink(cli)         ((cli)->cli_sesslink)
-/** Get S2S batch ID from server */
-#define cli_s2s_batch_id(cli)	con_s2s_batch_id(cli_connect(cli))
-/** Get S2S batch type from server */
-#define cli_s2s_batch_type(cli)	con_s2s_batch_type(cli_connect(cli))
 /** Get active multiline batch ID. */
 #define cli_ml_batch_id(cli)	con_ml_batch_id(cli_connect(cli))
 /** Get the dead client batch reference (con_dead_batch_id). */
@@ -1453,10 +1447,6 @@ struct Client {
 #define con_burst_pin(con)       ((con)->con_burst_pin)
 /** Get the link incarnation the refusal was pinned for. */
 #define con_burst_pin_serial(con) ((con)->con_burst_pin_serial)
-/** Get the S2S batch ID from server. */
-#define con_s2s_batch_id(con)	((con)->con_s2s_batch_id)
-/** Get the S2S batch type from server. */
-#define con_s2s_batch_type(con)	((con)->con_s2s_batch_type)
 /** Get the pre-registration away state. */
 #define con_pre_away(con)	((con)->con_pre_away)
 /** Get the pre-registration away message. */
