@@ -137,6 +137,7 @@ CMOCKA_TESTPROGS = \
 	burst_modes_cmocka \
 	reveal_handlers_cmocka \
 	swap_kick_cmocka \
+	res_answer_cmocka \
 	session_identity_cmocka \
 	dbuf_find_line_cmocka \
 	input_hold_cmocka \
@@ -312,6 +313,7 @@ DEP_SRC = \
 	burst_modes_cmocka.c \
 	reveal_handlers_cmocka.c \
 	swap_kick_cmocka.c \
+	res_answer_cmocka.c \
 	session_identity_cmocka.c \
 	dbuf_find_line_cmocka.c \
 	input_hold_cmocka.c \
@@ -1133,6 +1135,18 @@ swap_kick_cmocka.o: ${srcdir}/swap_kick_cmocka.c ../bouncer_session.c
 
 swap_kick_cmocka: $(SWAP_KICK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SWAP_KICK_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# proc_answer() - a DNS answer for a long name: the REAL ircd_res.c, included,
+# with the real ircd_reslib.c.
+RES_ANSWER_CMOCKA_OBJS = res_answer_cmocka.o res_answer_reslib.o \
+	../ircd_string.o ../ircd_alloc.o ../match.o
+res_answer_cmocka.o: ${srcdir}/res_answer_cmocka.c ../ircd_res.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/res_answer_cmocka.c
+res_answer_reslib.o: ../ircd_reslib.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ $<
+
+res_answer_cmocka: $(RES_ANSWER_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(RES_ANSWER_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # session_identity tests - what a bouncer session does when the identity
 # it is filed under changes: a services rename ends it on its primary's

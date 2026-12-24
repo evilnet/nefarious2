@@ -772,8 +772,8 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
   {
     header->ancount--;
 
-    n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
-        hostbuf, sizeof(hostbuf));
+    /* The name it answers for is not read: only its length counts. */
+    n = irc_dn_skipname(current, (unsigned char *)eob);
 
     if (n < 0)
     {
@@ -782,15 +782,6 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
        */
       return(0);
     }
-    else if (n == 0)
-    {
-      /*
-       * no more answers left
-       */
-      return(0);
-    }
-
-    hostbuf[HOSTLEN] = '\0';
 
     /* With Address arithmetic you have to be very anal
      * this code was not working on alpha due to that
