@@ -4439,6 +4439,19 @@ is_clean_key(struct ParseState *state, char *s, char *command)
   return 1;
 }
 
+/** The order in which a burst settles two channel keys or passwords: the
+ * lesser one stays.  They are compared without case first, as older servers
+ * do; two that differ only in case are then ordered by their bytes, or each
+ * side of the link would keep its own.
+ */
+static int
+pass_order(const char *a, const char *b)
+{
+  int order = ircd_strcmp(a, b);
+
+  return order ? order : strcmp(a, b);
+}
+
 /*
  * Helper function to convert keys
  */
@@ -4493,7 +4506,7 @@ mode_parse_key(struct ParseState *state, int *flag_p)
    * after the old one alphabetically */
   if ((state->flags & MODE_PARSE_BURST) &&
       *(state->chptr->mode.key) &&
-      ircd_strcmp(state->chptr->mode.key, t_str) <= 0)
+      pass_order(state->chptr->mode.key, t_str) <= 0)
     return;
 
   /* can't add a key if one is set, nor can one remove the wrong key */
@@ -4506,7 +4519,7 @@ mode_parse_key(struct ParseState *state, int *flag_p)
     }
 
   if (!(state->flags & MODE_PARSE_WIPEOUT) && state->dir == MODE_ADD &&
-      !ircd_strcmp(state->chptr->mode.key, t_str))
+      !strcmp(state->chptr->mode.key, t_str))
     return; /* no key change */
 
   if (state->flags & MODE_PARSE_BOUNCE) {
@@ -4618,14 +4631,14 @@ mode_parse_upass(struct ParseState *state, int *flag_p)
   }
 
   if (!(state->flags & MODE_PARSE_WIPEOUT) && state->dir == MODE_ADD &&
-      !ircd_strcmp(state->chptr->mode.upass, t_str))
+      !strcmp(state->chptr->mode.upass, t_str))
     return; /* no upass change */
 
   /* Skip if this is a burst, we have a Upass already and the new Upass is
    * after the old one alphabetically */
   if ((state->flags & MODE_PARSE_BURST) &&
       *(state->chptr->mode.upass) &&
-      ircd_strcmp(state->chptr->mode.upass, t_str) <= 0)
+      pass_order(state->chptr->mode.upass, t_str) <= 0)
     return;
 
   if (state->flags & MODE_PARSE_BOUNCE) {
@@ -4741,14 +4754,14 @@ mode_parse_apass(struct ParseState *state, int *flag_p)
     return;
 
   if (!(state->flags & MODE_PARSE_WIPEOUT) && state->dir == MODE_ADD &&
-      !ircd_strcmp(state->chptr->mode.apass, t_str))
+      !strcmp(state->chptr->mode.apass, t_str))
     return; /* no apass change */
 
   /* Skip if this is a burst, we have an Apass already and the new Apass is
    * after the old one alphabetically */
   if ((state->flags & MODE_PARSE_BURST) &&
       *(state->chptr->mode.apass) &&
-      ircd_strcmp(state->chptr->mode.apass, t_str) <= 0)
+      pass_order(state->chptr->mode.apass, t_str) <= 0)
     return;
 
   if (state->flags & MODE_PARSE_BOUNCE) {
