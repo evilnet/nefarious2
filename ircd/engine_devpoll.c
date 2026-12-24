@@ -341,7 +341,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    while (polls_used > 0) {
+    while (running && polls_used > 0) {
       pfd = &polls[--polls_used];
       assert(-1 < pfd->fd);
 

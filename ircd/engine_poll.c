@@ -315,7 +315,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    for (i = 0; nfds && i < poll_count; i++) {
+    for (i = 0; running && nfds && i < poll_count; i++) {
       if (!(sock = sockList[i])) /* skip empty socket elements */
 	continue;
 

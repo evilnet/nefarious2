@@ -309,7 +309,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    for (i = 0; nfds && i <= highest_fd; i++) {
+    for (i = 0; running && nfds && i <= highest_fd; i++) {
       if (!(sock = sockList[i])) /* skip empty socket elements */
 	continue;
 

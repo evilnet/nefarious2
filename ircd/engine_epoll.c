@@ -306,7 +306,7 @@ engine_loop(struct Generators *gen)
       continue;
     }
 
-    while (events_used > 0) {
+    while (running && events_used > 0) {
       evt = &events[--events_used];
       if (!(sock = evt->data.ptr))
         continue;
@@ -352,6 +352,9 @@ engine_loop(struct Generators *gen)
       }
       gen_ref_dec(sock);
     }
+    /* A socket_del() after this loop walks the batch in engine_delete(),
+     * and its array is freed below. */
+    events_used = 0;
     timer_run();
   }
   MyFree(events);

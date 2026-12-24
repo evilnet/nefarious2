@@ -359,7 +359,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    while (events_used > 0) {
+    while (running && events_used > 0) {
       evt = &events[--events_used];
 
       if (evt->filter == EVFILT_SIGNAL) {
