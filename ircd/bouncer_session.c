@@ -13550,12 +13550,12 @@ void bounce_relay_ask_cancel(struct Client *demoted)
 /** Answer A: @a new_primary took over from @a old_full, the kept client
  * of an ask still waiting -- by its server's BX P, or by our own promotion
  * when it left (bounce_relay_ask_begin()).  What the swap held back is
- * judged and said naming @a new_primary; when it is ours, as its own (its
- * device flags cleared first); and our devices are announced again under
- * it, toward the ask's link.  An ask already answered whose primary hands
- * over again while what it holds still waits for that side's burst (the
- * settle keeps it then, whatever its answer was) follows it the same way;
- * our devices are not announced again: the handover's own lines name them.
+ * judged and said naming @a new_primary; when it is ours, as its own; and
+ * our devices are announced again under it, toward the ask's link.  An
+ * ask already answered whose primary hands over again while what it holds
+ * still waits for that side's burst (the settle keeps it then, whatever
+ * its answer was) follows it the same way; our devices are not announced
+ * again: the handover's own lines name them.
  * A swap's record (relay_ask_record_swap()) follows it as an answered ask.
  * Every record naming @a old_full follows, each link settled once. */
 static void relay_ask_renumbered(const char *old_full,
@@ -13563,7 +13563,6 @@ static void relay_ask_renumbered(const char *old_full,
 {
   struct relay_ask *a;
   struct BouncerSession *s;
-  struct Membership *m;
   struct Client *link;
 
   if (!relay_asks || !old_full || !new_primary || !IsUser(new_primary))
@@ -13573,26 +13572,6 @@ static void relay_ask_renumbered(const char *old_full,
       break;
   if (!a)
     return;
-  if (MyConnect(new_primary)) {
-    /* A primary is a device nowhere: a membership the BX P left flagged
-     * (a local channel the swap passed over) is its own now, counted as
-     * one (bounce_alias_promote()'s alias path). */
-    for (m = cli_user(new_primary)->channel; m; m = m->next_channel) {
-      struct Channel *chptr = m->channel;
-
-      if (!IsMemberAlias(m))
-        continue;
-      m->status &= ~CHFL_ALIAS;
-      if (chptr->aliases > 0)
-        chptr->aliases--;
-      chptr->users++;
-      if (!IsSSL(new_primary) && !IsChannelService(new_primary))
-        chptr->nonsslusers++;
-      if (IsAccount(new_primary))
-        channel_authusers_add(chptr, 1);
-      ++(cli_user(new_primary))->joined;
-    }
-  }
   for (a = relay_asks; a; a = a->next) {
     int answer;
 
@@ -17104,6 +17083,22 @@ static int bounce_alias_promote(struct Client *cptr, struct Client *sptr,
                              "BX P");
     }
     alias_set_primary(new_client, NULL);   /* a primary now */
+    /* The loop above went by the old primary's channels.  A primary is a
+     * device nowhere: a membership of a channel the old one was not in
+     * (another server's user is never in a local channel) is its own now. */
+    for (member = cli_user(new_client)->channel; member;
+         member = member->next_channel) {
+      if (!IsMemberAlias(member))
+        continue;
+      member->status &= ~CHFL_ALIAS;
+      member->channel->aliases--;
+      member->channel->users++;
+      if (!IsSSL(new_client) && !IsChannelService(new_client))
+        member->channel->nonsslusers++;
+      if (IsAccount(new_client))
+        channel_authusers_add(member->channel, 1);
+      ++(cli_user(new_client))->joined;
+    }
     /* C1: Add promoted alias to nick hash (aliases aren't in nick hash) */
     hAddClient(new_client);
     /* Reconcile opers/inv counting: ClearBouncerAlias made new_client an eligible
