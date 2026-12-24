@@ -1127,7 +1127,9 @@ static int bouncer_info(struct Client *sptr)
 
   /* Session state */
   if (as && as->as_count > 0) {
-    s = as->as_sessions;
+    s = bounce_get_session(sptr);   /* the one this connection is in */
+    if (!s)
+      s = as->as_sessions;
     if (s) {
       const char *state_str = (s->hs_state == BOUNCE_ACTIVE)
                               ? "active" : "holding";
