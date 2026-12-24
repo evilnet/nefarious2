@@ -827,7 +827,8 @@ feature_notify_cap_sts(void)
               valbuf);
   } else {
     /* The sts specification forbids a CAP DEL of it: a client keeps its
-     * policy until the duration ends (STS_DURATION 0 ends it). */
+     * policy until its duration ends, or until sts is offered with a
+     * duration of 0 (STS_DURATION): that goes before switching it off. */
     log_write(LS_SYSTEM, L_INFO, 0, "sts: capability not offered");
   }
 }
