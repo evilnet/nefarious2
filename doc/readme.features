@@ -908,8 +908,8 @@ server fetches GITSYNC_REPOSITORY, checks the file "linesync.data" in it,
 writes that to GITSYNC_CONF_FILE and rehashes; ircd.conf has to include
 that file.  The first sync runs a second after the server is up or this is
 turned on, later ones every GITSYNC_INTERVAL seconds, and /GITSYNC force
-runs one at once.  Content with errors is refused and the file in force
-stays.
+asks for one now.  Configuration with errors is refused and the file in
+force stays.
 
 Whoever can push to the repository is trusted like the server's admin: the
 file can hold Operator and IAuth blocks.  The GITSYNC_* features do
@@ -974,7 +974,7 @@ GITSYNC_SSH_KEY
 The private key file for an SSH remote.  One that does not exist is made
 with ssh-keygen before the first sync over SSH.  Empty uses the private key
 in SSL_CERTFILE.  /GITSYNC pubkey shows the public key to give to the
-repository (/GITSYNC pubkey pem the one of SSL_CERTFILE).
+repository; for the key in SSL_CERTFILE that is /GITSYNC pubkey pem.
 
 GITSYNC_HOST_FINGERPRINT
  * Type: string
@@ -990,8 +990,7 @@ GITSYNC_CA_FILE
 
 A PEM file with the certificate authorities an HTTPS remote may use, for
 one the system does not trust.  With libgit2 on mbedTLS (Debian) it
-replaces the system's list, so put that in the file too.  Setting it to
-empty again takes a restart.
+replaces the system's list, so put that in the file too.
 
 GITSYNC_CERT_PATH
  * Type: string
