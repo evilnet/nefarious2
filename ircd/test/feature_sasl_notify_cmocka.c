@@ -21,6 +21,7 @@
  *    either sends cap-notify clients one CAP NEW or DEL of it when that
  *    changes whether it is offered, after draft/webpush's own, and
  *    nothing otherwise.  send_cap_notify() is recorded.
+ *  - sts is announced when it is switched on, never withdrawn.
  *  - WEBPUSH_EXPIRE is 0 (never) unless it is configured: a server that
  *    sets nothing sweeps no subscription.
  */
@@ -240,6 +241,22 @@ static void webpush_manage_follows_both_switches(void **state)
                       "-draft/webpush -evilnet.github.io/webpush-manage");
 }
 
+#ifdef USE_SSL
+/** Switching sts on is announced; switching it off, or changing one of its
+ * settings while it is off, sends nothing (the specification: servers MUST
+ * NOT send CAP DEL for sts). */
+static void sts_is_never_withdrawn(void **state)
+{
+  const char *duration[] = { "STS_DURATION", "60" };
+
+  (void)state;
+  assert_string_equal(set_bool("CAP_sts", 1), "+sts");
+  assert_string_equal(set_bool("CAP_sts", 0), "");
+  feature_set(NULL, duration, 2);
+  assert_string_equal(cap_notes, "");
+}
+#endif
+
 /** Subscriptions do not expire unless WEBPUSH_EXPIRE is configured: its
  * default is 0, which webpush_expired() and the sweep read as never. */
 static void webpush_expiry_is_off_unless_configured(void **state)
@@ -256,6 +273,9 @@ int main(void)
     cmocka_unit_test(same_value_notifies_nothing),
     cmocka_unit_test(other_setting_notifies_nothing),
     cmocka_unit_test(webpush_manage_follows_both_switches),
+#ifdef USE_SSL
+    cmocka_unit_test(sts_is_never_withdrawn),
+#endif
     cmocka_unit_test(webpush_expiry_is_off_unless_configured),
   };
 
