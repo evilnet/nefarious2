@@ -226,6 +226,9 @@ static int logged(char log[][MD_PREREG_KEY_LEN], int n, const char *key)
   return 0;
 }
 
+/* What this server's clock reads as the client registers. */
+static const struct md_stamp now = { 1000, 0, 2 };
+
 /* --- The client's notes ------------------------------------------------- */
 #define NOTES_MAX 8
 struct notes { struct MetadataPrereg n[NOTES_MAX]; int count; };
@@ -257,7 +260,7 @@ static void note_clear(struct notes *ns, uint64_t ms)
 static int merge(struct fake *f, struct notes *ns, int max_keys)
 {
   return md_prereg_merge(ns->count ? &ns->n[0] : NULL, live_keys(f), max_keys,
-                         300, &store_ops, f);
+                         300, &now, &store_ops, f);
 }
 
 /* ------------------------------------------------------------------ */
@@ -537,7 +540,7 @@ static void test_value_limit_before_identical(void **state)
   memset(&ns, 0, sizeof(ns));
   row_put(&f, "k", &stored);
   note(&ns, "k", "0123456789", 200);
-  assert_int_equal(md_prereg_merge(&ns.n[0], 1, 20, 9, &store_ops, &f), 0);
+  assert_int_equal(md_prereg_merge(&ns.n[0], 1, 20, 9, &now, &store_ops, &f), 0);
   assert_int_equal(f.nrefused, 1);
   assert_int_equal(f.refused_why[0], MD_PREREG_LIMIT_VALUE);
   assert_int_equal(f.nsent + f.napplied, 0);
@@ -594,7 +597,7 @@ static void test_no_store(void **state)
   memset(&ns, 0, sizeof(ns));
   note(&ns, "a", "1", 200);
   note(&ns, "b", NULL, 201);
-  assert_int_equal(md_prereg_merge(&ns.n[0], 0, INT_MAX, 300, &nostore_ops, &f), 1);
+  assert_int_equal(md_prereg_merge(&ns.n[0], 0, INT_MAX, 300, &now, &nostore_ops, &f), 1);
   assert_true(logged(f.applied, f.napplied, "a"));
   assert_false(logged(f.applied, f.napplied, "b"));
   assert_int_equal(f.nsent, 2);
@@ -695,7 +698,7 @@ static void test_uncounted_keys_outside_the_cap(void **state)
   note(&ns, "free0", NULL, 202);     /* a delete outside the cap */
   note(&ns, "k4", "z", 203);         /* still at the cap: refused */
   /* The account's count is of the keys the cap is for: k1, k2. */
-  assert_int_equal(md_prereg_merge(&ns.n[0], 2, 2, 300, &counted_ops, &f), 2);
+  assert_int_equal(md_prereg_merge(&ns.n[0], 2, 2, 300, &now, &counted_ops, &f), 2);
 
   assert_string_equal(value_of(&f, "free1"), "x");
   assert_null(value_of(&f, "free0"));
@@ -833,6 +836,48 @@ static void test_clear_newer_row_survives(void **state)
   assert_null(value_of(&f, "b"));
 }
 
+/* A row ahead of this server's clock (a peer's runs fast): a SET, a delete
+ * and a CLEAR sent before registration win over it, as they do after it,
+ * and go out stamped past it.  At the last stamp nothing can. */
+static void test_row_ahead_of_the_clock(void **state)
+{
+  struct fake f;
+  struct notes ns;
+  struct md_version ahead = live(5000, "theirs", VIS_PUBLIC);
+  struct md_version top = live(MD_STAMP_MS_MAX, "last", VIS_PUBLIC);
+
+  (void)state;
+  top.st.logical = UINT16_MAX;
+  memset(&f, 0, sizeof(f));
+  memset(&ns, 0, sizeof(ns));
+  row_put(&f, "set", &ahead);
+  row_put(&f, "gone", &ahead);
+  row_put(&f, "top", &top);
+  note(&ns, "set", "mine", 200);
+  note(&ns, "gone", NULL, 201);
+  note(&ns, "top", "mine", 202);
+  assert_int_equal(merge(&f, &ns, 20), 2);
+  assert_string_equal(value_of(&f, "set"), "mine");
+  assert_null(value_of(&f, "gone"));
+  assert_string_equal(value_of(&f, "top"), "last");
+  assert_int_equal(f.nsent, 2);
+  assert_int_equal(f.nrefused, 0);
+  assert_true(md_stamp_cmp(&f.sent_st[0], &ahead.st) > 0);
+  assert_true(md_stamp_cmp(&f.sent_st[1], &ahead.st) > 0);
+
+  /* The CLEAR's delete, then a SET after it, which its tombstone must not
+   * keep out. */
+  memset(&f, 0, sizeof(f));
+  memset(&ns, 0, sizeof(ns));
+  row_put(&f, "a", &ahead);
+  row_put(&f, "b", &ahead);
+  note_clear(&ns, 200);
+  note(&ns, "a", "mine", 201);
+  assert_int_equal(merge(&f, &ns, 20), 3);
+  assert_string_equal(value_of(&f, "a"), "mine");
+  assert_null(value_of(&f, "b"));
+}
+
 /* The CLEAR frees places: an account at its cap takes as many new keys
  * after it; without it the first new key is refused. */
 static void test_clear_and_the_cap(void **state)
@@ -876,7 +921,7 @@ static void test_clear_without_store_or_merge(void **state)
   memset(&ns, 0, sizeof(ns));
   note_clear(&ns, 200);
   note(&ns, "a", "1", 201);
-  assert_int_equal(md_prereg_merge(&ns.n[0], 0, INT_MAX, 300, &nostore_ops, &f), 1);
+  assert_int_equal(md_prereg_merge(&ns.n[0], 0, INT_MAX, 300, &now, &nostore_ops, &f), 1);
   assert_int_equal(f.nsent, 1);
   assert_false(md_prereg_should_merge(0, 1));
   assert_false(md_prereg_should_merge(1, 0));
@@ -917,6 +962,7 @@ int main(void)
     cmocka_unit_test(test_clear_then_set),
     cmocka_unit_test(test_set_then_clear_and_two_clears),
     cmocka_unit_test(test_clear_newer_row_survives),
+    cmocka_unit_test(test_row_ahead_of_the_clock),
     cmocka_unit_test(test_clear_and_the_cap),
     cmocka_unit_test(test_clear_without_store_or_merge),
     cmocka_unit_test(test_no_merge_without_login_or_awareness),

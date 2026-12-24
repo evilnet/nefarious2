@@ -176,17 +176,20 @@ struct md_prereg_ops {
  * A CLEAR voids every note before it (only the last CLEAR counts) and
  * becomes a delete, under its own stamp, of each key ops->clear_keys
  * names -- each through the same decision, so a row written after the
- * CLEAR stands.
+ * CLEAR stands.  A row stamped later than @a now is one from a peer whose
+ * clock runs fast: the write is stamped past it, and wins.
  * @param[in] list The writes.
  * @param[in] user_keys The account's user-managed key count.
  * @param[in] max_keys The key cap of the holder the client registered as
  *   (metadata_key_cap(); INT_MAX: no cap to apply).
  * @param[in] max_value_bytes METADATA_MAX_VALUE_BYTES.
+ * @param[in] now A stamp this server gives now.
  * @param[in] ops The outward calls.
  * @param[in] ctx Passed to every call.
  * @return the number of writes applied (APPLY). */
 extern int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
                            int max_keys, size_t max_value_bytes,
+                           const struct md_stamp *now,
                            const struct md_prereg_ops *ops, void *ctx);
 
 /** Whether one more note fits: a new note for @a key (one not noted yet;
