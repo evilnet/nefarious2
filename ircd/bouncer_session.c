@@ -3019,8 +3019,7 @@ static void bounce_repoint_aliases(struct Client *old, struct Client *new_primar
     if (mode != BOUNCE_REPOINT_ANNOUNCE)
       continue;
     if (take == BOUNCE_REPOINT_REMOTE) {
-      if (0 != ircd_strcmp(cli_name(c), cli_name(new_primary)))
-        ircd_strncpy(cli_name(c), cli_name(new_primary), NICKLEN + 1);
+      ircd_strncpy(cli_name(c), cli_name(new_primary), NICKLEN + 1);
       continue;
     }
     /* It takes the record's id and filing and the new primary's face (the
