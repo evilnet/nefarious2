@@ -6005,6 +6005,10 @@ static const char *int_to_base64_str(unsigned int n)
   return buf;
 }
 
+/** Queries dropped here because the store they were addressed to had left
+ * (ms_chathistory()). */
+static unsigned long fed_queries_dropped;
+
 /** Report chathistory advertisement state for STATS A.
  * Shows which servers have advertised chathistory storage capability.
  * @param[in] to Client requesting stats.
@@ -6064,6 +6068,11 @@ void chathistory_report_ads(struct Client *to, const struct StatDesc *sd, char *
              "A :Summary: %d storage server(s) of %d advertised",
              storage_count, total_count);
   absences_report(to);
+
+  if (fed_queries_dropped)
+    send_reply(to, SND_EXPLICIT | RPL_STATSDEBUG,
+               "A :Queries dropped on their way to a store that had left: %lu",
+               fed_queries_dropped);
 
   /* Show our own status: the configured retention, and the coverage
    * CH A S / R advertise (less once oldest-overall eviction left a
@@ -10128,8 +10137,10 @@ int ms_chathistory(struct Client *cptr, struct Client *sptr, int parc, char *par
        * A requester one release older does not count a store off: it
        * waits out its deadline for this one, as it does whenever a store
        * it asked leaves before answering. */
-      if (!dest)
+      if (!dest) {
+        fed_queries_dropped++;
         return 0;
+      }
       /* dest_numeric is us — fall through to local processing.
        * Don't propagate (query was targeted at us specifically). */
     }

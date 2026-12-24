@@ -1126,6 +1126,7 @@ static void a_query_for_a_store_gone_from_here_is_dropped(void **state)
   char *catchup[] = { "a.test", "Q", "*", "D", "0", "200", "ABq9.IJ", "IJ", NULL };
   char *older[] = { "a.test", "Q", "#chan", "L", "*", "50", "ABq9", "IJ", NULL };
 
+  fed_queries_dropped = 0;
   assert_int_equal(ms_chathistory(&hub, &hub, 8, page), 0);
   assert_int_equal(ms_chathistory(&hub, &hub, 12, kmore), 0);
   assert_int_equal(ms_chathistory(&hub, &hub, 12, klast), 0);
@@ -1133,6 +1134,7 @@ static void a_query_for_a_store_gone_from_here_is_dropped(void **state)
   assert_int_equal(ms_chathistory(&hub, &hub, 8, catchup), 0);
   assert_int_equal(ms_chathistory(&hub, &hub, 8, older), 0);
   assert_int_equal(nsends, 0);
+  assert_int_equal(fed_queries_dropped, 6);     /* STATS chathistoryads */
 }
 
 /** A send site that asks the same store twice on one leg (a loop that
