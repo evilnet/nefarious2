@@ -638,6 +638,7 @@ static void test_note_bound(void **state)
   memset(&ns, 0, sizeof(ns));
   assert_true(md_prereg_fits(NULL, "a", 0, 2, NULL));
   assert_false(md_prereg_fits(NULL, "a", 0, 0, NULL));
+  assert_false(md_prereg_fits(NULL, "a", 1, 0, NULL));        /* a delete too */
   assert_false(md_prereg_fits(NULL, "a", 1, -1, NULL));
   note(&ns, "s1", "1", 1);
   note(&ns, "s2", "2", 2);

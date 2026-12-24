@@ -886,7 +886,8 @@ batch_tail_live(struct Client *cptr, enum BatchMeterKind kind)
   /* A tail ends by time like an open batch (client_batch_timeout(), never
    * "no timeout"): a client that dropped draft/multiline must not have its
    * tagged lines dropped indefinitely because it sends no BATCH - and no
-   * BATCH +. */
+   * BATCH +.  By the wall clock: one stepped back makes a tail, an open
+   * batch and the rate limit's minute last longer by the size of the step. */
   if (CurrentTime - con_batch_tail_at(con) >= client_batch_timeout()) {
     con_batch_tail(con) = 0;
     return 0;
