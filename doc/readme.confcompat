@@ -45,9 +45,10 @@ These four rules keep that file readable by all of them.
 
 What a server does with a change it cannot parse
 
-A server with native GitSync puts the previous file back: its running
-configuration is untouched, the operators see the file and line, and the
-next restart reads the previous file.
+A server with native GitSync puts the previous file back, for the next
+restart to read: its running configuration is untouched, and the operators
+see the file and line of the first errors.  They are also told if the file
+could not be put back.
 
 tools/linesync/gitsync.sh (and linesync.sh) writes the new text into
 ircd.conf and sends a SIGHUP, whatever comes of it.  The text stays in
