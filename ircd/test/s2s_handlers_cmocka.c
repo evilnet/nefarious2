@@ -1473,10 +1473,12 @@ unsigned int get_client_maxchans(struct Client *acptr)
   return 0;
 }
 
+static struct Gline badchan;    /* what a channel name finds, if set */
+static int badchan_set;
 struct Gline *gline_find(char *userhost, unsigned int flags)
 {
   (void)userhost; (void)flags;
-  return NULL;
+  return badchan_set ? &badchan : NULL;
 }
 
 int IsInvited(struct Client *cptr, const void *chptr)
@@ -3030,6 +3032,15 @@ static void test_join_refusals_answer_the_device(void **state)
   assert_string_equal(sent_to(phone, 1), "numeric 473");
   assert_string_equal(sent_to(phone, 2), "numeric 474");
   assert_string_equal(sent_to(phone, 3), "numeric 405");
+
+  /* On the channel already: what the device is shown, and no refusal. */
+  add_member(ch, dave, 0, 0);
+  SetPriv(dave, PRIV_CHAN_LIMIT);
+  badchan.gl_flags = GLINE_ACTIVE;
+  badchan_set = 1;
+  deliver(m_join, phone, phone, "#in");
+  badchan_set = 0;
+  assert_int_equal(sent_count_to(phone), 4);
 }
 
 /* A PART shrinks the active profile of the connection it came from, when

@@ -113,6 +113,9 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
   struct Gline *gline;
   struct Client *asker = device ? device : sptr;   /* who is told why not */
 
+  if ((chptr = FindChannel(chan)) && find_member_link(chptr, sptr))
+    return; /* already on channel */
+
   /* BADCHANed channel */
   if ((gline = gline_find(chan, GLINE_BADCHAN | GLINE_EXACT)) &&
       GlineIsActive(gline) && !IsAnOper(sptr)) {
@@ -126,7 +129,7 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     return;
   }
 
-  if (!(chptr = FindChannel(chan))) {
+  if (!chptr) {
     if (((chan[0] == '&') && !feature_bool(FEAT_LOCAL_CHANNELS))
         || strlen(chan) > IRCD_MIN(CHANNELLEN, feature_int(FEAT_CHANNELLEN))) {
       send_reply(asker, ERR_NOSUCHCHANNEL, chan);
@@ -160,8 +163,6 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     }
 
     joinbuf_join(create, chptr, CHFL_CHANOP | CHFL_CHANNEL_MANAGER);
-  } else if (find_member_link(chptr, sptr)) {
-    return; /* already on channel */
   } else if (MyUser(sptr) && check_target_limit(sptr, chptr, chptr->chname, 0)) {
     return;
   } else {
