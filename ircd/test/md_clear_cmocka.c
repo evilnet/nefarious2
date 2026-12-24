@@ -559,7 +559,9 @@ static void a_chanops_clear_leaves_the_history_limit(void **state)
 
 /* A non-oper chanop's CLEAR raises no floor even when this server holds no
  * history.limit row: the key may be only on a peer, and a floor raised here
- * would turn an older copy arriving later into a tombstone (#362 P2). */
+ * would turn an older copy arriving later into a tombstone.  (An oper's
+ * whole-channel CLEAR does raise it: a_chanops_clear_leaves_the_history_limit
+ * covers that.) */
 static void a_non_oper_chanops_clear_raises_no_floor(void **state)
 {
   (void)state;
@@ -567,12 +569,6 @@ static void a_non_oper_chanops_clear_raises_no_floor(void **state)
   clear("#chan");
   assert_non_null(event_of(W_DELETE, "topic.note"));
   assert_null(event_of(W_FLOOR, NULL));
-
-  /* An oper clearing the same channel does raise it. */
-  nevents = 0;
-  SetOper(&user);
-  clear("#chan");
-  assert_non_null(event_of(W_FLOOR, NULL));
 }
 
 int main(void)
