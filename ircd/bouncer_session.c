@@ -2886,7 +2886,7 @@ static void bounce_repoint_file(struct BouncerSession *record, struct Client *c)
       /* A re-file is no activity: our device's own clock (now only when
        * it has none), as its la= behind the BX C tells the receivers
        * (bounce_announce_alias()). */
-      session_roster_add(record, full, NULL,
+      session_roster_add(record, full, cli_active_profile(c),
                          (time_t)bounce_device_first_active(
                            0, cli_user(c) ? (long)cli_user(c)->last : 0,
                            (long)CurrentTime));
@@ -5531,7 +5531,7 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
     ircd_snprintf(0, full, sizeof(full), "%s%s", cli_yxx(&me), cli_yxx(alias));
     /* A re-file is no activity: the device's own clock (now only when it
      * has none), as its la= behind the BX C tells the receivers. */
-    session_roster_add(s, full, NULL,
+    session_roster_add(s, full, cli_active_profile(alias),
                        (time_t)bounce_device_first_active(
                          0, cli_user(alias) ? (long)cli_user(alias)->last : 0,
                          (long)CurrentTime));
@@ -12494,8 +12494,8 @@ int bounce_drop_held_ghost(struct BouncerSession *session, struct Client *ghost,
 /* ---------------------------------------------------------------- */
 
 /** Tell the IRCv3-aware links that @a alias, a connection of ours, is an
- * alias of @a primary in @a session: one BX C, carrying the channels the
- * alias is in (each with the JOIN's msgid).  A receiver files the alias
+ * alias of @a primary in @a session: one BX C, carrying its persistence
+ * profile and the channels it is in (each with the JOIN's msgid).  A receiver files the alias
  * under the session id, else under the session @a primary holds. */
 static void bounce_announce_alias(struct BouncerSession *session,
                                   struct Client *alias, struct Client *primary)
@@ -12533,10 +12533,13 @@ static void bounce_announce_alias(struct BouncerSession *session,
 
   alias_modes = umode_str(alias);
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
-                           "C %s %s %s %s %s%s :%s",
+                           "C %s %s %s %s +%s %s :%s",
                            primary_full, alias_full,
                            session->hs_account, session->hs_sessid,
-                           *alias_modes ? "+" : "+", alias_modes,
+                           alias_modes,
+                           cli_active_profile(alias)[0]
+                             ? cli_active_profile(alias)
+                             : PERSISTENCE_PROFILE_DEFAULT,
                            chanlist_buf);
   /* Right behind it, its own away state with its event (W3 Task 16): a
    * receiver that refused this client's N at a merge (a D.2 keep) learns

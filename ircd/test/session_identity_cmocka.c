@@ -4310,6 +4310,46 @@ static void a_rebind_told_announces_our_devices_again(void **state)
   assert_int_equal(line_starts("v3 BX C ACAAB "), 0);
 }
 
+/** The new BX C says which persistence profile the device is on, as the
+ * one at its attach did: a receiver files a line without it under the
+ * default profile. */
+static void a_device_announced_again_keeps_its_profile(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone;
+  int device;
+
+  a_rebind_elsewhere(&w);
+  phone = our_device(w.record, 5, w.dave);
+  ircd_strncpy(cli_active_profile(phone), "work",
+               sizeof(cli_active_profile(phone)));
+  nlines = 0;
+
+  deliver_bx(far, "B ACAAB " SID " L :" TOLD_N);
+
+  device = line_at("v3 BX C ADAAC ");
+  assert_true(device >= 0);
+  assert_non_null(strstr(lines[device], " work :"));
+}
+
+/** Our device that no record lists is filed with its own profile. */
+static void a_device_filed_again_keeps_its_profile(void **state)
+{
+  struct told_rebind w;
+  struct Client *phone;
+
+  a_rebind_elsewhere(&w);
+  phone = our_device(w.record, 5, w.dave);
+  ircd_strncpy(cli_active_profile(phone), "work",
+               sizeof(cli_active_profile(phone)));
+  w.record->hs_alias_count = 0;
+
+  bounce_repoint_file(w.record, phone);
+
+  assert_int_equal(w.record->hs_alias_count, 1);
+  assert_string_equal(w.record->hs_aliases[0].ba_active_profile, "work");
+}
+
 /** Only our own: a device another server hosts is that server's to
  * announce, under its own numeric. */
 static void a_rebind_told_announces_no_device_of_another_server(void **state)
@@ -7274,6 +7314,8 @@ int main(void)
     T(a_rebind_told_by_a_server_behind_the_link),
     T(a_rebind_told_renumbers_our_legacy_links),
     T(a_rebind_told_announces_our_devices_again),
+    T(a_device_announced_again_keeps_its_profile),
+    T(a_device_filed_again_keeps_its_profile),
     T(a_rebind_told_announces_no_device_of_another_server),
     T(a_rebind_told_held_goes_on_and_announces_our_devices),
     T(a_rebind_told_renumbers_legacy_links_without_a_record),
