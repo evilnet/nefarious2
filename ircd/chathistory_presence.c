@@ -697,8 +697,8 @@ int presence_apply_close(const char *anchor, int anchor_is_session,
 
   if (anchor_is_session)
     r = &session_get_or_create(anchor, channel)->record;
-  else if (acct_load(anchor, channel, r) != 0)
-    memset(r, 0, sizeof(*r));
+  else
+    (void)acct_load(anchor, channel, r);   /* none: an empty one */
   memcpy(&before, r, sizeof(before));
   record_union_close(r, start, end);
   if (0 == memcmp(&before, r, sizeof(before)))

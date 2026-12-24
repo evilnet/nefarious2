@@ -229,8 +229,8 @@ extern void presence_burst_sync(struct Client *cptr);
 /** A server is leaving (exit_one_client): drop the sync to it, if any. */
 extern void presence_burst_sync_link_gone(struct Client *link);
 /** Add a closed presence window another server told us of.
- * @return 0 when the record had it already and is unchanged, else 1 (also
- *   when it could not be read or stored). */
+ * @return 0 when the record is unchanged (it had the window, or does not
+ *   take it), else 1 (also when it could not be read or stored). */
 extern int presence_apply_close(const char *anchor, int anchor_is_session,
                                 const char *channel, int64_t start,
                                 int64_t end);
