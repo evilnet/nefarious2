@@ -309,7 +309,9 @@ signal_callback(struct Event* event)
 
   n_sigs = read(event->ev_gen.gen_socket->s_fd, sigstr, sizeof(sigstr));
 
-  for (i = 0; i < n_sigs; i++) {
+  /* server_die() cleared running: a second SIGTERM or a SIGHUP read with
+   * the first would act on a server that is shut down. */
+  for (i = 0; running && i < n_sigs; i++) {
     sig = (int) sigstr[i]; /* get signal */
 
     for (ptr = evInfo.gens.g_signal; ptr;

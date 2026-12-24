@@ -315,7 +315,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    for (i = 0; nfds && i < poll_count; i++) {
+    for (i = 0; running && nfds && i < poll_count; i++) {
       if (!(sock = sockList[i])) /* skip empty socket elements */
 	continue;
 
@@ -429,6 +429,10 @@ engine_loop(struct Generators* gen)
       gen_ref_dec(sock); /* we're done with it */
     }
 
+    /* server_die() closed every descriptor and cleared running: no handler
+     * of the rest of this batch, and no timer, may run now. */
+    if (!running)
+      break;
     timer_run(); /* execute any pending timers */
   }
 }

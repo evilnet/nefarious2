@@ -2,6 +2,7 @@ Makefile
 ircd_chattr_t
 ircd_in_addr_t
 ircd_string_t
+event_die_t
 ircd_match_t
 *.log
 parse_line_t

@@ -306,7 +306,7 @@ engine_loop(struct Generators *gen)
       continue;
     }
 
-    while (events_used > 0) {
+    while (running && events_used > 0) {
       evt = &events[--events_used];
       if (!(sock = evt->data.ptr))
         continue;
@@ -351,6 +351,14 @@ engine_loop(struct Generators *gen)
         break;
       }
       gen_ref_dec(sock);
+    }
+    /* server_die() closed every descriptor and cleared running: no handler
+     * of the rest of this batch, and no timer, may run now.
+     * Forget the batch: a socket_del() after this loop walks it in
+     * engine_delete(), and its array is freed below. */
+    if (!running) {
+      events_used = 0;
+      break;
     }
     timer_run();
   }

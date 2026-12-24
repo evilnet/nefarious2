@@ -17,6 +17,7 @@ TESTPROGS = \
 	iauth_respawn_t \
 	conf_precheck_t \
 	ircd_in_addr_t \
+	event_die_t \
 	ircd_match_t \
 	ircd_string_t \
 	services_reply_t \
@@ -34,6 +35,7 @@ DEP_SRC = \
 	iauth_respawn_t.c \
 	conf_precheck_t.c \
 	ircd_in_addr_t.c \
+	event_die_t.c \
 	ircd_match_t.c \
 	ircd_string_t.c \
 	services_reply_t.c \
@@ -113,6 +115,13 @@ conf_precheck_t: $(CONF_PRECHECK_T_OBJS)
 IRCD_IN_ADDR_T_OBJS = ircd_in_addr_t.o test_stub.o ../ircd_alloc.o ../ircd_string.o ../match.o ../numnicks.o
 ircd_in_addr_t: $(IRCD_IN_ADDR_T_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(IRCD_IN_ADDR_T_OBJS)
+
+# The real event core with the engine this server is built with.
+ENGINE_C = @ENGINE_C@
+EVENT_DIE_T_OBJS = event_die_t.o test_stub.o ../ircd_events.o \
+	$(ENGINE_C:%.c=../%.o) ../ircd_alloc.o ../ircd_snprintf.o ../ircd_string.o
+event_die_t: $(EVENT_DIE_T_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(EVENT_DIE_T_OBJS)
 
 IRCD_MATCH_T_OBJS = ircd_match_t.o test_stub.o ../ircd_string.o ../match.o
 ircd_match_t: $(IRCD_MATCH_T_OBJS)
@@ -206,6 +215,8 @@ ircd_in_addr_t.o: ircd_in_addr_t.c ../../include/ircd_log.h \
   ../../include/ircd_defs.h ../../include/dbuf.h ../../include/msgq.h \
   ../../include/ircd_events.h ../../config.h ../../include/ircd_handler.h \
   ../../include/res.h ../../include/capab.h ../../include/res.h
+event_die_t.o: event_die_t.c ../../include/ircd.h \
+ ../../include/ircd_events.h ../../include/ircd_features.h
 ircd_match_t.o: ircd_match_t.c ../../include/ircd_log.h \
   ../../include/match.h ../../include/res.h ../../config.h
 ircd_string_t.o: ircd_string_t.c ../../include/ircd_string.h \

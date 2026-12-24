@@ -341,7 +341,7 @@ engine_loop(struct Generators* gen)
       continue;
     }
 
-    while (polls_used > 0) {
+    while (running && polls_used > 0) {
       pfd = &polls[--polls_used];
       assert(-1 < pfd->fd);
 
@@ -454,6 +454,10 @@ engine_loop(struct Generators* gen)
       gen_ref_dec(sock); /* we're done with it */
     }
 
+    /* server_die() closed every descriptor and cleared running: no handler
+     * of the rest of this batch, and no timer, may run now. */
+    if (!running)
+      break;
     timer_run(); /* execute any pending timers */
   }
 }
