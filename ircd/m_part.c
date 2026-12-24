@@ -354,7 +354,7 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
        * the channel.  Auto-shrink LAST. */
       joinbuf_join(&parts, chptr, flags);
 
-      /* The last member's PART freed the channel. */
+      /* The last member's PART may have freed the channel. */
       if (filtering_active && prof)
         persistence_profile_channels_remove(cli_account(src), prof, name);
     }
