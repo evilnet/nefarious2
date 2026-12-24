@@ -757,6 +757,7 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
   int rd_length;
 
   current = (unsigned char *)buf + sizeof(HEADER);
+  request->naddrs = 0;   /* none of a reply refused before this one */
 
   for (; header->qdcount > 0; --header->qdcount)
   {

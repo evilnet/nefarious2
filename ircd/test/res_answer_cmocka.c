@@ -55,7 +55,6 @@ static int answer_for(int labels, int ptr, int cut, struct reslist *request)
 
   memset(packet, 0, sizeof(packet));
   memset(&header, 0, sizeof(header));
-  memset(request, 0, sizeof(*request));
   request->type = T_A;
   request->want_all = 1;
   header.qdcount = 1;
@@ -80,6 +79,7 @@ static void an_answer_counts_whatever_the_length_of_its_name(void **state)
   struct reslist request;
   int labels;
 
+  memset(&request, 0, sizeof(request));
   for (labels = 1; labels <= 25; labels++) {    /* 25: 250 characters */
     assert_int_equal(answer_for(labels, 0, 0, &request), 1);
     assert_int_equal(request.naddrs, 1);
@@ -95,6 +95,7 @@ static void a_malformed_answer_is_refused(void **state)
   struct reslist request;
   int self = sizeof(HEADER) + 11 + 4;           /* where the answer starts */
 
+  memset(&request, 0, sizeof(request));
   assert_int_equal(answer_for(1, sizeof(HEADER), 0, &request), 1);
   assert_int_equal(answer_for(1, self, 0, &request), 0);
   assert_int_equal(request.naddrs, 0);
