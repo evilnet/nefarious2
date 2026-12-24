@@ -2789,6 +2789,18 @@ target is counted, then answered 461.
 This is separate from the meter (MULTILINE_METER_WINDOW,
 METADATA_BATCH_METER_WINDOW), which never refuses an opening.
 
+CHATHISTORY_MAX
+ * Type: integer
+ * Default: 100
+
+The most messages one CHATHISTORY page (or search answer) holds: a client
+that asks for more gets this many.  Clients are told it in the CHATHISTORY
+token of ISUPPORT and as the value of draft/chathistory in CAP LS.
+
+Keep it at 500 or less.  A page that needs rows from other history servers
+gets at most 500 of them, so a larger page put together from more than one
+server can come back short, and is then marked partial.
+
 EPHEMERAL_HISTORY_BYTES
  * Type: integer
  * Default: 65536
