@@ -65,12 +65,16 @@ int feature_int(enum Feature feat) { (void)feat; return 0; }
 /* listener.c asks this once a configuration check opens no listener
  * (#238); harmless before that. */
 int conf_is_check_only(void) { return 0; }
-int ipmask_check(const struct irc_in_addr *a, const struct irc_in_addr *m, unsigned char b)
-{ (void)a; (void)m; (void)b; return 1; }
-int ipmask_parse(const char *in, struct irc_in_addr *mask, unsigned char *bits)
-{ (void)in; memset(mask, 0, sizeof(*mask)); if (bits) *bits = 0; return 1; }
 int ircd_snprintf(struct Client *dest, char *buf, size_t len, const char *fmt, ...)
-{ (void)dest; (void)fmt; if (len) buf[0] = '\0'; return 0; }
+{
+  va_list vl;
+  int n;
+  (void)dest;
+  va_start(vl, fmt);
+  n = vsnprintf(buf, len, fmt, vl);
+  va_end(vl);
+  return n;
+}
 void log_write(enum LogSys s, enum LogLevel l, unsigned int f, const char *fmt, ...)
 { (void)s; (void)l; (void)f; (void)fmt; }
 void sendto_opmask_butone(struct Client *one, unsigned int mask, const char *pattern, ...)
@@ -173,12 +177,27 @@ static void unbindable_new_port_is_not_linked(void **state)
   assert_null(ListenerPollList);
 }
 
+/* What an error about a listener calls it: the port, and the address when
+ * the Port block names one. */
+static void a_listener_is_named_by_port_and_address(void **state)
+{
+  struct Listener l;
+  (void)state;
+
+  memset(&l, 0, sizeof(l));
+  l.addr.port = 6667;
+  assert_string_equal(get_listener_name(&l), "port 6667");
+  assert_int_equal(ircd_aton(&l.addr.addr, "192.0.2.1"), 9);
+  assert_string_equal(get_listener_name(&l), "port 6667 on 192.0.2.1");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(unbindable_rehash_with_client_keeps_listener, setup),
     cmocka_unit_test_setup(unbindable_rehash_without_client_closes_it, setup),
     cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
+    cmocka_unit_test(a_listener_is_named_by_port_and_address),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

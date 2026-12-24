@@ -427,6 +427,24 @@ log_stderr_is_ours(int ours)
   log_stderr_ours = ours ? 1 : 0;
 }
 
+void
+log_stderr_line(const char *text)
+{
+  char line[LOG_BUFSIZE + 8];
+  int n;
+
+  if (!log_stderr_ours)
+    return;
+  n = snprintf(line, sizeof(line), "ircd: %s\n", text);
+  if (n >= (int)sizeof(line)) {
+    n = sizeof(line) - 1;
+    line[n - 1] = '\n';
+  }
+  if (n > 0 && write(2, line, (size_t)n) < 0) {
+    /* nowhere left to say it */
+  }
+}
+
 /** Say @a text as the process dies; any thread, muted or not.
  *
  * For the line that must not be lost and cannot go through log_vwrite():
@@ -443,21 +461,9 @@ log_stderr_is_ours(int ours)
 void
 log_dying_line(const char *text)
 {
-  char line[LOG_BUFSIZE + 8];
-  int n;
-
   if (logInfo.shut)
     return;
-  if (log_stderr_ours) {
-    n = snprintf(line, sizeof(line), "ircd: %s\n", text);
-    if (n >= (int)sizeof(line)) {
-      n = sizeof(line) - 1;
-      line[n - 1] = '\n';
-    }
-    if (n > 0 && write(2, line, (size_t)n) < 0) {
-      /* nowhere left to say it */
-    }
-  }
+  log_stderr_line(text);
   syslog(LOG_CRIT, "%s", text);
 }
 
