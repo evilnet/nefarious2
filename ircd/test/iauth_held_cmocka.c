@@ -1290,6 +1290,12 @@ static void only_an_exchange_iauth_has_is_aborted_there(void **state)
   assert_int_equal(ntold, mark + 1);
   assert_int_equal(auth_send_sasl_abort(&f->cli), 0);
 
+  /* also when its policy leaves SASL out by then */
+  assert_true(auth_send_sasl_start(&f->cli, "PLAIN", NULL));
+  announce(ia, "RAU");
+  assert_true(auth_send_sasl_abort(&f->cli));
+  announce(ia, "RAUS");
+
   assert_true(auth_send_sasl_start(&f->cli, "PLAIN", NULL));
   write_fails = 1;
   auth_send_sasl_abort(&f->cli);

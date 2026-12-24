@@ -2376,8 +2376,10 @@ int auth_send_sasl_abort(struct Client *cptr)
 {
   struct AuthRequest *auth = cli_auth(cptr);
 
-  if (!IAuthHas(iauth, IAUTH_SASL)
-      || (auth && !FlagHas(&auth->flags, AR_IAUTH_SASL)))
+  /* The request says whose it is, whatever IAuth's policy says by now; a
+   * registered client has no request. */
+  if (auth ? !FlagHas(&auth->flags, AR_IAUTH_SASL)
+           : !IAuthHas(iauth, IAUTH_SASL))
     return 0;
   if (auth)
     FlagClr(&auth->flags, AR_IAUTH_SASL);
