@@ -2549,21 +2549,6 @@ extern int bounce_is_pending_registration(const struct Client *cli);
 /* Legacy-face records                                               */
 /* ---------------------------------------------------------------- */
 
-/** Look up the recorded legacy face (full YYXXX) for a session toward a
- * legacy peer: the first face our burst introduced to it.  Returns NULL
- * if none is recorded for this (session, peer) pair.  Caller passes
- * peer_yxx as the legacy peer server's two-character numeric
- * (cli_yxx(peer)). */
-extern const char *bounce_session_legacy_face_for(
-    struct BouncerSession *session, const char *peer_yxx);
-
-/** Convenience: look up legacy face for any session of an account.  Used
- * at relay-time before broadcasting an N for a remote bouncer client —
- * bounce_get_session(cli) returns NULL when cli isn't this session's
- * canonical primary, so account-level lookup is needed. */
-extern const char *bounce_account_legacy_face_for(const char *account,
-                                                   const char *peer_yxx);
-
 /** Record that this session has had a face introduced toward peer_yxx.
  * No-op if the entry already exists.  Bounded by BOUNCER_LEGACY_INTRO_MAX
  * (silently drops oversubscribed entries — exotic in practice). */
