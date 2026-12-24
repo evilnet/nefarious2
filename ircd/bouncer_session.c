@@ -22200,16 +22200,30 @@ static void face_keeps_shown_away(struct BouncerSession *s, struct Client *from,
   }
 }
 
-/** Is session @a s's primary ours to speak for (the holder)? */
-static int restate_primary_ours(struct BouncerSession *s)
+/** Can @a link be told of session @a s's primary: ours, or one the link
+ * learned from our burst (not one behind the link itself)?  Two records can
+ * name one primary: the one whose away is the newest speaks for it, the
+ * first of the account's among equals. */
+static int restate_names_primary(struct BouncerSession *s, struct Client *link)
 {
   struct Client *p = s->hs_client;
+  struct AccountSessions *as;
+  struct BouncerSession *o, *speaks = NULL;
 
-  return p && MyConnect(p) && IsUser(p) && !IsBouncerAlias(p) && cli_user(p);
+  if (!p || !IsUser(p) || IsBouncerAlias(p) || !cli_user(p)
+      || cli_from(p) == link)
+    return 0;
+  as = bounce_find_by_account(s->hs_account);
+  for (o = as ? as->as_sessions : NULL; o; o = o->hs_anext)
+    if (o->hs_client == p
+        && (!speaks
+            || o->hs_effective_away_ms > speaks->hs_effective_away_ms))
+      speaks = o;
+  return speaks == s;
 }
 
 /** Restate session @a s's decided away toward @a link: AWAY from its
- * primary (ours) with a minted msgid and the HLC's time -- the decided
+ * primary with a minted msgid and the HLC's time -- the decided
  * state toward an IRCv3-aware link, present included; toward a legacy
  * link only a state that is not present.  The decision the session has:
  * nothing is decided here. */
@@ -22219,7 +22233,7 @@ static void restate_one(struct BouncerSession *s, struct Client *link)
   int aware = IsIRCv3Aware(link);
   char msgid[64] = "";
 
-  if (!restate_primary_ours(s))
+  if (!restate_names_primary(s, link))
     return;
   if (s->hs_state != BOUNCE_ACTIVE && s->hs_state != BOUNCE_HOLDING)
     return;
@@ -22303,8 +22317,10 @@ int bounce_away_barrier_pong(struct Client *link, const char *token)
   away_merge_decide_pending(link, BOUNCE_AWAY_MERGE_PONG);
   if (!restate_link_ok(link))
     return 1;
-  /* Then each decision of ours is the one after the merge: restate it
-   * toward the link, deciding nothing again. */
+  /* Then each decision of ours is the one after the merge, and another
+   * server's is the last one it told us (its own barrier restated it to
+   * us, and only a direct link gets one): restate them toward the link,
+   * deciding nothing again. */
   for (i = 0; i < BOUNCE_TOKEN_HASHSIZE; i++)
     for (s = tokenHash[i]; s; s = s->hs_tnext)
       restate_one(s, link);

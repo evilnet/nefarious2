@@ -2193,20 +2193,20 @@ extern int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms);
 extern uint64_t bounce_away_report_ms(uint64_t tag_ms, int bursting,
                                       uint64_t now_ms);
 
-/** The holder's away barrier toward a link (W3 Task 16 fix round 4).
+/** The away barrier toward a link (W3 Task 16 fix round 4).
  *
- * At a relink the holder restates its sessions' away decisions to the link,
+ * At a relink a server restates the sessions' away decisions to the link,
  * since AWAY is not in the P10 burst.  The far side's merge lines (its D.2
  * demote or swap, the BX C convert, its re-filed devices and their aw=
  * reports, a retired held ghost's Q) are made while it reads OUR burst, so
  * they reach us after its end of burst: restated then, the decision would
  * be the one from before the merge, and the far side would see the user's
  * away flap.  So once our burst to the link is out and its end of burst
- * has come, the holder sends the link a PING on the normal queue (a
+ * has come, a server sends the link a PING on the normal queue (a
  * priority one could overtake our burst) whose origin is this token; the
  * far side reads it after our whole burst and answers PONG on its normal
  * queue, behind every line it made reading our burst.  At that PONG the
- * holder restates each decision it has -- it never decides again there.
+ * server restates each decision it has -- it never decides again there.
  *
  * The token names the link's establishment (struct Server link_serial):
  * "bxaway.<serial>".  It never starts with '!' (m_pong.c's AsLL reply) and
