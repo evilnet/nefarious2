@@ -46,7 +46,6 @@ NEVER(format_batch_open_tags_delivered)
 NEVER(free_link)
 NEVER(generate_msgid)
 NEVER(history_event_time_ms)
-NEVER(hSeekChannel)
 NEVER(hSeekClient)
 NEVER(IPcheck_disconnect)
 NEVER(m_nick)
@@ -134,6 +133,14 @@ void *find_member_link(void *chptr, void *who)
   if (!session_stubs_allow)
     fail_msg("find_member_link called");
   return who && who == stub_member_of ? stub_member_found : 0;
+}
+/* The channel every name finds, in a case that sets one. */
+void *stub_channel;
+void *hSeekChannel(void)
+{
+  if (!stub_channel)
+    fail_msg("hSeekChannel called");
+  return stub_channel;
 }
 /* A promoted device's membership counted as a member's (the +H/+P count):
  * nothing a case reads. */
