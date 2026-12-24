@@ -47,8 +47,8 @@ What a server does with a change it cannot parse
 
 A server with native GitSync puts the previous file back, for the next
 restart to read: its running configuration is untouched, and the operators
-see the file and line of the first errors.  They are also told if the file
-could not be put back.
+see the file and line of the first errors.  /GITSYNC status and the log say
+whether the file could be put back.
 
 tools/linesync/gitsync.sh (and linesync.sh) writes the new text into
 ircd.conf and sends a SIGHUP, whatever comes of it.  The text stays in
