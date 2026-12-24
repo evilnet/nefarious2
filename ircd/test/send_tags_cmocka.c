@@ -581,6 +581,22 @@ static void test_away_star_sender_copy(void **state)
   }
 }
 
+/** WALLUSERS and its kind reach registered users only: a login the server
+ * still holds back has its class's modes (+w) already, and no 001. */
+static void test_wallusers_waits_for_registration(void **state)
+{
+  static struct Server me_serv;
+  (void)state;
+  cli_serv(&me) = &me_serv;
+  cli_user(&src)->server = &me;
+  SetFlag(&rcpt, FLAG_WALLOP);
+  SetFlag(&dev1, FLAG_WALLOP);
+  cli_status(&dev1) = STAT_UNKNOWN_USER;
+  sendwallto_group_butone(&src, WALL_WALLUSERS, 0, "%s", "hi");
+  assert_int_equal(count_to(&rcpt), 1);
+  assert_int_equal(count_to(&dev1), 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -591,6 +607,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_session_form_no_channel, setup, teardown),
     cmocka_unit_test_setup_teardown(test_session_form_devices, setup, teardown),
     cmocka_unit_test_setup_teardown(test_away_star_sender_copy, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_wallusers_waits_for_registration, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
