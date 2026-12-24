@@ -2036,6 +2036,28 @@ static void approval_does_not_carry_a_name_past_a_lowered_cap(void **state)
   assert_int_equal(sent_count_to(x3), 0);
 }
 
+/* So can who may create a channel. */
+static void approval_does_not_create_where_only_opers_may(void **state)
+{
+  struct Client *x3 = linked("x3.services", "AX", "sr");
+  struct Client *alice = user_on(&me, "alice", "AAB");
+  char reply[64];
+  (void)state;
+
+  registered_channel("#reg", alice);
+  client_rename(alice, "#reg", "#new", "");
+  snprintf(reply, sizeof(reply), "%s", cookie_of(sent[0].text));
+  forget();
+
+  feat_ircoponly = 1;                   /* REHASH */
+  assert_int_equal(account_line(x3, x3, 3, reply, "A", "RENAME"), 1);
+
+  assert_int_equal(nsent, 1);
+  assert_string_equal(sent_to(alice, 0), "FAIL RENAME CANNOT_RENAME #reg "
+                      ":Only an IRC operator may create a channel");
+  assert_null(channel_named("#new"));
+}
+
 /* From a peer: a local channel on either side is a protocol violation,
  * not applied and not relayed. */
 static void server_rename_naming_a_local_channel_is_a_violation(void **state)
@@ -7504,6 +7526,7 @@ int main(void)
     T(client_utf8_only_feature_is_honoured),
     T(client_bad_name_never_reaches_services),
     T(approval_does_not_carry_a_name_past_a_lowered_cap),
+    T(approval_does_not_create_where_only_opers_may),
     T(server_rename_naming_a_local_channel_is_a_violation),
     T(server_rename_to_an_unusable_name_is_a_violation),
     T(server_rename_is_not_held_to_local_policy),
