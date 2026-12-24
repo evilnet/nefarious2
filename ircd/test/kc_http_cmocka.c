@@ -520,9 +520,7 @@ static void test_connect_check_decides_the_connect(void **state)
 
 /* With a proxy named in the environment, a checked request still connects
  * (and asks the hook about) the endpoint's address, not the proxy's.  The
- * hook refuses, so nothing is ever connected.  libcurl starts the connect
- * of an IP-literal URL inside kc_http_request()'s first kick; if a libcurl
- * did not, the hook is not asked and the case says so and skips. */
+ * hook refuses, so nothing is ever connected. */
 static void test_connect_check_ignores_env_proxy(void **state)
 {
     static const char *vars[] = { "https_proxy", "HTTPS_PROXY", "all_proxy",
@@ -546,10 +544,7 @@ static void test_connect_check_ignores_env_proxy(void **state)
     assert_int_equal(kc_http_request(&checked, ignore_response, NULL), 0);
     for (i = 0; i < sizeof(vars) / sizeof(vars[0]); i++)
         unsetenv(vars[i]);
-    if (g_check_calls == 0) {
-        print_message("  libcurl opened no socket in the first kick\n");
-        skip();
-    }
+    assert_int_equal(g_check_calls, 1);
     assert_int_equal(g_check_family, AF_INET);
     assert_int_equal(ntohl(g_check_sin.sin_addr.s_addr), 0x7f000003);
     assert_int_equal(ntohs(g_check_sin.sin_port), 9);
