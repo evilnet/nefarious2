@@ -348,6 +348,37 @@ static void a_hub_linking_again_is_quiet_about_its_servers(void **state)
   assert_null(strstr(logged, "x.net"));
 }
 
+/* A hub that moves off the stock path and back is told of again, as its
+ * link is new, and so are the servers behind it, whose links are not. */
+static void a_hub_that_left_the_stock_path_comes_back_with_its_servers(void **state)
+{
+  struct Client *s = server_at("s.net", &me, 0, 1000);
+  struct Client *h = server_at("h.net", s, 1, 400);
+  (void)state;
+  server_at("x.net", h, 1, 500);
+  eob(s);
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "2 servers newly reach"));
+
+  all_gone();                                   /* h.net links to us */
+  server_at("s.net", &me, 0, 1000);
+  h = server_at("h.net", &me, 1, 2000);
+  server_at("x.net", h, 1, 500);
+  eob(h);
+  assert_int_equal(n_notices, 0);
+
+  all_gone();                                   /* and behind s.net again */
+  s = server_at("s.net", &me, 0, 1000);
+  h = server_at("h.net", s, 1, 3000);
+  server_at("x.net", h, 1, 500);
+  eob(h);
+  assert_int_equal(n_notices, 1);
+  assert_non_null(strstr(notice, "2 servers newly reach"));
+  assert_non_null(strstr(notice, "h.net (via s.net)"));
+  assert_non_null(strstr(notice, "x.net (via s.net)"));
+  assert_int_equal(mdsync_legacy_n_told, 2);    /* the same two entries */
+}
+
 /* The memory holds MDSYNC_LEGACY_TOLD_MAX names and is never cleared.  A
  * server that finds no room in it is not remembered, so it is told again
  * at every end of burst that brings it: louder, never silent.  The servers
@@ -454,6 +485,8 @@ int main(void)
     cmocka_unit_test_setup(a_server_that_linked_again_is_told_once_more, setup),
     cmocka_unit_test_setup(a_hub_linking_again_is_quiet_about_its_servers,
                            setup),
+    cmocka_unit_test_setup(
+        a_hub_that_left_the_stock_path_comes_back_with_its_servers, setup),
     cmocka_unit_test_setup(past_the_memory_a_server_is_told_every_time, setup),
     cmocka_unit_test_setup(a_remembered_server_keeps_its_entry_in_a_full_memory,
                            setup),
