@@ -50,6 +50,7 @@
 #include "ircd_log.h"
 #include "ircd_relay.h"
 #include "ircd_reply.h"
+#include "ircd_snprintf.h"
 #include "metadata.h"
 #include "msg.h"
 #include "numeric.h"
@@ -896,9 +897,60 @@ static void a_pair_without_accounts_keeps_it_on_the_senders_ring(void **state)
   assert_nothing_remembered();
 }
 
+/* WALLCHOPS and its kind: the line the real relay_channel_wall() sends. */
+static struct Client *wall_from, *wall_alias_source;
+static char wall_line[BUFSIZE];
+
+void sendcmdto_set_alias_source(struct Client *alias)
+{
+  wall_alias_source = alias;
+}
+void sendcmdto_set_s2s_cptr(struct Client *cptr) { (void)cptr; }
+void sendcmdto_channel_butone(struct Client *from, const char *cmd,
+                              const char *tok, struct Channel *to,
+                              struct Client *one, unsigned int skip,
+                              unsigned char prefix, const char *pattern, ...)
+{
+  va_list vl;
+
+  (void)tok; (void)to; (void)one; (void)skip; (void)prefix;
+  wall_from = from;
+  va_start(vl, pattern);
+  ircd_vsnprintf(0, wall_line, sizeof(wall_line), pattern, vl);
+  va_end(vl);
+  assert_string_equal(cmd, "WALLCHOPS");
+}
+
+/** A device's WALLCHOPS goes out as its primary's, so a server that never
+ * learned of the device takes it.  When the primary is another server's,
+ * the line toward it is to name the device. */
+static void a_devices_wallchops_is_its_primarys(void **state)
+{
+  static struct Channel chan;
+  (void)state;
+
+  strcpy(chan.chname, "#chan");
+  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
+  assert_ptr_equal(wall_from, &sender.cli);
+  assert_string_equal(wall_line, "#chan :@ hi");
+
+  SetBouncerAlias(&sender.cli);
+  cli_user(&sender.cli)->alias_primary = &target.cli;
+  wall_alias_source = NULL;
+  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
+  assert_ptr_equal(wall_from, &target.cli);
+  assert_null(wall_alias_source);
+
+  behind_the_link(&target);
+  relay_channel_wall(&sender.cli, &sender.cli, &chan, '@', "hi");
+  assert_ptr_equal(wall_from, &target.cli);
+  assert_ptr_equal(wall_alias_source, &sender.cli);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup(a_devices_wallchops_is_its_primarys, setup),
     cmocka_unit_test_setup(refused_nothing_refuses, setup),
     cmocka_unit_test_setup(refused_silenced_alone, setup),
     cmocka_unit_test_setup(refused_target_limit_first, setup),

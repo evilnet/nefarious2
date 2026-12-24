@@ -128,9 +128,7 @@ int m_wallvoices(struct Client* cptr, struct Client* sptr, int parc, char* parv[
       text = relay_cut_text(sptr, MSG_NOTICE, 1 + strlen(chptr->chname), 2,
                             text, cutbuf, sizeof(cutbuf));
       RevealDelayedJoinIfNeeded(sptr, chptr);
-      sendcmdto_channel_butone(sptr, CMD_WALLVOICES, chptr, cptr,
-			       SKIP_DEAF | SKIP_BURST | SKIP_NONVOICES, 
-			       '\0', "%H :+ %s", chptr, text);
+      relay_channel_wall(sptr, cptr, chptr, '+', text);
     }
     else
       send_reply(sptr, ERR_CANNOTSENDTOCHAN, parv[1]);
@@ -160,9 +158,7 @@ int ms_wallvoices(struct Client* cptr, struct Client* sptr, int parc, char* parv
 
   if (!IsLocalChannel(parv[1]) && (chptr = FindChannel(parv[1]))) {
     if (client_can_send_to_channel(sptr, chptr, 1)) {
-      sendcmdto_channel_butone(sptr, CMD_WALLVOICES, chptr, cptr,
-			       SKIP_DEAF | SKIP_BURST | SKIP_NONVOICES, 
-			       '\0', "%H :%s", chptr, parv[parc - 1]);
+      relay_channel_wall(sptr, cptr, chptr, '+', parv[parc - 1]);
     } else
       send_reply(sptr, ERR_CANNOTSENDTOCHAN, parv[1]);
   }
