@@ -309,6 +309,13 @@ static void a_user_given_another_address_is_cloaked_by_address(void **state)
   assert_string_equal(cloaked("198.51.100.7", "203.0.113.9"), "cloak.of.ipv4");
 }
 
+/** Its server gave no address for it: the host is still not a name. */
+static void a_user_without_an_address_is_cloaked_by_its_host(void **state)
+{
+  (void)state;
+  assert_string_equal(cloaked("::", "203.0.113.9"), "cloak.of.ipv4");
+}
+
 static void another_servers_user_with_a_name_is_cloaked_by_name(void **state)
 {
   (void)state;
@@ -329,6 +336,7 @@ int main(void)
     T(another_servers_user_with_no_name_is_cloaked_by_address),
     T(another_servers_ipv6_user_with_no_name_is_cloaked_by_address),
     T(a_user_given_another_address_is_cloaked_by_address),
+    T(a_user_without_an_address_is_cloaked_by_its_host),
     T(another_servers_user_with_a_name_is_cloaked_by_name),
   };
 #undef T

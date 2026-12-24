@@ -4645,12 +4645,16 @@ user_setcloaked(struct Client *cptr)
     /* A real host that is an address: the client has no host name.  Not
      * judged by the connection's address: for another server's client that
      * is its server's link. */
-    if (irc_in_addr_valid(&cli_ip(cptr))
-        && ircd_aton(&addr, cli_user(cptr)->realhost))
-      ircd_strncpy(cli_user(cptr)->cloakhost, cli_user(cptr)->cloakip, HOSTLEN + 1);
-    else
+    if (!ircd_aton(&addr, cli_user(cptr)->realhost))
       ircd_strncpy(cli_user(cptr)->cloakhost,
                    hidehost_normalhost(cli_user(cptr)->realhost, components),
+                   HOSTLEN + 1);
+    else if (irc_in_addr_valid(&cli_ip(cptr)))
+      ircd_strncpy(cli_user(cptr)->cloakhost, cli_user(cptr)->cloakip, HOSTLEN + 1);
+    else /* no address was given for it: the host is the only one known */
+      ircd_strncpy(cli_user(cptr)->cloakhost,
+                   irc_in_addr_is_ipv4(&addr) ? hidehost_ipv4(&addr)
+                                              : hidehost_ipv6(&addr),
                    HOSTLEN + 1);
     SetCloakHost(cptr);
   }
