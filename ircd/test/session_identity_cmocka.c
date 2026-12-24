@@ -2680,6 +2680,33 @@ static unsigned int marks_after_promoting(struct Client *dave,
   return device.status & CHFL_UNTOLD_MARKS;
 }
 
+/** A device promoted in a channel its primary is hidden in (+D) is hidden
+ * there too: the channel was shown no JOIN. */
+static void a_device_promoted_for_a_hidden_member_is_hidden(void **state)
+{
+  static struct Membership held, device;
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  make_device(s, phone, dave);
+  held.user = dave;
+  held.channel = chan;
+  held.status = CHFL_DELAYED;
+  device.user = phone;
+  device.channel = chan;
+  device.status = CHFL_ALIAS;
+  cli_user(phone)->channel = &device;
+  stub_member_of = dave;
+  stub_member_found = &held;
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+
+  assert_int_equal(device.status, CHFL_DELAYED);
+  cli_user(phone)->channel = NULL;
+}
+
 /** The marks say which link was not told the channel: far, the link the
  * old primary is behind.  A device of ours takes them only while a relay
  * ask or a swap's record stands for the old primary (it records the link;
@@ -7239,6 +7266,7 @@ int main(void)
     T(a_hold_says_the_count_and_the_closed_total),
     T(a_promotion_says_both_figures_under_the_new_primary),
     T(a_promotion_to_our_own_device_states_the_new_stretch),
+    T(a_device_promoted_for_a_hidden_member_is_hidden),
     T(our_promoted_device_takes_the_marks_only_for_an_ask),
     T(our_promoted_device_takes_the_marks_of_an_ask),
     T(a_promoted_device_behind_the_same_link_takes_the_marks),
