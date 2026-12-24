@@ -1965,6 +1965,34 @@ the server's client needs the client scope kc-admin-api for its admin REST
 calls (/REGISTER, certificate-fingerprint and SCRAM look-ups); without it they
 are answered 401.  Password logins do not need it.
 
+WEBHOOK_KILL_ON_DISABLE
+  * Type: boolean
+  * Default: FALSE
+
+WEBHOOK_KILL_ON_DELETE
+  * Type: boolean
+  * Default: FALSE
+
+What the Keycloak webhook (a Webhook block, see doc/example.conf) does to
+the account's connections on this server when the account is disabled, or
+deleted.  FALSE logs them out and leaves them connected (with
+EXTENDED_ACCOUNTS off that is not possible, and nothing is done to them);
+TRUE disconnects them as well.  Set the same value on every server: each
+acts on its own connections.
+
+A connection that logged in through Keycloak on this server is matched by
+the user's Keycloak id.  One that carries no id (it logged in through X3,
+say) can be matched by account name only.  So when a name is used again
+after its Keycloak user was deleted, a late event about the old user also
+takes a connection of the new user that carries no id.
+
+A server that links is sent the events it missed, as far as the other side
+still keeps them.  A disable that a later enable of the same user took back
+is not applied then, only the cached logins are dropped; but the two are
+known to be the same user only when both events carry the user's id, or
+neither does.  A disable known by name alone, followed by an enable that
+carries the id, is applied.
+
 KEYCLOAK_ALLOWED_CLIENTS
   * Type: string
   * Default: (none)
