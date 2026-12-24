@@ -152,10 +152,11 @@ static const struct FwdNum fam_trace[] = {
   { 0, 0, 0, 0 }
 };
 
-/* NAMES <channels> <server>: 353 "<type> <channel> :<names>" and one 366
+/* NAMES <channels> <server>: 353 (355 for NAMES -D)
+ * "<type> <channel> :<names>" and one 366
  * "<channel> :End of /NAMES list." per channel. */
 static const struct FwdNum fam_names[] = {
-  { 353, 0, W_P1, B }, { 366, 0, W_P0, EE },
+  { 353, 0, W_P1, B }, { 355, 0, W_P1, B }, { 366, 0, W_P0, EE },
   { 0, 0, 0, 0 }
 };
 
