@@ -54,9 +54,10 @@ describe('Daemon configuration loading', () => {
       handleLine(line: string): void;
     };
     daemon.handleStartup();
-    writeFileSync(conf, '#IAUTH POLICY RTAWUwFr\n#IAUTH BLOCKMSG go away\n');
+    writeFileSync(conf, '#IAUTH POLICY RTA\n#IAUTH BLOCKMSG go away\n');
     out.length = 0;
     daemon.handleLine('-1 e rehash');
+    expect(out).toContain('O RTA');
     expect(out).toContain('A * iauthd-ts :2: BLOCKMSG go away');
     expect(complaints()).toBe(1);
   });
