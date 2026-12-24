@@ -48,6 +48,7 @@
 #include "list.h"
 #include "match.h"
 #include "msg.h"
+#include "numeric.h"
 #include "numnicks.h"
 #include "s_bsd.h"
 #include "s_debug.h"
@@ -3112,6 +3113,27 @@ static void test_a_suppressed_part_tells_no_connection_kept_out(void **state)
   assert_int_equal(sent_count_to(beside), 1);
 }
 
+/* The session's primary is on another server and was kicked: it is a zombie
+ * on the channel until that server's PART comes.  A device's PART of it is
+ * told it is not on the channel, and no second PART goes out. */
+static void test_part_of_a_kicked_session_is_not_on_the_channel(void **state)
+{
+  struct Client *leaf_server = linked("leaf.test", "AF", 1);
+  struct Client *dave = remote_user(leaf_server, "dave", "AFAAB");
+  struct Client *phone = device_of(dave, "AAD", 6);
+  struct Channel *ch = fake_channel("#x");
+  char not_on[LINE];
+  (void)state;
+
+  add_member(ch, dave, CHFL_ZOMBIE, 0);
+  deliver(m_part, phone, phone, "#x");
+
+  snprintf(not_on, sizeof(not_on), "numeric %d", ERR_NOTONCHANNEL);
+  assert_int_equal(sent_count_to(phone), 1);
+  assert_string_equal(sent_to(phone, 0), not_on);
+  assert_int_equal(njoined, 0);
+}
+
 /* ====================================================================
  * SVSNICK
  * ==================================================================== */
@@ -3678,6 +3700,7 @@ int main(void)
     T(test_part_shrinks_the_profile_of_a_logged_in_connection),
     T(test_part_another_profile_wants_is_suppressed),
     T(test_part_of_a_connection_kept_out_is_an_ordinary_part),
+    T(test_part_of_a_kicked_session_is_not_on_the_channel),
     T(test_a_suppressed_part_tells_no_connection_kept_out),
     T(test_svsnick_from_services),
     T(test_svsnick_mints_one_event),

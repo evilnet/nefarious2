@@ -181,12 +181,12 @@ int m_part(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
       continue;
     }
 
-    if (!(member = find_member_link(chptr, sptr))) { /* complain if not on */
+    /* Complain if not on.  A device's primary on another server, once
+     * kicked, is a zombie until that server answers with its PART. */
+    if (!(member = find_member_link(chptr, sptr)) || IsZombie(member)) {
       send_reply(cptr, ERR_NOTONCHANNEL, chptr->chname);
       continue;
     }
-
-    assert(!IsZombie(member)); /* Local users should never zombie */
 
     /* What this channel's PART carries is this channel's alone: its flags
      * and its comment start afresh for each channel of the list, as in
