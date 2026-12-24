@@ -1298,9 +1298,9 @@ static void the_autoreplay_page_carries_the_identity_token(void **state)
   strcpy(chptr->chname, "#chan");
   memset(&member, 0, sizeof(member));
   member.channel = chptr;
-  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(*ctx));
+  requester_user.channel = &member;
+  ctx = autoreplay_context(&requester);
   strcpy(ctx->client_yxx, "CDAAB");
-  ctx->cursor = &member;
   ctx->limit = 50;
   autoreplay_next_channel(ctx);
   assert_int_equal(nlines, 1);
@@ -1440,9 +1440,9 @@ static void the_autoreplay_page_is_asked_under_the_store_s_own_id(void **state)
   strcpy(chptr->chname, "#chan");
   memset(&member, 0, sizeof(member));
   member.channel = chptr;
-  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(*ctx));
+  requester_user.channel = &member;
+  ctx = autoreplay_context(&requester);
   strcpy(ctx->client_yxx, "CDAAB");
-  ctx->cursor = &member;
   ctx->limit = 50;
   ctx->type_mask = 5;
   autoreplay_next_channel(ctx);
