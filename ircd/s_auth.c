@@ -2366,14 +2366,21 @@ int auth_iauth_sasl_fail(struct Client *cptr)
   return 1;
 }
 
-/** Send SASL abort to IAuth.
- * @param[in] cptr Client aborting SASL.
- * @return Non-zero on success, zero on failure.
+/** Tell IAuth that \a cptr's SASL exchange has ended here, if IAuth has it.
+ * It is no longer IAuth's then, so a write that fails answers the client
+ * nothing (iauth_disconnect()): the caller does.
+ * @param[in] cptr Client whose exchange ended.
+ * @return Non-zero on success, zero on failure or with nothing to tell.
  */
 int auth_send_sasl_abort(struct Client *cptr)
 {
-  if (!IAuthHas(iauth, IAUTH_SASL))
+  struct AuthRequest *auth = cli_auth(cptr);
+
+  if (!IAuthHas(iauth, IAUTH_SASL)
+      || (auth && !FlagHas(&auth->flags, AR_IAUTH_SASL)))
     return 0;
+  if (auth)
+    FlagClr(&auth->flags, AR_IAUTH_SASL);
 
   return sendto_iauth(cptr, "A X");
 }

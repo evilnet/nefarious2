@@ -1262,6 +1262,39 @@ static void a_late_challenge_is_dropped(void **state)
   EndSASLExchange(&f->cli);
   assert_int_equal(iauth_cmd_sasl_challenge(ia, &f->cli, 1, params), 0);
   assert_int_equal(challenges, 1);
+  drop_instance(ia);
+}
+
+/** The end of an exchange is told to IAuth when IAuth has that exchange,
+ * and once.  A write of it that fails takes the instance down, but the
+ * client's answer is its caller's: none goes out here. */
+static void only_an_exchange_iauth_has_is_aborted_there(void **state)
+{
+  struct IAuth *ia = new_instance();
+  struct fake *f;
+  int mark;
+
+  iauth = ia;
+  run_instance(ia);
+  announce(ia, "RAUS");
+  f = pending_client(0);
+  cli_saslcookie(&f->cli) = 7;
+  auth_sasl_start(f->auth);
+  mark = ntold;
+  assert_int_equal(auth_send_sasl_abort(&f->cli), 0);
+  assert_int_equal(ntold, mark);
+
+  assert_true(auth_send_sasl_start(&f->cli, "PLAIN", NULL));
+  mark = ntold;
+  assert_true(auth_send_sasl_abort(&f->cli));
+  assert_int_equal(ntold, mark + 1);
+  assert_int_equal(auth_send_sasl_abort(&f->cli), 0);
+
+  assert_true(auth_send_sasl_start(&f->cli, "PLAIN", NULL));
+  write_fails = 1;
+  auth_send_sasl_abort(&f->cli);
+  assert_int_equal(sasl_fails, 0);
+  EndSASLExchange(&f->cli);
 }
 
 /** IAuth's global mechanism list (its W line) as the stored one: */
@@ -1339,7 +1372,8 @@ int main(void)
     cmocka_unit_test(the_rule),
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),
-    cmocka_unit_test(a_late_challenge_is_dropped),
+    cmocka_unit_test_setup(a_late_challenge_is_dropped, setup),
+    cmocka_unit_test_setup(only_an_exchange_iauth_has_is_aborted_there, setup),
   };
 
   event_init(64);
