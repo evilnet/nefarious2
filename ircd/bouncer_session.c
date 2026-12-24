@@ -2456,19 +2456,6 @@ void bounce_walk_sessions(void (*cb)(struct BouncerSession *, void *),
   }
 }
 
-/** Take entry @a i off @a s's roster.  Its activity stays the session's:
- * last_present and the WHOIS idle do not go back when a device leaves. */
-static void roster_remove(struct BouncerSession *s, int i)
-{
-  s->hs_last_active =
-      (time_t)bounce_la_merge((long)s->hs_last_active,
-                              (long)s->hs_aliases[i].ba_last_active,
-                              (long)CurrentTime);
-  s->hs_alias_count--;
-  memmove(&s->hs_aliases[i], &s->hs_aliases[i + 1],
-          (s->hs_alias_count - i) * sizeof(struct BounceAlias));
-}
-
 /** Prune alias entries whose ba_numeric no longer resolves to a Client.
  *
  * Stale alias entries accumulate when:
@@ -2505,7 +2492,11 @@ void bounce_prune_stale_aliases(void)
                    s->hs_aliases[i].ba_numeric,
                    s->hs_aliases[i].ba_server,
                    s->hs_account, s->hs_sessid));
-            roster_remove(s, i);
+            if (i < s->hs_alias_count - 1)
+              memmove(&s->hs_aliases[i], &s->hs_aliases[i + 1],
+                      (s->hs_alias_count - 1 - i)
+                      * sizeof(struct BounceAlias));
+            s->hs_alias_count--;
             /* don't advance i — shifted entry now at i */
           } else {
             i++;
@@ -2670,7 +2661,10 @@ static int session_roster_drop(struct BouncerSession *s, struct Client *c,
     return 0;
   for (k = 0; k < s->hs_alias_count; ) {
     if (findNUser(s->hs_aliases[k].ba_numeric) == c) {
-      roster_remove(s, k);
+      if (k < s->hs_alias_count - 1)
+        memmove(&s->hs_aliases[k], &s->hs_aliases[k + 1],
+                (s->hs_alias_count - 1 - k) * sizeof(struct BounceAlias));
+      s->hs_alias_count--;
       dropped = 1;
     } else {
       k++;
@@ -10393,7 +10387,11 @@ void bounce_prepare_squit_promotions(struct Client *server)
       while (j < session->hs_alias_count) {
         if (bounce_server_behind(FindNServer(session->hs_aliases[j].ba_server),
                                  server)) {
-          roster_remove(session, j);
+          /* Shift remaining entries down */
+          if (j < session->hs_alias_count - 1)
+            memmove(&session->hs_aliases[j], &session->hs_aliases[j + 1],
+                    (session->hs_alias_count - 1 - j) * sizeof(struct BounceAlias));
+          session->hs_alias_count--;
           /* Don't increment j — shifted entry now at j */
         } else {
           j++;
@@ -18907,7 +18905,11 @@ void bounce_alias_untrack(struct Client *alias)
   for (session = as->as_sessions; session; session = session->hs_anext) {
     for (i = 0; i < session->hs_alias_count; i++) {
       if (0 == strcmp(session->hs_aliases[i].ba_numeric, full_numeric)) {
-        roster_remove(session, i);
+        /* Shift remaining entries down */
+        if (i < session->hs_alias_count - 1)
+          memmove(&session->hs_aliases[i], &session->hs_aliases[i + 1],
+                  (session->hs_alias_count - 1 - i) * sizeof(struct BounceAlias));
+        session->hs_alias_count--;
         /* Persist the updated (shrunk) roster.  Alias is no longer
          * tracked; on next restart the session won't expect it. */
         bounce_db_put(session);

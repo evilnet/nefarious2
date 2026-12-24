@@ -2073,25 +2073,26 @@ static void a_lone_primarys_activity_is_told_once_per_quiet_period(void **state)
   }
 }
 
-/** A device that leaves does not take its activity with it. */
-static void a_device_that_leaves_keeps_the_session_active(void **state)
+/** A device that leaves does not move the session's own clock: replay for
+ * the next connection starts there, and what came before the device last
+ * spoke may have reached no other one. */
+static void a_device_that_leaves_does_not_move_the_replay_start(void **state)
 {
   struct Client *dave = local_user("dave", 4, "xavier");
   struct BouncerSession *s = session_of(dave);
   struct Client *device = local_user("dave", 5, "xavier");
-  time_t spoke;
+  time_t before = s->hs_last_active;
 
   (void)state;
   make_device(s, device, dave);
-  spoke = CurrentTime += 100;
-  bounce_record_activity(device);
   CurrentTime += 100;
-  assert_int_equal(bounce_session_last_active(s), spoke);
+  bounce_record_activity(device);
+  assert_int_equal(bounce_session_last_active(s), CurrentTime);
 
   bounce_alias_untrack(device);
 
   assert_int_equal(s->hs_alias_count, 0);
-  assert_int_equal(bounce_session_last_active(s), spoke);
+  assert_int_equal(s->hs_last_active, before);
 }
 
 /** The same where the session's primary is another server's user: the
@@ -7238,7 +7239,7 @@ int main(void)
     T(a_dropped_grant_dated_after_the_taking_stays_dropped),
     T(a_device_attach_counts_toward_the_hold),
     T(a_devices_first_message_after_its_attach_is_told),
-    T(a_device_that_leaves_keeps_the_session_active),
+    T(a_device_that_leaves_does_not_move_the_replay_start),
     T(a_lone_primarys_activity_is_told_once_per_quiet_period),
     T(a_device_attach_elsewhere_counts_and_tells_the_holder),
     T(the_connection_count_only_grows),
