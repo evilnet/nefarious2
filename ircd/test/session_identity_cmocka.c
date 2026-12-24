@@ -5264,6 +5264,7 @@ static void a_reset_spares_its_caller_on_every_record(void **state)
   (void)state;
   make_device(second, caller, dave);
   cli_user(caller)->alias_primary = local_user("dave_", 6, "xavier");
+  assert_true(bounce_ends_with(first, caller));
 
   bounce_member_end(first, caller, caller, BOUNCE_MEMBER_END_RESET, "reset");
 
@@ -5333,11 +5334,12 @@ static void a_killed_device_ends_its_session(void **state)
 }
 
 /** A device left from a session that ended still points at the primary:
- * a KILL of it does not end the session the primary has now. */
+ * a KILL of it does not end the session the primary has now, and that
+ * session's end does not take it. */
 static void a_killed_stale_device_leaves_the_primary_alone(void **state)
 {
   struct Client *dave = local_user("dave", 4, "xavier");
-  struct BouncerSession *old = session_of(dave);
+  struct BouncerSession *old = session_of(dave), *now;
   struct Client *device = local_user("dave", 5, "xavier");
 
   (void)state;
@@ -5345,8 +5347,10 @@ static void a_killed_stale_device_leaves_the_primary_alone(void **state)
   old->hs_client = NULL;
   bounce_destroy(old);
   client_set_session_id(dave, "");
-  session_of(dave);
+  now = session_of(dave);
 
+  assert_true(bounce_ends_with(now, dave));
+  assert_false(bounce_ends_with(now, device));   /* ORESET's caller */
   bounce_device_killed(device, "bad");
 
   assert_int_equal(sessions_under("xavier"), 1);

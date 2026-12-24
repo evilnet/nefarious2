@@ -700,7 +700,6 @@ static int bouncer_oreset(struct Client *cptr, struct Client *sptr,
 {
   struct AccountSessions *as;
   struct BouncerSession *s = NULL;
-  struct Client *face;
   int member;
 
   if (!account || !*account) {
@@ -727,8 +726,7 @@ static int bouncer_oreset(struct Client *cptr, struct Client *sptr,
   /* An oper resetting a session of its own account is one of its
    * connections: it goes last, as RESET's caller does.  Every record that
    * names its primary ends, whichever of them was asked for. */
-  face = IsBouncerAlias(sptr) ? cli_alias_primary(sptr) : sptr;
-  member = (face && s->hs_client == face) || bounce_get_session(sptr) == s;
+  member = bounce_ends_with(s, sptr);
 
   /* Audit trail: emit a server notice so other opers can see who did
    * what.  Match the format used by other oper actions (KILL/GLINE). */

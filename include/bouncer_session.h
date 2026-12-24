@@ -1608,8 +1608,13 @@ extern void bounce_kill_session(struct BouncerSession *session,
 
 /** End a held session whose Keycloak account was replaced, and its ghost:
  * this record alone.  Another record that names the ghost can have devices
- * in use, and goes on with one of them as at any exit of the ghost. */
+ * in use, and is left to the ghost's exit. */
 extern void bounce_end_replaced_session(struct BouncerSession *session);
+
+/** Does @a c, a connection of ours, end with @a s: is it the primary, or a
+ * device of a session with that primary?  Not a device left from an earlier
+ * session, which only still points at the primary. */
+extern int bounce_ends_with(struct BouncerSession *s, struct Client *c);
 
 /** Before a KILL of @a victim by @a killer, the client whose KILL line is
  * being handled: when @a killer is a device of ours in the session whose

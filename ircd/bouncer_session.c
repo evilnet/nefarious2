@@ -4007,6 +4007,15 @@ static int device_in_session_of(struct Client *device, struct Client *primary)
 }
 
 /** See include/bouncer_session.h. */
+int bounce_ends_with(struct BouncerSession *s, struct Client *c)
+{
+  if (!IsBouncerAlias(c))
+    return s->hs_client == c;
+  return session_roster_has(s, c)
+         || (s->hs_client && device_in_session_of(c, s->hs_client));
+}
+
+/** See include/bouncer_session.h. */
 void bounce_end_replaced_session(struct BouncerSession *session)
 {
   static const char why[] = "Session ended: its Keycloak account was replaced";
@@ -4024,8 +4033,7 @@ void bounce_end_replaced_session(struct BouncerSession *session)
 static void session_spare_device(struct BouncerSession *s, struct Client *cptr)
 {
   if (cptr && MyConnect(cptr) && IsBouncerAlias(cptr)
-      && (session_roster_has(s, cptr)
-          || (s->hs_client && device_in_session_of(cptr, s->hs_client))))
+      && bounce_ends_with(s, cptr))
     session_roster_leave(s, cptr);
 }
 
