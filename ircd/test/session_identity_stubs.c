@@ -47,7 +47,6 @@ NEVER(free_link)
 NEVER(generate_msgid)
 NEVER(history_event_time_ms)
 NEVER(hSeekChannel)
-NEVER(hSeekClient)
 NEVER(IPcheck_disconnect)
 NEVER(m_nick)
 NEVER(make_link)
@@ -106,6 +105,12 @@ NEVER(sendcmdto_set_inbound_link)
 void *GlobalChannelList;
 NEVER(sslonly_drop_plaintext_devices)
 
+/* What a login's session choice (bounce_auto_resume()) can reach besides an
+ * orphan's reclaim: the held ghost's nick, a registration put off. */
+NEVER(hChangeClient)
+NEVER(register_user)
+NEVER(ssl_pending)
+
 /* What a hold, a promotion and a yield call beyond an attach (the socket
  * that closes, the user counts' tune file, the channels and the away of
  * a face that leaves): nothing, for a case that says it drives one
@@ -120,6 +125,7 @@ int session_stubs_allow;
     return 0; \
   }
 ALLOWED(close_connection)
+ALLOWED(hSeekClient)
 
 /* The channels a same-link successor is handed, and the old primary's
  * membership a promotion reads: nobody is found in one (find_member_link)
