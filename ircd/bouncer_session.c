@@ -1927,7 +1927,6 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
      * never ends the current owner's session (user, 2026-10-23). */
     for (i = 0; i < n && ch.end_stale; i++) {
       struct BouncerSession *s = sessions[i];
-      struct Client *stale = s->hs_client;
 
       if (!(ch.end_stale & (1UL << i)))
         continue;
@@ -1935,10 +1934,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
                 "Bouncer: ending %s's session %s: it carries Keycloak id %s, "
                 "the login %s", account, s->hs_sessid, bounce_session_kc_id(s),
                 cli_user(cptr)->kc_id);
-      bounce_kill_session(s, "Session ended: its Keycloak account was replaced");
-      ClearBouncerHold(stale);
-      exit_client(stale, stale, &me,
-                  "Session ended: its Keycloak account was replaced");
+      bounce_end_replaced_session(s);
       goto rechoose;   /* the session list changed */
     }
     /* Nothing anywhere we can reach holds this record: no local holder,
@@ -2597,9 +2593,24 @@ int bounce_client_in_session(struct Client *c)
   return 0;
 }
 
+/** The record filed under @a account that names @a c as its primary, or
+ * NULL.  There can be more than one (left by a split). */
+static struct BouncerSession *record_naming_primary(const char *account,
+                                                    struct Client *c)
+{
+  struct AccountSessions *as = bounce_find_by_account(account);
+  struct BouncerSession *s;
+
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_client == c)
+      break;
+  return s;
+}
+
 /** See include/bouncer_session.h. */
 int bounce_account_renamed(struct Client *c, const char *old_account)
 {
+  struct BouncerSession *s;
   int ghost = 0;
 
   /* Only the primary's server ends a session, and services name a primary
@@ -2613,15 +2624,7 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
   /* Every session filed under the former name that names it as its
    * primary.  Each end frees its record, and the former name's list with
    * the last one: looked up again each time. */
-  for (;;) {
-    struct AccountSessions *as = bounce_find_by_account(old_account);
-    struct BouncerSession *s;
-
-    for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
-      if (s->hs_client == c)
-        break;
-    if (!s)
-      break;
+  while ((s = record_naming_primary(old_account, c))) {
     log_write(LS_USER, L_INFO, 0, "Bouncer: services renamed %s to %s: "
               "session %s of %s%s ends", old_account, cli_user(c)->account,
               s->hs_sessid, IsBouncerHold(c) ? "the held " : "", cli_name(c));
@@ -3929,38 +3932,27 @@ static void bounce_give_own_sessid(struct Client *c, const char *ended)
          cli_name(c), ended, cli_session_id(c)));
 }
 
-/** Force-destroy a session due to a network KILL (invariant #12).
- *
- * Terminates every alias of the session, broadcasts BX X to clear
- * peer state, and destroys the BouncerSession.  The primary's own
- * exit is handled by the caller (m_kill → exit_client_msg); this
- * helper just cleans up the rest of the session's connections and
- * state so the caller's subsequent exit_one_client lookup misses
- * cleanly (hs_client cleared, session freed).
- *
- * Used by m_kill.c::do_kill() in the local-cptr-local-victim case
- * where FLAG_KILLED isn't set on the victim (no S2S relay), so the
- * usual FLAG_KILLED-gated cleanup in exit_one_client can't tell the
- * exit is a KILL.  In every other KILL path (S2S-relayed KILL, or
- * local oper killing a remote user) FLAG_KILLED IS set and the
- * existing cleanup handles destroy — this helper is the gap-fill.
- *
- * @param session The session being killed.  Caller's primary
- *                Client must be `session->hs_client` (asserted).
- * @param comment KILL reason to propagate as the exit message for
- *                aliases; defaults to "Session killed" when NULL.
- */
+/** End one record: exit the devices the end takes, tell the other
+ * servers (BS X), destroy it.  The primary's own exit is the caller's.
+ * @param[in] session The record.
+ * @param[in] how A KILL (invariant #12) or a retire.
+ * @param[in] comment The devices' exit message ("Session killed" if none). */
 static void bounce_end_session(struct BouncerSession *session,
                                enum bounce_session_end how,
                                const char *comment)
 {
+  struct Client *primary = session->hs_client;
   int i;
-
-  assert(0 != session);
 
   Debug((DEBUG_INFO, "Bouncer: %s-destroy session %s for %s (aliases=%d)",
          how == BOUNCE_END_KILL ? "kill" : "retire",
          session->hs_sessid, session->hs_account, session->hs_alias_count));
+
+  /* A KILL lets the primary go first, so the exits below decide nothing
+   * for it (a present device leaving would show it away).  A retire still
+   * reads it, to tell its own copy's devices. */
+  if (how == BOUNCE_END_KILL)
+    session->hs_client = NULL;
 
   /* Exit the devices the end takes (bounce_session_end_exits(): a KILL,
    * every one; a retire, our own copy's).  Iterate top-down so the
@@ -3972,16 +3964,13 @@ static void bounce_end_session(struct BouncerSession *session,
       struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
       /* Only aliases, and never the primary: the caller exits it, and a
        * roster entry naming it would exit it twice. */
-      if (alias && alias != session->hs_client && IsBouncerAlias(alias)
+      if (alias && alias != primary && IsBouncerAlias(alias)
           && bounce_session_end_exits(how, session_alias_is_own(session, alias)))
         exit_client(alias, alias, &me,
                     comment && *comment ? (char *)comment : "Session killed");
     }
   }
 
-  /* Clear hs_client so the primary's subsequent exit_one_client pass
-   * (in m_kill's exit_client_msg) sees the session as already
-   * unanchored and skips its own cleanup branch. */
   session->hs_client = NULL;
 
   /* Broadcast 'X' so IRCv3-aware peers tear down their session view. */
@@ -3992,7 +3981,65 @@ static void bounce_end_session(struct BouncerSession *session,
 
 void bounce_kill_session(struct BouncerSession *session, const char *comment)
 {
-  bounce_end_session(session, BOUNCE_END_KILL, comment);
+  struct Client *primary = session->hs_client;
+  char account[ACCOUNTLEN + 1];
+
+  ircd_strncpy(account, session->hs_account, sizeof(account));
+  /* Every record that names this primary: one left behind would keep its
+   * row, and a restart could bring the killed session back held. */
+  do
+    bounce_end_session(session, BOUNCE_END_KILL, comment);
+  while (primary && (session = record_naming_primary(account, primary)));
+}
+
+/** Is @a device in a session whose primary is @a primary: on its roster,
+ * or carrying its id? */
+static int device_in_session_of(struct Client *device, struct Client *primary)
+{
+  struct AccountSessions *as = bounce_find_by_account(cli_account(primary));
+  struct BouncerSession *s;
+
+  for (s = as ? as->as_sessions : NULL; s; s = s->hs_anext)
+    if (s->hs_client == primary
+        && (session_roster_has(s, device) || bounce_in_session_by_id(s, device)))
+      return 1;
+  return 0;
+}
+
+/** See include/bouncer_session.h. */
+int bounce_ends_with(struct BouncerSession *s, struct Client *c)
+{
+  if (!IsBouncerAlias(c))
+    return s->hs_client == c;
+  return session_roster_has(s, c)
+         || (s->hs_client && device_in_session_of(c, s->hs_client));
+}
+
+/** See include/bouncer_session.h. */
+void bounce_end_replaced_session(struct BouncerSession *session)
+{
+  static const char why[] = "Session ended: its Keycloak account was replaced";
+  struct Client *ghost = session->hs_client;
+
+  bounce_end_session(session, BOUNCE_END_KILL, why);
+  ClearBouncerHold(ghost);
+  exit_client(ghost, ghost, &me, why);
+}
+
+/** Take @a cptr, the connection being handled, off @a s's roster and that
+ * of every other record that names its primary, so that
+ * bounce_kill_session(@a s) does not exit it.  A record of another primary
+ * goes on and keeps it. */
+static void session_spare_device(struct BouncerSession *s, struct Client *cptr)
+{
+  struct AccountSessions *as = bounce_find_by_account(s->hs_account);
+  struct BouncerSession *o;
+
+  if (!cptr || !MyConnect(cptr) || !IsBouncerAlias(cptr))
+    return;
+  for (o = as ? as->as_sessions : NULL; o; o = o->hs_anext)
+    if (o == s || (s->hs_client && o->hs_client == s->hs_client))
+      session_roster_drop(o, cptr, 0);
 }
 
 /** See include/bouncer_session.h. */
@@ -4006,7 +4053,7 @@ int bounce_kill_spare_killer(struct Client *killer, struct Client *victim)
   device = MyConnect(killer) && IsBouncerAlias(killer);
   if (device && killer != victim) {
     s = bounce_get_session(victim);
-    in_session = s && (session_roster_has(s, killer)
+    in_session = s && (device_in_session_of(killer, victim)
                        || cli_alias_primary(killer) == victim);
   }
   if (!bounce_kill_takes_killer(device, killer == victim, in_session,
@@ -4035,7 +4082,8 @@ void bounce_device_killed(struct Client *device, const char *comment)
   const char *why = (comment && *comment) ? comment : "Session killed";
   int ours = primary && MyConnect(primary) && IsUser(primary);
 
-  switch (bounce_device_kill_action(ours, ours
+  switch (bounce_device_kill_action(ours && device_in_session_of(device, primary),
+                                    ours
                                     && (HasFlag(primary, FLAG_KILLED)
                                         || HasFlag(primary, FLAG_CLOSING)))) {
   case BOUNCE_DEVICE_KILL_ELSEWHERE:
@@ -8464,9 +8512,8 @@ static void bounce_end_here(struct BouncerSession *s, struct Client *caller,
   /* The connection being handled is its own command's to exit (a RESET
    * exits its caller last) or the orphan sweep's: off the roster, a
    * KILL-class end of the session does not exit it. */
-  if (how == BOUNCE_MEMBER_END_RESET && cptr && cptr != primary
-      && MyConnect(cptr) && IsBouncerAlias(cptr) && session_roster_has(s, cptr))
-    session_roster_leave(s, cptr);
+  if (how == BOUNCE_MEMBER_END_RESET && cptr != primary)
+    session_spare_device(s, cptr);
 
   /* Every device of ours that follows the primary, filed on the roster or
    * not: a device has no nick of its own and cannot carry on outside a
@@ -11071,9 +11118,7 @@ int bounce_forced_exit(struct Client *cptr, struct Client *victim,
      * sweep). */
     if (is_alias)
       session_roster_leave(s, victim);
-    if (cptr && cptr != victim && MyConnect(cptr) && IsBouncerAlias(cptr)
-        && session_roster_has(s, cptr))
-      session_roster_leave(s, cptr);
+    session_spare_device(s, cptr);
     bounce_kill_session(s, comment);
     if (primary_ours) {
       if (primary != cptr) {

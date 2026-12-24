@@ -776,13 +776,8 @@ int register_user(struct Client *cptr, struct Client *sptr)
          * must not end the current owner's session. */
         if (revive_target->hs_state == BOUNCE_HOLDING
             && revive_target->hs_alias_count == 0 && IsBouncerHold(stale)
-            && cli_saslkcidlive(sptr)) {
-          bounce_kill_session(revive_target,
-                              "Session ended: its Keycloak account was replaced");
-          ClearBouncerHold(stale);
-          exit_client(stale, stale, &me,
-                      "Session ended: its Keycloak account was replaced");
-        }
+            && cli_saslkcidlive(sptr))
+          bounce_end_replaced_session(revive_target);
         revive_target = NULL;
       }
       /* Never a revive into another identity (ruling W3-T12c-2b-f1b): a

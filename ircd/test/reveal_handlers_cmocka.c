@@ -1140,6 +1140,29 @@ static void quit_row_only_where_the_member_was_seen(void **state)
   assert_string_equal(rows[0].msgid, id_of(quit_line));
 }
 
+int __real_exit_client(struct Client *cptr, struct Client *victim,
+                       struct Client *killer, const char *comment);
+
+/** A KILL of a held ghost of ours, from another server: it leaves the
+ * channels with its QUIT, as any user KILLed does. */
+static void a_killed_ghost_is_seen_leaving(void **state)
+{
+  static struct Client *numerics[1];
+
+  me_serv.client_list = numerics;
+  user_init(&actor, &me, "ghost", "AAB");
+  seen_in_v_hidden_in_h(&actor);
+  SetBouncerHold(&actor.cli);
+  SetFlag(&actor.cli, FLAG_DEADSOCKET);
+  SetFlag(&actor.cli, FLAG_KILLED);
+
+  __real_exit_client(&peer, &actor.cli, &peer, "Killed (oper (bye))");
+  sendcmdto_reset_s2s_overrides();
+
+  assert_non_null(line_with("ghost!", " QUIT :Killed (oper (bye))", 0));
+  assert_int_equal(rows_in("#v", HISTORY_QUIT), 1);
+}
+
 /** A user of ours changes nick (set_nick_name(), the NICK rows' loop):
  * a row in #v under the id its members were shown, none in #h. */
 static void nick_row_only_where_the_member_was_seen(void **state)
@@ -3499,6 +3522,7 @@ int main(void)
     cmocka_unit_test_setup(hidden_join_stores_no_row, setup),
     cmocka_unit_test_setup(member_event_rows_skip_hidden_and_zombie, setup),
     cmocka_unit_test_setup(quit_row_only_where_the_member_was_seen, setup),
+    cmocka_unit_test_setup(a_killed_ghost_is_seen_leaving, setup),
     cmocka_unit_test_setup(nick_row_only_where_the_member_was_seen, setup),
     cmocka_unit_test_setup(remote_nick_row_only_where_the_member_was_seen, setup),
     cmocka_unit_test_setup(kick_of_a_hidden_member_tells_its_device, setup),

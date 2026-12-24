@@ -5228,6 +5228,140 @@ static struct Client *our_device(struct BouncerSession *s, int fd,
   return c;
 }
 
+/** Two records can name one primary (left by a split): a KILL ends both,
+ * so neither row brings the killed session back at a restart. */
+static void a_kill_ends_every_record_of_its_primary(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *first = session_of(dave);
+  struct BouncerSession *second = replica_of(dave, "AZOTHERRECORD");
+  struct Client *device = local_user("dave", 5, "xavier");
+  struct Client *other = local_user("dave_", 6, "xavier");
+
+  (void)state;
+  session_of(other);                     /* the account's other session */
+  make_device(first, device, dave);
+  assert_int_equal(sessions_under("xavier"), 3);
+
+  bounce_kill_session(second, "bad");
+
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_ptr_equal(bounce_get_session(other)->hs_client, other);
+  assert_int_equal(was_exited(device), 1);
+  assert_int_equal(was_exited(dave), 0);   /* its caller's to exit */
+}
+
+/** The device that asks for the end is its command's to exit, also when it
+ * is on another record of the primary than the one it names, and follows
+ * another primary, whose session goes on with it. */
+static void a_reset_spares_its_caller_on_every_record(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *first = session_of(dave);
+  struct BouncerSession *second = replica_of(dave, "AZOTHERRECORD");
+  struct Client *caller = local_user("dave", 5, "xavier");
+  struct Client *other;
+  struct BouncerSession *goes_on;
+
+  (void)state;
+  make_device(second, caller, dave);
+  other = local_user("dave_", 6, "xavier");
+  goes_on = session_of(other);
+  make_device(goes_on, caller, other);
+  assert_true(bounce_ends_with(first, caller));
+
+  bounce_member_end(first, caller, caller, BOUNCE_MEMBER_END_RESET, "reset");
+
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_true(session_roster_has(goes_on, caller));
+  assert_int_equal(was_exited(caller), 0);
+  assert_int_equal(was_exited(dave), 1);
+}
+
+/** A held session whose Keycloak account was replaced ends alone: another
+ * record that names its ghost can have a device in use. */
+static void a_replaced_session_ends_alone(void **state)
+{
+  struct Client *ghost = local_user("dave", 4, "xavier");
+  struct BouncerSession *stale = session_of(ghost);
+  struct BouncerSession *used = replica_of(ghost, "AZOTHERRECORD");
+  struct Client *device = local_user("dave", 5, "xavier");
+
+  (void)state;
+  make_device(used, device, ghost);
+  SetBouncerHold(ghost);
+
+  bounce_end_replaced_session(stale);
+
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_int_equal(was_exited(device), 0);
+  assert_int_equal(was_exited(ghost), 1);
+  assert_false(IsBouncerHold(ghost));
+}
+
+/** The same for a device the ircd forces off while another is handled. */
+static void a_forced_exit_spares_both_devices_on_every_record(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *first = session_of(dave);
+  struct BouncerSession *second = replica_of(dave, "AZOTHERRECORD");
+  struct Client *handled = local_user("dave", 5, "xavier");
+  struct Client *victim = local_user("dave", 6, "xavier");
+
+  (void)state;
+  make_device(first, handled, dave);
+  make_device(second, victim, dave);
+
+  bounce_forced_exit(handled, victim, BOUNCE_FORCED_BAN, "banned");
+
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(was_exited(handled), 0);
+  assert_int_equal(was_exited(victim), 0);
+  assert_int_equal(was_exited(dave), 1);
+}
+
+/** A KILL of a device ends the session it is in, by whichever record of
+ * the primary lists it. */
+static void a_killed_device_ends_its_session(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *first = session_of(dave);
+  struct Client *device = local_user("dave", 5, "xavier");
+
+  (void)state;
+  replica_of(dave, "AZOTHERRECORD");
+  make_device(first, device, dave);
+
+  bounce_device_killed(device, "bad");
+
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_int_equal(was_exited(dave), 1);
+}
+
+/** A device left from a session that ended still points at the primary:
+ * a KILL of it does not end the session the primary has now, and that
+ * session's end does not take it. */
+static void a_killed_stale_device_leaves_the_primary_alone(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *old = session_of(dave), *now;
+  struct Client *device = local_user("dave", 5, "xavier");
+
+  (void)state;
+  make_device(old, device, dave);
+  old->hs_client = NULL;
+  bounce_destroy(old);
+  client_set_session_id(dave, "");
+  now = session_of(dave);
+
+  assert_true(bounce_ends_with(now, dave));
+  assert_false(bounce_ends_with(now, device));   /* ORESET's caller */
+  bounce_device_killed(device, "bad");
+
+  assert_int_equal(sessions_under("xavier"), 1);
+  assert_int_equal(nexits, 0);
+}
+
 /** The record keeps the host its primary shows, so a primary of ours
  * that shows another one (a hide, an unhide, a fake host, a sethost) has
  * its record written again.  Nothing else marks it: without this a crash
@@ -7250,6 +7384,12 @@ int main(void)
     T(a_record_keeps_the_host_a_hidden_user_shows),
     T(a_record_keeps_no_host_an_unhidden_user_shows),
     T(a_record_keeps_what_a_user_shows_under_the_hidden_flag),
+    T(a_kill_ends_every_record_of_its_primary),
+    T(a_reset_spares_its_caller_on_every_record),
+    T(a_replaced_session_ends_alone),
+    T(a_forced_exit_spares_both_devices_on_every_record),
+    T(a_killed_device_ends_its_session),
+    T(a_killed_stale_device_leaves_the_primary_alone),
     T(a_primary_that_shows_another_host_has_its_record_written_again),
     T(a_held_ghost_that_shows_another_host_has_its_record_written_again),
     T(every_record_of_a_primary_that_shows_another_host_is_written_again),

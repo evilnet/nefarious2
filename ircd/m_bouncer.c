@@ -724,8 +724,9 @@ static int bouncer_oreset(struct Client *cptr, struct Client *sptr,
     goto notfound;
 
   /* An oper resetting a session of its own account is one of its
-   * connections: it goes last, as RESET's caller does. */
-  member = (bounce_get_session(sptr) == s);
+   * connections: it goes last, as RESET's caller does.  Every record that
+   * names its primary ends, whichever of them was asked for. */
+  member = bounce_ends_with(s, sptr);
 
   /* Audit trail: emit a server notice so other opers can see who did
    * what.  Match the format used by other oper actions (KILL/GLINE). */
