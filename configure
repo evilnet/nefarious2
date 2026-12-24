@@ -6256,6 +6256,13 @@ then :
 
 fi
 
+ac_fn_c_check_func "$LINENO" "closefrom" "ac_cv_func_closefrom"
+if test "x$ac_cv_func_closefrom" = xyes
+then :
+  printf "%s\n" "#define HAVE_CLOSEFROM 1" >>confdefs.h
+
+fi
+
 
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for sys/wait.h that is POSIX.1 compatible" >&5
 printf %s "checking for sys/wait.h that is POSIX.1 compatible... " >&6; }
@@ -7695,7 +7702,7 @@ rm -f core conftest.err conftest.$ac_objext conftest.beam \
 printf "%s\n" "#define USE_EPOLL 1" >>confdefs.h
 
     ENGINE_C="engine_epoll.c $ENGINE_C"
-        EPOLL_CMOCKA_TESTPROGS="ircd_events_cmocka"
+            EPOLL_CMOCKA_TESTPROGS="ircd_events_cmocka paste_listener_cmocka"
 fi
 
 
