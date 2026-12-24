@@ -3890,6 +3890,39 @@ static void a_rebind_announces_our_devices_again(void **state)
   assert_int_equal(line_starts(want), 0);
 }
 
+/** Our device was in a local channel, where another server's primary never
+ * is.  A BX P makes it the primary: its membership there is a primary's
+ * from then on, and the channel counts a user more and a device less. */
+static void a_bx_p_to_our_device_makes_its_local_membership_a_primarys(void **state)
+{
+  static struct Membership m;
+  static struct { struct Channel chan; char name[16]; } local;
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  memset(&m, 0, sizeof(m));
+  memset(&local, 0, sizeof(local));
+  strcpy(local.chan.chname, "&here");
+  local.chan.aliases = 1;
+  m.user = phone;
+  m.channel = &local.chan;
+  m.status = CHFL_ALIAS | CHFL_VOICE;
+  cli_user(phone)->channel = &m;
+  make_device(s, phone, dave);
+  session_stubs_allow = 1;
+
+  deliver_bx(far, "P ACAAB %s " SID " dave", numeric_of(phone));
+  cli_user(phone)->channel = NULL;
+
+  assert_ptr_equal(s->hs_client, phone);
+  assert_int_equal(m.status, CHFL_VOICE);
+  assert_int_equal(local.chan.aliases, 0);
+  assert_int_equal(local.chan.users, 1);
+  assert_int_equal(local.chan.nonsslusers, 1);
+  assert_int_equal(cli_user(phone)->joined, 1);
+}
+
 /** A rebind that is refused tells nothing. */
 static void a_refused_rebind_tells_nothing(void **state)
 {
@@ -7261,6 +7294,7 @@ int main(void)
     T(a_rebind_of_unknown_state_is_told_as_live),
     T(a_rebind_renumbers_our_legacy_links_first),
     T(a_rebind_announces_our_devices_again),
+    T(a_bx_p_to_our_device_makes_its_local_membership_a_primarys),
     T(a_refused_rebind_tells_nothing),
     T(a_rebind_with_a_short_n_changes_nothing),
     T(a_rebind_whose_n_cannot_be_told_is_logged),

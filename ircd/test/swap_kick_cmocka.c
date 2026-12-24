@@ -1992,38 +1992,6 @@ static void answer_a_naming_our_own_client_says_it_as_ours(void **state)
   assert_int_equal(nlines, 0);
 }
 
-/** ... and what it is still a device in -- a local (&) channel the swap
- * passed over -- it is a member of now, counted as one. */
-static void answer_a_clears_our_new_primarys_device_flags(void **state)
-{
-  struct Membership *m = &followed[3];
-
-  asked_world(CHFL_CHANOP);
-  asked();
-  the_face_is_the_primary_now();
-  free(amp);
-  amp = calloc(1, sizeof(*amp) + sizeof("&loc"));
-  assert_non_null(amp);
-  strcpy(amp->chname, "&loc");
-  amp->aliases = 1;
-  memset(m, 0, sizeof(*m));
-  m->user = &face.cli;
-  m->channel = amp;
-  m->status = CHFL_ALIAS;
-  amp->members = m;
-  m->next_channel = face.user.channel;
-  face.user.channel = m;
-  face.user.joined = 0;
-
-  relay_ask_renumbered("ADAAD", &face.cli);
-
-  assert_false(m->status & CHFL_ALIAS);
-  assert_int_equal(amp->aliases, 0);
-  assert_int_equal(amp->users, 1);
-  assert_int_equal(amp->nonsslusers, 1);
-  assert_int_equal(face.user.joined, 1);
-}
-
 /** ... and our other devices are announced again under it, toward the
  * ask's link (a no-op where one is filed already). */
 static void answer_a_announces_our_devices_again(void **state)
@@ -2866,7 +2834,6 @@ int main(void)
     cmocka_unit_test(a_pong_before_the_ping_answers_nothing),
     cmocka_unit_test(pongs_answer_the_oldest_ask_first),
     cmocka_unit_test(answer_a_naming_our_own_client_says_it_as_ours),
-    cmocka_unit_test(answer_a_clears_our_new_primarys_device_flags),
     cmocka_unit_test(answer_a_announces_our_devices_again),
     cmocka_unit_test(answer_a_naming_another_servers_client_says_it_naming_that_one),
     cmocka_unit_test(a_renumbering_of_another_client_answers_nothing),
