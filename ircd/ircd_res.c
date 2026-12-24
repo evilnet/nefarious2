@@ -750,6 +750,7 @@ static int
 proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
 {
   char hostbuf[HOSTLEN + 100]; /* working buffer */
+  unsigned char name[NS_MAXCDNAME];
   unsigned char *current;      /* current position in buf */
   int type;                    /* answer type */
   int n;                       /* temp count */
@@ -772,8 +773,9 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
   {
     header->ancount--;
 
-    /* The name it answers for is not read: only its length counts. */
-    n = irc_dn_skipname(current, (unsigned char *)eob);
+    /* The name it answers for is not looked at, but it must be one. */
+    n = irc_ns_name_unpack((unsigned char *)buf, (unsigned char *)eob,
+        current, name, sizeof(name));
 
     if (n < 0)
     {
@@ -801,6 +803,9 @@ proc_answer(struct reslist *request, HEADER* header, char* buf, char* eob)
 
     rd_length = irc_ns_get16(current);
     current += RDLENGTH_SIZE;
+
+    if (rd_length > (unsigned char *)eob - current)
+      return(0);   /* cut off */
 
     /*
      * Wait to set request->type until we verify this structure

@@ -45,9 +45,10 @@ static void put_type(void)
   used += sizeof(a_in);
 }
 
-/** The answer 127.0.0.2 to an A query for a name of \a labels labels,
- * the name written out in full in the answer too. */
-static int answer_for(int labels, struct reslist *request)
+/** Read the answer 127.0.0.2 to an A query for a name of \a labels labels.
+ * The answer's own name is \a ptr as a compression pointer or, when that is
+ * 0, written out in full; the last \a cut bytes are missing. */
+static int answer_for(int labels, int ptr, int cut, struct reslist *request)
 {
   static const unsigned char rest[] = { 0, 0, 0, 60, 0, 4, 127, 0, 0, 2 };
   HEADER header;
@@ -62,11 +63,16 @@ static int answer_for(int labels, struct reslist *request)
   used = sizeof(HEADER);
   put_name(labels);
   put_type();
-  put_name(labels);
+  if (ptr) {
+    packet[used++] = 0xc0 | (ptr >> 8);
+    packet[used++] = ptr & 0xff;
+  } else
+    put_name(labels);
   put_type();
   memcpy(packet + used, rest, sizeof(rest));
   used += sizeof(rest);
-  return proc_answer(request, &header, (char *)packet, (char *)packet + used);
+  return proc_answer(request, &header, (char *)packet,
+                     (char *)packet + used - cut);
 }
 
 static void an_answer_counts_whatever_the_length_of_its_name(void **state)
@@ -75,28 +81,26 @@ static void an_answer_counts_whatever_the_length_of_its_name(void **state)
   int labels;
 
   for (labels = 1; labels <= 25; labels++) {    /* 25: 250 characters */
-    assert_int_equal(answer_for(labels, &request), 1);
+    assert_int_equal(answer_for(labels, 0, 0, &request), 1);
     assert_int_equal(request.naddrs, 1);
     assert_int_equal(ntohs(request.addrs[0].in6_16[6]), 0x7f00);
     assert_int_equal(ntohs(request.addrs[0].in6_16[7]), 2);
   }
 }
 
-/** A name that runs past the end of the message is no answer. */
-static void a_cut_name_is_refused(void **state)
+/** A name that points at itself or outside the message, and an address the
+ * message ends in the middle of, are no answer. */
+static void a_malformed_answer_is_refused(void **state)
 {
   struct reslist request;
-  HEADER header;
+  int self = sizeof(HEADER) + 11 + 4;           /* where the answer starts */
 
-  memset(packet, 0, sizeof(packet));
-  memset(&header, 0, sizeof(header));
-  memset(&request, 0, sizeof(request));
-  request.type = T_A;
-  request.want_all = 1;
-  header.ancount = 1;
-  packet[sizeof(HEADER)] = 63;
-  assert_int_equal(proc_answer(&request, &header, (char *)packet,
-                               (char *)packet + sizeof(HEADER) + 20), 0);
+  assert_int_equal(answer_for(1, sizeof(HEADER), 0, &request), 1);
+  assert_int_equal(answer_for(1, self, 0, &request), 0);
+  assert_int_equal(request.naddrs, 0);
+  assert_int_equal(answer_for(1, 0x3fff, 0, &request), 0);
+  assert_int_equal(request.naddrs, 0);
+  assert_int_equal(answer_for(1, sizeof(HEADER), 1, &request), 0);
   assert_int_equal(request.naddrs, 0);
 }
 
@@ -104,7 +108,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(an_answer_counts_whatever_the_length_of_its_name),
-    cmocka_unit_test(a_cut_name_is_refused),
+    cmocka_unit_test(a_malformed_answer_is_refused),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
