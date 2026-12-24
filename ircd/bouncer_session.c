@@ -2031,7 +2031,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
           sendcmdto_one(cptr, CMD_NICK, cptr, "%s", cli_name(cptr));
         }
 
-        bounce_broadcast(session, 'A', cli_yxx(cptr));
+        /* BS A follows its N (register_user()): it has no numeric yet. */
         *out_session = session;
         return 1;
       }
@@ -2114,7 +2114,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
                 "Bouncer: reclaiming orphaned ACTIVE session %s for %s",
                 session->hs_sessid, cli_name(cptr));
       if (bounce_attach(session, cptr, 0) == 0) {
-        bounce_broadcast(session, 'A', cli_yxx(cptr));
+        /* BS A follows its N (register_user()): it has no numeric yet. */
         *out_session = session;
         return 1;
       }

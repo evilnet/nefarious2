@@ -409,6 +409,7 @@ int feature_bool(enum Feature feat)
   if (feat == FEAT_P10_MESSAGE_TAGS)
     return p10_tags_on;
   return feat == FEAT_BOUNCER_ENABLE || feat == FEAT_BOUNCER_PERSIST
+         || feat == FEAT_BOUNCER_AUTO_RESUME
          || feat == FEAT_EXTENDED_ACCOUNTS;
 }
 
@@ -2318,6 +2319,24 @@ static void a_registering_attach_says_the_count_with_its_bs_a(void **state)
   ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=2", numeric_of(dave));
   assert_int_equal(line_count(cc), 1);
   assert_true(line_at(cc) > line_at("v3 BS A xavier "));
+}
+
+/** The registration that reclaims an orphaned session sends no BS A of its
+ * own: the line would have no numeric, and its next word would be read as
+ * one. */
+static void a_registering_login_sends_no_bs_a_before_its_n(void **state)
+{
+  struct BouncerSession *s = unnamed_record();
+  struct BouncerSession *got = NULL;
+  struct Client *dave = unnumbered_user("dave", 4, "xavier");
+
+  (void)state;
+  session_stubs_allow = 1;
+  nlines = 0;
+  assert_int_equal(bounce_auto_resume(dave, &got, NULL), 1);
+  assert_ptr_equal(got, s);
+  assert_ptr_equal(s->hs_client, dave);
+  assert_int_equal(lines_with("BS A "), 0);
 }
 
 /** A resume by a client that is on the network already says the count
@@ -7200,6 +7219,7 @@ int main(void)
     T(a_held_sessions_announcement_says_the_count_after_its_bs_d),
     T(the_connection_count_stops_at_its_ceiling),
     T(a_registering_attach_says_the_count_with_its_bs_a),
+    T(a_registering_login_sends_no_bs_a_before_its_n),
     T(a_resume_says_the_count_once),
     T(the_hold_shown_counts_the_time_attached_so_far),
     T(a_copy_shows_the_active_time_it_was_told),
