@@ -298,6 +298,7 @@ void sasl_identity_set(struct Client *cptr, const char *account,
 int sasl_reauth_refused(struct Client *sptr, const char *account,
                         const char *kc_id) { return 0; }
 void sasl_failure_count(struct Client *cptr) {}
+const char *cap_sasl_mechanisms_to(struct Client *cptr) { return "PLAIN"; }
 static int challenges;          /**< challenges passed on to a client */
 void sasl_relay_challenge(struct Client *cptr, const char *data) { challenges++; }
 void sasl_exchange_abandoned(struct Client *cptr, int timeout) {}
@@ -1255,6 +1256,7 @@ static void a_late_challenge_is_dropped(void **state)
   announce(ia, "RAUS");
   f = pending_client(0);
   cli_saslcookie(&f->cli) = 7;
+  FlagSet(&cli_auth(&f->cli)->flags, AR_IAUTH_SASL);
   challenges = 0;
   assert_int_equal(iauth_cmd_sasl_challenge(ia, &f->cli, 1, params), 0);
   assert_int_equal(challenges, 1);
@@ -1262,6 +1264,47 @@ static void a_late_challenge_is_dropped(void **state)
   EndSASLExchange(&f->cli);
   assert_int_equal(iauth_cmd_sasl_challenge(ia, &f->cli, 1, params), 0);
   assert_int_equal(challenges, 1);
+  drop_instance(ia);
+}
+
+/** An answer to an exchange that ended comes while the client is in another
+ * one, with services: it neither ends that one nor logs it in. */
+static void a_late_answer_leaves_the_next_exchange(void **state)
+{
+  char name[] = "ava", empty[] = "", *params[2] = { name, NULL };
+  char *none[2] = { empty, NULL };
+  struct IAuth *ia = new_instance();
+  struct fake *f;
+
+  (void)state;
+  iauth = ia;
+  run_instance(ia);
+  announce(ia, "RAUS");
+  f = pending_client(0);
+  cli_saslcookie(&f->cli) = 7;
+  auth_sasl_start(f->auth);
+  assert_true(auth_send_sasl_start(&f->cli, "PLAIN", NULL));
+  auth_send_sasl_abort(&f->cli);
+  EndSASLExchange(&f->cli);
+
+  cli_saslcookie(&f->cli) = 8;
+  auth_sasl_start(f->auth);
+  assert_int_equal(iauth_cmd_sasl_loggedin(ia, &f->cli, 1, params), 0);
+  assert_int_equal(iauth_cmd_sasl_done(ia, &f->cli, 0, none), 0);
+  assert_int_equal(iauth_cmd_sasl_fail(ia, &f->cli, 1, none), 0);
+  assert_int_equal(iauth_cmd_sasl_mechs(ia, &f->cli, 1, params), 0);
+  assert_int_equal(cli_saslcookie(&f->cli), 8);
+  assert_string_equal(cli_saslnamed(&f->cli), "");
+  assert_false(HasFlag(&f->cli, FLAG_SASLCOMPLETE));
+
+  /* registered, and in one with us */
+  cli_auth(&f->cli) = NULL;
+  cli_saslsession(&f->cli) = (struct SASLSession *)f;
+  assert_int_equal(iauth_cmd_sasl_loggedin(ia, &f->cli, 1, params), 0);
+  assert_int_equal(iauth_cmd_sasl_fail(ia, &f->cli, 1, none), 0);
+  assert_int_equal(cli_saslcookie(&f->cli), 8);
+  cli_saslsession(&f->cli) = NULL;
+  cli_auth(&f->cli) = f->auth;
   drop_instance(ia);
 }
 
@@ -1379,6 +1422,7 @@ int main(void)
     cmocka_unit_test(kept_lines_are_bounded),
     cmocka_unit_test(a_line_is_wiped),
     cmocka_unit_test_setup(a_late_challenge_is_dropped, setup),
+    cmocka_unit_test_setup(a_late_answer_leaves_the_next_exchange, setup),
     cmocka_unit_test_setup(only_an_exchange_iauth_has_is_aborted_there, setup),
   };
 
