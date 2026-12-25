@@ -1450,6 +1450,14 @@ int check_target_limit(struct Client *sptr, void *target, const char *name,
   (void)sptr; (void)target; (void)name; (void)created;
   return 0;
 }
+static struct Client *target_limit_told;   /* who it would answer */
+int check_target_limit_for(struct Client *asker, struct Client *sptr,
+                           void *target, const char *name, int created)
+{
+  (void)sptr; (void)target; (void)name; (void)created;
+  target_limit_told = asker;
+  return 0;
+}
 
 void del_invite(struct Client *cptr, struct Channel *chptr)
 {
@@ -3044,6 +3052,20 @@ static void test_join_refusals_answer_the_device(void **state)
   assert_int_equal(sent_count_to(phone), 4);
 }
 
+/* The target limit counts the primary's targets and answers the device. */
+static void test_join_target_limit_answers_the_device(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Client *phone = device_of(dave, "AAC", 5);
+  struct Channel *ch = fake_channel("#in");
+  (void)state;
+
+  add_member(ch, logged_in("erin", "AAD", 6), 0, 0);
+  target_limit_told = NULL;
+  deliver(m_join, phone, phone, "#in");
+  assert_ptr_equal(target_limit_told, phone);
+}
+
 /* A PART shrinks the active profile of the connection it came from, when
  * that profile lists channels and no other profile of the account wants
  * the channel: the PART goes out, then the channel leaves the list. */
@@ -3717,6 +3739,7 @@ int main(void)
     T(test_join_grows_the_profile_of_a_logged_in_connection),
     T(test_join_of_a_connection_kept_out_leaves_the_profile),
     T(test_join_refusals_answer_the_device),
+    T(test_join_target_limit_answers_the_device),
     T(test_part_shrinks_the_profile_of_a_logged_in_connection),
     T(test_part_another_profile_wants_is_suppressed),
     T(test_part_of_a_connection_kept_out_is_an_ordinary_part),

@@ -2175,14 +2175,15 @@ add_target(struct Client *sptr, void *target)
 }
 
 /** Check whether \a sptr can send to or join \a target yet.
+ * @param[in] asker The connection that is told why not.
  * @param[in] sptr User trying to join a channel or send a message.
  * @param[in] target Target of the join or message.
  * @param[in] name Name of the target.
  * @param[in] created If non-zero, trying to join a new channel.
  * @return Non-zero if too many target changes; zero if okay to send.
  */
-int check_target_limit(struct Client *sptr, void *target, const char *name,
-    int created)
+int check_target_limit_for(struct Client *asker, struct Client *sptr,
+                           void *target, const char *name, int created)
 {
   unsigned char hash = hash_target((unsigned long) target);
   int            i;
@@ -2226,7 +2227,7 @@ int check_target_limit(struct Client *sptr, void *target, const char *name,
          * No server flooding
          */
         cli_nexttarget(sptr) += 2;
-        send_reply(sptr, ERR_TARGETTOOFAST, name,
+        send_reply(asker, ERR_TARGETTOOFAST, name,
                    cli_nexttarget(sptr) - CurrentTime);
       }
       return 1;
@@ -2240,6 +2241,13 @@ int check_target_limit(struct Client *sptr, void *target, const char *name,
   memmove(&targets[1], &targets[0], MAXTARGETS - 1);
   targets[0] = hash;
   return 0;
+}
+
+/** check_target_limit_for() where \a sptr itself is told. */
+int check_target_limit(struct Client *sptr, void *target, const char *name,
+                       int created)
+{
+  return check_target_limit_for(sptr, sptr, target, name, created);
 }
 
 /** Allows a channel operator to avoid target change checks when

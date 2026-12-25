@@ -156,14 +156,14 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     /* Try to add the new channel as a recent target for the user.
      * Skip when sptr was rewritten from alias to remote primary — the
      * local alias is already rate-limited by its own connection. */
-    if (MyUser(sptr) && check_target_limit(sptr, chptr, chptr->chname, 0)) {
+    if (MyUser(sptr) && check_target_limit_for(asker, sptr, chptr, chptr->chname, 0)) {
       chptr->members = 0;
       destruct_channel(chptr);
       return;
     }
 
     joinbuf_join(create, chptr, CHFL_CHANOP | CHFL_CHANNEL_MANAGER);
-  } else if (MyUser(sptr) && check_target_limit(sptr, chptr, chptr->chname, 0)) {
+  } else if (MyUser(sptr) && check_target_limit_for(asker, sptr, chptr, chptr->chname, 0)) {
     return;
   } else {
     int flags = CHFL_DEOPPED;
