@@ -131,7 +131,8 @@ extern enum md_prereg_verdict md_prereg_decide(const struct md_version *stored,
 /** The merge's outward calls, made for each write in order. */
 struct md_prereg_ops {
   /** The account's row for @a key into @a out (value in @a valbuf of
-   * @a vlen bytes): 0 a row (live or tombstone), 1 none, -1 error.  NULL:
+   * @a vlen bytes): 0 a row (live or tombstone), 1 none, -1 error.  With
+   * none, @a out->st can still be given: a stamp to be beaten.  NULL:
    * no store (every key reads as no row). */
   int (*row)(void *ctx, const char *key, struct md_version *out,
              char *valbuf, size_t vlen);
@@ -175,18 +176,21 @@ struct md_prereg_ops {
  * decision did), is refused as MD_PREREG_ERROR; nothing is told or sent.
  * A CLEAR voids every note before it (only the last CLEAR counts) and
  * becomes a delete, under its own stamp, of each key ops->clear_keys
- * names -- each through the same decision, so a row written after the
- * CLEAR stands.
+ * names -- each through the same decision.  A row written after the CLEAR
+ * or the write stands, unless its stamp is later than @a now: a peer with
+ * a fast clock gave it, and the write is stamped past it, and wins.
  * @param[in] list The writes.
  * @param[in] user_keys The account's user-managed key count.
  * @param[in] max_keys The key cap of the holder the client registered as
  *   (metadata_key_cap(); INT_MAX: no cap to apply).
  * @param[in] max_value_bytes METADATA_MAX_VALUE_BYTES.
+ * @param[in] now A stamp this server gives now.
  * @param[in] ops The outward calls.
  * @param[in] ctx Passed to every call.
  * @return the number of writes applied (APPLY). */
 extern int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
                            int max_keys, size_t max_value_bytes,
+                           const struct md_stamp *now,
                            const struct md_prereg_ops *ops, void *ctx);
 
 /** Whether one more note fits: a new note for @a key (one not noted yet;

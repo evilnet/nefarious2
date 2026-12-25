@@ -3523,7 +3523,12 @@ static int nostore_row(void *arg, const char *key, struct md_version *out,
   struct prereg_merge_ctx *c = arg;
   struct Client *h = nostore_holder(c);
 
-  return h ? memory_row(h, key, out, valbuf, vlen) : 1;
+  int rc = h ? memory_row(h, key, out, valbuf, vlen) : 1;
+
+  /* Memory keeps no stamp: the table nostore_store() judges by has it,
+   * row or not. */
+  metadata_memory_stamp_noted(c->account, key, &out->st);
+  return rc;
 }
 
 /** md_prereg_ops.store with no store: the write's stamp goes in the
@@ -3617,6 +3622,7 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
   };
   struct MetadataPrereg *list = cli_metadata_prereg(cptr), *n;
   struct prereg_merge_ctx c;
+  struct md_stamp now = metadata_stamp_now();
   int store = metadata_lmdb_is_available();
   int max_value = feature_int(FEAT_METADATA_MAX_VALUE_BYTES);
 
@@ -3651,7 +3657,7 @@ static void metadata_prereg_merge(struct Client *cptr, int path)
    * cap to apply again. */
   md_prereg_merge(list, metadata_count_client(cptr),
                   store ? metadata_key_cap(metadata_holder_of(cptr)) : INT_MAX,
-                  (size_t)max_value, store ? &store_ops : &nostore_ops, &c);
+                  (size_t)max_value, &now, store ? &store_ops : &nostore_ops, &c);
   prereg_list_free(list);
 
   /* Before the N: a merged mode-synced key sets the flag silently, with

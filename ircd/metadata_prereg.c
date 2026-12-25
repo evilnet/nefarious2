@@ -80,13 +80,7 @@ enum md_prereg_verdict md_prereg_decide(const struct md_version *stored,
       && (w->vlen == 0 || !memcmp(stored->value, w->value, w->vlen)))
     return md_lww_take(stored, w) ? MD_PREREG_STAMP : MD_PREREG_SAME;
 
-  /* A write made after the client's SET (its stamp the newer) stands.
-   * So does a row whose stamp is ahead of this server's clock, taken
-   * from a peer whose clock runs fast: the note means "as if set when it
-   * was accepted", and a stamp ahead of the clock cannot be placed
-   * before or after that moment.  A known limit: the same SET sent after
-   * registration is stamped past such a row and wins
-   * (metadata_account_write). */
+  /* A write made after the client's SET (its stamp the newer) stands. */
   if (stored && !md_lww_take(stored, w))
     return MD_PREREG_SUPERSEDED;
 
@@ -107,25 +101,35 @@ struct merge_state {
   int user_keys;
   int max_keys;
   size_t max_value_bytes;
+  const struct md_stamp *now;
   int applied;
   struct md_stamp clear_st;   /* the CLEAR's stamp, for clear_one() */
 };
 
-/** One write @a w of @a key: decide, then store, tell and send. */
+/** One write @a note of @a key: decide, then store, tell and send. */
 static void merge_one(struct merge_state *m, const char *key,
-                      const struct md_version *w)
+                      const struct md_version *note)
 {
+  struct md_version beat = *note;
+  const struct md_version *w = &beat;
   const struct md_prereg_ops *ops = m->ops;
   struct md_version stored;
   char valbuf[MD_PREREG_VALUE_LEN];
   enum md_prereg_verdict v;
+  int keys = m->user_keys;   /* before this write */
   int rc = 1;
 
+  memset(&stored.st, 0, sizeof(stored.st));
   if (ops->row && (rc = ops->row(m->ctx, key, &stored, valbuf,
                                  sizeof(valbuf))) < 0) {
     ops->refuse(m->ctx, key, MD_PREREG_ERROR);
     return;
   }
+  /* A row ahead of this server's clock came from a peer whose clock runs
+   * fast: the note is stamped past it, as a write after registration is.
+   * Where no stamp can be (md_stamp_beat() fails), the row stands. */
+  if (md_stamp_cmp(&stored.st, m->now) > 0)
+    md_stamp_beat(&beat.st, &stored.st);
   /* A key outside the cap is decided against a count of its own, with no
    * cap: never refused for it, and its coming or going moves no place. */
   if (ops->counts && !ops->counts(m->ctx, key)) {
@@ -162,6 +166,7 @@ static void merge_one(struct merge_state *m, const char *key,
     if (src == 2)
       return;           /* no store: a later row is held here, it stands */
     if (src != 1) {
+      m->user_keys = keys;
       ops->refuse(m->ctx, key, MD_PREREG_ERROR);
       return;
     }
@@ -195,6 +200,7 @@ static void clear_one(void *arg, const char *key, int vis)
 
 int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
                     int max_keys, size_t max_value_bytes,
+                    const struct md_stamp *now,
                     const struct md_prereg_ops *ops, void *ctx)
 {
   const struct MetadataPrereg *n, *from = list;
@@ -205,6 +211,7 @@ int md_prereg_merge(const struct MetadataPrereg *list, int user_keys,
   m.user_keys = user_keys;
   m.max_keys = max_keys;
   m.max_value_bytes = max_value_bytes;
+  m.now = now;
   m.applied = 0;
 
   /* Only the last CLEAR counts, and nothing noted before it. */
