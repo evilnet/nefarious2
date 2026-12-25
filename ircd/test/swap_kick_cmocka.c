@@ -2024,6 +2024,31 @@ static void answer_a_clears_our_new_primarys_device_flags(void **state)
   assert_int_equal(face.user.joined, 1);
 }
 
+/** ... and our other devices are announced again under it, toward the
+ * ask's link (a no-op where one is filed already). */
+static void answer_a_announces_our_devices_again(void **state)
+{
+  asked_world(CHFL_CHANOP);
+  asked();
+  the_face_is_the_primary_now();
+  a_session_of_dave();
+  dave_session.hs_state = BOUNCE_ACTIVE;
+  strcpy(dave_session.hs_sessid, "sess1");
+  SetAccount(&face.cli);
+  strcpy(face.user.account, "dave");
+  dave_session.hs_alias_count = 1;
+  strcpy(dave_session.hs_aliases[0].ba_numeric, "AAAAC");
+  strcpy(dave_session.hs_aliases[0].ba_server, "AA");
+  bxv_device = &phone.cli;
+
+  relay_ask_renumbered("ADAAD", &face.cli);
+
+  assert_true(nlines >= 5);
+  assert_line(0, &me, TOK_BOUNCER_TRANSFER, &far,
+              "C AAAAB AAAAC dave sess1 + default :");
+  assert_line(nlines - 1, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
+}
+
 /** A device in more channels than its BX C has room for: each is told, the
  * first ones whole in that line and the others in a line of their own. */
 static void a_device_in_many_channels_is_told_in_each(void **state)
@@ -2064,31 +2089,6 @@ static void a_device_in_many_channels_is_told_in_each(void **state)
   sprintf(one, "V AAAAC +%s", rest->channel->chname);
   assert_line(0, &me, TOK_BOUNCER_TRANSFER, &far, one);
   phone.user.channel = NULL;
-}
-
-/** ... and our other devices are announced again under it, toward the
- * ask's link (a no-op where one is filed already). */
-static void answer_a_announces_our_devices_again(void **state)
-{
-  asked_world(CHFL_CHANOP);
-  asked();
-  the_face_is_the_primary_now();
-  a_session_of_dave();
-  dave_session.hs_state = BOUNCE_ACTIVE;
-  strcpy(dave_session.hs_sessid, "sess1");
-  SetAccount(&face.cli);
-  strcpy(face.user.account, "dave");
-  dave_session.hs_alias_count = 1;
-  strcpy(dave_session.hs_aliases[0].ba_numeric, "AAAAC");
-  strcpy(dave_session.hs_aliases[0].ba_server, "AA");
-  bxv_device = &phone.cli;
-
-  relay_ask_renumbered("ADAAD", &face.cli);
-
-  assert_true(nlines >= 5);
-  assert_line(0, &me, TOK_BOUNCER_TRANSFER, &far,
-              "C AAAAB AAAAC dave sess1 + default :");
-  assert_line(nlines - 1, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
 }
 
 /** Answer A naming a device of the survivor's own copy (its server moved
@@ -2909,8 +2909,8 @@ int main(void)
     cmocka_unit_test(pongs_answer_the_oldest_ask_first),
     cmocka_unit_test(answer_a_naming_our_own_client_says_it_as_ours),
     cmocka_unit_test(answer_a_clears_our_new_primarys_device_flags),
-    cmocka_unit_test(a_device_in_many_channels_is_told_in_each),
     cmocka_unit_test(answer_a_announces_our_devices_again),
+    cmocka_unit_test(a_device_in_many_channels_is_told_in_each),
     cmocka_unit_test(answer_a_naming_another_servers_client_says_it_naming_that_one),
     cmocka_unit_test(a_renumbering_of_another_client_answers_nothing),
     cmocka_unit_test(the_demoted_client_leaving_says_the_channels_first),
