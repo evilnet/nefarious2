@@ -113,11 +113,16 @@ static int is_localhost(const char *host)
   return n == 9 || tail[-1] == '.';
 }
 
+/** What a host name is made of. */
+#define HOST_CHARS "abcdefghijklmnopqrstuvwxyz" "ABCDEFGHIJKLMNOPQRSTUVWXYZ" \
+                   "0123456789" "-._"
+
 /** The URL: "https://", then an authority with no user part and nothing
  * but plain printable characters (no '%' escapes, no '\'), a host and an
  * optional port (1-65535).  A host that is an IP address -- bracketed
  * IPv6, or IPv4 in any form the resolver takes (dotted, shortened,
- * decimal, octal, hex) -- must be public; a name must not be localhost.
+ * decimal, octal, hex) -- must be public; a name is made of HOST_CHARS
+ * and must not be localhost.
  * Where a name leads is judged when a delivery connects
  * (webpush_endpoint_address_ok()). */
 int webpush_endpoint_url_ok(const char *url)
@@ -167,7 +172,7 @@ int webpush_endpoint_url_ok(const char *url)
     if (inet_aton(host, &in)) {
       if (!v4_public(ntohl(in.s_addr)))
         return 0;
-    } else if (is_localhost(host))
+    } else if (is_localhost(host) || host[strspn(host, HOST_CHARS)])
       return 0;
   }
 

@@ -103,6 +103,9 @@ static void test_blocklist_bypasses_refused(void **state)
     { "https://LocalHost:8443/push", 0 },
     { "https://localhost./push", 0 },
     { "https://api.localhost/push", 0 },
+    /* not a host name */
+    { "https://push\"example.com/push", 0 },
+    { "https://push,example.com/push", 0 },
     /* unspecified */
     { "https://0.0.0.0/push", 0 },
     { "https://0/push", 0 },

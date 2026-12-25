@@ -1012,9 +1012,10 @@ int webpush_send_async(const struct webpush_subscription *sub,
               "WebPush: send_async: invalid arguments");
     return -1;
   }
-  if (sub->endpoint[0] == '\0') {
+  /* A stored record can be older than the check made when it came in. */
+  if (!webpush_endpoint_url_ok(sub->endpoint)) {
     log_write(LS_SYSTEM, L_ERROR, 0,
-              "WebPush: send_async: empty endpoint");
+              "WebPush: send_async: endpoint is not a public https URL");
     return -1;
   }
 

@@ -164,6 +164,19 @@ static void the_audience_is_the_origin(void **state)
   assert_int_equal(live, 0);
 }
 
+/** An endpoint is checked again when a delivery starts, wherever its
+ * record came from: nothing is sent to one REGISTER would not take. */
+static void a_stored_endpoint_is_checked_again(void **state)
+{
+  (void)state;
+  assert_int_equal(send_to("http://push.example/one"), -1);
+  assert_int_equal(send_to("https://127.0.0.1/one"), -1);
+  assert_int_equal(send_to(""), -1);
+  assert_int_equal(requests, 0);
+  assert_int_equal(send_to("https://push.example/one"), 0);
+  assert_int_equal(requests, 1);
+}
+
 /** No header is left behind: not when the delivery starts, not when the
  * HTTP client refuses it, and not when any one of the appends fails, which
  * sends nothing. */
@@ -197,6 +210,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(the_audience_is_the_origin, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stored_endpoint_is_checked_again, setup, teardown),
     cmocka_unit_test_setup_teardown(every_header_is_freed, setup, teardown),
   };
 
