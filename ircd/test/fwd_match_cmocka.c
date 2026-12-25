@@ -124,6 +124,8 @@ static void test_subjectless_and_listed_families(void **state)
   assert_int_equal(FIT(TRACE, "", 262, ":End of TRACE"), FWD_FIT_END);
   assert_int_equal(FIT(NAMES, "#x,#y", 353, "= #x :@a b"), FWD_FIT_BODY);
   assert_int_equal(FIT(NAMES, "#x,#y", 353, "= #z :@a b"), FWD_FIT_NO);
+  assert_int_equal(FIT(NAMES, "#x,#y", 355, "= #x :a b"), FWD_FIT_BODY);
+  assert_int_equal(FIT(NAMES, "#x,#y", 355, "= #z :a b"), FWD_FIT_NO);
   assert_int_equal(FIT(NAMES, "#x,#y", 366, "#Y :End of /NAMES list."), FWD_FIT_ELEMENT_END);
   assert_int_equal(FIT(NAMES, "#x,#y", 366, "#z :End of /NAMES list."), FWD_FIT_NO);
   assert_int_equal(FIT(WHOWAS, "gone", 314, "gone ~g h * :real"), FWD_FIT_BODY);

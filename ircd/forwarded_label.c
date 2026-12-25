@@ -147,7 +147,9 @@ static int fwd_subject(int fam, struct Client *dest, int parc, char *parv[],
     s = cli_name(dest);
     break;
   case FWD_SUBJ_PARV1:
-    idx = 1;
+    /* NAMES -D <channels>: the option comes first (m_names()) */
+    idx = (fam == FWD_FAM_NAMES && parc > 2 && !ircd_strcmp(parv[1], "-D"))
+          ? 2 : 1;
     break;
   case FWD_SUBJ_PARV2:
     idx = 2;
