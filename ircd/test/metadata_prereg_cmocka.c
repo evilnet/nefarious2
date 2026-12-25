@@ -518,6 +518,14 @@ static void test_store_error(void **state)
   assert_int_equal(f.nrefused, 1);
   assert_int_equal(f.refused_why[0], MD_PREREG_ERROR);
   assert_int_equal(f.napplied + f.nsent, 0);
+
+  /* It took no place either: with room for one key, both are store errors. */
+  memset(&f, 0, sizeof(f));
+  f.store_fails = 1;
+  note(&ns, "k2", "v", 201);
+  assert_int_equal(merge(&f, &ns, 1), 0);
+  assert_int_equal(f.nrefused, 2);
+  assert_int_equal(f.refused_why[1], MD_PREREG_ERROR);
 }
 
 /* Review 2, item 1: the value limit comes before the identical-value test.

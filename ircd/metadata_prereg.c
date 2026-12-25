@@ -116,6 +116,7 @@ static void merge_one(struct merge_state *m, const char *key,
   struct md_version stored;
   char valbuf[MD_PREREG_VALUE_LEN];
   enum md_prereg_verdict v;
+  int keys = m->user_keys;   /* before this write */
   int rc = 1;
 
   memset(&stored.st, 0, sizeof(stored.st));
@@ -165,6 +166,7 @@ static void merge_one(struct merge_state *m, const char *key,
     if (src == 2)
       return;           /* no store: a later row is held here, it stands */
     if (src != 1) {
+      m->user_keys = keys;
       ops->refuse(m->ctx, key, MD_PREREG_ERROR);
       return;
     }
