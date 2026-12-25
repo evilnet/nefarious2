@@ -88,13 +88,17 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
  * (webhook_name_is_listable()).  PLAIN, SCRAM, ECDSA and REGISTER check the
  * name the client sends; this is for the mechanisms whose name comes from
  * Keycloak (OAUTHBEARER, EXTERNAL). */
+static const char *sasl_log_safe(const char *in, char *out, size_t outsz);
 static int sasl_account_fits(struct Client *cptr, const char *name)
 {
+  char shown[64];
+
   if (webhook_name_is_listable(name))
     return 1;
   log_write(LS_SYSTEM, L_WARNING, 0,
             "SASL: %C refused: Keycloak user %s is no account name here (at "
-            "most %d bytes, without a space, comma, colon or control byte)", cptr, name ? name : "(none)", ACCOUNTLEN);
+            "most %d bytes, without a space, comma, colon or control byte)", cptr,
+            name ? sasl_log_safe(name, shown, sizeof(shown)) : "(none)", ACCOUNTLEN);
   return 0;
 }
 #endif /* USE_LIBKC */
@@ -1916,8 +1920,9 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
   /* Save authcid and authzid in session */
   ircd_strncpy(session->authcid, authcid_str, sizeof(session->authcid));
   if (*authzid_str && ircd_strcmp(authzid_str, authcid_str) != 0) {
-    if (strlen(authzid_str) > ACCOUNTLEN) {
-      sasl_fail_reply(sptr, ": authzid too long");
+    /* Refused from anybody, so the answer does not say who is trusted. */
+    if (!webhook_name_is_listable(authzid_str)) {
+      sasl_fail_reply(sptr, ": authzid too long or not an account name");
       return -1;
     }
     ircd_strncpy(session->authzid, authzid_str, sizeof(session->authzid));
@@ -1928,10 +1933,6 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
               "SASL PLAIN: authcid %s asserted authzid %s (honored only if "
               "trusted; client %C)",
               authcid_str, authzid_str, sptr);
-  }
-  if (!sasl_account_fits(sptr, sasl_resolve_login_identity(session, authcid_str))) {
-    sasl_fail_reply(sptr, ": authzid is not an account name");
-    return -1;
   }
 
   /* The client's address: Keycloak's brute-force detector counts failures
@@ -2721,9 +2722,15 @@ static int sasl_scram_client_first(struct Client *sptr,
     const char *comma = memchr(msg + 4, ',', len - 4);
     if (comma) {
       size_t azlen = comma - msg - 4;
-      if (azlen > 0 && azlen < ACCOUNTLEN)  {
-        memcpy(session->authzid, msg + 4, azlen);
-        session->authzid[azlen] = '\0';
+      if (azlen > ACCOUNTLEN) {
+        sasl_fail_reply(sptr, ": invalid SCRAM authzid");
+        return -1;
+      }
+      memcpy(session->authzid, msg + 4, azlen);
+      session->authzid[azlen] = '\0';
+      if (azlen && !webhook_name_is_listable(session->authzid)) {
+        sasl_fail_reply(sptr, ": invalid SCRAM authzid");
+        return -1;
       }
     }
   }
@@ -2745,8 +2752,7 @@ static int sasl_scram_client_first(struct Client *sptr,
     }
     memcpy(username, n_field + 2, ulen);
     username[ulen] = '\0';
-    if (!webhook_name_is_listable(username)
-        || !sasl_account_fits(sptr, sasl_resolve_login_identity(session, username))) {
+    if (!webhook_name_is_listable(username)) {
       sasl_fail_reply(sptr, ": invalid SCRAM username");
       return -1;
     }

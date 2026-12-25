@@ -2289,15 +2289,16 @@ static void plain_name_no_account_can_have_is_refused(void **state)
   }
 }
 
-/** A trusted gateway names the account to log in to.  A name no account can
- * have is refused; the gateway is not logged in as itself instead.  From
- * anybody else an authzid is ignored, whatever it holds. */
-static void trusted_authzid_must_be_an_account_name(void **state)
+/** A trusted gateway names the account to log in to; anybody else's authzid
+ * is ignored.  One no account can have is refused from both: the gateway is
+ * not logged in as itself, and the answer does not say who is trusted. */
+static void authzid_must_be_an_account_name(void **state)
 {
   static const struct { const char *raw; const char *account; } cases[] = {
     { "ava|gateway|secret", "ava" },
     { "ava b|gateway|secret", "" },
-    { "ava b|alice|secret", "alice" },
+    { "ava|alice|secret", "alice" },
+    { "ava b|alice|secret", "" },
   };
   unsigned int i, j;
 
@@ -7015,7 +7016,7 @@ int main(void)
     cmocka_unit_test_setup(inline_introspection_registers_from_the_event_loop, setup),
     cmocka_unit_test_setup(a_keycloak_name_too_long_is_refused, setup),
     cmocka_unit_test_setup(plain_name_no_account_can_have_is_refused, setup),
-    cmocka_unit_test_setup(trusted_authzid_must_be_an_account_name, setup),
+    cmocka_unit_test_setup(authzid_must_be_an_account_name, setup),
     cmocka_unit_test_setup(another_clients_answer_inside_the_call, setup),
     cmocka_unit_test_setup(register_reaps_pending_sasl_answer, setup),
     cmocka_unit_test_setup(authenticate_reaps_pending_register_answer, setup),
