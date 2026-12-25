@@ -3980,12 +3980,13 @@ static void bounce_end_session(struct BouncerSession *session,
   if (session->hs_alias_count > 0) {
     for (i = session->hs_alias_count - 1; i >= 0; i--) {
       struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
+      /* Not a client that only has the slot of the one the entry names: it
+       * can be the one whose command this is, off the roster already. */
+      if (alias && !roster_entry_names(&session->hs_aliases[i], alias))
+        continue;
       /* Only aliases, and never the primary: the caller exits it, and a
-       * roster entry naming it would exit it twice.  Nor a client that
-       * only has the slot of the one the entry names: it can be the one
-       * whose command this is, off the roster already. */
+       * roster entry naming it would exit it twice. */
       if (alias && alias != session->hs_client && IsBouncerAlias(alias)
-          && roster_entry_names(&session->hs_aliases[i], alias)
           && bounce_session_end_exits(how, session_alias_is_own(session, alias)))
         exit_client(alias, alias, &me,
                     comment && *comment ? (char *)comment : "Session killed");
