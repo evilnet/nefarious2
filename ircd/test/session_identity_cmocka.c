@@ -4310,23 +4310,6 @@ static void a_rebind_told_announces_our_devices_again(void **state)
   assert_int_equal(line_starts("v3 BX C ACAAB "), 0);
 }
 
-/** Another server's device takes the new primary's nick as it is spelled. */
-static void a_repointed_remote_device_takes_the_nicks_case(void **state)
-{
-  struct Client *dave = local_user("dave", 4, "xavier");
-  struct Client *face = local_user("Dave", 5, "xavier");
-  struct BouncerSession *s = session_of(dave);
-  struct Client *phone = remote_user("dave", far, "ACAAC", "xavier");
-
-  (void)state;
-  make_device(s, phone, dave);
-  cli_next(phone) = GlobalClientList;
-  GlobalClientList = phone;
-  bounce_repoint_aliases(dave, face, s, BOUNCE_REPOINT_ANNOUNCE);
-  assert_ptr_equal(cli_user(phone)->alias_primary, face);
-  assert_string_equal(cli_name(phone), "Dave");
-}
-
 /** Only our own: a device another server hosts is that server's to
  * announce, under its own numeric. */
 static void a_rebind_told_announces_no_device_of_another_server(void **state)
@@ -4347,6 +4330,23 @@ static void a_rebind_told_announces_no_device_of_another_server(void **state)
   assert_ptr_equal(cli_user(tablet)->alias_primary, w.dave);
   assert_int_equal(line_starts("v3 BX C "), 0);
   assert_int_equal(line_starts("v3 BX U "), 0);
+}
+
+/** Another server's device takes the new primary's nick as it is spelled. */
+static void a_repointed_remote_device_takes_the_nicks_case(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct Client *face = local_user("Dave", 5, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = remote_user("dave", far, "ACAAC", "xavier");
+
+  (void)state;
+  make_device(s, phone, dave);
+  cli_next(phone) = GlobalClientList;
+  GlobalClientList = phone;
+  bounce_repoint_aliases(dave, face, s, BOUNCE_REPOINT_ANNOUNCE);
+  assert_ptr_equal(cli_user(phone)->alias_primary, face);
+  assert_string_equal(cli_name(phone), "Dave");
 }
 
 /** Held there or live, the client's numeric changed: behind an H line
@@ -7291,8 +7291,8 @@ int main(void)
     T(a_rebind_told_by_a_server_behind_the_link),
     T(a_rebind_told_renumbers_our_legacy_links),
     T(a_rebind_told_announces_our_devices_again),
-    T(a_repointed_remote_device_takes_the_nicks_case),
     T(a_rebind_told_announces_no_device_of_another_server),
+    T(a_repointed_remote_device_takes_the_nicks_case),
     T(a_rebind_told_held_goes_on_and_announces_our_devices),
     T(a_rebind_told_renumbers_legacy_links_without_a_record),
     T(a_rebind_told_of_a_copy_not_logged_in_renumbers_it),
