@@ -907,7 +907,8 @@ static struct { struct Channel chan; char name[8]; } wall_chan;
 struct Channel *hSeekChannel(const char *name) { return &wall_chan.chan; }
 int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr,
                                int reveal) { return 1; }
-void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr) {}
+void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr,
+                               const char *msgid) {}
 void sendcmdto_set_alias_source(struct Client *alias)
 {
   wall_alias_source = alias;

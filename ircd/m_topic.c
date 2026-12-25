@@ -177,11 +177,7 @@ static void do_settopic(struct Client *sptr, struct Client *cptr,
     * TOPIC's time is read right after its mint, and the reveal names its
     * JOIN after the id that mint gets (RevealDelayedJoin). */
    if (newtopic)
-   {
-     struct Membership *member = find_channel_member(sptr, chptr);
-     if (member && IsDelayedJoin(member))
-       RevealDelayedJoin(member, NULL);
-   }
+     RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
    /* Generate or reuse msgid before S2S relay so all servers use the same one */
    {

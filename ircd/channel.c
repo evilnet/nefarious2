@@ -1745,10 +1745,10 @@ void sslonly_drop_device_memberships(struct Client *device)
  *   attach), or the primary is not (or is a zombie): the non-member
  *   rules, with the primary's identity.
  *
- * Pure: reveals no delayed join (the callers reveal the sender's own
- * membership, as before), writes no cache of another server's client,
- * reads no Connection but the device's own, and never removes a member
- * or exits anyone (bouncer invariant #21).
+ * Pure: reveals no delayed join (the callers do, once the line is
+ * accepted: RevealDelayedJoinIfNeeded()), writes no cache of another
+ * server's client, reads no Connection but the device's own, and never
+ * removes a member or exits anyone (bouncer invariant #21).
  *
  * @param[in] device The local alias that is speaking.
  * @param[in] dmember Its membership in @a chptr, or NULL (not a member,
@@ -1823,8 +1823,8 @@ int member_can_send_to_channel(struct Membership* member, int reveal)
    */
   if (!MyUser(member->user))
   {
-    if (IsDelayedJoin(member) && reveal)
-      RevealDelayedJoin(member, NULL);
+    if (reveal)
+      RevealDelayedJoinIfNeeded(member->user, member->channel, NULL);
     return 1;
   }
 
@@ -1880,8 +1880,14 @@ int client_can_send_to_channel(struct Client *cptr, struct Channel *chptr, int r
    * You can't speak if you're off channel, and it is +n (no external messages)
    * or +m (moderated).
    */
-  if (!member)
-    return nonmember_speak_rules(cptr, cptr, chptr);
+  if (!member) {
+    if (!nonmember_speak_rules(cptr, cptr, chptr))
+      return 0;
+    /* another server's device, whose primary can be a member */
+    if (reveal)
+      RevealDelayedJoinIfNeeded(cptr, chptr, NULL);
+    return 1;
+  }
   return member_can_send_to_channel(member, reveal);
 }
 
@@ -6963,12 +6969,19 @@ void CheckDelayedJoins(struct Channel *chan)
 }
 
 /** Send a join for the user if (s)he is a hidden member of the channel.
- */
-void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr)
+ * A bouncer device speaks as its session's primary, so the primary is the
+ * member to show: the device's own membership is never a hidden one.
+ * @param[in] sptr The user whose event shows it.
+ * @param[in] chptr The channel.
+ * @param[in] event_msgid As for RevealDelayedJoin(). */
+void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr,
+                               const char *event_msgid)
 {
-  struct Membership *member = find_member_link(chptr, sptr);
+  struct Client *face = IsBouncerAlias(sptr) ? cli_alias_primary(sptr) : sptr;
+  struct Membership *member = face ? find_channel_member(face, chptr) : NULL;
+
   if (member && IsDelayedJoin(member))
-    RevealDelayedJoin(member, NULL);
+    RevealDelayedJoin(member, event_msgid);
 }
 
 /* Returns the number of common channels between two users, upto max. */

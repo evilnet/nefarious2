@@ -128,7 +128,7 @@ int m_wallhops(struct Client* cptr, struct Client* sptr, int parc, char* parv[])
        * here, so every member and every server gets the same text. */
       text = relay_cut_text(sptr, MSG_NOTICE, 1 + strlen(chptr->chname), 2,
                             text, cutbuf, sizeof(cutbuf));
-      RevealDelayedJoinIfNeeded(sptr, chptr);
+      RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
       relay_channel_wall(sptr, cptr, chptr, '%', text);
     }
     else
