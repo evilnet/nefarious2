@@ -1130,7 +1130,7 @@ void relay_channel_message(struct Client* sptr, const char* name, const char* te
   mytext = relay_cut_text(sptr, MSG_PRIVATE, strlen(chptr->chname), 0,
                           mytext, cutbuf, sizeof(cutbuf));
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   /* Generate msgid before channel broadcast so all recipients get the same one */
   {
@@ -1276,7 +1276,7 @@ void relay_channel_notice(struct Client* sptr, const char* name, const char* tex
   mytext = relay_cut_text(sptr, MSG_NOTICE, strlen(chptr->chname), 0,
                           mytext, cutbuf, sizeof(cutbuf));
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   /* Generate msgid before channel broadcast (mirrors relay_channel_message).
    * Setting S2S msgid override ensures the same msgid is used for both
@@ -1640,6 +1640,41 @@ static void statusmsg_wall(char status, const char **cmd, const char **tok,
   }
 }
 
+/** Send a WALLCHOPS, WALLHOPS or WALLVOICES line (the caller has judged
+ * it) to the channel's members with \a status and on to the other servers.
+ * A bouncer device's line goes out as its primary's: a legacy server never
+ * learned of the device and would drop the line.  Toward the primary's own
+ * server it keeps the device's numeric.
+ * @param[in] sptr The sender.
+ * @param[in] cptr The connection the line came from.
+ * @param[in] chptr The channel.
+ * @param[in] status '@', '%' or '+'.
+ * @param[in] text The text; a local sender's gets the status lead
+ *   ("@ ") here, another server's has it.
+ */
+void relay_channel_wall(struct Client *sptr, struct Client *cptr,
+                        struct Channel *chptr, char status, const char *text)
+{
+  struct Client *from = sptr;
+  const char *cmd, *tok;
+  char lead[3] = "";
+  unsigned int skip;
+
+  statusmsg_wall(status, &cmd, &tok, &skip);
+  if (IsBouncerAlias(sptr) && cli_user(sptr)->alias_primary) {
+    from = cli_user(sptr)->alias_primary;
+    if (!MyConnect(sptr))
+      sendcmdto_set_s2s_cptr(cptr);     /* keep the line's S2S tags */
+    if (!MyUser(from))
+      sendcmdto_set_alias_source(sptr);
+  }
+  if (MyConnect(sptr))
+    ircd_snprintf(0, lead, sizeof(lead), "%c ", status);
+  sendcmdto_channel_butone(from, cmd, tok, chptr, cptr,
+                           SKIP_DEAF | SKIP_BURST | skip, '\0',
+                           "%H :%s%s", chptr, lead, text);
+}
+
 /** Relay a local user's PRIVMSG or NOTICE to a status target, "@#chan",
  * "%#chan" or "+#chan" (#226): to the channel's members with that status
  * or higher, as the PRIVMSG or NOTICE it is.
@@ -1748,7 +1783,7 @@ void relay_channel_statusmsg(struct Client *sptr, char status, const char *name,
   /* The wall line's text: the lead, then the text. */
   ircd_snprintf(0, wallbuf, sizeof(wallbuf), "%c %s", status, mytext);
 
-  RevealDelayedJoinIfNeeded(sptr, chptr);
+  RevealDelayedJoinIfNeeded(sptr, chptr, NULL);
 
   {
     char msgid[64] = "";
