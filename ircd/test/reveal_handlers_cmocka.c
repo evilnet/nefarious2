@@ -285,8 +285,8 @@ void metadata_emit_channel_versioned(struct Client *src, struct Client *one,
                                      struct Client *butone, const char *chname,
                                      const char *key, const struct md_version *v) {}
 struct MetadataEntry *metadata_get_channel(struct Channel *chptr, const char *key) { return NULL; }
-int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
-                              struct MetadataEntry *entry) { return 1; }
+int metadata_channel_key_viewable(struct Client *viewer, struct Channel *chptr,
+                                  int visibility) { return 1; }
 /* ... and CPRIVMSG (whisper()): the text is short, nothing is cut. */
 const char *relay_cut_text(struct Client *sptr, const char *cmd,
                            size_t target_len, size_t lead_len,

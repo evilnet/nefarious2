@@ -529,14 +529,6 @@ int can_view_metadata(struct Client *viewer, struct Client *owner,
   return entry && metadata_entry_viewable(viewer, owner, NULL, entry->visibility);
 }
 
-/** can_view_metadata() for an entry of channel @a chptr: public to all,
- * private to opers and the channel's chanops and halfops. */
-int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
-                              struct MetadataEntry *entry)
-{
-  return entry && metadata_entry_viewable(viewer, NULL, chptr, entry->visibility);
-}
-
 /** Get visibility string for metadata entry.
  * @param[in] entry Metadata entry.
  * @return "*" for public, "private" for private.
@@ -1354,7 +1346,8 @@ static int metadata_cmd_list(struct Client *sptr, int parc, char *parv[])
 
   while (entry) {
     /* Check visibility using helper function */
-    if (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+    if (is_channel ? metadata_channel_key_viewable(sptr, target_channel,
+                                                   entry->visibility)
                    : can_view_metadata(sptr, target_client, entry)) {
       send_keyvalue(sptr, target, entry->key, entry->value, get_visibility_str(entry));
     }
@@ -1806,7 +1799,8 @@ static int sync_target_metadata(struct Client *sptr, const char *target,
   while (entry) {
     /* Check if client is subscribed to this key */
     if (metadata_sub_check(sptr, entry->key)
-        && (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+        && (is_channel ? metadata_channel_key_viewable(sptr, target_channel,
+                                                       entry->visibility)
                        : sync_user_entry_sent(sptr, target_client, entry->visibility))) {
       /* Send metadata notification */
       if (entry->value && *entry->value) {
