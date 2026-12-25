@@ -44,6 +44,7 @@ extern void server_die(const char* message);
 extern void server_panic(const char* message);
 extern void server_restart(const char* message);
 
+extern void try_connections_by(time_t when);
 extern void history_purge_restart_timer(void);
 extern void metadata_purge_restart_timer(void);
 
