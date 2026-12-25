@@ -78,6 +78,22 @@ static void a_message_stays_a_message(void **state)
   assert_int_equal(relay_notice, 0);
 }
 
+/* A plain line has no flag before its reference, whose first byte must then
+ * not be one, whatever the sender's numeric. */
+static void a_reference_begins_like_no_flag(void **state)
+{
+  char yxx[4];
+  const char *ref;
+  (void)state;
+
+  net_setup();
+  strcpy(yxx, cli_yxx(&sender));
+  strcpy(cli_yxx(&sender), "cAB");
+  ref = a_batch("#c", 0);
+  strcpy(cli_yxx(&sender), yxx);
+  assert_true(ref[0] >= '0' && ref[0] <= '9');
+}
+
 /* As for a single line: only a refused message is answered. */
 static void a_refused_notice_is_not_answered(void **state)
 {
@@ -97,6 +113,7 @@ int main(void)
     cmocka_unit_test(a_notice_stays_a_notice),
     cmocka_unit_test(a_private_notice_stays_a_notice),
     cmocka_unit_test(a_message_stays_a_message),
+    cmocka_unit_test(a_reference_begins_like_no_flag),
     cmocka_unit_test(a_refused_notice_is_not_answered),
   };
 

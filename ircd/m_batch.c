@@ -1456,12 +1456,17 @@ ml_send_line(struct Client *from, struct Client *server, char flag,
 /** Name a batch of \a sptr's for the other servers.  The name of a NOTICE
  * batch ends in 'n', which is all that tells the servers it is one: an
  * older server passes the name on as it came, and reads a PRIVMSG.
+ * It begins with a digit: a link without tags writes a line's flag, one of
+ * '+', '-' and 'c', straight in front of it.
+ * Digits come last too, before that 'n': a numeric can end in one.
  */
 static void
 ml_s2s_ref(char *buf, size_t buflen, struct Client *sptr, int is_notice)
 {
-  ircd_snprintf(0, buf, buflen, "%s%lu%s", cli_yxx(sptr),
-                (unsigned long)CurrentTime, is_notice ? "n" : "");
+  unsigned long now = (unsigned long)CurrentTime;
+
+  ircd_snprintf(0, buf, buflen, "%lu%s%03lu%s", now / 1000, cli_yxx(sptr),
+                now % 1000, is_notice ? "n" : "");
 }
 
 /** Send a multiline DM to a remote user, from its originating server, as
