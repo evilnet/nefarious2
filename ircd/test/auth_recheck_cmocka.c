@@ -545,6 +545,14 @@ static int iauth_line(int (*handler)(struct IAuth *, struct Client *, int, char 
   return handler(NULL, &f->cli, arg ? 1 : 0, params);
 }
 
+/** \a f is in an exchange that is IAuth's. */
+static void iauth_exchange(struct fake *f, unsigned int cookie)
+{
+  cli_saslcookie(&f->cli) = cookie;
+  if (f->auth)
+    FlagSet(&f->auth->flags, AR_IAUTH_SASL);
+}
+
 /** Z ends the exchange: success, and no cookie left -- one left behind
  * reads as an exchange still in flight, and the client's next AUTHENTICATE
  * goes to IAuth as its data, past the check that lets a client with a
@@ -554,7 +562,7 @@ static void iauth_done_ends_the_exchange(void **state)
   struct fake *a = new_client(0, KEEPS);
 
   FlagSet(&a->auth->flags, AR_NEEDS_USER);     /* registration waits */
-  cli_saslcookie(&a->cli) = 9;
+  iauth_exchange(a, 9);
   iauth_line(iauth_cmd_sasl_loggedin, a, "alice:1700000000");
   assert_string_equal(cli_saslnamed(&a->cli), "alice");
   iauth_line(iauth_cmd_sasl_done, a, NULL);
@@ -597,7 +605,7 @@ static void iauth_login_of_a_logged_in_client_refused(void **state)
   SetAccount(&a->cli);
   ircd_strncpy(cli_saslaccount(&a->cli), "xavier", ACCOUNTLEN + 1);
   SetSASLComplete(&a->cli);
-  cli_saslcookie(&a->cli) = 5;
+  iauth_exchange(a, 5);
 
   SetSASLReauth(&a->cli);
   iauth_line(iauth_cmd_sasl_loggedin, a, "yvonne");
@@ -621,13 +629,13 @@ static void iauth_fail_ends_clear_the_reauth_mark(void **state)
 
   FlagSet(&a->auth->flags, AR_NEEDS_USER);
   SetSASLComplete(&a->cli);
-  cli_saslcookie(&a->cli) = 11;
+  iauth_exchange(a, 11);
   SetSASLReauth(&a->cli);
   iauth_line(iauth_cmd_sasl_fail, a, NULL);
   assert_int_equal(cli_saslcookie(&a->cli), 0);
   assert_false(IsSASLReauth(&a->cli));
 
-  cli_saslcookie(&a->cli) = 12;
+  iauth_exchange(a, 12);
   SetSASLReauth(&a->cli);
   assert_int_equal(auth_iauth_sasl_fail(&a->cli), 1);
   assert_int_equal(cli_saslcookie(&a->cli), 0);
@@ -644,8 +652,8 @@ static void iauth_mechs_end_the_exchange(void **state)
   struct fake *a = new_client(0, KEEPS);
 
   FlagSet(&a->auth->flags, AR_NEEDS_USER);     /* registration waits */
-  cli_saslcookie(&a->cli) = 13;
   auth_sasl_start(a->auth);                    /* the exchange's hold */
+  iauth_exchange(a, 13);
   iauth_line(iauth_cmd_sasl_mechs, a, "PLAIN");
   assert_int_equal(mechlists, 1);
   assert_int_equal(failures, 1);
@@ -674,9 +682,9 @@ static void iauth_failed_second_exchange_keeps_the_login(void **state)
     FlagSet(&a->auth->flags, AR_NEEDS_USER);     /* registration waits */
     ircd_strncpy(cli_saslaccount(&a->cli), "liz", ACCOUNTLEN + 1);
     SetSASLComplete(&a->cli);
-    cli_saslcookie(&a->cli) = 20 + how;
     SetSASLReauth(&a->cli);
     auth_sasl_start(a->auth);
+    iauth_exchange(a, 20 + how);
     if (how == 0)
       iauth_line(iauth_cmd_sasl_mechs, a, "PLAIN");
     else if (how == 1)
@@ -701,18 +709,18 @@ static void iauth_sasl_failures_and_the_limit(void **state)
   struct fake *a = new_client(0, KEEPS);
 
   FlagSet(&a->auth->flags, AR_NEEDS_USER);     /* registration waits */
-  cli_saslcookie(&a->cli) = 31;
+  iauth_exchange(a, 31);
   iauth_line(iauth_cmd_sasl_fail, a, NULL);
   assert_int_equal(counted_failures, 1);
-  cli_saslcookie(&a->cli) = 32;
+  iauth_exchange(a, 32);
   iauth_line(iauth_cmd_sasl_mechs, a, "PLAIN");
   assert_int_equal(counted_failures, 1);
-  cli_saslcookie(&a->cli) = 33;
+  iauth_exchange(a, 33);
   assert_int_equal(auth_iauth_sasl_fail(&a->cli), 1);
   assert_int_equal(counted_failures, 1);
 
   cli_sasl_failures(&a->cli) = 4;               /* a Z: a login */
-  cli_saslcookie(&a->cli) = 34;
+  iauth_exchange(a, 34);
   iauth_line(iauth_cmd_sasl_loggedin, a, "alice");
   iauth_line(iauth_cmd_sasl_done, a, NULL);
   assert_int_equal(cli_sasl_failures(&a->cli), 0);

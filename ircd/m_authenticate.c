@@ -231,9 +231,7 @@ static int authenticate_end(struct Client *cptr, int client_abort)
     /* Resumes registration; may exit cptr, so return its result. */
     return sasl_abort_local(cptr);
   }
-  /* Notify IAuth if applicable */
-  if (auth_iauth_handles_sasl())
-    auth_send_sasl_abort(cptr);
+  auth_send_sasl_abort(cptr);
   /* abort_sasl handles P10 notification and state cleanup; it only
    * drops the registration hold, so resume registration here.  This
    * may exit cptr, so return its result. */
@@ -726,6 +724,8 @@ static void sasl_timeout_callback(struct Event* ev)
       free_connection(con); /* client is being destroyed */
   } else if (cptr) {
     sasl_exchange_abandoned(cptr, 1);   /* counted only on the client's turn */
+    /* IAuth drops its side, as for a client's abort (authenticate_end()) */
+    auth_send_sasl_abort(cptr);
     abort_sasl(cptr, 1);
     /* SASL no longer holds registration; let it continue.  This may
      * exit cptr; nothing below touches it. */

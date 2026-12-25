@@ -2366,14 +2366,23 @@ int auth_iauth_sasl_fail(struct Client *cptr)
   return 1;
 }
 
-/** Send SASL abort to IAuth.
- * @param[in] cptr Client aborting SASL.
- * @return Non-zero on success, zero on failure.
+/** Tell IAuth that \a cptr's SASL exchange has ended here, if IAuth has it.
+ * It is no longer IAuth's then, so a write that fails answers the client
+ * nothing (iauth_disconnect()): the caller does.
+ * @param[in] cptr Client whose exchange ended.
+ * @return Non-zero on success, zero on failure or with nothing to tell.
  */
 int auth_send_sasl_abort(struct Client *cptr)
 {
-  if (!IAuthHas(iauth, IAUTH_SASL))
+  struct AuthRequest *auth = cli_auth(cptr);
+
+  /* The request says whose it is, whatever IAuth's policy says by now; a
+   * registered client has no request. */
+  if (auth ? !FlagHas(&auth->flags, AR_IAUTH_SASL)
+           : !IAuthHas(iauth, IAUTH_SASL))
     return 0;
+  if (auth)
+    FlagClr(&auth->flags, AR_IAUTH_SASL);
 
   return sendto_iauth(cptr, "A X");
 }
@@ -4244,6 +4253,16 @@ static int iauth_cmd_xquery(struct IAuth *iauth, struct Client *cli,
   return 0;
 }
 
+/** Whether \a cli has an exchange that is IAuth's: an answer to one that ended
+ * here may come late, when the client is in another with services or us.  A
+ * registered client has no request to say so: IAuth has what we have not. */
+static int iauth_has_exchange(struct Client *cli)
+{
+  return cli_saslcookie(cli)
+    && (cli_auth(cli) ? FlagHas(&cli_auth(cli)->flags, AR_IAUTH_SASL)
+                      : !cli_saslsession(cli));
+}
+
 /** Handle SASL challenge from IAuth.
  * @param[in] iauth Active IAuth session.
  * @param[in] cli Client referenced by command.
@@ -4255,6 +4274,11 @@ static int iauth_cmd_sasl_challenge(struct IAuth *iauth, struct Client *cli,
                                     int parc, char **params)
 {
   if (EmptyString(params[0]))
+    return 0;
+
+  /* No exchange (it ended here, and this came late): shown it, the client
+   * would answer with its credentials. */
+  if (!iauth_has_exchange(cli) || IsSASLExchangeDone(cli))
     return 0;
 
   /* Forward challenge to client (sasl_relay_challenge(): whose turn it is) */
@@ -4288,7 +4312,7 @@ static int iauth_cmd_sasl_loggedin(struct IAuth *iauth, struct Client *cli,
 
   /* No exchange (it failed, was aborted or timed out, or none began: no
    * cookie): nothing to log in. */
-  if (!cli_saslcookie(cli))
+  if (!iauth_has_exchange(cli))
     return 0;
 
   /* A logged-in client's re-authentication takes only an account
@@ -4370,7 +4394,7 @@ static int iauth_cmd_sasl_fail(struct IAuth *iauth, struct Client *cli,
   /* No exchange (it ended here -- an abort, a timeout -- and IAuth's
    * answer to it came late: no cookie): no failure to give.  Told, the
    * client would read it as the end of an exchange it started since. */
-  if (!cli_saslcookie(cli))
+  if (!iauth_has_exchange(cli))
     return 0;
 
   return iauth_sasl_end_failed(cli, EmptyString(params[0]) ? "" : params[0], 1);
@@ -4401,7 +4425,7 @@ static int iauth_cmd_sasl_mechs(struct IAuth *iauth, struct Client *cli,
    * now with its 904, as an f ends it, not at the SASL timeout with
    * registration held all that time.  With no exchange in flight the list
    * is all there is to tell. */
-  if (cli_saslcookie(cli))
+  if (iauth_has_exchange(cli))
     return iauth_sasl_end_failed(cli, "", 0);
   return 0;
 }
@@ -4476,7 +4500,7 @@ static int iauth_cmd_sasl_done(struct IAuth *iauth, struct Client *cli,
 {
   /* No exchange (its L was refused, or it failed, was aborted or timed
    * out: no cookie): no success to give. */
-  if (!cli_saslcookie(cli))
+  if (!iauth_has_exchange(cli))
     return 0;
 
   /* The login's identity as a whole (sasl_identity_set()), from what the
