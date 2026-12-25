@@ -30,6 +30,7 @@
  *
  * P10 Protocol (Unix timestamps for S2S):
  *   MR <account> <target> <unix_timestamp>
+ *   (seconds.milliseconds; markread_ts_usable() says which are taken)
  *
  * Timestamps are stored internally as Unix (seconds.milliseconds) and
  * converted to ISO 8601 only for client-facing protocol.
@@ -44,6 +45,7 @@
 #include "hash.h"
 #include "history.h"
 #include "metadata.h"
+#include "metadata_lww.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_chattr.h"
@@ -138,8 +140,12 @@ static int session_markread_set(const char *session_id, const char *target,
                                  const char *timestamp)
 {
   struct session_markread_entry *e = sm_find(session_id, target);
+  int64_t ms, have;
+
   if (e) {
-    if (strcmp(timestamp, e->timestamp) <= 0)
+    /* Both are parse_timestamp_param()'s, so both parse. */
+    if (markread_ts_parse(e->timestamp, &have)
+        && (!markread_ts_parse(timestamp, &ms) || ms <= have))
       return 1;
   } else {
     unsigned int b = sm_hash(session_id, target);
@@ -531,9 +537,16 @@ int ms_presencesync(struct Client *cptr, struct Client *sptr, int parc,
   return 0;
 }
 
+/** Least time (seconds) between two logged lines about markers refused
+ * from other servers; the ones between are counted. */
+#define MARKREAD_REFUSED_LOG_INTERVAL 60
+
 /** ms_markread - Handle MARKREAD command from server.
  *
  * P10 format: MR <account> <target> <timestamp>
+ *
+ * A timestamp that is no marker here (markread_ts_usable()) is neither
+ * stored nor relayed.
  *
  * @param[in] cptr Client that sent us the message.
  * @param[in] sptr Original source of message.
@@ -545,6 +558,7 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   const char *account;
   const char *target;
   const char *timestamp;
+  int64_t ms;
   int rc;
 
   /* Format: MR <account> <target> <timestamp> */
@@ -562,6 +576,21 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   if (strlen(account) > ACCOUNTLEN || strlen(target) > CHANNELLEN)
     return protocol_violation(cptr, "MARKREAD with an over-long account or "
                               "target from %C", sptr);
+
+  /* Logged, not a protocol violation: a server from before this check can
+   * hold such a row and sends it with every answer to a pull. */
+  if (!markread_ts_usable(timestamp, CurrentTime, &ms)) {
+    static struct md_log_throttle refused_log;
+    unsigned int held;
+
+    if (md_log_due(&refused_log, CurrentTime, MARKREAD_REFUSED_LOG_INTERVAL,
+                   &held))
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "ms_markread: marker for %s/%s from %C refused: its "
+                "timestamp is malformed or in the future (%u more refused "
+                "since the last such line)", account, target, sptr, held);
+    return 0;
+  }
 
   /* metadata_readmarker_set's own return already carries the LWW
    * decision: 0 taken (newer), 1 kept (this timestamp was not newer than
