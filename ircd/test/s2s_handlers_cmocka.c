@@ -1565,6 +1565,10 @@ int relocate_join_verdict(struct Channel *chptr)
   return 0;
 }
 
+void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr)
+{
+}
+
 void send_markread_on_join(struct Client *cptr, const char *channel)
 {
   (void)cptr; (void)channel;

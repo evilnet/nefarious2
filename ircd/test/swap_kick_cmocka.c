@@ -247,6 +247,17 @@ void do_names(struct Client *sptr, struct Channel *chptr, int filter)
 {
   echo_note('N');
 }
+void metadata_send_join_notifications(struct Client *joiner, struct Channel *chptr)
+{
+  echo_note('D');
+}
+int history_is_available(void) { return 0; }
+int history_find_last_join(const char *target, const char *nick, char *msgid,
+                           size_t msgid_len, char *timestamp, size_t ts_len)
+{ return 0; }
+int send_batch_start(struct Client *to, const char *type) { return 0; }
+void send_batch_end(struct Client *to) { }
+int persistence_channel_visible(struct Client *cptr, const char *channel) { return 1; }
 
 /* A NOTE: to whom, its code and its text. */
 static int notes;
@@ -570,7 +581,7 @@ static void no_row_without_a_msgid(void **state)
 
 /** The JOIN a device is sent carries the id and the time it is handed:
  * the time to the millisecond, as the server-time tag writes it.  Then
- * the topic, the read marker and NAMES, in that order. */
+ * the topic, the read marker, NAMES and the metadata, in that order. */
 static void a_device_join_echo_carries_the_id_and_time_given(void **state)
 {
   world(0);
@@ -583,7 +594,7 @@ static void a_device_join_echo_carries_the_id_and_time_given(void **state)
   assert_int_equal(echo_time_sets, 1);
   assert_string_equal(echo_time, "2026-11-13T02:00:00.123Z");
   assert_string_equal(echo_join, ":%H");
-  assert_string_equal(echo_order, "JTWMN");
+  assert_string_equal(echo_order, "JTWMND");
 }
 
 /** No id and no time given (FEAT_MSGID off): none armed; the extended
@@ -600,7 +611,23 @@ static void a_device_join_echo_without_an_event(void **state)
   assert_string_equal(echo_msgid, "");
   assert_int_equal(echo_time_sets, 0);
   assert_string_equal(echo_join, "%H %s :%s");
-  assert_string_equal(echo_order, "JM");
+  assert_string_equal(echo_order, "JMD");
+}
+
+/** A connection put back into its channels, and a device whose primary
+ * joins one, are sent the metadata an ordinary JOIN would bring. */
+static void a_restored_channel_and_a_device_join_bring_metadata(void **state)
+{
+  world(0);
+  phone.user.channel = &members[1];
+  bounce_send_channel_state(&phone.cli);
+  assert_string_equal(echo_order, "JMND");
+
+  world(0);
+  ircd_strncpy(face.user.account, "dave", sizeof(face.user.account));
+  SetAccount(&face.cli);
+  bounce_send_alias_join_replies(chan, &face.cli);
+  assert_string_equal(echo_order, "MNMND");   /* the primary's come from the JOIN */
 }
 
 /** A BX V + for a plaintext device and a +Z channel files nothing: the
@@ -2822,6 +2849,7 @@ int main(void)
     cmocka_unit_test(no_row_without_a_msgid),
     cmocka_unit_test(a_device_join_echo_carries_the_id_and_time_given),
     cmocka_unit_test(a_device_join_echo_without_an_event),
+    cmocka_unit_test(a_restored_channel_and_a_device_join_bring_metadata),
     cmocka_unit_test(bx_v_plus_keeps_a_plaintext_device_out_of_plus_z),
     cmocka_unit_test(bx_v_plus_files_a_tls_device_into_plus_z),
     cmocka_unit_test(bx_v_plus_files_a_plaintext_device_without_plus_z),
