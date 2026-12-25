@@ -216,6 +216,22 @@ static const char *set_bool(const char *name, int value)
   return cap_notes;
 }
 
+#ifdef USE_SSL
+/** Switching sts on is announced; switching it off, or changing one of its
+ * settings while it is off, sends nothing (the specification: servers MUST
+ * NOT send CAP DEL for sts). */
+static void sts_is_never_withdrawn(void **state)
+{
+  const char *duration[] = { "STS_DURATION", "60" };
+
+  (void)state;
+  assert_string_equal(set_bool("CAP_sts", 1), "+sts");
+  assert_string_equal(set_bool("CAP_sts", 0), "");
+  feature_set(NULL, duration, 2);
+  assert_string_equal(cap_notes, "");
+}
+#endif
+
 /** evilnet.github.io/webpush-manage follows CAP_draft_webpush as well as
  * its own switch: one NEW or DEL when whether it is offered changes,
  * after draft/webpush's own, and nothing while it stays withdrawn. */
@@ -241,22 +257,6 @@ static void webpush_manage_follows_both_switches(void **state)
                       "-draft/webpush -evilnet.github.io/webpush-manage");
 }
 
-#ifdef USE_SSL
-/** Switching sts on is announced; switching it off, or changing one of its
- * settings while it is off, sends nothing (the specification: servers MUST
- * NOT send CAP DEL for sts). */
-static void sts_is_never_withdrawn(void **state)
-{
-  const char *duration[] = { "STS_DURATION", "60" };
-
-  (void)state;
-  assert_string_equal(set_bool("CAP_sts", 1), "+sts");
-  assert_string_equal(set_bool("CAP_sts", 0), "");
-  feature_set(NULL, duration, 2);
-  assert_string_equal(cap_notes, "");
-}
-#endif
-
 /** Subscriptions do not expire unless WEBPUSH_EXPIRE is configured: its
  * default is 0, which webpush_expired() and the sweep read as never. */
 static void webpush_expiry_is_off_unless_configured(void **state)
@@ -272,10 +272,10 @@ int main(void)
     cmocka_unit_test(each_sasl_setting_notifies),
     cmocka_unit_test(same_value_notifies_nothing),
     cmocka_unit_test(other_setting_notifies_nothing),
-    cmocka_unit_test(webpush_manage_follows_both_switches),
 #ifdef USE_SSL
     cmocka_unit_test(sts_is_never_withdrawn),
 #endif
+    cmocka_unit_test(webpush_manage_follows_both_switches),
     cmocka_unit_test(webpush_expiry_is_off_unless_configured),
   };
 
