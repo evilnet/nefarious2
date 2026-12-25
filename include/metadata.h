@@ -219,23 +219,26 @@ extern int metadata_account_has_rows(struct Client *viewer, const char *account)
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
  * @param[out] timestamp Buffer for timestamp (at least 32 bytes).
- * @return 0 on success, 1 if not found, -1 on error.
+ * @return 0 on success, 1 if not found (or the row stored is no marker,
+ *   markread_ts_usable()), -1 on error.
  */
 extern int metadata_readmarker_get(const char *account, const char *target, char *timestamp);
 
 /** Set the read marker timestamp for an account and target.
- * Only updates if the new timestamp is greater than the stored one.
+ * Only updates if the new timestamp is greater than the stored one, as a
+ * number.
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
  * @param[in] timestamp Unix timestamp (seconds.milliseconds as string).
- * @return 0 on success (updated), 1 if not updated (older timestamp), -1 on error.
+ * @return 0 on success (updated), 1 if not updated (older timestamp), -1 on
+ *   error or for a timestamp that is no marker (markread_ts_usable()).
  */
 extern int metadata_readmarker_set(const char *account, const char *target, const char *timestamp);
 
 /** Visit every read marker stored for an account: its target name and
  * timestamp string, in key (target-name) order -- it does not sort or
  * bound by timestamp itself; a caller wanting the newest N decides that.
- * A stored row that is no marker (a timestamp of 32 bytes or more, a
+ * A stored row that is no marker (markread_ts_usable() refuses it, or a
  * target longer than CHANNELLEN) is handed to @a cb with @a target and
  * @a ts both NULL, so a caller that bounds the walk by its calls counts
  * every row read: @a cb must expect it.

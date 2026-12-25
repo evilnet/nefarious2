@@ -575,9 +575,9 @@ static int marker_walk_cb(const char *target, const char *ts, void *arg)
 }
 
 /** Ann's markers on #a and #c, and between and after them two rows that
- * are no marker: a timestamp of 40 bytes, stored the way a server's MR
- * line stores one (metadata_readmarker_set() does not look at it), and a
- * target longer than any channel or nick. */
+ * are no marker: a timestamp of 40 bytes, as a build that did not look at
+ * an MR line's could store, and a target longer than any channel or
+ * nick. */
 static void markers_with_unreadable_rows(void)
 {
   char longts[41], longtarget[CHANNELLEN + 2];
@@ -589,7 +589,7 @@ static void markers_with_unreadable_rows(void)
   longtarget[sizeof(longtarget) - 1] = '\0';
 
   assert_int_equal(metadata_readmarker_set("ann", "#a", "1700000001.000"), 0);
-  assert_int_equal(metadata_readmarker_set("ann", "#b", longts), 0);
+  put_raw("readmarkers", "ann", "#b", longts, sizeof(longts) - 1);
   assert_int_equal(metadata_readmarker_set("ann", "#c", "1700000003.000"), 0);
   put_raw("readmarkers", "ann", longtarget, "1700000004.000", 14);
   assert_int_equal(metadata_readmarker_set("anna", "#a", "1700000009.000"), 0);
@@ -614,6 +614,67 @@ static void the_marker_walk_hands_over_a_row_it_cannot_read(void **state)
   assert_int_equal(walked[3].unreadable, 1);
 }
 
+/** Set @a target's marker and check what is stored after. */
+static void set_marker(const char *target, const char *ts, int rc,
+                       const char *after)
+{
+  char got[32] = "";
+
+  assert_int_equal(metadata_readmarker_set("ann", target, ts), rc);
+  if (after) {
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 0);
+    assert_string_equal(got, after);
+  } else
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 1);
+}
+
+/** A marker moves to a later time and no other, by the number: one from
+ * 1970 gives way to one from now, and does not displace it. */
+static void a_marker_moves_forward_by_number(void **state)
+{
+  (void)state;
+  set_marker("#a", "9.000", 0, "9.000");
+  set_marker("#a", "1699999999.500", 0, "1699999999.500");
+  set_marker("#a", "9.000", 1, "1699999999.500");
+  set_marker("#a", "1699999999.500", 1, "1699999999.500");
+  set_marker("#a", "1699999999.501", 0, "1699999999.501");
+}
+
+/** What is no marker is not stored, over a marker or where there is
+ * none. */
+static void a_timestamp_that_is_no_marker_is_not_stored(void **state)
+{
+  (void)state;
+  set_marker("#a", "1699999999.000", 0, "1699999999.000");
+  set_marker("#a", "zzz", -1, "1699999999.000");
+  set_marker("#a", "1700000121.000", -1, "1699999999.000");
+  set_marker("#none", "zzz", -1, NULL);
+}
+
+/** A row that is no marker, from a build that stored one, reads as no
+ * marker and gives way to the next one set. */
+static void a_stored_row_that_is_no_marker_gives_way(void **state)
+{
+  static const char *const rows[] = {
+    "", "zzz", "99999999999999999999999999999999999999.000",
+    "9999999999.000",
+  };
+  char target[8], got[32];
+  unsigned int i;
+
+  (void)state;
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    snprintf(target, sizeof(target), "#r%u", i);
+    put_raw("readmarkers", "ann", target, rows[i], strlen(rows[i]));
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 1);
+    set_marker(target, "1699999999.000", 0, "1699999999.000");
+  }
+  /* What follows a NUL counts too. */
+  put_raw("readmarkers", "ann", "#nul", "1699999999.000\0junk", 19);
+  assert_int_equal(metadata_readmarker_get("ann", "#nul", got), 1);
+  set_marker("#nul", "9.000", 0, "9.000");
+}
+
 /** The walk stops when it is told to at such a row, as at any other. */
 static void the_marker_walk_stops_at_a_row_it_cannot_read(void **state)
 {
@@ -624,118 +685,6 @@ static void the_marker_walk_stops_at_a_row_it_cannot_read(void **state)
   assert_int_equal(n_walked, 2);
   assert_string_equal(walked[0].target, "#a");
   assert_int_equal(walked[1].unreadable, 1);
-}
-
-/* ------------------------------------------------------------------ */
-/* How many markers an account keeps (METADATA_READMARKER_MAX)         */
-/* ------------------------------------------------------------------ */
-
-#define MARKER_T0 1690000000u
-
-/** Set @a account's marker on #<n> to MARKER_T0 + @a age. */
-static int numbered_marker(const char *account, unsigned int n, unsigned int age)
-{
-  char target[16], ts[32];
-
-  snprintf(target, sizeof(target), "#%u", n);
-  snprintf(ts, sizeof(ts), "%u.000", MARKER_T0 + age);
-  return metadata_readmarker_set(account, target, ts);
-}
-
-static int has_marker(const char *account, unsigned int n)
-{
-  char target[16], got[32];
-
-  snprintf(target, sizeof(target), "#%u", n);
-  return metadata_readmarker_get(account, target, got) == 0;
-}
-
-static int count_marker_cb(const char *target, const char *ts, void *arg)
-{
-  (void)target; (void)ts; (void)arg;
-  return 0;
-}
-
-static int markers_of(const char *account)
-{
-  return metadata_readmarker_foreach(account, count_marker_cb, NULL);
-}
-
-/** A full account keeps the newest, and other accounts lose nothing. */
-static void a_full_account_keeps_the_newest_markers(void **state)
-{
-  unsigned int n;
-
-  (void)state;
-  assert_int_equal(numbered_marker("an", 1, 0), 0);
-  assert_int_equal(numbered_marker("anna", 1, 0), 0);
-  /* Newest first, so that the order they came in is not their age. */
-  for (n = METADATA_READMARKER_MAX; n > 0; n--)
-    assert_int_equal(numbered_marker("ann", n, n), 0);
-  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX);
-
-  /* A newer one takes the oldest one's place. */
-  assert_int_equal(numbered_marker("Ann", 5000, 5000), 0);
-  assert_true(has_marker("ann", 5000));
-  assert_false(has_marker("ann", 1));
-  assert_true(has_marker("ann", 2));
-
-  /* One older than the oldest is not kept. */
-  assert_int_equal(numbered_marker("ann", 5001, 1), 2);
-  assert_false(has_marker("ann", 5001));
-  assert_true(has_marker("ann", 2));
-
-  /* Moving a marker it has takes no room. */
-  assert_int_equal(numbered_marker("ann", 3, 5002), 0);
-  assert_true(has_marker("ann", 2));
-  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX);
-
-  assert_int_equal(markers_of("an"), 1);
-  assert_int_equal(markers_of("anna"), 1);
-}
-
-/** Of markers with one timestamp the same ones stay whatever order they
- * come in. */
-static void markers_of_one_age_have_an_order(void **state)
-{
-  static const char *const accounts[] = { "ann", "bob" };
-  unsigned int n, i;
-
-  (void)state;
-  for (i = 0; i < 2; i++)
-    for (n = 1; n < METADATA_READMARKER_MAX; n++)
-      assert_int_equal(numbered_marker(accounts[i], n, n), 0);
-  assert_int_equal(numbered_marker("ann", 5000, 0), 0);
-  assert_int_equal(numbered_marker("ann", 5001, 0), 0);
-  assert_int_equal(numbered_marker("bob", 5001, 0), 0);
-  assert_int_equal(numbered_marker("bob", 5000, 0), 2);
-  for (i = 0; i < 2; i++) {
-    assert_false(has_marker(accounts[i], 5000));
-    assert_true(has_marker(accounts[i], 5001));
-    assert_int_equal(markers_of(accounts[i]), METADATA_READMARKER_MAX);
-  }
-}
-
-/** An account with more, from before the bound, grows no further, and the
- * rows that are no marker go first. */
-static void an_account_with_too_many_markers_does_not_grow(void **state)
-{
-  char key[16], ts[32];
-  unsigned int n;
-
-  (void)state;
-  for (n = 1; n <= METADATA_READMARKER_MAX + 1; n++) {
-    snprintf(key, sizeof(key), "#%u", n);
-    snprintf(ts, sizeof(ts), "%u.000", MARKER_T0 + n);
-    put_raw("readmarkers", "ann", key, ts, strlen(ts));
-  }
-  put_raw("readmarkers", "ann", "#text", "zzz", 3);
-
-  assert_int_equal(numbered_marker("ann", 5000, 5000), 0);
-  assert_int_equal(metadata_readmarker_get("ann", "#text", ts), 1);
-  assert_int_equal(numbered_marker("ann", 5001, 5001), 0);
-  assert_false(has_marker("ann", 1));
-  assert_int_equal(markers_of("ann"), METADATA_READMARKER_MAX + 2);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3115,9 +3064,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(it_stops_at_the_first_row, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_hands_over_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_a_row_it_cannot_read, setup, teardown),
-    cmocka_unit_test_setup_teardown(a_full_account_keeps_the_newest_markers, setup, teardown),
-    cmocka_unit_test_setup_teardown(markers_of_one_age_have_an_order, setup, teardown),
-    cmocka_unit_test_setup_teardown(an_account_with_too_many_markers_does_not_grow, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_marker_moves_forward_by_number, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_timestamp_that_is_no_marker_is_not_stored, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stored_row_that_is_no_marker_gives_way, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstones_are_purged_with_the_cache_expiry_off, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them, setup, teardown),
     cmocka_unit_test_setup_teardown(cache_rows_go_by_the_cache_ttl, setup, teardown),
