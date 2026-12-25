@@ -845,6 +845,7 @@ static struct Client *far;        /* the other fork server, "AC" */
  * call beyond an attach does nothing then (session_identity_stubs.c). */
 extern int session_stubs_allow;
 extern int stub_channels_given;
+extern void *stub_channel;
 /** The one membership find_member_link() finds, and whose. */
 extern void *stub_member_of;
 extern void *stub_member_found;
@@ -852,7 +853,7 @@ extern void *stub_member_found;
 static int world_setup(void **state)
 {
   relay_asks = NULL;               /* (a case that failed leaves its own) */
-  stub_member_of = stub_member_found = NULL;
+  stub_member_of = stub_member_found = stub_channel = NULL;
   nmade = nlines = nexits = nlogged = mode_changes = 0;
   p10_tags_on = nminted = 0;
   minted_for = NULL;
@@ -6626,6 +6627,39 @@ static void the_yielding_servers_bx_c_files_its_client_as_a_device(void **state)
   assert_int_equal(nexits, 0);
 }
 
+/** A device's channels are its primary's.  A primary that was kicked is
+ * still linked to the channel, a zombie, until its own server parts it: its
+ * new device gets no membership there. */
+static void a_device_is_not_put_in_a_channel_its_primary_was_kicked_from(
+    void **state)
+{
+  struct two_copies w;
+  (void)state;
+
+  between_two_copies(&w, KC_X);
+  assert_int_equal(bounce_relay_meets(w.third, w.third, w.old, &w.theirs,
+                                      "xavier", KC_X), 1);
+  join_room(w.old);
+  SetZombie(&chan_member);
+  stub_channel = chan;
+  stub_member_of = w.old;
+  stub_member_found = &chan_member;
+  stub_channels_given = 0;
+  ghosts_allowed = 1;
+  session_stubs_allow = 1;
+
+  deliver_bx(w.third, "C ACAAB AEAAB xavier " SID " + default :#room");
+  assert_non_null(findNUser("AEAAB"));
+  assert_int_equal(stub_channels_given, 0);
+
+  /* the control: a member, not kicked */
+  chan_member.status &= ~CHFL_ZOMBIE;
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :#room");
+  ghosts_allowed = 0;
+  assert_non_null(findNUser("AEAAC"));
+  assert_true(stub_channels_given > 0);
+}
+
 /** The KILL that ends a declined client toward its own server. */
 #define DECLINED_KILL \
   "one:third.test D AEAAB :hub.test (" BOUNCE_DECLINED_END_REASON ")"
@@ -7332,6 +7366,7 @@ int main(void)
     T(the_declined_copys_attach_never_renumbers_a_primary_we_can_see),
     T(an_attach_naming_an_unknown_client_is_otherwise_as_before),
     T(the_yielding_servers_bx_c_files_its_client_as_a_device),
+    T(a_device_is_not_put_in_a_channel_its_primary_was_kicked_from),
     T(a_declined_client_is_ended_when_the_kept_one_leaves_first),
     T(a_declined_client_is_ended_only_until_its_server_answered_our_burst),
     T(a_declined_client_its_server_made_a_device_is_not_ended),

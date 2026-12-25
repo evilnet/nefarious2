@@ -135,6 +135,15 @@ void *find_member_link(void *chptr, void *who)
     fail_msg("find_member_link called");
   return who && who == stub_member_of ? stub_member_found : 0;
 }
+/* The channel every name finds, in a case that sets one (the link wraps
+ * hSeekChannel). */
+void *stub_channel;
+void *__wrap_hSeekChannel(void)
+{
+  if (!stub_channel)
+    fail_msg("hSeekChannel called");
+  return stub_channel;
+}
 /* A promoted device's membership counted as a member's (the +H/+P count):
  * nothing a case reads. */
 ALLOWED(channel_authusers_add)
