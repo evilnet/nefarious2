@@ -1978,6 +1978,7 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
     case BOUNCE_ROUTE_REVIVE: {
       /* Local session — proceed with normal resume */
       char original_nick[NICKLEN + 1];
+      time_t original_lastnick = cli_lastnick(cptr);
 
       /* Save original nick in case we need to swap */
       ircd_strncpy(original_nick, cli_name(cptr), NICKLEN + 1);
@@ -2035,6 +2036,17 @@ int bounce_auto_resume(struct Client *cptr, struct BouncerSession **out_session,
         *out_session = session;
         return 1;
       }
+      /* Refused (a session in a +Z channel, a plaintext login): the login
+       * goes on as itself.  A nick somebody else holds was deferred, and is
+       * unhashed again: register_user() settles whose it is. */
+      if (ircd_strcmp(original_nick, cli_name(cptr)) != 0) {
+        if (FindClient(original_nick))
+          hRemClient(cptr);
+        else
+          hChangeClient(cptr, original_nick);
+        ircd_strncpy(cli_name(cptr), original_nick, NICKLEN + 1);
+      }
+      cli_lastnick(cptr) = original_lastnick;
       /* The revive failed: the live-session check decides
        * (bounce_resume_route_fallback(): never a revive again). */
       kind = ch.active_kind;
