@@ -15754,10 +15754,13 @@ static void bounce_stamp_snomask(struct BouncerSession *sess)
 
 /** Is a change of @a sess's mask stamped @a ts by server @a origin later
  * than the last one taken?  The lower server numeric wins a tie, the same
- * answer on every server, so crossing changes converge. */
+ * answer on every server, so crossing changes converge.  Any is, when none
+ * was taken yet: a restored session states its mask under stamp 0. */
 static int bounce_snomask_later(const struct BouncerSession *sess,
                                 time_t ts, const char *origin)
 {
+  if (!sess->hs_snomask_origin[0])
+    return 1;
   if (ts != sess->hs_snomask_ts)
     return ts > sess->hs_snomask_ts;
   return strcmp(origin, sess->hs_snomask_origin) < 0;
