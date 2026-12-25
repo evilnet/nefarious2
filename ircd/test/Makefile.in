@@ -158,6 +158,7 @@ CMOCKA_TESTPROGS = \
 	nickask_cmocka \
 	listener_rehash_cmocka \
 	oper_verify_cmocka \
+	md_sync_cmocka \
 	sethost_verify_cmocka \
 	webirc_verify_cmocka \
 	dnsbl_cmocka \
@@ -176,7 +177,6 @@ CMOCKA_TESTPROGS = \
 	md_batch_fail_cmocka \
 	md_receive_cmocka \
 	md_clear_cmocka \
-	md_sync_cmocka \
 	store_job_cmocka \
 	history_view_cmocka \
 	alloc_nomem_cmocka \
@@ -332,6 +332,7 @@ DEP_SRC = \
 	nickask_cmocka.c \
 	listener_rehash_cmocka.c \
 	oper_verify_cmocka.c \
+	md_sync_cmocka.c \
 	sethost_verify_cmocka.c \
 	webirc_verify_cmocka.c \
 	dnsbl_cmocka.c \
@@ -352,7 +353,6 @@ DEP_SRC = \
 	md_batch_fail_cmocka.c \
 	md_receive_cmocka.c \
 	md_clear_cmocka.c \
-	md_sync_cmocka.c \
 	store_job_cmocka.c \
 	history_view_cmocka.c \
 	alloc_nomem_cmocka.c \
