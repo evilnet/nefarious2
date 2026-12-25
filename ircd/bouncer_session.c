@@ -7609,6 +7609,59 @@ static void bounce_send_primary_bsa(struct BouncerSession *s, struct Client *lin
   }
 }
 
+/** Whether a BX C names the channel of @a m: with @a all every one, else
+ * none the alias was kicked from or joined unseen (+D). */
+static int bxc_names(const struct Membership *m, int all)
+{
+  return all || !(IsZombie(m) || IsDelayedJoin(m));
+}
+
+/** Write @a alias's channels as the last field of its BX C, each with the
+ * msgid of its JOIN ("<chan>@<msgid>", redesign F.2), as many as the line
+ * has room for beside the other fields.
+ * @return The first membership left out (bxc_channels_rest()), or NULL. */
+static struct Membership *bxc_channels(char buf[BUFSIZE],
+                                       const struct BouncerSession *s,
+                                       struct Client *alias, const char *modes,
+                                       const char *profile, int all)
+{
+  struct Membership *m;
+  size_t len = 0;
+  /* "AB BX C ABAAA ABAAB account sessid +modes profile :", CR and LF */
+  size_t used = 28 + strlen(s->hs_account) + strlen(s->hs_sessid)
+                + strlen(modes) + strlen(profile);
+
+  buf[0] = '\0';
+  for (m = cli_user(alias)->channel; m; m = m->next_channel) {
+    const char *name = m->channel->chname;
+
+    if (!bxc_names(m, all))
+      continue;
+    if (used + len + 1 + strlen(name) + 1 + strlen(m->join_msgid) > BUFSIZE)
+      return m;
+    str_appendf(buf, BUFSIZE, &len, "%s%s%s%s", len ? " " : "", name,
+                m->join_msgid[0] ? "@" : "", m->join_msgid);
+  }
+  return NULL;
+}
+
+/** Tell @a link (NULL: every IRCv3-aware link) the channels a BX C had no
+ * room for, from @a rest on: a BX V + each, right behind it. */
+static void bxc_channels_rest(struct Client *link, const char *alias_full,
+                              struct Membership *rest, int all)
+{
+  for (; rest; rest = rest->next_channel) {
+    if (!bxc_names(rest, all) || IsLocalChannel(rest->channel->chname))
+      continue;
+    if (link)
+      sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link, "V %s +%s", alias_full,
+                    rest->channel->chname);
+    else
+      sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL, "V %s +%s",
+                               alias_full, rest->channel->chname);
+  }
+}
+
 /** Announce the live aliases of session @a s on the link @a link: a BX C
  * per alias, naming the session's primary -- a live one, or a held ghost:
  * a held session's live devices are as real as an active one's, and a
@@ -7645,9 +7698,8 @@ static void bounce_announce_aliases_to(struct BouncerSession *s,
                 cli_yxx(s->hs_client));
   for (a = 0; a < s->hs_alias_count; a++) {
     struct Client *alias;
-    struct Membership *memb;
-    char alias_chans[512];
-    size_t chans_len = 0;
+    struct Membership *rest;
+    char alias_chans[BUFSIZE];
     const char *alias_modes;
 
     alias = findNUser(s->hs_aliases[a].ba_numeric);
@@ -7660,35 +7712,15 @@ static void bounce_announce_aliases_to(struct BouncerSession *s,
     if (!session_alias_is_own(s, alias))
       continue;
 
-    /* Build the alias's joined-channel list so the receiver
-     * can re-add the alias to the same channels with
-     * CHFL_ALIAS.  Walk cli_user(alias)->channel directly
-     * (not the primary's channels) — aliases can diverge
-     * from the primary over time via KICK or PART. */
-    alias_chans[0] = '\0';
-    for (memb = cli_user(alias)->channel; memb;
-         memb = memb->next_channel) {
-      if (IsZombie(memb) || IsDelayedJoin(memb))
-        continue;
-      if (chans_len > 0)
-        str_appendf(alias_chans, sizeof(alias_chans), &chans_len, " ");
-      /* Per redesign F.2: ride-along JOIN msgid as
-       * "<chan>@<msgid>" so receivers replicate single-msgid
-       * invariant on alias rejoin during burst. */
-      if (memb->join_msgid[0])
-        str_appendf(alias_chans, sizeof(alias_chans), &chans_len,
-                    "%s@%s", memb->channel->chname, memb->join_msgid);
-      else
-        str_appendf(alias_chans, sizeof(alias_chans), &chans_len,
-                    "%s", memb->channel->chname);
-    }
-
     alias_modes = umode_str(alias);
     {
       const char *alias_profile =
         s->hs_aliases[a].ba_active_profile[0]
           ? s->hs_aliases[a].ba_active_profile
           : PERSISTENCE_PROFILE_DEFAULT;
+      /* The alias's own channels (not the primary's): the two can diverge
+       * over time via KICK or PART. */
+      rest = bxc_channels(alias_chans, s, alias, alias_modes, alias_profile, 0);
       sendcmdto_one(&me, CMD_BOUNCER_TRANSFER, link,
                     "C %s %s %s %s %s%s %s :%s",
                     primary_full,
@@ -7699,6 +7731,7 @@ static void bounce_announce_aliases_to(struct BouncerSession *s,
                     alias_modes,
                     alias_profile,
                     alias_chans);
+      bxc_channels_rest(link, s->hs_aliases[a].ba_numeric, rest, 0);
     }
 
     /* Emit current caps for aliases hosted locally — peers
@@ -12502,42 +12535,24 @@ static void bounce_announce_alias(struct BouncerSession *session,
 {
   char primary_full[6];
   char alias_full[6];
-  char chanlist_buf[512];
+  char chanlist_buf[BUFSIZE];
   char *alias_modes;
-  struct Membership *m;
-  size_t len = 0;
+  struct Membership *rest;
 
   ircd_snprintf(0, primary_full, sizeof(primary_full), "%s%s",
                 cli_yxx(cli_user(primary)->server), cli_yxx(primary));
   ircd_snprintf(0, alias_full, sizeof(alias_full), "%s%s",
                 cli_yxx(&me), cli_yxx(alias));
 
-  chanlist_buf[0] = '\0';
-  for (m = cli_user(alias)->channel; m; m = m->next_channel) {
-    if (!m->channel)
-      continue;
-    if (len > 0)
-      str_appendf(chanlist_buf, sizeof(chanlist_buf), &len, " ");
-    /* Per redesign F.2: per-channel JOIN msgid rides along as
-     * "<chan>@<msgid>" so receivers can populate the alias's
-     * Membership::join_msgid.  Single-msgid invariant: the alias's
-     * cross-server join echo carries the same msgid as the primary's
-     * original JOIN. */
-    if (m->join_msgid[0])
-      str_appendf(chanlist_buf, sizeof(chanlist_buf), &len,
-                  "%s@%s", m->channel->chname, m->join_msgid);
-    else
-      str_appendf(chanlist_buf, sizeof(chanlist_buf), &len,
-                  "%s", m->channel->chname);
-  }
-
   alias_modes = umode_str(alias);
+  rest = bxc_channels(chanlist_buf, session, alias, alias_modes, "", 1);
   sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
                            "C %s %s %s %s %s%s :%s",
                            primary_full, alias_full,
                            session->hs_account, session->hs_sessid,
                            *alias_modes ? "+" : "+", alias_modes,
                            chanlist_buf);
+  bxc_channels_rest(NULL, alias_full, rest, 1);
   /* Right behind it, its own away state with its event (W3 Task 16): a
    * receiver that refused this client's N at a merge (a D.2 keep) learns
    * the client only from this BX C, and the server of the primary decides
@@ -17380,8 +17395,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
   struct Membership *member;
   struct BounceAlias *ba = NULL;   /* our roster slot, once filed */
   struct bounce_counts was_counted;
-  char chanlist_buf[512];
-  size_t chanlist_len = 0;
+  char chanlist_buf[BUFSIZE];
   char *parv[2] = { NULL, NULL };
   int active;
   time_t prior;
@@ -17600,9 +17614,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
                    sizeof(ba->ba_active_profile));
     }
 
-    /* --- Step 7: Add to primary's channels with CHFL_ALIAS ---
-     * Also build the channel list string for the BX C message. */
-    chanlist_buf[0] = '\0';
+    /* --- Step 7: Add to primary's channels with CHFL_ALIAS --- */
     for (member = cli_user(primary)->channel; member; member = member->next_channel) {
       struct Channel *chptr = member->channel;
 
@@ -17631,18 +17643,6 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
           amemb->join_tv = member->join_tv;
         }
       }
-
-      /* Append to channel list for BX C (only joined channels).
-       * Per redesign F.2: ride-along JOIN msgid as "<chan>@<msgid>"
-       * so peers can keep msgid parity for the alias's join echo. */
-      if (chanlist_len > 0)
-        str_appendf(chanlist_buf, sizeof(chanlist_buf), &chanlist_len, " ");
-      if (member->join_msgid[0])
-        str_appendf(chanlist_buf, sizeof(chanlist_buf), &chanlist_len,
-                    "%s@%s", chptr->chname, member->join_msgid);
-      else
-        str_appendf(chanlist_buf, sizeof(chanlist_buf), &chanlist_len,
-                    "%s", chptr->chname);
     }
 
     /* --- Step 8: Broadcast BX C to network ---
@@ -17673,6 +17673,8 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
       const char *alias_profile = cli_active_profile(sptr)[0]
                                     ? cli_active_profile(sptr)
                                     : PERSISTENCE_PROFILE_DEFAULT;
+      struct Membership *rest = bxc_channels(chanlist_buf, session, sptr,
+                                             alias_modes, alias_profile, 0);
       sendcmdto_serv_butone_v3(&me, CMD_BOUNCER_TRANSFER, NULL,
                              "C %s %s %s %s %s%s %s :%s",
                              primary_full,
@@ -17683,6 +17685,7 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
                              alias_modes,
                              alias_profile,
                              chanlist_buf);
+      bxc_channels_rest(NULL, alias_full, rest, 0);
     }
     /* Right behind the BX C: the device's own away state (a
      * pre-registration AWAY, draft/pre-away) with its event's msgid and
