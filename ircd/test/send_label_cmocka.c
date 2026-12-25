@@ -209,6 +209,11 @@ int feature_int(enum Feature feat) { (void)feat; return 0; }
 const char *feature_str(enum Feature feat) { (void)feat; return ""; }
 unsigned int get_sendq(struct Client *cptr) { (void)cptr; return 1u << 30; }
 void update_write(struct Client *cptr) { (void)cptr; }
+void timer_add(struct Timer *timer, EventCallBack call, void *data,
+               enum TimerType type, time_t value)
+{ (void)timer; (void)call; (void)data; (void)type; (void)value; }
+int exit_dead_client(struct Client *cptr, const char *dflt)
+{ (void)cptr; (void)dflt; return 0; }
 /* The member a persistence profile hides the channel from, if any. */
 static struct Client *profile_hidden;
 
@@ -2033,12 +2038,6 @@ int parse_client(struct Client *cptr, char *buffer, char *bufend)
     sendcmdto_set_client_event("MSGID00000009", 1700000000456ULL);
   else
     sendcmdto_one_tags(&me, CMD_PONG, cptr, "%C :%s", &me, "x");
-  return 0;
-}
-int exit_dead_client(struct Client *cptr, const char *comment)
-{
-  (void)cptr; (void)comment;
-  fail();
   return 0;
 }
 
