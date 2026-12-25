@@ -136,7 +136,9 @@ void send_umode_out_device_oper(struct Client *device, struct Client *primary,
 void send_umode_out_device_toward_primary(struct Client *device,
                                           struct Client *primary,
                                           struct Flags *device_old) {}
-int feature_int(enum Feature feat) { return 0; }
+static int hiding_style;       /**< FEAT_HOST_HIDING_STYLE */
+int feature_int(enum Feature feat)
+{ return feat == FEAT_HOST_HIDING_STYLE ? hiding_style : 0; }
 int feature_bool(enum Feature feat) { return 0; }
 void userstats_count_sync(struct Client *cptr) {}
 void set_snomask(struct Client *cptr, unsigned int newmask, int what) {}
@@ -149,7 +151,24 @@ int set_user_mode(struct Client *cptr, struct Client *sptr, int parc,
 struct BouncerSession *bounce_get_session(struct Client *cptr) { return NULL; }
 void bounce_sync_session_umodes(struct Client *cptr, const struct Flags *old,
                                 struct Client *origin) {}
-int hide_hostmask(struct Client *cptr) { return 0; }
+/** The client's shown host becomes the operators' one, and is announced. */
+static struct Client *host_announced;
+int hide_hostmask(struct Client *cptr)
+{
+  assert_null(host_announced);
+  host_announced = cptr;
+  strcpy(cli_user(cptr)->host, "op.staff.test");
+  return 0;
+}
+/** The primary whose devices were given its host. */
+static struct Client *devices_told_for;
+void bounce_emit_alias_update(struct Client *primary, const char *field,
+                              const char *value)
+{
+  assert_string_equal(field, "host");
+  assert_string_equal(value, "op.staff.test");
+  devices_told_for = primary;
+}
 time_t CurrentTime;
 void bounce_broadcast(struct BouncerSession *session, char subcmd,
                       const char *extra) {}
@@ -303,6 +322,48 @@ static void completion_grants_the_live_block(void **state)
   free(user.opername);
 }
 
+/** The host an operator shows is announced once, for the user everyone else
+ * sees, whose devices then take it: the connection itself, or a device's
+ * primary -- one of another server only when the grant is told there.  A
+ * local grant tells no server of the devices' host. */
+static void grant_changes_the_host_of_the_face(void **state)
+{
+  static struct Client primary;
+  static struct User primary_user;
+  static struct Connection link;
+  enum { ITSELF, REMOTE_FACE, REMOTE_FACE_LOCAL_GRANT, LOCAL_FACE_LOCAL_GRANT,
+         CASES } c;
+
+  for (c = ITSELF; c < CASES; c++) {
+    struct oper_verify_ctx *ctx;
+    struct Client *told = &client;
+
+    setup(state);
+    ctx = pending_oper(5);
+    add_block("op", "$X$old", "*", "");
+    hiding_style = 3;
+    host_announced = devices_told_for = NULL;
+    if (c != ITSELF) {
+      cli_user(&primary) = &primary_user;
+      cli_status(&primary) = STAT_USER;
+      cli_connect(&primary) = &link;
+      user.alias_primary = &primary;
+      SetFlag(&client, FLAG_BOUNCER_ALIAS);
+      told = c != REMOTE_FACE_LOCAL_GRANT ? &primary : NULL;
+      con_client(&link) = c == LOCAL_FACE_LOCAL_GRANT ? &primary : NULL;
+    }
+    if (c == ITSELF || c == REMOTE_FACE)
+      SetPriv(&client, PRIV_PROPAGATE);
+    oper_password_verified(CRYPT_VERIFY_MATCH, ctx);
+    assert_ptr_equal(host_announced, told);
+    assert_ptr_equal(devices_told_for, IsOper(&client) ? told : NULL);
+    if (c == LOCAL_FACE_LOCAL_GRANT)
+      assert_string_equal(user.host, "op.staff.test");
+    free(user.opername);
+  }
+  hiding_style = 0;
+}
+
 /** The connection became an oper while its password was being checked
  * (X3's auto-oper, or another connection of its session): the answer is
  * the bare 381 an oper's own OPER gets, and nothing is granted again. */
@@ -383,6 +444,7 @@ int main(void)
     cmocka_unit_test_setup(narrowed_host_fails, setup),
     cmocka_unit_test_setup(new_fingerprint_fails, setup),
     cmocka_unit_test_setup(completion_grants_the_live_block, setup),
+    cmocka_unit_test_setup(grant_changes_the_host_of_the_face, setup),
     cmocka_unit_test_setup(completion_for_a_connection_opered_meanwhile_only_answers, setup),
     cmocka_unit_test_setup(completion_fingerprint_answers_sslclifp, setup),
     cmocka_unit_test_setup(completion_without_block_answers_nooperhost, setup),
