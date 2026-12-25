@@ -461,26 +461,6 @@ static void a_clear_with_no_store_still_sends_its_floor(void **state)
   assert_int_equal(events[1].st.node, NODE);
 }
 
-/* A CLEAR whose floor the store refuses sends it all the same, as a
- * server with no store does; one that raised nothing, a floor as high
- * being in force already (taken from the wire, and relayed then), sends
- * none. */
-static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state)
-{
-  (void)state;
-  raise_rc = -1;
-  clear("*");
-  assert_non_null(event_of(W_FLOOR, NULL));
-  assert_non_null(event_of(W_SEND, "=ann"));
-  assert_int_equal(events[nevents - 1].what, W_SEND);
-
-  nevents = 0;
-  raise_rc = 0;
-  clear("*");
-  assert_non_null(event_of(W_FLOOR, NULL));
-  assert_null(event_of(W_SEND, NULL));
-}
-
 /** A client put into a channel is told the public keys it is subscribed to
  * of the channel and of the members NAMES shows it: not of a hidden (+D)
  * member, a zombie or another device, nor, as a device, of its own user.
@@ -540,6 +520,26 @@ static void a_join_brings_the_metadata_of_the_shown_members(void **state)
     free_rows(cli_metadata(&other[i]));
 }
 
+/* A CLEAR whose floor the store refuses sends it all the same, as a
+ * server with no store does; one that raised nothing, a floor as high
+ * being in force already (taken from the wire, and relayed then), sends
+ * none. */
+static void a_refused_floor_is_still_sent_and_one_not_raised_is_not(void **state)
+{
+  (void)state;
+  raise_rc = -1;
+  clear("*");
+  assert_non_null(event_of(W_FLOOR, NULL));
+  assert_non_null(event_of(W_SEND, "=ann"));
+  assert_int_equal(events[nevents - 1].what, W_SEND);
+
+  nevents = 0;
+  raise_rc = 0;
+  clear("*");
+  assert_non_null(event_of(W_FLOOR, NULL));
+  assert_null(event_of(W_SEND, NULL));
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -549,9 +549,9 @@ int main(void)
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(an_account_floor_is_sent_after_the_deletes,
                                     setup, teardown),
-    cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
-                                    setup, teardown),
     cmocka_unit_test_setup_teardown(a_join_brings_the_metadata_of_the_shown_members,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_floor_is_still_sent_and_one_not_raised_is_not,
                                     setup, teardown),
