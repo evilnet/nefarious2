@@ -809,6 +809,7 @@ const char *feature_str(enum Feature feat)
   case FEAT_KEYCLOAK_CLIENT_SECRET: return "secret";
   case FEAT_SASL_SERVER: return "*";
   case FEAT_SASL_REAUTH: return reauth_setting;
+  case FEAT_SASL_TRUSTED_AUTHZID: return "gateway";
   default: return "";
   }
 }
@@ -1055,7 +1056,7 @@ static void pend_deliver_at(int i, int res)
     user.username = lookup_user ? (char *)lookup_user : p.user;
   } else {
     user.id = (char *)TEST_SUB;
-    user.username = "who";
+    user.username = lookup_user ? (char *)lookup_user : "who";
   }
   user.ecdsa_pubkey = user_pem[0] ? user_pem : NULL;
   if (scram_salt[0]) {
@@ -2221,6 +2222,102 @@ static void inline_introspection_registers_from_the_event_loop(void **state)
   run_event_loop();
   assert_true(f->freed);
   assert_int_equal(f->touched_after_free, 0);
+}
+
+/** A Keycloak name longer than an account name is refused (904), whichever
+ * mechanism it came by: cut, it would log in as "averyveryverylo", who may
+ * be somebody else (#329).  One of exactly ACCOUNTLEN bytes logs in whole.
+ * So is one with a byte that would end the name in a line to a server. */
+static void a_keycloak_name_too_long_is_refused(void **state)
+{
+  static const struct { const char *name; int fits; } names[] = {
+    { "averyveryverylo", 1 }, { "averyveryverylongname", 0 },
+    { "ava.b@c-d", 1 }, { "ava b", 0 }, { "ava:1", 0 }, { "ava,b", 0 }, { "ava\001", 0 }
+  };
+  const char msg[] = "n,,\001auth=Bearer opaque-token\001\001";
+  char data[300];
+  int how, i, fd = 47;
+
+  assert_int_equal(strlen(names[0].name), ACCOUNTLEN);
+  sasl_init_once();
+  b64((const unsigned char *)msg, sizeof(msg) - 1, data);
+  for (how = 0; how < 3; how++) {     /* EXTERNAL, local check, introspection */
+    for (i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++, fd++) {
+      struct Client *c = new_client(fd, "ava", 1, REG_KEEPS);
+      struct fake *f = fake_of(c);
+
+      lookup_user = jwt_user = intro_user = (char *)names[i].name;
+      jwt_local_undecided = how == 2;
+      kc_mode = KC_INLINE_OK;
+      ntlog = 0;
+      if (how == 0) {
+        ircd_strncpy(cli_sslclifp(c), "ab12cd34", sizeof(cli_sslclifp(c)));
+        assert_int_equal(authenticate(c, "EXTERNAL"), 0);
+        assert_int_equal(authenticate(c, "+"), 0);
+      } else {
+        assert_int_equal(authenticate(c, "OAUTHBEARER"), 0);
+        authenticate(c, data);
+        if (how == 2 && !names[i].fits)
+          authenticate(c, "AQ==");         /* after the error challenge */
+      }
+      assert_int_equal(has_numeric(f, RPL_SASLSUCCESS), names[i].fits);
+      assert_int_equal(has_numeric(f, ERR_SASLFAIL), !names[i].fits);
+      assert_string_equal(cli_saslaccount(c), names[i].fits ? names[i].name : "");
+      run_event_loop();
+    }
+  }
+}
+
+/** PLAIN refuses the same names without asking Keycloak, which would take
+ * them. */
+static void plain_name_no_account_can_have_is_refused(void **state)
+{
+  static const char *const names[] = { "ava b", "ava:1", "ava,b", "ava\001" };
+  char data[300];
+  unsigned int i;
+
+  sasl_init_once();
+  kc_mode = KC_INLINE_OK;
+  for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    struct Client *c = new_client(47 + i, "ava", 1, REG_KEEPS);
+
+    plain_b64(names[i], "secret", data);
+    assert_int_equal(authenticate(c, "PLAIN"), 0);
+    authenticate(c, data);
+    assert_true(has_numeric(fake_of(c), ERR_SASLFAIL));
+    assert_string_equal(cli_saslaccount(c), "");
+  }
+}
+
+/** A trusted gateway names the account to log in to; anybody else's authzid
+ * is ignored.  One no account can have is refused from both: the gateway is
+ * not logged in as itself, and the answer does not say who is trusted. */
+static void authzid_must_be_an_account_name(void **state)
+{
+  static const struct { const char *raw; const char *account; } cases[] = {
+    { "ava|gateway|secret", "ava" },
+    { "ava b|gateway|secret", "" },
+    { "ava|alice|secret", "alice" },
+    { "ava b|alice|secret", "" },
+  };
+  unsigned int i, j;
+
+  sasl_init_once();
+  kc_mode = KC_INLINE_OK;
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct Client *c = new_client(47 + i, "ava", 1, REG_KEEPS);
+    unsigned char raw[64];
+    char data[300];
+    size_t len = strlen(cases[i].raw);
+
+    for (j = 0; j < len; j++)
+      raw[j] = cases[i].raw[j] == '|' ? 0 : cases[i].raw[j];
+    b64(raw, len, data);
+    assert_int_equal(authenticate(c, "PLAIN"), 0);
+    authenticate(c, data);
+    assert_string_equal(cli_saslaccount(c), cases[i].account);
+    assert_int_equal(has_numeric(fake_of(c), ERR_SASLFAIL), !cases[i].account[0]);
+  }
 }
 
 /** Another client's pending answer delivered inside this client's request
@@ -6917,6 +7014,9 @@ int main(void)
     cmocka_unit_test_setup(inline_lookup_failures_register_from_the_event_loop, setup),
     cmocka_unit_test_setup(inline_external_registers_from_the_event_loop, setup),
     cmocka_unit_test_setup(inline_introspection_registers_from_the_event_loop, setup),
+    cmocka_unit_test_setup(a_keycloak_name_too_long_is_refused, setup),
+    cmocka_unit_test_setup(plain_name_no_account_can_have_is_refused, setup),
+    cmocka_unit_test_setup(authzid_must_be_an_account_name, setup),
     cmocka_unit_test_setup(another_clients_answer_inside_the_call, setup),
     cmocka_unit_test_setup(register_reaps_pending_sasl_answer, setup),
     cmocka_unit_test_setup(authenticate_reaps_pending_register_answer, setup),

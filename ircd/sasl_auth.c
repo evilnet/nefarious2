@@ -38,6 +38,7 @@
 #include "s_debug.h"
 #include "s_misc.h"
 #include "s_user.h"
+#include "webhook_eventlog.h"
 #include "metadata.h"
 
 #include <openssl/err.h>
@@ -78,6 +79,27 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
       && csv_contains_token(feature_str(FEAT_SASL_TRUSTED_AUTHZID), verified_id))
     return session->authzid;
   return verified_id;
+}
+
+/** Whether \a name, the account a Keycloak answer logs in to, can be one
+ * here.  A longer one is refused, never cut: its first ACCOUNTLEN bytes
+ * can be another user's account (#329).  Nor can one with a byte that
+ * separates fields where an account name is sent to servers and services
+ * (webhook_name_is_listable()).  PLAIN, SCRAM, ECDSA and REGISTER check the
+ * name the client sends; this is for the mechanisms whose name comes from
+ * Keycloak (OAUTHBEARER, EXTERNAL). */
+static const char *sasl_log_safe(const char *in, char *out, size_t outsz);
+static int sasl_account_fits(struct Client *cptr, const char *name)
+{
+  char shown[64];
+
+  if (webhook_name_is_listable(name))
+    return 1;
+  log_write(LS_SYSTEM, L_WARNING, 0,
+            "SASL: %C refused: Keycloak user %s is no account name here (at "
+            "most %d bytes, without a space, comma, colon or control byte)", cptr,
+            name ? sasl_log_safe(name, shown, sizeof(shown)) : "(none)", ACCOUNTLEN);
+  return 0;
 }
 #endif /* USE_LIBKC */
 
@@ -1889,17 +1911,18 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
     return -1;
   }
 
-  /* Validate lengths */
-  if (strlen(authcid_str) > ACCOUNTLEN) {
-    sasl_fail_reply(sptr, ": username too long");
+  /* Validate the names (see sasl_account_fits()) */
+  if (!webhook_name_is_listable(authcid_str)) {
+    sasl_fail_reply(sptr, ": username too long or not an account name");
     return -1;
   }
 
   /* Save authcid and authzid in session */
   ircd_strncpy(session->authcid, authcid_str, sizeof(session->authcid));
   if (*authzid_str && ircd_strcmp(authzid_str, authcid_str) != 0) {
-    if (strlen(authzid_str) > ACCOUNTLEN) {
-      sasl_fail_reply(sptr, ": authzid too long");
+    /* Refused from anybody, so the answer does not say who is trusted. */
+    if (!webhook_name_is_listable(authzid_str)) {
+      sasl_fail_reply(sptr, ": authzid too long or not an account name");
       return -1;
     }
     ircd_strncpy(session->authzid, authzid_str, sizeof(session->authzid));
@@ -2010,7 +2033,8 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
     return;
   }
 
-  if (result == KC_SUCCESS && count == 1) {
+  if (result == KC_SUCCESS && count == 1
+      && sasl_account_fits(acptr, users[0].username)) {
     /* Successful lookup confirms Keycloak is reachable */
     if (!kc_sasl_healthy)
       sasl_mark_healthy();
@@ -2042,7 +2066,7 @@ static void sasl_external_answer(int result, const struct kc_user *users, int co
     if (result != KC_SUCCESS && result != KC_NOT_FOUND)
       sasl_mark_unhealthy(result);
     log_write(LS_SYSTEM, L_INFO, 0,
-              "SASL EXTERNAL: No user found for fingerprint (client %C, result %d)",
+              "SASL EXTERNAL: No usable user for fingerprint (client %C, result %d)",
               acptr, result);
     if (result == KC_SUCCESS || result == KC_NOT_FOUND)
       sasl_failure_count(acptr);              /* no such certificate: counted */
@@ -2204,7 +2228,7 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
   }
 
   if (result == KC_SUCCESS && info && info->active && info->username) {
-    const char *login_as;
+    const char *login_as = sasl_resolve_login_identity(session, info->username);
 
     /* Successful introspect confirms Keycloak is reachable */
     if (!kc_sasl_healthy)
@@ -2214,8 +2238,9 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
      * path -- the introspection response carries iss/azp too, so a token from
      * the wrong issuer/client must not slip through the fallback.  Hard fail
      * (like the local path), skipped only in insecure mode. */
-    if (!feature_bool(FEAT_KEYCLOAK_INSECURE_TOKEN_VALIDATION) &&
-        !oauth_token_policy_ok(info, acptr)) {
+    if ((!feature_bool(FEAT_KEYCLOAK_INSECURE_TOKEN_VALIDATION) &&
+         !oauth_token_policy_ok(info, acptr))
+        || !sasl_account_fits(acptr, login_as)) {
       sasl_failure_count(acptr);       /* refused by policy: counted now */
       sendrawto_one(acptr, MSG_AUTHENTICATE " "
                     "eyJzdGF0dXMiOiJpbnZhbGlkX3Rva2VuIn0=");  /* {"status":"invalid_token"} */
@@ -2223,8 +2248,6 @@ static void sasl_oauth_introspect_answer(int result, const struct kc_token_info 
       return;
     }
 
-    /* Resolve authzid vs the KC-verified username per the allowlist gate (F-A1) */
-    login_as = sasl_resolve_login_identity(session, info->username);
     log_write(LS_SYSTEM, L_INFO, 0,
               "SASL OAUTHBEARER: Introspect success for %s (client %C)",
               login_as, acptr);
@@ -2360,6 +2383,12 @@ static int sasl_handle_oauthbearer(struct Client *sptr, const unsigned char *dec
     }
 
     login_as = sasl_resolve_login_identity(session, info->username);
+    if (!sasl_account_fits(sptr, login_as)) {
+      MyFree(token_nul);
+      kc_jwt_token_info_free(info);
+      sasl_fail_reply(sptr, ": username too long");
+      return -1;
+    }
     {
       char kcid[ACCOUNT_ID_LEN + 1] = "";
       if (info->sub)
@@ -2693,9 +2722,15 @@ static int sasl_scram_client_first(struct Client *sptr,
     const char *comma = memchr(msg + 4, ',', len - 4);
     if (comma) {
       size_t azlen = comma - msg - 4;
-      if (azlen > 0 && azlen < ACCOUNTLEN)  {
-        memcpy(session->authzid, msg + 4, azlen);
-        session->authzid[azlen] = '\0';
+      if (azlen > ACCOUNTLEN) {
+        sasl_fail_reply(sptr, ": invalid SCRAM authzid");
+        return -1;
+      }
+      memcpy(session->authzid, msg + 4, azlen);
+      session->authzid[azlen] = '\0';
+      if (azlen && !webhook_name_is_listable(session->authzid)) {
+        sasl_fail_reply(sptr, ": invalid SCRAM authzid");
+        return -1;
       }
     }
   }
@@ -2717,6 +2752,10 @@ static int sasl_scram_client_first(struct Client *sptr,
     }
     memcpy(username, n_field + 2, ulen);
     username[ulen] = '\0';
+    if (!webhook_name_is_listable(username)) {
+      sasl_fail_reply(sptr, ": invalid SCRAM username");
+      return -1;
+    }
   }
 
   /* Save authcid and client-first-message-bare for later verification */
@@ -2985,7 +3024,7 @@ static int sasl_ecdsa_client_first(struct Client *sptr,
   const char *username = (const char *)decoded;
   struct sasl_cb_ctx *ctx;
 
-  if (len == 0 || len > ACCOUNTLEN) {
+  if (!webhook_name_is_listable(username)) {
     sasl_fail_reply(sptr, ": invalid ECDSA username");
     return -1;
   }
