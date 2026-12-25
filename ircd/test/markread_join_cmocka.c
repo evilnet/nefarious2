@@ -100,12 +100,12 @@ void sendcmdto_serv_butone_v3(struct Client *from, const char *cmd,
 {
   struct VarData vd;
 
-  (void)from; (void)cmd; (void)tok; (void)one;
   vd.vd_format = pattern;
   va_start(vd.vd_args, pattern);
   ircd_snprintf(0, relay, LINE, "%v", &vd);
   va_end(vd.vd_args);
   nrelays++;
+  (void)from; (void)cmd; (void)tok; (void)one; (void)pattern;
 }
 
 int send_reply(struct Client *to, int reply, ...)
