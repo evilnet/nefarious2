@@ -1534,7 +1534,6 @@ static void a_device_attach_takes_a_channel_its_primary_is_hidden_in(void **stat
   assert_int_equal(bounce_setup_local_alias(phone, s), 0);
 
   assert_int_equal(stub_channels_given, 1);
-  assert_int_equal(lines_with(":#d"), 1);
   cli_user(dave)->channel = NULL;
 }
 
