@@ -2910,7 +2910,7 @@ static void bounce_alias_take_channels(struct Client *c, struct Client *p)
     struct Channel *chptr = member->channel;
     struct Membership *amemb;
 
-    if (IsZombie(member) || IsDelayedJoin(member) || find_member_link(chptr, c))
+    if (IsZombie(member) || find_member_link(chptr, c))
       continue;
     if ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(c)) {
       sendcmdto_one(&me, CMD_NOTICE, c,
@@ -5513,8 +5513,7 @@ static void orphan_follow(struct BouncerSession *s, struct Client *alias)
     struct Channel *chptr = member->channel;
     struct Membership *amemb;
 
-    if (IsZombie(member) || IsDelayedJoin(member)
-        || find_member_link(chptr, alias))
+    if (IsZombie(member) || find_member_link(chptr, alias))
       continue;
     if ((chptr->mode.exmode & EXMODE_SSLONLY) && !IsSSL(alias))
       continue;
@@ -10018,7 +10017,9 @@ int bounce_promote_alias(struct BouncerSession *session, int local_only)
         struct Membership *om = find_member_link(chptr, old_primary);
 
         if (om)
-          member->status |= untold_marks_kept(old_primary, alias, om->status);
+          /* A hidden (+D) member stays hidden: nobody was shown a JOIN. */
+          member->status |= (om->status & CHFL_DELAYED)
+                            | untold_marks_kept(old_primary, alias, om->status);
       }
 
       /* Fix counters: was tracked in aliases, now in users */
@@ -17606,7 +17607,10 @@ int bounce_setup_local_alias(struct Client *sptr, struct BouncerSession *session
     for (member = cli_user(primary)->channel; member; member = member->next_channel) {
       struct Channel *chptr = member->channel;
 
-      if (IsZombie(member) || IsDelayedJoin(member))
+      /* A channel the primary is hidden in (+D) as well: the other servers
+       * file the device there (bxc_mirror_primary_channels()), and so does
+       * a JOIN of the primary's (bounce_sync_alias_join()). */
+      if (IsZombie(member))
         continue;
 
       /* Skip +Z channels for non-TLS aliases */

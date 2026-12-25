@@ -1512,6 +1512,43 @@ static void a_device_attach_adopts_only_a_confirmed_id(void **state)
   assert_int_equal(lines_with("kcid="), 0);
 }
 
+/** A device takes its primary's place in a channel the primary is hidden
+ * in (+D) as in any other: the BX C lists it, and the other servers file
+ * the device there whether or not it does. */
+static void a_device_attach_takes_a_channel_its_primary_is_hidden_in(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  static struct Channel chan;
+  static struct Membership hidden, added;
+  const char *at;
+  int i, named = 0;
+
+  strcpy(chan.chname, "#d");
+  hidden.user = dave;
+  hidden.channel = &chan;
+  hidden.status = CHFL_DELAYED;
+  cli_user(dave)->channel = &hidden;
+  /* What the stubbed add_user_to_channel() would file. */
+  added.user = phone;
+  added.channel = &chan;
+  added.status = CHFL_ALIAS;
+  cli_user(phone)->channel = &added;
+  session_stubs_allow = 1;
+  stub_channels_given = 0;
+
+  assert_int_equal(bounce_setup_local_alias(phone, s), 0);
+
+  assert_int_equal(stub_channels_given, 1);
+  /* Named once in all, on whichever line. */
+  for (i = 0; i < nlines; i++)
+    for (at = lines[i]; (at = strstr(at, "#d")); at++)
+      named++;
+  assert_int_equal(named, 1);
+  cli_user(dave)->channel = cli_user(phone)->channel = NULL;
+}
+
 /** An oper whose session began with a services login (no Keycloak id); a
  * device of theirs attaches by SASL on this, the other, server.  The
  * session takes the device's confirmed id and the network hears the id
@@ -2652,6 +2689,33 @@ static unsigned int marks_after_promoting(struct Client *dave,
   assert_false(device.status & CHFL_ALIAS);
   cli_user(dev)->channel = NULL;
   return device.status & CHFL_UNTOLD_MARKS;
+}
+
+/** A device promoted in a channel its primary is hidden in (+D) is hidden
+ * there too: the channel was shown no JOIN. */
+static void a_device_promoted_for_a_hidden_member_is_hidden(void **state)
+{
+  static struct Membership held, device;
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("phone", 5, "xavier");
+
+  make_device(s, phone, dave);
+  held.user = dave;
+  held.channel = chan;
+  held.status = CHFL_DELAYED;
+  device.user = phone;
+  device.channel = chan;
+  device.status = CHFL_ALIAS;
+  cli_user(phone)->channel = &device;
+  stub_member_of = dave;
+  stub_member_found = &held;
+  session_stubs_allow = 1;
+
+  assert_int_equal(bounce_promote_alias(s, 0), 0);
+
+  assert_int_equal(device.status, CHFL_DELAYED);
+  cli_user(phone)->channel = NULL;
 }
 
 /** The marks say which link was not told the channel: far, the link the
@@ -7173,6 +7237,7 @@ int main(void)
     T(an_attach_adopts_only_a_confirmed_id),
     T(an_attach_adopts_a_confirmed_id),
     T(a_device_attach_adopts_only_a_confirmed_id),
+    T(a_device_attach_takes_a_channel_its_primary_is_hidden_in),
     T(a_device_attach_elsewhere_leaves_the_oper_an_oper),
     T(a_revive_adopts_only_a_confirmed_id),
     T(a_revive_adopts_a_confirmed_id),
@@ -7212,6 +7277,7 @@ int main(void)
     T(a_hold_says_the_count_and_the_closed_total),
     T(a_promotion_says_both_figures_under_the_new_primary),
     T(a_promotion_to_our_own_device_states_the_new_stretch),
+    T(a_device_promoted_for_a_hidden_member_is_hidden),
     T(our_promoted_device_takes_the_marks_only_for_an_ask),
     T(our_promoted_device_takes_the_marks_of_an_ask),
     T(a_promoted_device_behind_the_same_link_takes_the_marks),

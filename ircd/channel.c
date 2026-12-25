@@ -1741,9 +1741,8 @@ void sslonly_drop_device_memberships(struct Client *device)
  *   writes nothing when it is another server's (the cache is kept only
  *   for local members);
  * - otherwise -- the device is not in the channel (a profile filter, a
- *   +Z channel it was kept out of, a channel its primary was hidden in at
- *   attach), or the primary is not (or is a zombie): the non-member
- *   rules, with the primary's identity.
+ *   +Z channel it was kept out of), or the primary is not (or is a
+ *   zombie): the non-member rules, with the primary's identity.
  *
  * Pure: reveals no delayed join (the callers reveal the sender's own
  * membership, as before), writes no cache of another server's client,
