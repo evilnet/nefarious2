@@ -1050,21 +1050,6 @@ static void dnsbl_class_already_held_is_no_error(void **state)
   assert_int_equal(a->registered, 1);
 }
 
-/** IAuth's D gave a class: the native DNSBL's class= does not replace it. */
-static void iauth_class_stands_over_dnsbl_class(void **state)
-{
-  struct fake *a = new_client(0, KEEPS);
-
-  a->auth->dnsbl_request = &dnsbl_reqs[0];
-  FlagSet(&a->auth->flags, AR_IAUTH_CLASS);
-  verdict_blocked = 0;
-  verdict_action = DNSBL_ACT_MARK;
-  verdict_class = "vip";
-  assert_int_equal(check_auth_finished(a->auth), 0);
-  assert_null(attached_conf);
-  assert_int_equal(a->registered, 1);
-}
-
 /** An IAuth D that names a class gives it, and the DNSBL's does not
  * replace it; one that names a class there is not gives none. */
 static void iauth_class_counts_only_when_it_exists(void **state)
@@ -1080,11 +1065,26 @@ static void iauth_class_counts_only_when_it_exists(void **state)
   assert_false(FlagHas(&b->auth->flags, AR_IAUTH_CLASS));
 }
 
+/** IAuth's D gave a class: the native DNSBL's class= does not replace it. */
+static void iauth_class_stands_over_dnsbl_class(void **state)
+{
+  struct fake *a = new_client(0, KEEPS);
+
+  a->auth->dnsbl_request = &dnsbl_reqs[0];
+  FlagSet(&a->auth->flags, AR_IAUTH_CLASS);
+  verdict_blocked = 0;
+  verdict_action = DNSBL_ACT_MARK;
+  verdict_class = "vip";
+  assert_int_equal(check_auth_finished(a->auth), 0);
+  assert_null(attached_conf);
+  assert_int_equal(a->registered, 1);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
-    cmocka_unit_test_setup(iauth_class_counts_only_when_it_exists, setup),
     cmocka_unit_test_setup(queued_once_checked_once, setup),
+    cmocka_unit_test_setup(iauth_class_counts_only_when_it_exists, setup),
     cmocka_unit_test_setup(destroyed_request_leaves_the_queue, setup),
     cmocka_unit_test_setup(detached_request_leaves_the_queue, setup),
     cmocka_unit_test_setup(a_check_that_exits_another_queued_client, setup),
