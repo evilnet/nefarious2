@@ -51,7 +51,8 @@ int os_socket(const struct irc_sockaddr *local, int type, const char *port_name,
 int os_set_listen(int fd, int backlog) { (void)fd; (void)backlog; return 1; }
 static int sockbufs_ok = 1;
 int os_set_sockbufs(int fd, unsigned int s, unsigned int r) { (void)fd; (void)s; (void)r; return sockbufs_ok; }
-int os_set_tos(int fd, int tos, int family) { (void)fd; (void)tos; (void)family; return 1; }
+static int tos_set;
+int os_set_tos(int fd, int tos, int family) { (void)fd; (void)tos; (void)family; tos_set++; return 1; }
 int os_accept(int fd, struct irc_sockaddr *peer) { (void)fd; (void)peer; return -1; }
 int socket_add(struct Socket *sock, EventCallBack call, void *data,
                enum SocketState state, unsigned int events, int fd)
@@ -132,7 +133,9 @@ static void unsizable_buffers_close_only_a_new_socket(void **state)
   mark_listeners_closing();
   last_closed = -1;
   sockbufs_ok = 0;
+  tos_set = 0;
   add_listener(16677, "*", NULL, &v4);
+  assert_int_equal(tos_set, 1);
   assert_int_equal(last_closed, -1);
   assert_true(listener_active(l));
 
