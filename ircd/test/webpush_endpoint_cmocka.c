@@ -69,6 +69,36 @@ static void test_push_services_accepted(void **state)
   check_urls(cases, sizeof(cases) / sizeof(cases[0]));
 }
 
+/* The Urgency header: high for a push the user should see now, nothing
+ * for Apple's service (left as it was) or for a push that shows nothing. */
+static void test_urgency_header(void **state)
+{
+  static const char *fcm =
+    "https://fcm.googleapis.com/fcm/send/dQw4w9WgXcQ:APA91bHPRgkF3JUikC4E";
+  (void)state;
+  assert_string_equal(webpush_urgency_header(fcm, 1), "Urgency: high");
+  assert_string_equal(webpush_urgency_header(
+    "https://updates.push.services.mozilla.com/wpush/v2/gAAAA", 1), "Urgency: high");
+  assert_string_equal(webpush_urgency_header(
+    "https://wns2-par02p.notify.windows.com/w/?token=BQYAAAB", 1), "Urgency: high");
+  assert_string_equal(webpush_urgency_header(
+    "https://[2001:4860:4860::8888]/push", 1), "Urgency: high");
+  /* Apple's service: exactly as before, in any spelling of its name. */
+  assert_null(webpush_urgency_header("https://web.push.apple.com/QGuQyavXutnMH9z2", 1));
+  assert_null(webpush_urgency_header("https://WEB.Push.Apple.COM/QGuQyavXutnMH9z2", 1));
+  assert_null(webpush_urgency_header("https://web.push.apple.com./QGuQ", 1));
+  assert_null(webpush_urgency_header("https://web.push.apple.com:443/QGuQ", 1));
+  /* A name that only starts like Apple's is not Apple's. */
+  assert_string_equal(webpush_urgency_header(
+    "https://web.push.apple.com.example.org/x", 1), "Urgency: high");
+  assert_string_equal(webpush_urgency_header("https://notpush.apple.com/x", 1),
+                      "Urgency: high");
+  /* Not urgent (a read relay): no header anywhere. */
+  assert_null(webpush_urgency_header(fcm, 0));
+  assert_null(webpush_urgency_header("https://web.push.apple.com/QGuQ", 0));
+  assert_null(webpush_urgency_header(NULL, 1));
+}
+
 /* What was refused before stays refused. */
 static void test_plain_internal_urls_refused(void **state)
 {
@@ -270,6 +300,7 @@ int main(void)
     cmocka_unit_test(test_blocklist_bypasses_refused),
     cmocka_unit_test(test_connect_addresses),
     cmocka_unit_test(test_connect_other_families_refused),
+    cmocka_unit_test(test_urgency_header),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
