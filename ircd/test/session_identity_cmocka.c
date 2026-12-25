@@ -7129,27 +7129,6 @@ static void a_link_that_went_answers_no_late_announcement(void **state)
   assert_int_equal(line_starts("v3 BX C ACAAB AEAAC xavier " SID), 1);
 }
 
-/** A link whose socket is dead takes no line: nothing is sent, and
- * nothing is said to have been ended there.  Its server is about to
- * leave with every client it has. */
-static void nothing_is_ended_over_a_dead_link(void **state)
-{
-  struct two_copies w;
-  int before;
-
-  (void)state;
-  between_two_copies(&w, KC_X);
-  bounce_relay_declined(w.old, w.third, "AEAAB");
-  SetFlag(w.third, FLAG_DEADSOCKET);
-  before = nlines;
-  assert_int_equal(leaves_us(w.old), 0);
-  assert_int_equal(nlines, before);
-  assert_int_equal(logged_count_at(L_INFO, "AEAAB", "left before"), 0);
-
-  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
-  assert_int_equal(line_count(DEVICE_KILL), 0);
-}
-
 /** The paste URL a batch without multiline is shown with. */
 static char shown_url[PASTE_URL_MAX];
 void send_multiline_fallback(struct Client *sptr, struct Client *to,
@@ -7186,6 +7165,27 @@ static void a_long_paste_url_is_kept_whole(void **state)
   bounce_alias_multiline_echo(far, far, 9, start);
   bounce_alias_multiline_echo(far, far, 5, end);
   assert_string_equal(shown_url, url);
+}
+
+/** A link whose socket is dead takes no line: nothing is sent, and
+ * nothing is said to have been ended there.  Its server is about to
+ * leave with every client it has. */
+static void nothing_is_ended_over_a_dead_link(void **state)
+{
+  struct two_copies w;
+  int before;
+
+  (void)state;
+  between_two_copies(&w, KC_X);
+  bounce_relay_declined(w.old, w.third, "AEAAB");
+  SetFlag(w.third, FLAG_DEADSOCKET);
+  before = nlines;
+  assert_int_equal(leaves_us(w.old), 0);
+  assert_int_equal(nlines, before);
+  assert_int_equal(logged_count_at(L_INFO, "AEAAB", "left before"), 0);
+
+  deliver_bx(w.third, "C ACAAB AEAAC xavier " SID " + default :");
+  assert_int_equal(line_count(DEVICE_KILL), 0);
 }
 
 int main(void)
@@ -7391,8 +7391,8 @@ int main(void)
     T(figures_named_by_a_successor_are_its_records),
     T(the_merging_servers_bx_c_settles_the_pair),
     T(a_bx_c_convert_with_no_pair_retracts_the_face),
-    T(the_yielding_servers_bx_x_settles_the_pair),
     T(a_long_paste_url_is_kept_whole),
+    T(the_yielding_servers_bx_x_settles_the_pair),
   };
 #undef T
 
