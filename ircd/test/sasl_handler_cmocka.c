@@ -1825,6 +1825,25 @@ static void refused_login_cached_per_address(void **state)
   assert_string_equal(cli_saslaccount(b), "ron");
 }
 
+/** A password with a NUL in it is refused, not cut there. */
+static void password_with_a_nul_is_refused(void **state)
+{
+  static const unsigned char raw[] = "\0nul\0secret\0more";
+  struct Client *c;
+  char data[60];
+  int before;
+
+  (void)state;
+  sasl_init_once();
+  c = new_client(36, "nul", 0, REG_KEEPS);
+  before = kc_requests;
+  b64(raw, sizeof(raw) - 1, data);
+  assert_int_equal(authenticate(c, "PLAIN"), 0);
+  authenticate(c, data);
+  assert_true(has_numeric(fake_of(c), ERR_SASLFAIL));
+  assert_int_equal(kc_requests, before);
+}
+
 /** One PLAIN exchange with a password of 513 bytes, its answer sent in
  * two pieces as a client does.  \a requests: what Keycloak is asked by
  * the last one. */
@@ -6969,6 +6988,7 @@ int main(void)
     cmocka_unit_test_setup(plain_passes_client_address, setup),
     cmocka_unit_test_setup(plain_unspecified_address_sends_none, setup),
     cmocka_unit_test_setup(refused_login_cached_per_address, setup),
+    cmocka_unit_test_setup(password_with_a_nul_is_refused, setup),
     cmocka_unit_test_setup(cached_answer_is_for_the_whole_password, setup),
     cmocka_unit_test_setup(login_without_an_id_is_not_cached, setup),
     cmocka_unit_test_setup(oauthbearer_local_check_registration_exits, setup),

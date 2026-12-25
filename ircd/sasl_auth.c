@@ -1886,6 +1886,13 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
   }
   password_str = p + 1;
 
+  /* The password goes on as a string: one that holds a NUL is refused, not
+   * cut there (RFC 4616 allows none). */
+  if (memchr(password_str, '\0', end - password_str)) {
+    sasl_fail_reply(sptr, ": malformed PLAIN data");
+    return -1;
+  }
+
   /* Validate authcid and password are non-empty */
   if (!*authcid_str || !*password_str) {
     sasl_fail_reply(sptr, ": empty username or password");
