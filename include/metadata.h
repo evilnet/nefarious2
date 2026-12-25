@@ -700,15 +700,10 @@ extern enum md_holder metadata_holder_of(const struct Client *cptr);
 extern int can_view_metadata(struct Client *viewer, struct Client *owner,
                              struct MetadataEntry *entry);
 
-/** can_view_metadata() for an entry of channel @a chptr. */
-extern int can_view_channel_metadata(struct Client *viewer,
-                                     struct Channel *chptr,
-                                     struct MetadataEntry *entry);
-
 /** THE rule of who may view an entry of @a visibility (owner, 2026-11-30):
  * every path that sends a key or a value to a client asks it (through
- * can_view_metadata() / can_view_channel_metadata() where it holds an
- * entry).  PUBLIC: everyone (who may see the target: the caller's test).
+ * can_view_metadata() for a user's entry, metadata_channel_key_viewable()
+ * for a channel's).  PUBLIC: everyone (who may see the target: the caller's test).
  * PRIVATE, or any visibility this rule does not know: opers; for a user's
  * entry (@a owner, @a chptr NULL) its owner's own connections -- the same
  * client, or a client logged in to the owner's NON-EMPTY account
@@ -716,6 +711,10 @@ extern int can_view_channel_metadata(struct Client *viewer,
  * a zombie, who is chanop or halfop (oplevels are not taken into
  * account).  A client with no User (a server port's) views no private
  * entry.
+ * A subscription is narrower: what is sent for one, a notification or the
+ * answer to a SYNC, takes a user's private entry to its owner's own
+ * connections only, not to opers (metadata_notify_subscribers(),
+ * m_metadata.c sync_user_entry_sent()).
  * @param[in] viewer Client the entry would be sent to.
  * @param[in] owner Client the entry belongs to (NULL for a channel's).
  * @param[in] chptr Channel the entry belongs to (NULL for a user's).

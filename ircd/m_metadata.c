@@ -529,14 +529,6 @@ int can_view_metadata(struct Client *viewer, struct Client *owner,
   return entry && metadata_entry_viewable(viewer, owner, NULL, entry->visibility);
 }
 
-/** can_view_metadata() for an entry of channel @a chptr: public to all,
- * private to opers and the channel's chanops and halfops. */
-int can_view_channel_metadata(struct Client *viewer, struct Channel *chptr,
-                              struct MetadataEntry *entry)
-{
-  return entry && metadata_entry_viewable(viewer, NULL, chptr, entry->visibility);
-}
-
 /** Get visibility string for metadata entry.
  * @param[in] entry Metadata entry.
  * @return "*" for public, "private" for private.
@@ -1354,7 +1346,8 @@ static int metadata_cmd_list(struct Client *sptr, int parc, char *parv[])
 
   while (entry) {
     /* Check visibility using helper function */
-    if (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
+    if (is_channel ? metadata_channel_key_viewable(sptr, target_channel,
+                                                   entry->visibility)
                    : can_view_metadata(sptr, target_client, entry)) {
       send_keyvalue(sptr, target, entry->key, entry->value, get_visibility_str(entry));
     }
@@ -1754,6 +1747,28 @@ static int metadata_cmd_subs(struct Client *sptr, int parc, char *parv[])
   return 0;
 }
 
+/** Whether a SYNC sends @a owner's entry of @a visibility to @a viewer.
+ * A SYNC answers for the keys the client subscribed to, so it follows the
+ * notification's rule (metadata_notify_subscribers_change()), not the
+ * wider one of who may view an entry (metadata_entry_viewable()): a
+ * private entry goes to its owner's own connections only, not to an oper.
+ * One SYNC of a channel answers for every member, and a client that
+ * subscribed to read its own private keys takes what comes for its own: an
+ * oper's client was handed every member's.  An oper reads another user's
+ * private entry by naming the user (GET, LIST).
+ */
+static int sync_user_entry_sent(struct Client *viewer, struct Client *owner,
+                                int visibility)
+{
+  if (visibility == METADATA_VIS_PUBLIC || viewer == owner)
+    return 1;
+  /* The same NON-EMPTY account, as in the notification. */
+  return IsAccount(viewer) && IsAccount(owner)
+         && cli_user(viewer) && cli_user(owner)
+         && cli_user(owner)->account[0]
+         && ircd_strcmp(cli_user(viewer)->account, cli_user(owner)->account) == 0;
+}
+
 /** Send subscribed metadata for a target to client within a batch.
  * @param[in] sptr Client requesting sync.
  * @param[in] target Target name (nick or channel).
@@ -1778,13 +1793,15 @@ static int sync_target_metadata(struct Client *sptr, const char *target,
     entry = metadata_list_client(target_client);
   }
 
-  /* Send each metadata item if client is subscribed to that key and may
-   * view it, with its own visibility (as LIST does) */
+  /* Send each metadata item if client is subscribed to that key and it is
+   * one a SYNC sends them (a user's: sync_user_entry_sent(); a channel's:
+   * who may view it), with its own visibility (as LIST does) */
   while (entry) {
     /* Check if client is subscribed to this key */
     if (metadata_sub_check(sptr, entry->key)
-        && (is_channel ? can_view_channel_metadata(sptr, target_channel, entry)
-                       : can_view_metadata(sptr, target_client, entry))) {
+        && (is_channel ? metadata_channel_key_viewable(sptr, target_channel,
+                                                       entry->visibility)
+                       : sync_user_entry_sent(sptr, target_client, entry->visibility))) {
       /* Send metadata notification */
       if (entry->value && *entry->value) {
         sendrawto_one(sptr, "@batch=%s :%s METADATA %s %s %s :%s",
