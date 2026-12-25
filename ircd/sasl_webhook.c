@@ -132,7 +132,7 @@ static void eventlog_ensure(void)
 static void relay_event(const char *username, const char *kc_id,
                         const char *event_id, char kind)
 {
-  const char *name = (username && username[0]) ? username : "*";
+  const char *name = username ? username : "*";
   const char *id = (kc_id && kc_id[0]) ? kc_id : NULL;
 
   if (event_id && webhook_eventlog_valid_id(event_id) && webhook_eventlog_valid_kind(kind)) {
@@ -141,7 +141,7 @@ static void relay_event(const char *username, const char *kc_id,
     wh_stats.relays_sent++;
   } else if (id) {
     sendcmdto_serv_butone_v3(&me, CMD_CACHEINVAL, NULL, "%s %s", name, id);
-  } else if (username && username[0]) {
+  } else if (username) {
     sendcmdto_serv_butone_v3(&me, CMD_CACHEINVAL, NULL, "%s", name);
   }
 }
@@ -283,7 +283,8 @@ static int cache_invalidate_subject(const char *username, const char *kc_id,
   if (has_id)
     n = sasl_cache_invalidate_id(kc_id, names, max);
 
-  relay_event(username, kc_id, event_id, kind);
+  /* A name no login takes is not sent: it would not read as one name. */
+  relay_event(webhook_name_is_listable(username) ? username : NULL, kc_id, event_id, kind);
 
   wh_stats.cache_invalidations++;
   return n;

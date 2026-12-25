@@ -38,6 +38,7 @@
 #include "s_debug.h"
 #include "s_misc.h"
 #include "s_user.h"
+#include "webhook_eventlog.h"
 #include "metadata.h"
 
 #include <openssl/err.h>
@@ -75,23 +76,26 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
 {
   if (session->authzid[0]
       && 0 != ircd_strcmp(session->authzid, verified_id)
-      && csv_contains_token(feature_str(FEAT_SASL_TRUSTED_AUTHZID), verified_id))
+      && csv_contains_token(feature_str(FEAT_SASL_TRUSTED_AUTHZID), verified_id)
+      && webhook_name_is_listable(session->authzid))
     return session->authzid;
   return verified_id;
 }
 
 /** Whether \a name, the account a Keycloak answer logs in to, can be one
  * here.  A longer one is refused, never cut: its first ACCOUNTLEN bytes
- * can be another user's account (#329).  PLAIN, SCRAM, ECDSA and REGISTER
- * check the name the client sends; this is for the mechanisms whose name
- * comes from Keycloak (OAUTHBEARER, EXTERNAL). */
+ * can be another user's account (#329).  Nor can one with a byte that
+ * separates fields where an account name is sent to servers and services
+ * (webhook_name_is_listable()).  PLAIN, SCRAM, ECDSA and REGISTER check the
+ * name the client sends; this is for the mechanisms whose name comes from
+ * Keycloak (OAUTHBEARER, EXTERNAL). */
 static int sasl_account_fits(struct Client *cptr, const char *name)
 {
-  if (name && strlen(name) <= ACCOUNTLEN)
+  if (webhook_name_is_listable(name))
     return 1;
   log_write(LS_SYSTEM, L_WARNING, 0,
             "SASL: %C refused: Keycloak user %s is no account name here (at "
-            "most %d bytes)", cptr, name ? name : "(none)", ACCOUNTLEN);
+            "most %d bytes, without a space, comma, colon or control byte)", cptr, name ? name : "(none)", ACCOUNTLEN);
   return 0;
 }
 #endif /* USE_LIBKC */
@@ -1904,9 +1908,9 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
     return -1;
   }
 
-  /* Validate lengths */
-  if (strlen(authcid_str) > ACCOUNTLEN) {
-    sasl_fail_reply(sptr, ": username too long");
+  /* Validate the names (see sasl_account_fits()) */
+  if (!webhook_name_is_listable(authcid_str)) {
+    sasl_fail_reply(sptr, ": username too long or not an account name");
     return -1;
   }
 
@@ -2738,6 +2742,10 @@ static int sasl_scram_client_first(struct Client *sptr,
     }
     memcpy(username, n_field + 2, ulen);
     username[ulen] = '\0';
+    if (!webhook_name_is_listable(username)) {
+      sasl_fail_reply(sptr, ": invalid SCRAM username");
+      return -1;
+    }
   }
 
   /* Save authcid and client-first-message-bare for later verification */
@@ -3006,7 +3014,7 @@ static int sasl_ecdsa_client_first(struct Client *sptr,
   const char *username = (const char *)decoded;
   struct sasl_cb_ctx *ctx;
 
-  if (len == 0 || len > ACCOUNTLEN) {
+  if (!webhook_name_is_listable(username)) {
     sasl_fail_reply(sptr, ": invalid ECDSA username");
     return -1;
   }
