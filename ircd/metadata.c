@@ -3523,7 +3523,12 @@ static int nostore_row(void *arg, const char *key, struct md_version *out,
   struct prereg_merge_ctx *c = arg;
   struct Client *h = nostore_holder(c);
 
-  return h ? memory_row(h, key, out, valbuf, vlen) : 1;
+  int rc = h ? memory_row(h, key, out, valbuf, vlen) : 1;
+
+  /* Memory keeps no stamp: the table nostore_store() judges by has it,
+   * row or not. */
+  metadata_memory_stamp_noted(c->account, key, &out->st);
+  return rc;
 }
 
 /** md_prereg_ops.store with no store: the write's stamp goes in the

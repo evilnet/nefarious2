@@ -118,6 +118,7 @@ static void merge_one(struct merge_state *m, const char *key,
   enum md_prereg_verdict v;
   int rc = 1;
 
+  memset(&stored.st, 0, sizeof(stored.st));
   if (ops->row && (rc = ops->row(m->ctx, key, &stored, valbuf,
                                  sizeof(valbuf))) < 0) {
     ops->refuse(m->ctx, key, MD_PREREG_ERROR);
@@ -126,7 +127,7 @@ static void merge_one(struct merge_state *m, const char *key,
   /* A row ahead of this server's clock came from a peer whose clock runs
    * fast: the note is stamped past it, as a write after registration is.
    * Where no stamp can be (md_stamp_beat() fails), the row stands. */
-  if (rc == 0 && md_stamp_cmp(&stored.st, m->now) > 0)
+  if (md_stamp_cmp(&stored.st, m->now) > 0)
     md_stamp_beat(&beat.st, &stored.st);
   /* A key outside the cap is decided against a count of its own, with no
    * cap: never refused for it, and its coming or going moves no place. */

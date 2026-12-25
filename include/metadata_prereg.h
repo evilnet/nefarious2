@@ -131,7 +131,8 @@ extern enum md_prereg_verdict md_prereg_decide(const struct md_version *stored,
 /** The merge's outward calls, made for each write in order. */
 struct md_prereg_ops {
   /** The account's row for @a key into @a out (value in @a valbuf of
-   * @a vlen bytes): 0 a row (live or tombstone), 1 none, -1 error.  NULL:
+   * @a vlen bytes): 0 a row (live or tombstone), 1 none, -1 error.  With
+   * none, @a out->st can still be given: a stamp to be beaten.  NULL:
    * no store (every key reads as no row). */
   int (*row)(void *ctx, const char *key, struct md_version *out,
              char *valbuf, size_t vlen);

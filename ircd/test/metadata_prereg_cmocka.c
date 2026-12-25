@@ -603,6 +603,32 @@ static void test_no_store(void **state)
   assert_int_equal(f.nsent, 2);
 }
 
+/* No store, and a row from a peer with a fast clock taken here: no row is
+ * read, its stamp is, and the write is stamped past it. */
+static int stamp_only_row(void *ctx, const char *key, struct md_version *out,
+                          char *valbuf, size_t vlen)
+{
+  (void)ctx; (void)key; (void)valbuf; (void)vlen;
+  out->st.ms = 5000;
+  return 1;
+}
+
+static void test_no_store_beats_a_stamp_ahead_of_the_clock(void **state)
+{
+  struct md_prereg_ops ops = nostore_ops;
+  struct fake f;
+  struct notes ns;
+
+  (void)state;
+  memset(&f, 0, sizeof(f));
+  memset(&ns, 0, sizeof(ns));
+  ops.row = stamp_only_row;
+  note(&ns, "a", "1", 200);
+  assert_int_equal(md_prereg_merge(&ns.n[0], 0, INT_MAX, 300, &now, &ops, &f), 1);
+  assert_int_equal(f.nsent, 1);
+  assert_true(f.sent_st[0].ms >= 5000);
+}
+
 /* A delete -- a note's or a CLEAR's -- is told as the row it replaces was
  * visible: a private key's only to the account's own sessions. */
 static void test_delete_told_as_the_row_was(void **state)
@@ -954,6 +980,7 @@ int main(void)
     cmocka_unit_test(test_store_keeps_its_row),
     cmocka_unit_test(test_superseded_by_a_row_taken_here),
     cmocka_unit_test(test_no_store),
+    cmocka_unit_test(test_no_store_beats_a_stamp_ahead_of_the_clock),
     cmocka_unit_test(test_delete_told_as_the_row_was),
     cmocka_unit_test(test_note_bound),
     cmocka_unit_test(test_uncounted_keys_outside_the_cap),
