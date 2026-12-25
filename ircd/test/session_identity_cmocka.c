@@ -7142,7 +7142,6 @@ void send_multiline_fallback(struct Client *sptr, struct Client *to,
 }
 
 int sendcmdto_stash_is_current(struct Client *cptr) { return 0; }
-struct Client *hSeekClient(const char *name, int TMask) { return NULL; }
 
 /** The paste URL another server ends a batch with is shown whole, however
  * long that server's PASTE_URL_BASE. */
@@ -7162,6 +7161,7 @@ static void a_long_paste_url_is_kept_whole(void **state)
   memset(url, 'u', sizeof(url) - 1);
   url[sizeof(url) - 1] = '\0';
 
+  session_stubs_allow = 1;
   bounce_alias_multiline_echo(far, far, 9, start);
   bounce_alias_multiline_echo(far, far, 5, end);
   assert_string_equal(shown_url, url);

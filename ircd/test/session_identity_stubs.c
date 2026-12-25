@@ -117,6 +117,7 @@ int session_stubs_allow;
     return 0; \
   }
 ALLOWED(close_connection)
+ALLOWED(hSeekClient)
 
 /* The channels a same-link successor is handed, and the old primary's
  * membership a promotion reads: nobody is found in one (find_member_link)
