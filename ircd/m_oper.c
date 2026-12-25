@@ -539,7 +539,11 @@ void do_oper(struct Client* cptr, struct Client* sptr, struct ConfItem* aconf, i
       hide_hostmask(face);
       if (strcmp(cli_user(sptr)->host, cli_user(face)->host))
         send_reply(sptr, RPL_HOSTHIDDEN, cli_user(face)->host, " hidden");
-      bounce_emit_alias_update(face, "host", cli_user(face)->host);
+      /* The devices' host goes to every server: only for a grant told there. */
+      if (IsOper(sptr))
+        bounce_emit_alias_update(face, "host", cli_user(face)->host);
+      else if (face != sptr)
+        ircd_strncpy(cli_user(sptr)->host, cli_user(face)->host, HOSTLEN + 1);
     }
   }
 

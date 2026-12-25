@@ -324,13 +324,15 @@ static void completion_grants_the_live_block(void **state)
 
 /** The host an operator shows is announced once, for the user everyone else
  * sees, whose devices then take it: the connection itself, or a device's
- * primary -- one of another server only when the grant is told there. */
+ * primary -- one of another server only when the grant is told there.  A
+ * local grant tells no server of the devices' host. */
 static void grant_changes_the_host_of_the_face(void **state)
 {
   static struct Client primary;
   static struct User primary_user;
   static struct Connection link;
-  enum { ITSELF, REMOTE_FACE, REMOTE_FACE_LOCAL_GRANT, CASES } c;
+  enum { ITSELF, REMOTE_FACE, REMOTE_FACE_LOCAL_GRANT, LOCAL_FACE_LOCAL_GRANT,
+         CASES } c;
 
   for (c = ITSELF; c < CASES; c++) {
     struct oper_verify_ctx *ctx;
@@ -347,13 +349,16 @@ static void grant_changes_the_host_of_the_face(void **state)
       cli_connect(&primary) = &link;
       user.alias_primary = &primary;
       SetFlag(&client, FLAG_BOUNCER_ALIAS);
-      told = c == REMOTE_FACE ? &primary : NULL;
+      told = c != REMOTE_FACE_LOCAL_GRANT ? &primary : NULL;
+      con_client(&link) = c == LOCAL_FACE_LOCAL_GRANT ? &primary : NULL;
     }
-    if (c != REMOTE_FACE_LOCAL_GRANT)
+    if (c == ITSELF || c == REMOTE_FACE)
       SetPriv(&client, PRIV_PROPAGATE);
     oper_password_verified(CRYPT_VERIFY_MATCH, ctx);
     assert_ptr_equal(host_announced, told);
-    assert_ptr_equal(devices_told_for, told);
+    assert_ptr_equal(devices_told_for, IsOper(&client) ? told : NULL);
+    if (c == LOCAL_FACE_LOCAL_GRANT)
+      assert_string_equal(user.host, "op.staff.test");
     free(user.opername);
   }
   hiding_style = 0;
