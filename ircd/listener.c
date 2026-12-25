@@ -216,6 +216,7 @@ void show_ports(struct Client* sptr, const struct StatDesc* sd,
 static int set_listener_options(struct Listener *listener, int fd, int family)
 {
   int is_server;
+  int ok = 1;
 
   is_server = listener_server(listener);
   /*
@@ -229,8 +230,7 @@ static int set_listener_options(struct Listener *listener, int fd, int family)
                        is_server ? feature_int(FEAT_SOCKSENDBUF) : CLIENT_TCP_WINDOW,
                        is_server ? feature_int(FEAT_SOCKRECVBUF) : CLIENT_TCP_WINDOW)) {
     report_error(SETBUFS_ERROR_MSG, get_listener_name(listener), errno);
-    close(fd);
-    return 0;
+    ok = 0;   /* an open port stays open: it gets its TOS bits all the same */
   }
 
   /*
@@ -240,7 +240,7 @@ static int set_listener_options(struct Listener *listener, int fd, int family)
     report_error(TOS_ERROR_MSG, get_listener_name(listener), errno);
   }
 
-  return 1;
+  return ok;
 }
 
 /** Open listening socket for \a listener.
@@ -273,8 +273,10 @@ static int inetport(struct Listener* listener, int family)
       return -1;
     }
   }
-  if (!set_listener_options(listener, fd, family))
+  if (!set_listener_options(listener, fd, family)) {
+    close(fd);
     return -1;
+  }
   sock = (family == AF_INET) ? &listener->socket_v4 : &listener->socket_v6;
   if (!socket_add(sock, accept_connection, (void*) listener,
 		  SS_LISTENING, 0, fd)) {
