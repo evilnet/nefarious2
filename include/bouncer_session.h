@@ -812,11 +812,13 @@ struct BouncerSession {
    * yet still names that numeric in its BX C: bxc_renumbered_primary()
    * reads such a line as naming the primary the session has now. */
   char hs_renumbered_from[6];
-  /** Memory only, on the device's server: a BX P named as the session's
+  /** Memory only.  On the device's server: a BX P named as the session's
    * new face a device that had already left here (its exit crossed the
    * promote).  The old face, the primary, is kept until the holder
    * decides, and this is the face (full YYXXX) the line renumbered our
-   * legacy links to; "" when none.  A later BX P from it moves the kept
+   * legacy links to; "" when none.  On a server between the two, which
+   * read the promote first and then the exit, the device itself is kept,
+   * and this is its own numeric.  A later BX P from it moves the kept
    * primary to the device that takes over (and our legacy links with
    * it); the session's end, or the kept primary's leaving by another
    * way, retracts it toward them (a QUIT from it). */

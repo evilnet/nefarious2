@@ -522,12 +522,15 @@ int bounce_end_note_replaces(int noted, int incoming)
 }
 
 enum bounce_crossed_action bounce_crossed_bxx_action(int handed_to_it,
+                                                     int installed,
                                                      int active,
                                                      int own_devices,
                                                      int noted)
 {
-  if (!handed_to_it || !active)
+  if (!active)
     return BOUNCE_CROSSED_LEAVE;
+  if (!handed_to_it)
+    return installed ? BOUNCE_CROSSED_KEEP : BOUNCE_CROSSED_LEAVE;
   /* The end the device's server asked for just before the exit. */
   if (noted)
     return BOUNCE_CROSSED_END_NOTED;

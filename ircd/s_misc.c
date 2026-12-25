@@ -807,6 +807,8 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
           bounce_destroy(bsess);
         }
       } else if (bsess->hs_state == BOUNCE_ACTIVE) {
+        /* Drops a note kept for it too, while its numeric is still its. */
+        bounce_null_hs_client_pointing_at(bcptr);
         bsess->hs_client = NULL;
         if (HasFlag(bcptr, FLAG_KILLED)) {
           /* KILL: force-destroy session regardless of aliases */

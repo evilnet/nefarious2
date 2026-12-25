@@ -226,6 +226,17 @@ void sendcmdto_serv_butone(struct Client *from, const char *cmd,
   line_but[nlines - 1] = one;
 }
 
+void sendrawto_one(struct Client *to, const char *pattern, ...)
+{
+  char how[HOSTLEN + 8];
+  va_list vl;
+
+  snprintf(how, sizeof(how), "raw:%s", cli_name(to));
+  va_start(vl, pattern);
+  record_line(how, "", pattern, vl);
+  va_end(vl);
+}
+
 void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
                    struct Client *to, const char *pattern, ...)
 {
@@ -6970,6 +6981,90 @@ static void a_late_device_of_a_session_that_went_to_its_side_is_filed_under_its_
   ghosts_allowed = 0;
 }
 
+/** Between the two servers when a promote and its device's quit cross:
+ * far.test's primary ACAAB handed the session to AEAAB of third.test,
+ * whose BX X, sent before it read that, comes after.  Returns AEAAB,
+ * which stays the primary until far.test decides; ACAAC of far.test is
+ * the session's other device, and legacy.test knows the session's face
+ * by its numeric. */
+static struct Client *the_quit_crossed_its_promote(struct two_copies *w)
+{
+  struct Client *dev;
+
+  between_two_copies(w, KC_X);
+  legacy_link("legacy.test", "AL]]]");
+  session_stubs_allow = 1;
+  ghosts_allowed = 1;
+  dev = remote_user("dave", w->third, "AEAAB", "xavier");
+  make_device(w->record, dev, w->old);
+  make_device(w->record, remote_user("dave", far, "ACAAC", "xavier"), w->old);
+
+  deliver_bx(far, "P ACAAB AEAAB " SID " dave");
+  assert_ptr_equal(w->record->hs_client, dev);
+  nlines = nexits = 0;
+
+  deliver_bx(w->third, "X AEAAB");
+  assert_ptr_equal(findNUser("AEAAB"), dev);
+  assert_ptr_equal(w->record->hs_client, dev);
+  assert_int_equal(line_starts("one:legacy.test Q"), 0);
+  /* its promoter hears of the exit, and decides */
+  assert_int_equal(line_starts("v3 BX X AEAAB"), 1);
+  return dev;
+}
+
+/** The promoter hands the session on: the device that takes over does so
+ * here as after any promote. */
+static void a_device_whose_quit_crossed_its_promote_is_followed_by_the_next(void **state)
+{
+  struct two_copies w;
+  struct Client *dev = the_quit_crossed_its_promote(&w);
+
+  (void)state;
+  deliver_bx(far, "P AEAAB ACAAC " SID " dave");
+  assert_ptr_equal(w.record->hs_client, findNUser("ACAAC"));
+  assert_false(IsBouncerAlias(w.record->hs_client));
+  assert_int_equal(w.record->hs_crossed_face[0], 0);
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], dev);
+  assert_int_equal(line_starts("all BX P AEAAB ACAAC " SID), 1);
+  assert_int_equal(line_starts("one:legacy.test Q"), 0);
+}
+
+/** The next device left too, and its BX X was read before the promote that
+ * names it: the session still waits, for the one after it. */
+static void a_second_quit_that_crossed_its_promote_waits_for_the_next(void **state)
+{
+  struct two_copies w;
+  struct Client *dev = the_quit_crossed_its_promote(&w);
+
+  (void)state;
+  deliver_bx(far, "P AEAAB AEAAC " SID " dave");
+  assert_ptr_equal(w.record->hs_client, dev);
+  assert_string_equal(w.record->hs_crossed_face, "AEAAC");
+  assert_int_equal(line_starts("all BX P AEAAB AEAAC " SID), 1);
+
+  deliver_bx(far, "P AEAAC ACAAC " SID " dave");
+  assert_ptr_equal(w.record->hs_client, findNUser("ACAAC"));
+  assert_int_equal(nexits, 1);
+  assert_ptr_equal(exited[0], dev);
+  assert_int_equal(line_starts("one:legacy.test Q"), 0);
+}
+
+/** The promoter had nobody to hand it to: the session ends, and the device
+ * leaves here with it, on our legacy links too. */
+static void a_session_ended_after_the_crossing_takes_the_kept_device_with_it(void **state)
+{
+  struct two_copies w;
+  struct Client *dev = the_quit_crossed_its_promote(&w);
+
+  (void)state;
+  deliver_bs(far, "X xavier " SID);
+  assert_int_equal(sessions_under("xavier"), 0);
+  assert_ptr_equal(exited[nexits - 1], dev);
+  assert_int_equal(exit_killed[nexits - 1], 1);
+  assert_int_equal(line_starts("raw:legacy.test  AEAAB Q "), 1);
+}
+
 /** The same on the server that made the handover itself: a device of
  * another server is promoted here in our primary's place (a session
  * move at a held ghost, a primary that left), and that server's line
@@ -7341,6 +7436,9 @@ int main(void)
     T(a_device_announced_under_a_kept_client_that_left_is_ended_too),
     T(a_device_announced_after_the_declined_one_was_filed_is_ended_too),
     T(a_late_device_of_a_session_that_went_to_its_side_is_filed_under_its_new_primary),
+    T(a_device_whose_quit_crossed_its_promote_is_followed_by_the_next),
+    T(a_second_quit_that_crossed_its_promote_waits_for_the_next),
+    T(a_session_ended_after_the_crossing_takes_the_kept_device_with_it),
     T(a_device_line_naming_the_primary_we_promoted_from_is_filed_under_the_promoted_one),
     T(a_late_device_does_not_end_a_session_whose_primary_is_behind_the_link),
     T(a_device_announced_after_its_servers_pong_is_not_ended),

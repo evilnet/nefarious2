@@ -1176,10 +1176,12 @@ extern enum bounce_end_primary bounce_end_primary(enum bounce_member_end how,
  */
 extern int bounce_bsx_keep_reannounces(int kept, int link_hold_mark);
 
-/** What a holder does with a BX X that removes its session's primary. */
+/** What a server does with a BX X that removes its record's primary. */
 enum bounce_crossed_action {
   BOUNCE_CROSSED_LEAVE,    /**< not a promote of ours: the record is left
                             *   with no primary, for its holder */
+  BOUNCE_CROSSED_KEEP,     /**< another server's promote, crossed here: the
+                            *   primary stays until that server decides */
   BOUNCE_CROSSED_PROMOTE,  /**< another device of the session takes over */
   BOUNCE_CROSSED_END,      /**< the session ends (BS X); the user loses it,
                             *   and every server's users see it quit */
@@ -1194,8 +1196,14 @@ enum bounce_crossed_action {
  * 2026-10-27): another device of the session's own copy takes over, else
  * the session ends.  Only the server whose promote handed the session to
  * that device decides, and only while the record is still the live
- * session that promote made; any other server leaves its record to that
- * one.
+ * session that promote made.
+ *
+ * A server between the two sees the same crossing: it applied the BX P and
+ * then reads the BX X from the device's side.  The promoter answers with a
+ * BX P naming the removed device as the old face, or with a BS X, so this
+ * server keeps the device's client and its legacy links' face until then
+ * (hs_crossed_face, with its backstop).  Any other server leaves its record
+ * to the promoter.
  *
  * A member's end that this server returned to that device (the device's
  * server asked for it just before the exit) and noted takes precedence,
@@ -1204,6 +1212,8 @@ enum bounce_crossed_action {
  *
  * @param[in] handed_to_it  Our own promote made the removed client the
  *                          session's primary.
+ * @param[in] installed     A BX P from another server made it the primary,
+ *                          and the BX X came from the device's own link.
  * @param[in] active        The record is ACTIVE (a held record is not the
  *                          promote's any more).
  * @param[in] own_devices   Live devices of the session's own copy left.
@@ -1212,6 +1222,7 @@ enum bounce_crossed_action {
  *                          (bounce_end_refused()).
  */
 extern enum bounce_crossed_action bounce_crossed_bxx_action(int handed_to_it,
+                                                            int installed,
                                                             int active,
                                                             int own_devices,
                                                             int noted);
