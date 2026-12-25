@@ -1930,6 +1930,9 @@ and when the account is deleted or disabled; or with a short TTL.  With
 neither -- no webhook reaching this server, and a TTL that is not short --
 a password that was changed or removed in Keycloak, or that of a deleted
 or disabled account, keeps logging in here until its entry expires.  A
+server passes a webhook event on to fork servers only, and a legacy server
+does not pass it further: a fork server that no path of fork servers joins
+to one the webhook reaches does not learn of the event.  A
 network that does not run the webhook should set a short TTL, or 0.
 
 A login for which Keycloak gave no user id (its client lacks the openid
@@ -3845,6 +3848,13 @@ How many metadata keys a user who is not logged in may have of its own.
 can set only the IRCv3 registry user keys and the keys synced with user
 modes.  Its draft/persistence/ keys also stand outside the cap, but the
 server writes them, not the client.
+
+METADATA sent before registration is held to this cap until the client has
+logged in, its deletes to the same figure as its sets: with 0, a delete of
+any other key sent before the login is refused (LIMIT_REACHED).  What was sent before
+registration is merged into the account's keys when a client that has a
+metadata capability registers logged in.  A client that logs in later gets the account's keys in place of
+its own, and is not told that they were replaced.
 
 METADATA_MAX_SUBS
  * Type: integer
