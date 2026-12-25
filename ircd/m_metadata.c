@@ -1815,6 +1815,7 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
   struct Client *target_client = NULL;
   struct Channel *target_channel = NULL;
   struct Membership *member;
+  struct Client *self;
   int count = 0;
   int is_member;
 
@@ -1858,17 +1859,20 @@ static int metadata_cmd_sync(struct Client *sptr, int parc, char *parv[])
 
     /* Sync metadata for the users in the channel NAMES would show the
      * requester (do_names()): a non-member is not told of an invisible
-     * (+i) member, nobody of a zombie but itself, and a bouncer device's
-     * (alias) membership is passed over -- it carries its primary's nick,
-     * whose own membership says it once. */
+     * (+i) member, nobody of a zombie or a member not shown yet (+D) but
+     * itself.  A bouncer device's (alias) membership is passed over: it
+     * carries its primary's nick, whose own membership says it once, and
+     * for the device that one is itself. */
+    self = IsBouncerAlias(sptr) ? cli_alias_primary(sptr) : sptr;
     is_member = cli_user(sptr) && find_member_link(target_channel, sptr) != NULL;
     for (member = target_channel->members; member; member = member->next_member) {
       struct Client *member_client = member->user;
       if (IsMemberAlias(member))
         continue;
       if (member_client && IsUser(member_client)
-          && (member_client == sptr
-              || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)))) {
+          && (member_client == self
+              || ((is_member || !IsInvisible(member_client)) && !IsZombie(member)
+                  && !IsDelayedJoin(member)))) {
         count += sync_target_metadata(sptr, cli_name(member_client),
                                        member_client, NULL, 0);
       }
