@@ -46,6 +46,7 @@ NEVER(format_batch_open_tags_delivered)
 NEVER(free_link)
 NEVER(generate_msgid)
 NEVER(history_event_time_ms)
+NEVER(hSeekChannel)
 NEVER(hSeekClient)
 NEVER(IPcheck_disconnect)
 NEVER(m_nick)
@@ -134,9 +135,10 @@ void *find_member_link(void *chptr, void *who)
     fail_msg("find_member_link called");
   return who && who == stub_member_of ? stub_member_found : 0;
 }
-/* The channel every name finds, in a case that sets one. */
+/* The channel every name finds, in a case that sets one (the link wraps
+ * hSeekChannel). */
 void *stub_channel;
-void *hSeekChannel(void)
+void *__wrap_hSeekChannel(void)
 {
   if (!stub_channel)
     fail_msg("hSeekChannel called");
