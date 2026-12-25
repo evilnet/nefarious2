@@ -854,7 +854,7 @@ shun_modify(struct Client *cptr, struct Client *sptr, struct Shun *shun,
 
   /* Finally, let's see if the reason needs to be updated */
   if ((flags & SHUN_REASON) && reason &&
-      !ircd_strcmp(shun->sh_reason, reason))
+      !strcmp(shun->sh_reason, reason))
     flags &= ~SHUN_REASON; /* no changes to the reason */
 
   /* OK, now let's take a look at the action... */

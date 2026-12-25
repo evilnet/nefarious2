@@ -640,7 +640,7 @@ zline_modify(struct Client *cptr, struct Client *sptr, struct Zline *zline,
 
   /* Finally, let's see if the reason needs to be updated */
   if ((flags & ZLINE_REASON) && reason &&
-      !ircd_strcmp(zline->zl_reason, reason))
+      !strcmp(zline->zl_reason, reason))
     flags &= ~ZLINE_REASON; /* no changes to the reason */
 
   /* OK, now let's take a look at the action... */

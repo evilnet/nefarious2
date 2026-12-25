@@ -135,6 +135,7 @@ CMOCKA_TESTPROGS = \
 	tagmsg_silence_cmocka \
 	relay_silenced_cmocka \
 	burst_modes_cmocka \
+	ban_reason_cmocka \
 	reveal_handlers_cmocka \
 	swap_kick_cmocka \
 	session_identity_cmocka \
@@ -310,6 +311,7 @@ DEP_SRC = \
 	tagmsg_silence_cmocka.c \
 	relay_silenced_cmocka.c \
 	burst_modes_cmocka.c \
+	ban_reason_cmocka.c \
 	reveal_handlers_cmocka.c \
 	swap_kick_cmocka.c \
 	session_identity_cmocka.c \
@@ -1062,6 +1064,22 @@ burst_modes_cmocka.o: ${srcdir}/burst_modes_cmocka.c ../channel.c
 
 burst_modes_cmocka: $(BURST_MODES_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BURST_MODES_CMOCKA_OBJS) $(CMOCKA_LIBS)
+
+# ban_reason tests - the REAL gline_modify(), shun_modify() and
+# zline_modify().  gline.c, shun.c and zline.c are compiled apart with
+# -ffunction-sections (br_*.o) and linked with --gc-sections, so only what
+# the three reach is stubbed in the test.
+br_gline.o: ../gline.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../gline.c
+br_shun.o: ../shun.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../shun.c
+br_zline.o: ../zline.c
+	${CC} ${CFLAGS} -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../zline.c
+
+BAN_REASON_CMOCKA_OBJS = ban_reason_cmocka.o br_gline.o br_shun.o br_zline.o \
+	../match.o ../ircd_string.o ../ircd_snprintf.o ../ircd_alloc.o
+ban_reason_cmocka: $(BAN_REASON_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(BAN_REASON_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # reveal_handlers tests - the JOIN that shows a hidden (+D) member, as a
 # TOPIC, a MODE and a CLEARMODE send it and relay their line, and the
