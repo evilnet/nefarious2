@@ -90,11 +90,18 @@ void ssl_free(struct Socket *socketh)
 }
 #endif
 
+static struct ConfItem *link_conf;   /* the Connect block of a server */
 struct ConfItem *find_conf_exact(const char *name, struct Client *cptr,
                                  int statmask)
 {
   (void)name; (void)cptr; (void)statmask;
-  return NULL;
+  return link_conf;
+}
+
+static time_t look_by;   /* when the next connection check is wanted */
+void try_connections_by(time_t when)
+{
+  look_by = when;
 }
 
 int feature_int(enum Feature feat)
@@ -276,6 +283,30 @@ static void test_server_link_sends_nothing(void **state)
   assert_closed(fd);
 }
 
+/* The link's block is held for a while, and then tried: not only when the
+ * check that was due anyway comes round. */
+static void test_server_link_is_tried_again_after_its_hold(void **state)
+{
+  struct ConnectionClass cl;
+  struct ConfItem conf;
+
+  (void)state;
+  memset(&cl, 0, sizeof(cl));
+  memset(&conf, 0, sizeof(conf));
+  cl.conn_freq = 90;
+  conf.conn_class = &cl;
+  connect_client(STAT_SERVER, 1);
+  CurrentTime = 1000;
+  cli_since(&client) = CurrentTime;   /* a short link: the class's time */
+  link_conf = &conf;
+  look_by = 0;
+  close_connection(&client);
+  link_conf = NULL;
+
+  assert_int_equal(conf.hold, 1090);
+  assert_int_equal(look_by, conf.hold);
+}
+
 /* Nor does a connection on a server port that never registered. */
 static void test_unknown_server_sends_nothing(void **state)
 {
@@ -297,6 +328,8 @@ int main(void)
     cmocka_unit_test_teardown(test_dead_user_socket_tells_iauth, teardown),
     cmocka_unit_test_teardown(test_held_ghost_sends_nothing, teardown),
     cmocka_unit_test_teardown(test_server_link_sends_nothing, teardown),
+    cmocka_unit_test_teardown(test_server_link_is_tried_again_after_its_hold,
+                              teardown),
     cmocka_unit_test_teardown(test_unknown_server_sends_nothing, teardown),
   };
 

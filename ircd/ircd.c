@@ -607,6 +607,14 @@ static void try_connections(struct Event* ev) {
 }
 
 
+/** Look for connections to initiate at \a when, if that is sooner than the
+ * next look is due: a link that closed may be tried again then. */
+void try_connections_by(time_t when)
+{
+  if (when < t_expire(&connect_timer))
+    timer_chg(&connect_timer, TT_ABSOLUTE, when);
+}
+
 /** Check for clients that have not sent a ping response recently.
  * Reschedules itself to run again at the appropriate time.
  * @param[in] ev Timer event (ignored).
