@@ -2024,6 +2024,48 @@ static void test_common_channels_but_devices(void **state)
   assert_non_null(line_to(&sibling));
 }
 
+/* packet.c's parser: ARM is a handler that arms its event and returns
+ * without sending; anything else is answered as m_ping() does. */
+int parse_client(struct Client *cptr, char *buffer, char *bufend)
+{
+  (void)bufend;
+  if (!strncmp(buffer, "ARM", 3))
+    sendcmdto_set_client_event("MSGID00000009", 1700000000456ULL);
+  else
+    sendcmdto_one_tags(&me, CMD_PONG, cptr, "%C :%s", &me, "x");
+  return 0;
+}
+int exit_dead_client(struct Client *cptr, const char *comment)
+{
+  (void)cptr; (void)comment;
+  fail();
+  return 0;
+}
+
+static void client_line(struct Client *c, const char *line)
+{
+  strcpy(cli_buffer(c), line);
+  assert_int_equal(client_dopacket(c, strlen(line)), 1);
+}
+
+/* An event armed by one line of a client is not on the answer to the next. */
+static void test_client_event_ends_with_its_line(void **state)
+{
+  const char *a;
+  char v[64];
+
+  (void)state;
+  client_line(&asker, "ARM");
+  assert_int_equal(n_sent, 0);
+  client_line(&asker, "PING x");
+  a = line_to(&asker);
+  assert_non_null(a);
+  assert_string_equal(body_of(a), ":hub.test PONG hub.test :x");
+  assert_string_not_equal(tag_value(a, "msgid", v, sizeof(v)), "MSGID00000009");
+  assert_string_not_equal(tag_value(a, "time", v, sizeof(v)),
+                          "2023-11-14T22:13:20.456Z");
+}
+
 /* draft/multiline going out of use clears the connection's dead client
  * batch reference (con_dead_batch_id, the metadata batch's), with a batch
  * open or none -- as multiline_discard_batch() did here before the batch
@@ -2067,48 +2109,6 @@ static void test_cap_dependents_drop_multiline_clears_dead_ref(void **state)
 
   con_dead_batch_clear(con);
   FlagClr(cli_active_own(&asker), CAP_DRAFT_MULTILINE);
-}
-
-/* packet.c's parser: ARM is a handler that arms its event and returns
- * without sending; anything else is answered as m_ping() does. */
-int parse_client(struct Client *cptr, char *buffer, char *bufend)
-{
-  (void)bufend;
-  if (!strncmp(buffer, "ARM", 3))
-    sendcmdto_set_client_event("MSGID00000009", 1700000000456ULL);
-  else
-    sendcmdto_one_tags(&me, CMD_PONG, cptr, "%C :%s", &me, "x");
-  return 0;
-}
-int exit_dead_client(struct Client *cptr, const char *comment)
-{
-  (void)cptr; (void)comment;
-  fail();
-  return 0;
-}
-
-static void client_line(struct Client *c, const char *line)
-{
-  strcpy(cli_buffer(c), line);
-  assert_int_equal(client_dopacket(c, strlen(line)), 1);
-}
-
-/* An event armed by one line of a client is not on the answer to the next. */
-static void test_client_event_ends_with_its_line(void **state)
-{
-  const char *a;
-  char v[64];
-
-  (void)state;
-  client_line(&asker, "ARM");
-  assert_int_equal(n_sent, 0);
-  client_line(&asker, "PING x");
-  a = line_to(&asker);
-  assert_non_null(a);
-  assert_string_equal(body_of(a), ":hub.test PONG hub.test :x");
-  assert_string_not_equal(tag_value(a, "msgid", v, sizeof(v)), "MSGID00000009");
-  assert_string_not_equal(tag_value(a, "time", v, sizeof(v)),
-                          "2023-11-14T22:13:20.456Z");
 }
 
 int main(void)
@@ -2162,8 +2162,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_delivery_no_tags_at_all, setup, teardown),
     cmocka_unit_test_setup_teardown(test_delivery_session_echo_outside_open_batch, setup, teardown),
     cmocka_unit_test_setup_teardown(test_pm_echo_with_client_tags, setup, teardown),
-    cmocka_unit_test_setup_teardown(test_common_channels_but_devices, setup, teardown),
     cmocka_unit_test_setup_teardown(test_client_event_ends_with_its_line, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_common_channels_but_devices, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
