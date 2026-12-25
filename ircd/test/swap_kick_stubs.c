@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <stdint.h>
+#include <string.h>
 #include <cmocka.h>
 
 /* Debug(()) lines on the way: said to nobody. */
@@ -36,8 +37,16 @@ NEVER(exit_client)
 NEVER(feature_str)
 NEVER(FindNServer)
 NEVER(hAddClient)
-NEVER(hChangeClient)
-NEVER(hSeekClient)
+/* The nick hash, as far as one client's nick goes. */
+char stub_hashed_as[64];
+int hChangeClient(void *cptr, const char *nick)
+{
+  (void)cptr;
+  strcpy(stub_hashed_as, nick);
+  return 0;
+}
+void *hSeekClient(void) { return 0; }
+NEVER(hRemClient)
 NEVER(ircrandom)
 NEVER(metadata_get_bouncer_cf)
 NEVER(metadata_get_env)

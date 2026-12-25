@@ -51,6 +51,7 @@
 struct Client me, his;
 int log_inassert;
 
+extern char stub_hashed_as[];   /* swap_kick_stubs.c */
 static int msgid_off, require_tls, bouncer_on, max_aliases;
 int feature_bool(enum Feature feat)
 {
@@ -900,6 +901,29 @@ static int registers(struct fake_client *f, struct BouncerSession **out)
   strcpy(f->user.account, "dave");
   *out = (struct BouncerSession *)f;
   return bounce_auto_resume(&f->cli, out, &since);
+}
+
+/** A plaintext login cannot take over a held session that is in a +Z
+ * channel: it registers beside it, under the nick it asked for and not the
+ * session's, which the held client still has. */
+static void a_login_that_cannot_resume_keeps_its_nick(void **state)
+{
+  struct BouncerSession *out;
+  time_t asked = 1234;
+
+  a_live_session_of_dave();
+  SetBouncerHold(&face.cli);
+  face.user.channel = &members[2];
+  dave_session.hs_state = BOUNCE_HOLDING;
+  chan->mode.exmode |= EXMODE_SSLONLY;
+  cli_lastnick(&erin.cli) = asked;
+  stub_hashed_as[0] = '\0';
+
+  assert_int_not_equal(registers(&erin, &out), 1);
+  assert_string_equal(cli_name(&erin.cli), "erin");
+  assert_string_equal(stub_hashed_as, "erin");
+  assert_int_equal(cli_lastnick(&erin.cli), asked);
+  assert_ptr_equal(dave_session.hs_client, &face.cli);
 }
 
 /** BOUNCER_REQUIRE_TLS, a plaintext login at registration to an account
@@ -2829,6 +2853,7 @@ int main(void)
     cmocka_unit_test(the_note_promises_a_session_only_where_tls_would_get_it),
     cmocka_unit_test(a_later_login_is_told_by_the_keycloak_id_it_brings),
     cmocka_unit_test(a_later_login_is_told_nothing_where_the_rule_does_not_apply),
+    cmocka_unit_test(a_login_that_cannot_resume_keeps_its_nick),
     cmocka_unit_test(a_plaintext_registration_is_beside_its_accounts_session),
     cmocka_unit_test(a_login_the_setting_lets_in_is_a_device_or_a_duplicate),
     cmocka_unit_test(a_plaintext_registration_is_beside_a_session_passed_over),
