@@ -6326,8 +6326,7 @@ static void bounce_apply_remote_oper_grant(struct Client *cptr,
  *
  * The cloak is made first, as a registration makes it (user_setcloaked()
  * before the hide): from the real host and the ghost's own restored
- * address.  The record keeps none, and one made later, while the ghost
- * shows a hidden host, takes an address for a name and keeps part of it.
+ * address.  The record keeps none.
  * The ghost has no connection class: the cloak keeps as many parts of a
  * host name as HOST_HIDING_COMPONENTS says, whatever its class said. */
 static void restored_face(struct Client *ghost,
@@ -11909,11 +11908,9 @@ void bounce_free_temp_client(struct Client *temp)
  * the shown host too, the N's host was shown by this server to every
  * user of it, while every other server showed the hidden one.
  *
- * The cloak is taken from the N and never computed here: the rules
- * compute a missing one from the client's own connection
- * (user_setcloaked()), and the rebound client's is its server's link by
- * now.  (A ghost restored from the store carries the cloak its restore
- * made from its last address; an N that names none leaves it.)
+ * The cloak is taken from the N when it names one.  (A ghost restored from
+ * the store carries the cloak its restore made from its last address; an N
+ * that names none leaves it.)
  *
  * The users here who share a channel with it and negotiated chghost get
  * one CHGHOST when the user\@host they know changes, under the one they
@@ -11923,10 +11920,10 @@ void bounce_free_temp_client(struct Client *temp)
  * exception verdicts of its memberships go either way: a ban is matched
  * against the real host and the IP too, and both are new.
  *
- * Not taken from the N (registered): every other mode.  And a missing
- * cloak is still computed from the link's connection when neither the N
- * nor the ghost has one under a style that cloaks -- as for any client a
- * server without cloaks introduces to one with them.
+ * Not taken from the N (registered): every other mode.  And when neither
+ * the N nor the ghost has a cloak under a style that cloaks, it is made
+ * here (user_setcloaked()), as for any client a server without cloaks
+ * introduces to one with them.
  *
  * @param[in,out] ghost    The ghost: its real host and IP already the
  *                         N's, its shown user\@host still the one the
