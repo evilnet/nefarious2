@@ -55,6 +55,9 @@ int exit_client(struct Client *cptr, struct Client *bcptr,
 int bounce_forced_exit(struct Client *cptr, struct Client *victim,
                        enum bounce_forced_exit kind,
                        const char *comment) { return 0; }
+/* The clients a ban is asked about: none here. */
+int bounce_ban_slots(void) { return 0; }
+struct Client *bounce_ban_slot(int i) { return NULL; }
 
 static int sent;                /* changes sent to the other servers */
 void sendcmdto_serv_butone(struct Client *from, const char *cmd,
