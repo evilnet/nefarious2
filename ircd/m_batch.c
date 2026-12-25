@@ -1453,6 +1453,22 @@ ml_send_line(struct Client *from, struct Client *server, char flag,
   }
 }
 
+/** Name a batch of \a sptr's for the other servers.  The name of a NOTICE
+ * batch ends in 'n', which is all that tells the servers it is one: an
+ * older server passes the name on as it came, and reads a PRIVMSG.
+ * It begins with a digit: a link without tags writes a line's flag, one of
+ * '+', '-' and 'c', straight in front of it.
+ * Digits come last too, before that 'n': a numeric can end in one.
+ */
+static void
+ml_s2s_ref(char *buf, size_t buflen, struct Client *sptr, int is_notice)
+{
+  unsigned long now = (unsigned long)CurrentTime;
+
+  ircd_snprintf(0, buf, buflen, "%lu%s%03lu%s", now / 1000, cli_yxx(sptr),
+                now % 1000, is_notice ? "n" : "");
+}
+
 /** Send a multiline DM to a remote user, from its originating server, as
  * the single-line fallback: the batch's lines with text, at most
  * MULTILINE_LEGACY_MAX_LINES of them, then -- when lines with text are
@@ -2517,8 +2533,7 @@ process_multiline_batch(struct Client *sptr)
         struct Client *target_server = cli_from(acptr);
         char s2s_batch_id[16];
 
-        ircd_snprintf(0, s2s_batch_id, sizeof(s2s_batch_id), "%s%lu",
-                      cli_yxx(sptr), (unsigned long)CurrentTime);
+        ml_s2s_ref(s2s_batch_id, sizeof(s2s_batch_id), sptr, is_notice);
         /* Send ML tokens to capable server.  Every line carries the
          * batch's msgid (unified delivery) and, toward a tag-carrying
          * link, its framing in the tag region (ml_send_line). */
@@ -2579,8 +2594,7 @@ process_multiline_batch(struct Client *sptr)
                      feature_int(FEAT_MULTILINE_LEGACY_MAX_LINES),
                      &fb_shown, &fb_left);
 
-    ircd_snprintf(0, s2s_batch_id, sizeof(s2s_batch_id), "%s%lu",
-                  cli_yxx(sptr), (unsigned long)CurrentTime);
+    ml_s2s_ref(s2s_batch_id, sizeof(s2s_batch_id), sptr, is_notice);
 
     /* Each server link with a member of the channel behind it, once
      * (ml_channel_links: local members were handled above). */
@@ -3637,7 +3651,7 @@ create_s2s_multiline_batch(const char *batch_id, const char *target,
   batch->messages = NULL;
   batch->msg_count = 0;
   batch->total_bytes = 0;
-  batch->is_notice = 0;  /* Default PRIVMSG; S2S protocol extension needed for NOTICE */
+  batch->is_notice = batch_id[strlen(batch_id) - 1] == 'n';  /* ml_s2s_ref() */
   batch->start_time = CurrentTime;
   batch->paste_url[0] = '\0';
   if (client_tags && *client_tags)
@@ -4360,21 +4374,23 @@ int ms_multiline(struct Client* cptr, struct Client* sptr, int parc, char* parv[
        * Refused, the batch goes nowhere from here -- not relayed on (the
        * route is emptied before the start line goes out), not delivered,
        * stored or pushed -- and the sender is answered as a single line's
-       * is -- the device that sent it, not its primary.  The S2S batch
-       * carries no NOTICE bit, so it is answered as a PRIVMSG.  An older origin's batch and a desync are what this
+       * is -- the device that sent it, not its primary; a NOTICE is not
+       * answered.  An older origin's batch and a desync are what this
        * catches: an origin that checks refuses first. */
       {
         struct Channel *chptr = FindChannel(target);
         struct Client *face = (IsBouncerAlias(sptr) && cli_alias_primary(sptr))
                               ? cli_alias_primary(sptr) : sptr;
 
-        if (chptr && !server_relay_channel_allowed(face, chptr, 0)) {
+        if (chptr && !server_relay_channel_allowed(face, chptr,
+                                                   batch->is_notice)) {
           batch->refused = 1;
           batch->route_count = 0;
           /* The client that sent the batch -- a device, back along the
            * link it came from, not its primary, which never sent it (as
            * server_relay_channel_message answers). */
-          send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
+          if (!batch->is_notice)
+            send_reply(sptr, ERR_CANNOTSENDTOCHAN, chptr->chname);
         }
       }
     }
