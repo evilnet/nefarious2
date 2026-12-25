@@ -2337,6 +2337,51 @@ static void a_resume_says_the_count_once(void **state)
   assert_true(line_at(cc) > line_at("v3 BS A xavier "));
 }
 
+/** A device that leaves goes from every record of its account that lists
+ * it, not from the first alone: its numeric can be another client's next. */
+static void a_leaving_device_goes_from_every_record(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *other = unnamed_record();
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("dave", 5, "xavier");
+
+  (void)state;
+  make_device(s, phone, dave);
+  session_roster_add(other, numeric_of(phone), NULL, 0);
+
+  bounce_alias_untrack(phone);
+
+  assert_int_equal(s->hs_alias_count, 0);
+  assert_int_equal(other->hs_alias_count, 0);
+}
+
+/** An entry left by an earlier client of a slot does not name the one that
+ * has it now: the end of the session does not exit it. */
+static void an_end_spares_the_next_client_of_a_slot(void **state)
+{
+  struct Client *dave = local_user("dave", 4, "xavier");
+  struct BouncerSession *s = session_of(dave);
+  struct Client *phone = local_user("dave", 5, "xavier");
+  unsigned int mask = cli_serv(&me)->nn_mask;
+  char earlier[8];
+
+  (void)state;
+  cli_serv(&me)->nn_mask = 4095;   /* the last two of three characters */
+  make_device(s, phone, dave);
+  ircd_strncpy(earlier, numeric_of(phone), sizeof(earlier));
+  earlier[2] = earlier[2] == 'A' ? 'B' : 'A';
+  assert_ptr_equal(findNUser(earlier), phone);
+  session_roster_add(s, earlier, NULL, 0);
+
+  bounce_alias_untrack(phone);
+  assert_int_equal(s->hs_alias_count, 1);
+  bounce_kill_session(s, "ended");
+  cli_serv(&me)->nn_mask = mask;
+
+  assert_int_equal(nexits, 0);
+}
+
 /** What BOUNCER INFO shows for an attached session is the hold it would
  * get if its primary dropped now: the time attached so far counts (an
  * hour per full day), not only the stretches a hold has closed.  And the
@@ -7201,6 +7246,8 @@ int main(void)
     T(the_connection_count_stops_at_its_ceiling),
     T(a_registering_attach_says_the_count_with_its_bs_a),
     T(a_resume_says_the_count_once),
+    T(a_leaving_device_goes_from_every_record),
+    T(an_end_spares_the_next_client_of_a_slot),
     T(the_hold_shown_counts_the_time_attached_so_far),
     T(a_copy_shows_the_active_time_it_was_told),
     T(a_copy_shows_the_stretch_the_primarys_server_stated),

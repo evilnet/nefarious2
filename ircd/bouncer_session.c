@@ -2642,6 +2642,18 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
   return ghost;
 }
 
+/** Whether roster entry @a ba names @a c.  The whole numeric is compared: a
+ * lookup by numeric (findNUser()) keeps the part that finds the slot, and
+ * answers with @a c for one that an earlier client had. */
+static int roster_entry_names(const struct BounceAlias *ba, struct Client *c)
+{
+  char numeric[6];
+
+  ircd_snprintf(0, numeric, sizeof(numeric), "%s%s",
+                cli_yxx(cli_user(c)->server), cli_yxx(c));
+  return 0 == strcmp(ba->ba_numeric, numeric);
+}
+
 /** Drop every entry of @a s's alias roster that names @a c.
  *
  * A roster that shrank is persisted again (a record we hold; the store
@@ -2650,17 +2662,17 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
  * unless @a c stays a member of @a s as its primary (@a into_slot): then
  * the session's members are the same connections, and nothing changed.
  *
- * @return 1 if an entry was dropped, else 0. */
-static int session_roster_drop(struct BouncerSession *s, struct Client *c,
-                               int into_slot)
+ * An entry of an earlier client in the slot stays (roster_entry_names()). */
+static void session_roster_drop(struct BouncerSession *s, struct Client *c,
+                                int into_slot)
 {
   int k;
   int dropped = 0;
 
-  if (!s || !c)
-    return 0;
+  if (!s || !c || !cli_user(c))
+    return;
   for (k = 0; k < s->hs_alias_count; ) {
-    if (findNUser(s->hs_aliases[k].ba_numeric) == c) {
+    if (roster_entry_names(&s->hs_aliases[k], c)) {
       if (k < s->hs_alias_count - 1)
         memmove(&s->hs_aliases[k], &s->hs_aliases[k + 1],
                 (s->hs_alias_count - 1 - k) * sizeof(struct BounceAlias));
@@ -2675,7 +2687,6 @@ static int session_roster_drop(struct BouncerSession *s, struct Client *c,
     if (!into_slot)
       bounce_recompute_session_away(s);
   }
-  return dropped;
 }
 
 /** Drop @a c from the alias roster of every session of its account (see
@@ -2718,11 +2729,10 @@ static time_t session_roster_clock(struct Client *c)
 /** Take @a c off every roster before an end of @a s that must not exit
  * it -- the connection being handled, left to its command or the orphan
  * sweep, or a device its caller exits: every record of its account, and
- * @a s itself (the record the end walks).  bounce_alias_untrack() stops
- * at the first record that lists the client; a device on two records of
- * one primary (split-brain residue) stayed on the other, and if that was
- * @a s, bounce_kill_session(s) exited it -- freed mid-command, or exited
- * a second time by its caller (review I-3, 2026-11-06). */
+ * @a s itself (the record the end walks).  Left on one of them (a device
+ * on two records of one primary, split-brain residue), it was exited by
+ * bounce_kill_session(s) -- freed mid-command, or exited a second time by
+ * its caller (review I-3, 2026-11-06). */
 static void session_roster_leave(struct BouncerSession *s, struct Client *c)
 {
   session_roster_drop_account(c, NULL);
@@ -3970,6 +3980,10 @@ static void bounce_end_session(struct BouncerSession *session,
   if (session->hs_alias_count > 0) {
     for (i = session->hs_alias_count - 1; i >= 0; i--) {
       struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
+      /* Not a client that only has the slot of the one the entry names: it
+       * can be the one whose command this is, off the roster already. */
+      if (alias && !roster_entry_names(&session->hs_aliases[i], alias))
+        continue;
       /* Only aliases, and never the primary: the caller exits it, and a
        * roster entry naming it would exit it twice. */
       if (alias && alias != session->hs_client && IsBouncerAlias(alias)
@@ -18876,54 +18890,17 @@ forward:
 /* BX X: Destroy alias                                               */
 /* ---------------------------------------------------------------- */
 
-/** Remove an alias from the session replica's hs_aliases[] array.
- * Walks all sessions for the primary's account to find the matching entry.
- */
+/** A device leaves: take it off the alias roster of every record of its
+ * account (a split can leave it on two), while its numeric still names it. */
 void bounce_alias_untrack(struct Client *alias)
 {
-  struct AccountSessions *as;
-  struct BouncerSession *session;
-  char full_numeric[6];
-  int i;
-
   /* Free any buffered BX M batches addressed to this alias.  Without
    * this, mid-batch alias destruction (alias quits between BX M+ and
    * BX M-) leaves the slot pinned until the next link-drop sweep or
    * MAXCONNECTIONS pressure. */
   s2s_bxm_cleanup_alias(alias);
 
-  /* Use alias's own account — avoids use-after-free on cli_alias_primary
-   * when the primary has already been freed (SQUIT ordering). */
-  if (!IsAccount(alias))
-    return;
-
-  as = bounce_find_by_account(cli_user(alias)->account);
-  if (!as)
-    return;
-
-  /* Reconstruct full YYXXX numeric: cli_yxx(server)=YY + cli_yxx(alias)=XXX */
-  ircd_snprintf(0, full_numeric, sizeof(full_numeric), "%s%s",
-                cli_yxx(cli_user(alias)->server), cli_yxx(alias));
-
-  for (session = as->as_sessions; session; session = session->hs_anext) {
-    for (i = 0; i < session->hs_alias_count; i++) {
-      if (0 == strcmp(session->hs_aliases[i].ba_numeric, full_numeric)) {
-        /* Shift remaining entries down */
-        if (i < session->hs_alias_count - 1)
-          memmove(&session->hs_aliases[i], &session->hs_aliases[i + 1],
-                  (session->hs_alias_count - 1 - i) * sizeof(struct BounceAlias));
-        session->hs_alias_count--;
-        /* Persist the updated (shrunk) roster.  Alias is no longer
-         * tracked; on next restart the session won't expect it. */
-        bounce_db_put(session);
-        /* Membership shrunk — re-aggregate effective away. A present
-         * alias departing may flip the session back to away (if all
-         * remaining connections are away). */
-        bounce_recompute_session_away(session);
-        return;
-      }
-    }
-  }
+  session_roster_drop_account(alias, NULL);
 }
 
 /** Handle BX X (Destroy Alias).
@@ -20261,7 +20238,7 @@ void s2s_bxm_cleanup_link(struct Client *link)
  * (alias quits between BX M+ and BX M-) so the buffered slot doesn't
  * sit until the next link-drop sweep or MAXCONNECTIONS pressure.  The
  * batch's alias_numeric is the full YYXXX form built from the alias's
- * server and own numerics — same construction bounce_alias_untrack uses
+ * server and own numerics — same construction session_roster_drop() uses
  * to look up the session entry.
  */
 static void s2s_bxm_cleanup_alias(struct Client *alias)
