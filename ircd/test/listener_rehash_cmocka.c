@@ -18,7 +18,6 @@
 #include <setjmp.h>
 #include <stdint.h>
 #include <cmocka.h>
-#include <arpa/inet.h>
 
 #include "../listener.c"
 
@@ -72,18 +71,16 @@ int feature_int(enum Feature feat) { (void)feat; return 0; }
 /* listener.c asks this once a configuration check opens no listener
  * (#238); harmless before that. */
 int conf_is_check_only(void) { return 0; }
-int ipmask_check(const struct irc_in_addr *a, const struct irc_in_addr *m, unsigned char b)
-{ (void)a; (void)m; (void)b; return 1; }
-int ipmask_parse(const char *in, struct irc_in_addr *mask, unsigned char *bits)
-{
-  memset(mask, 0, sizeof(*mask));
-  mask->in6_16[5] = 65535;
-  if (bits)
-    *bits = 0;
-  return inet_pton(AF_INET, in, &mask->in6_16[6]);
-}
 int ircd_snprintf(struct Client *dest, char *buf, size_t len, const char *fmt, ...)
-{ (void)dest; (void)fmt; if (len) buf[0] = '\0'; return 0; }
+{
+  va_list vl;
+  int n;
+  (void)dest;
+  va_start(vl, fmt);
+  n = vsnprintf(buf, len, fmt, vl);
+  va_end(vl);
+  return n;
+}
 void log_write(enum LogSys s, enum LogLevel l, unsigned int f, const char *fmt, ...)
 { (void)s; (void)l; (void)f; (void)fmt; }
 void sendto_opmask_butone(struct Client *one, unsigned int mask, const char *pattern, ...)
@@ -158,34 +155,6 @@ static void unbindable_rehash_with_client_keeps_listener(void **state)
   assert_null(ListenerPollList);
 }
 
-/* The same with no client: close_listeners() closes it. */
-static void unbindable_rehash_without_client_closes_it(void **state)
-{
-  struct ListenerFlags v6 = fam(0, 1);
-  struct Listener *l;
-  (void)state;
-
-  l = open_v4(16679);
-  mark_listeners_closing();
-  add_listener(16679, "*", NULL, &v6);
-  assert_int_equal(watched_freed, 0);
-  assert_true(linked(l));
-
-  close_listeners();
-  assert_int_equal(watched_freed, 1);
-  assert_null(ListenerPollList);
-}
-
-/* A new Port that cannot be bound is freed at once and never linked. */
-static void unbindable_new_port_is_not_linked(void **state)
-{
-  struct ListenerFlags v6 = fam(0, 1);
-  (void)state;
-
-  add_listener(16680, "*", NULL, &v6);
-  assert_null(ListenerPollList);
-}
-
 /* A port moves from every address to one, or back, while a client is on
  * it: the old listener's socket goes before the new one opens. */
 static void a_moved_port_is_free_for_its_new_listener(void **state)
@@ -252,15 +221,43 @@ static void a_listener_kept_for_its_clients_has_no_sockets(void **state)
   release_listener(old);
 }
 
+/* The same with no client: close_listeners() closes it. */
+static void unbindable_rehash_without_client_closes_it(void **state)
+{
+  struct ListenerFlags v6 = fam(0, 1);
+  struct Listener *l;
+  (void)state;
+
+  l = open_v4(16679);
+  mark_listeners_closing();
+  add_listener(16679, "*", NULL, &v6);
+  assert_int_equal(watched_freed, 0);
+  assert_true(linked(l));
+
+  close_listeners();
+  assert_int_equal(watched_freed, 1);
+  assert_null(ListenerPollList);
+}
+
+/* A new Port that cannot be bound is freed at once and never linked. */
+static void unbindable_new_port_is_not_linked(void **state)
+{
+  struct ListenerFlags v6 = fam(0, 1);
+  (void)state;
+
+  add_listener(16680, "*", NULL, &v6);
+  assert_null(ListenerPollList);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(unbindable_rehash_with_client_keeps_listener, setup),
-    cmocka_unit_test_setup(unbindable_rehash_without_client_closes_it, setup),
-    cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
     cmocka_unit_test_setup(a_moved_port_is_free_for_its_new_listener, setup),
     cmocka_unit_test_setup(a_port_that_is_not_in_the_way_stays_open, setup),
     cmocka_unit_test_setup(a_listener_kept_for_its_clients_has_no_sockets, setup),
+    cmocka_unit_test_setup(unbindable_rehash_without_client_closes_it, setup),
+    cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
