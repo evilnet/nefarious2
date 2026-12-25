@@ -1521,20 +1521,32 @@ static void a_device_attach_takes_a_channel_its_primary_is_hidden_in(void **stat
   struct BouncerSession *s = copy_of_daves_session(&dave, "");
   struct Client *phone = local_user("phone", 5, "xavier");
   static struct Channel chan;
-  static struct Membership hidden;
+  static struct Membership hidden, added;
+  const char *at;
+  int i, named = 0;
 
   strcpy(chan.chname, "#d");
   hidden.user = dave;
   hidden.channel = &chan;
   hidden.status = CHFL_DELAYED;
   cli_user(dave)->channel = &hidden;
+  /* What the stubbed add_user_to_channel() would file. */
+  added.user = phone;
+  added.channel = &chan;
+  added.status = CHFL_ALIAS;
+  cli_user(phone)->channel = &added;
   session_stubs_allow = 1;
   stub_channels_given = 0;
 
   assert_int_equal(bounce_setup_local_alias(phone, s), 0);
 
   assert_int_equal(stub_channels_given, 1);
-  cli_user(dave)->channel = NULL;
+  /* Named once in all, on whichever line. */
+  for (i = 0; i < nlines; i++)
+    for (at = lines[i]; (at = strstr(at, "#d")); at++)
+      named++;
+  assert_int_equal(named, 1);
+  cli_user(dave)->channel = cli_user(phone)->channel = NULL;
 }
 
 /** An oper whose session began with a services login (no Keycloak id); a
