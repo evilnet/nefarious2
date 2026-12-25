@@ -118,6 +118,7 @@ CMOCKA_TESTPROGS = \
 	sasl_mechs_cmocka \
 	feature_sasl_notify_cmocka \
 	markread_wire_cmocka \
+	markread_error_log_cmocka \
 	markread_join_cmocka \
 	sasl_turn_cmocka \
 	cap_offer_cmocka \
@@ -293,6 +294,7 @@ DEP_SRC = \
 	sasl_mechs_cmocka.c \
 	feature_sasl_notify_cmocka.c \
 	markread_wire_cmocka.c \
+	markread_error_log_cmocka.c \
 	markread_join_cmocka.c \
 	sasl_turn_cmocka.c \
 	cap_offer_cmocka.c \
@@ -830,12 +832,20 @@ CHATHISTORY_REF_CMOCKA_OBJS = chathistory_ref_cmocka.o test_stub.o \
 	../chathistory_ref.o ../ircd_string.o
 chathistory_ref_cmocka: $(CHATHISTORY_REF_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CHATHISTORY_REF_CMOCKA_OBJS) $(CMOCKA_LIBS)
+# markread_error_log tests - a server's read marker the store fails to
+# take: the REAL m_markread.o, what is underneath it stubbed in the test
+MARKREAD_ERROR_LOG_CMOCKA_OBJS = markread_error_log_cmocka.o ../m_markread.o \
+	../metadata_lww.o \
+	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
+markread_error_log_cmocka: $(MARKREAD_ERROR_LOG_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(MARKREAD_ERROR_LOG_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # markread_join tests - the MARKREAD of a JOIN goes out as one of its
 # replies (send_reply_line(): tagged like the TOPIC and NAMES around it):
 # the REAL m_markread.o with the marker store and the send layer stubbed
 # in the test.  Defines its own
 # log_write()/me, so test_stub.o is not linked.
 MARKREAD_JOIN_CMOCKA_OBJS = markread_join_cmocka.o ../m_markread.o \
+	../metadata_lww.o \
 	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
 markread_join_cmocka: $(MARKREAD_JOIN_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(MARKREAD_JOIN_CMOCKA_OBJS) $(CMOCKA_LIBS)

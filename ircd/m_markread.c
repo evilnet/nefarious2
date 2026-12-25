@@ -44,6 +44,7 @@
 #include "hash.h"
 #include "history.h"
 #include "metadata.h"
+#include "metadata_lww.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
 #include "ircd_chattr.h"
@@ -65,6 +66,10 @@
 
 /** Maximum timestamp length */
 #define MARKREAD_TS_LEN 32
+
+/** Least time (seconds) between two logged lines about markers the store
+ * failed to take; the ones between are counted. */
+#define MARKREAD_ERROR_LOG_INTERVAL 60
 
 /* ---------------------------------------------------------------- */
 /* Session-anchored (ephemeral) read-marker store                    */
@@ -585,10 +590,17 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   } else if (rc < 0) {
     /* Storage error: nothing applied here, but still relay so the rest
      * of the network is not held back by this server's own fault, and
-     * log it (mirrors mdsync_limit_notice's "relayed, not applied"). */
-    log_write(LS_SYSTEM, L_WARNING, 0,
-              "ms_markread: storage error for %s/%s from %C - relayed, "
-              "not applied here", account, target, cptr);
+     * log it (mirrors mdsync_limit_notice's "relayed, not applied").  A
+     * store that fails fails for every marker: a line a minute. */
+    static struct md_log_throttle error_log;
+    unsigned int held;
+
+    if (md_log_due(&error_log, CurrentTime, MARKREAD_ERROR_LOG_INTERVAL,
+                   &held))
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "ms_markread: storage error for %s/%s from %C - relayed, "
+                "not applied here (%u more since the last such line)",
+                account, target, cptr, held);
     sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
                           account, target, timestamp);
   }
