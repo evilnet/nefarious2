@@ -2642,6 +2642,18 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
   return ghost;
 }
 
+/** Whether roster entry @a ba names @a c.  The whole numeric is compared: a
+ * lookup by numeric (findNUser()) keeps the part that finds the slot, and
+ * answers with @a c for one that an earlier client had. */
+static int roster_entry_names(const struct BounceAlias *ba, struct Client *c)
+{
+  char numeric[6];
+
+  ircd_snprintf(0, numeric, sizeof(numeric), "%s%s",
+                cli_yxx(cli_user(c)->server), cli_yxx(c));
+  return 0 == strcmp(ba->ba_numeric, numeric);
+}
+
 /** Drop every entry of @a s's alias roster that names @a c.
  *
  * A roster that shrank is persisted again (a record we hold; the store
@@ -2650,22 +2662,17 @@ int bounce_account_renamed(struct Client *c, const char *old_account)
  * unless @a c stays a member of @a s as its primary (@a into_slot): then
  * the session's members are the same connections, and nothing changed.
  *
- * The whole numeric is compared: a lookup by numeric (findNUser()) keeps
- * the part that finds the slot, and answers with @a c for one that an
- * earlier client had. */
+ * An entry of an earlier client in the slot stays (roster_entry_names()). */
 static void session_roster_drop(struct BouncerSession *s, struct Client *c,
                                 int into_slot)
 {
-  char numeric[6];
   int k;
   int dropped = 0;
 
   if (!s || !c || !cli_user(c))
     return;
-  ircd_snprintf(0, numeric, sizeof(numeric), "%s%s",
-                cli_yxx(cli_user(c)->server), cli_yxx(c));
   for (k = 0; k < s->hs_alias_count; ) {
-    if (0 == strcmp(s->hs_aliases[k].ba_numeric, numeric)) {
+    if (roster_entry_names(&s->hs_aliases[k], c)) {
       if (k < s->hs_alias_count - 1)
         memmove(&s->hs_aliases[k], &s->hs_aliases[k + 1],
                 (s->hs_alias_count - 1 - k) * sizeof(struct BounceAlias));
@@ -3974,8 +3981,11 @@ static void bounce_end_session(struct BouncerSession *session,
     for (i = session->hs_alias_count - 1; i >= 0; i--) {
       struct Client *alias = findNUser(session->hs_aliases[i].ba_numeric);
       /* Only aliases, and never the primary: the caller exits it, and a
-       * roster entry naming it would exit it twice. */
+       * roster entry naming it would exit it twice.  Nor a client that
+       * only has the slot of the one the entry names: it can be the one
+       * whose command this is, off the roster already. */
       if (alias && alias != session->hs_client && IsBouncerAlias(alias)
+          && roster_entry_names(&session->hs_aliases[i], alias)
           && bounce_session_end_exits(how, session_alias_is_own(session, alias)))
         exit_client(alias, alias, &me,
                     comment && *comment ? (char *)comment : "Session killed");
