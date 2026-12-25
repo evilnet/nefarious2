@@ -93,6 +93,7 @@
 #include "history.h"
 #include "ircd_events.h"
 #include "metadata.h"
+#include "metadata_lww.h"
 #include "s_stats.h"
 
 #ifdef HAVE_JANSSON
@@ -1537,10 +1538,18 @@ static const char *webpush_wire_keyid(int parc, char *parv[])
   return "";
 }
 
+/** Least time (seconds) between two logged lines about peers'
+ * subscriptions dropped for their endpoint; the ones between are
+ * counted. */
+#define WEBPUSH_REFUSED_LOG_INTERVAL 60
+
 /** Store a subscription received from a peer: a registration as it
  * happens (@a live, WP R) or a row of a peer's burst (WP B).  The record
  * keeps the newer of the arming times we hold and the one the peer sent,
  * so a burst never re-arms a record.
+ *
+ * The endpoint must be one REGISTER takes (is_valid_endpoint()): this
+ * server is the one that would connect to it.
  *
  * A row that says no arming time (@a armed 0 or less):
  *  - live, it is a registration happening now, and its time is the time
@@ -1583,6 +1592,20 @@ static int webpush_store_receive(const char *account, const char *endpoint,
     log_write(LS_SYSTEM, L_WARNING, 0,
               "WEBPUSH: dropped a peer's subscription for %s: a field is empty "
               "or holds '|', a space or a control character", account);
+    return 0;
+  }
+  /* Its burst can bring many, from a server that took what this one does
+   * not: a line a minute. */
+  if (!is_valid_endpoint(endpoint)) {
+    static struct md_log_throttle refused_log;
+    unsigned int held;
+
+    if (md_log_due(&refused_log, CurrentTime, WEBPUSH_REFUSED_LOG_INTERVAL,
+                   &held))
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "WEBPUSH: dropped a peer's subscription for %s: its endpoint "
+                "is too long or not a public https URL (%u more dropped "
+                "since the last such line)", account, held);
     return 0;
   }
   /* An arming time in the future (a record armed then would outlive the

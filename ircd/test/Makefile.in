@@ -245,6 +245,7 @@ DEP_SRC = \
 	webpush_list_cmocka.c \
 	webpush_store_cmocka.c \
 	webpush_handlers_cmocka.c \
+	webpush_send_cmocka.c \
 	webpush_keyring_cmocka.c \
 	webpush_attention_cmocka.c \
 	bouncer_converge_cmocka.c \
@@ -2024,9 +2025,18 @@ webpush_handlers_cmocka.o: ${srcdir}/webpush_handlers_cmocka.c ../m_webpush.c
 WEBPUSH_HANDLERS_CMOCKA_OBJS = webpush_handlers_cmocka.o ../webpush_store.o \
 	../webpush_list.o ../webpush_expiry.o ../webpush_keyring.o \
 	../webpush_endpoint.o ../db_casefold.o ../ircd_snprintf.o \
-	../ircd_string.o fake_db.o
+	../ircd_string.o ../metadata_lww.o fake_db.o
 webpush_handlers_cmocka: $(WEBPUSH_HANDLERS_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=db_env_open $(WEBPUSH_HANDLERS_CMOCKA_OBJS) $(CMOCKA_LIBS) $(SSL_LIBS)
+
+# webpush_send tests - what a delivery hands the HTTP client: the real
+# webpush.o, its kc_http_request() stubbed in the test.  The link wraps
+# curl_slist_append (counts, and can fail) and curl_slist_free_all
+# (counts).  In @KC_CMOCKA_TESTPROGS@: without Keycloak nothing is sent.
+WEBPUSH_SEND_CMOCKA_OBJS = webpush_send_cmocka.o ../webpush.o \
+	../webpush_endpoint.o ../webpush_keyring.o
+webpush_send_cmocka: $(WEBPUSH_SEND_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=curl_slist_append -Wl,--wrap=curl_slist_free_all $(WEBPUSH_SEND_CMOCKA_OBJS) $(CMOCKA_LIBS) $(CURL_LIBS) $(SSL_LIBS)
 
 # webpush_keyring tests - the module is pure (no log_write, no ircd deps)
 webpush_keyring_test.o: ../webpush_keyring.c ../../include/webpush_keyring.h

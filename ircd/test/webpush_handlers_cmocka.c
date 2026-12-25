@@ -1058,6 +1058,52 @@ static void a_peers_record_with_a_separator_is_dropped(void **state)
   assert_int_equal(nwarnings, 1);
 }
 
+/** A peer's endpoint has to be one REGISTER takes: a public https URL
+ * that is not too long.  Any other is not stored, by a registration or a
+ * burst, and is relayed as before; a peer that sends many gets one log
+ * line a minute. */
+static void a_peers_endpoint_is_checked_like_a_clients(void **state)
+{
+  static const char *const bad[] = {
+    "http://push.example/one", "https://127.0.0.1/one",
+  };
+  char line[1024], ep[WEBPUSH_MAX_ENDPOINT + 1];
+  unsigned int i, n = 0;
+  (void)state;
+
+  CurrentTime += 3600;      /* past any line an earlier case logged */
+  for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+    snprintf(line, sizeof(line), "R alice %s PPPP AAAA 1799999000 " KEYID, bad[i]);
+    wp(peer1, line);
+    n += nwarnings;
+    assert_false(holds("alice", bad[i]));
+    assert_int_equal(sent_count_to(peer2), 1);
+    line[0] = 'B';
+    wp(peer1, line);
+    n += nwarnings;
+    assert_false(holds("alice", bad[i]));
+    assert_int_equal(sent_count_to(peer2), 1);
+  }
+  assert_int_equal(n, 1);
+
+  CurrentTime += 60;
+  wp(peer1, "R alice https://127.0.0.1/one PPPP AAAA 1799999000 " KEYID);
+  assert_int_equal(nwarnings, 1);
+
+  /* WEBPUSH_MAX_ENDPOINT with its NUL: one byte shorter is taken. */
+  memset(ep, 'x', sizeof(ep));
+  memcpy(ep, "https://push.example/", 21);
+  ep[WEBPUSH_MAX_ENDPOINT] = '\0';
+  snprintf(line, sizeof(line), "R alice %s PPPP AAAA 1799999000 " KEYID, ep);
+  wp(peer1, line);
+  assert_false(holds("alice", ep));
+  ep[WEBPUSH_MAX_ENDPOINT - 1] = '\0';
+  snprintf(line, sizeof(line), "R alice %s PPPP AAAA 1799999000 " KEYID, ep);
+  wp(peer1, line);
+  assert_true(holds("alice", ep));
+  CurrentTime -= 3660;
+}
+
 /** A peer's arming time more than a day ahead of this server's clock is
  * taken as now.  A live registration (WP R) that says none is happening
  * now: its time is the time it arrives, and it is relayed as it came.  A
@@ -1861,6 +1907,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(every_line_is_part_of_the_answer, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_registration_is_stored_and_relayed, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_record_with_a_separator_is_dropped, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_peers_endpoint_is_checked_like_a_clients, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_arming_time_is_bounded, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_copy_never_re_arms_backwards, setup, teardown),
     cmocka_unit_test_setup_teardown(a_peers_removal_is_applied_and_relayed, setup, teardown),
