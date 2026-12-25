@@ -554,6 +554,22 @@ static void test_host_change_skips_own_devices(void **state)
   m_src.next_member = NULL;
 }
 
+/** WALLUSERS and its kind reach registered users only: a login the server
+ * still holds back has its class's modes (+w) already, and no 001. */
+static void test_wallusers_waits_for_registration(void **state)
+{
+  static struct Server me_serv;
+  (void)state;
+  cli_serv(&me) = &me_serv;
+  cli_user(&src)->server = &me;
+  SetFlag(&rcpt, FLAG_WALLOP);
+  SetFlag(&dev1, FLAG_WALLOP);
+  cli_status(&dev1) = STAT_UNKNOWN_USER;
+  sendwallto_group_butone(&src, WALL_WALLUSERS, 0, "%s", "hi");
+  assert_int_equal(count_to(&rcpt), 1);
+  assert_int_equal(count_to(&dev1), 0);
+}
+
 /* away_notify_common()'s star (m_away.c): a first send for draft/pre-away
  * clients with ":*", a second for the rest with the text.  The sender's
  * own copy -- a session primary of ours told of an away decided
@@ -581,22 +597,6 @@ static void test_away_star_sender_copy(void **state)
   }
 }
 
-/** WALLUSERS and its kind reach registered users only: a login the server
- * still holds back has its class's modes (+w) already, and no 001. */
-static void test_wallusers_waits_for_registration(void **state)
-{
-  static struct Server me_serv;
-  (void)state;
-  cli_serv(&me) = &me_serv;
-  cli_user(&src)->server = &me;
-  SetFlag(&rcpt, FLAG_WALLOP);
-  SetFlag(&dev1, FLAG_WALLOP);
-  cli_status(&dev1) = STAT_UNKNOWN_USER;
-  sendwallto_group_butone(&src, WALL_WALLUSERS, 0, "%s", "hi");
-  assert_int_equal(count_to(&rcpt), 1);
-  assert_int_equal(count_to(&dev1), 0);
-}
-
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -606,8 +606,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(test_host_change_skips_own_devices, setup, teardown),
     cmocka_unit_test_setup_teardown(test_session_form_no_channel, setup, teardown),
     cmocka_unit_test_setup_teardown(test_session_form_devices, setup, teardown),
-    cmocka_unit_test_setup_teardown(test_away_star_sender_copy, setup, teardown),
     cmocka_unit_test_setup_teardown(test_wallusers_waits_for_registration, setup, teardown),
+    cmocka_unit_test_setup_teardown(test_away_star_sender_copy, setup, teardown),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
