@@ -2320,6 +2320,23 @@ static void a_registering_attach_says_the_count_with_its_bs_a(void **state)
   assert_true(line_at(cc) > line_at("v3 BS A xavier "));
 }
 
+/** A resume by a client that is on the network already says the count
+ * once, behind its BS A. */
+static void a_resume_says_the_count_once(void **state)
+{
+  struct BouncerSession *s = unnamed_record();
+  struct Client *dave = local_user("dave", 4, "xavier");
+  char cc[64];
+
+  s->hs_connect_count = 1;                      /* the one that made it */
+  nlines = 0;
+  assert_int_equal(bounce_attach(s, dave, 1), 0);
+  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=2", numeric_of(dave));
+  assert_int_equal(lines_with(":cc="), 1);
+  assert_int_equal(line_count(cc), 1);
+  assert_true(line_at(cc) > line_at("v3 BS A xavier "));
+}
+
 /** A device that leaves goes from every record of its account that lists
  * it, not from the first alone: its numeric can be another client's next. */
 static void a_leaving_device_goes_from_every_record(void **state)
@@ -2363,23 +2380,6 @@ static void an_end_spares_the_next_client_of_a_slot(void **state)
   cli_serv(&me)->nn_mask = mask;
 
   assert_int_equal(nexits, 0);
-}
-
-/** A resume by a client that is on the network already says the count
- * once, behind its BS A. */
-static void a_resume_says_the_count_once(void **state)
-{
-  struct BouncerSession *s = unnamed_record();
-  struct Client *dave = local_user("dave", 4, "xavier");
-  char cc[64];
-
-  s->hs_connect_count = 1;                      /* the one that made it */
-  nlines = 0;
-  assert_int_equal(bounce_attach(s, dave, 1), 0);
-  ircd_snprintf(0, cc, sizeof(cc), "v3 BX U %s :cc=2", numeric_of(dave));
-  assert_int_equal(lines_with(":cc="), 1);
-  assert_int_equal(line_count(cc), 1);
-  assert_true(line_at(cc) > line_at("v3 BS A xavier "));
 }
 
 /** What BOUNCER INFO shows for an attached session is the hold it would
@@ -7245,9 +7245,9 @@ int main(void)
     T(a_held_sessions_announcement_says_the_count_after_its_bs_d),
     T(the_connection_count_stops_at_its_ceiling),
     T(a_registering_attach_says_the_count_with_its_bs_a),
+    T(a_resume_says_the_count_once),
     T(a_leaving_device_goes_from_every_record),
     T(an_end_spares_the_next_client_of_a_slot),
-    T(a_resume_says_the_count_once),
     T(the_hold_shown_counts_the_time_attached_so_far),
     T(a_copy_shows_the_active_time_it_was_told),
     T(a_copy_shows_the_stretch_the_primarys_server_stated),
