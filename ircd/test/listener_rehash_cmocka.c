@@ -43,11 +43,17 @@ const char* const SETBUFS_ERROR_MSG = "setbufs";
 const char* const TOS_ERROR_MSG = "tos";
 static int next_fd = 100;
 static int sockets_open;
+static int bound_before = -1;     /* sockets open when one is bound, if >= 0 */
 
 void *DoMalloc(size_t len, const char *type, const char *file, int line)
 { (void)type; (void)file; (void)line; return malloc(len); }
 int os_socket(const struct irc_sockaddr *local, int type, const char *port_name, int family)
-{ (void)local; (void)type; (void)port_name; return family == AF_INET6 ? -1 : next_fd++; }
+{
+  (void)local; (void)type; (void)port_name;
+  if (bound_before >= 0)
+    assert_int_equal(sockets_open, bound_before);
+  return family == AF_INET6 ? -1 : next_fd++;
+}
 int os_set_listen(int fd, int backlog) { (void)fd; (void)backlog; return 1; }
 int os_set_sockbufs(int fd, unsigned int s, unsigned int r) { (void)fd; (void)s; (void)r; return 1; }
 int os_set_tos(int fd, int tos, int family) { (void)fd; (void)tos; (void)family; return 1; }
@@ -65,12 +71,16 @@ int feature_int(enum Feature feat) { (void)feat; return 0; }
 /* listener.c asks this once a configuration check opens no listener
  * (#238); harmless before that. */
 int conf_is_check_only(void) { return 0; }
-int ipmask_check(const struct irc_in_addr *a, const struct irc_in_addr *m, unsigned char b)
-{ (void)a; (void)m; (void)b; return 1; }
-int ipmask_parse(const char *in, struct irc_in_addr *mask, unsigned char *bits)
-{ (void)in; memset(mask, 0, sizeof(*mask)); if (bits) *bits = 0; return 1; }
 int ircd_snprintf(struct Client *dest, char *buf, size_t len, const char *fmt, ...)
-{ (void)dest; (void)fmt; if (len) buf[0] = '\0'; return 0; }
+{
+  va_list vl;
+  int n;
+  (void)dest;
+  va_start(vl, fmt);
+  n = vsnprintf(buf, len, fmt, vl);
+  va_end(vl);
+  return n;
+}
 void log_write(enum LogSys s, enum LogLevel l, unsigned int f, const char *fmt, ...)
 { (void)s; (void)l; (void)f; (void)fmt; }
 void sendto_opmask_butone(struct Client *one, unsigned int mask, const char *pattern, ...)
@@ -145,6 +155,72 @@ static void unbindable_rehash_with_client_keeps_listener(void **state)
   assert_null(ListenerPollList);
 }
 
+/* A port moves from every address to one, or back, while a client is on
+ * it: the old listener's socket goes before the new one opens. */
+static void a_moved_port_is_free_for_its_new_listener(void **state)
+{
+  static const char *const from_to[][2] = { { "*", "127.0.0.1" }, { "127.0.0.1", "*" } };
+  struct ListenerFlags v4 = fam(1, 0);
+  int i;
+
+  for (i = 0; i < 2; i++) {
+    struct Listener *old;
+
+    setup(state);
+    add_listener(16681, from_to[i][0], NULL, &v4);
+    old = ListenerPollList;
+    old->ref_count++;
+
+    mark_listeners_closing();
+    bound_before = 0;                   /* no other socket may be open */
+    add_listener(16681, from_to[i][1], NULL, &v4);
+    bound_before = -1;
+    assert_int_equal(old->fd_v4, -1);
+    assert_ptr_not_equal(ListenerPollList, old);
+    assert_true(ListenerPollList->fd_v4 >= 0);
+    close_listeners();
+    assert_true(linked(old));
+    release_listener(old);
+    assert_int_equal(sockets_open, 1);
+  }
+}
+
+/* One address beside another, and a port a Port block has named again,
+ * stay open. */
+static void a_port_that_is_not_in_the_way_stays_open(void **state)
+{
+  struct ListenerFlags v4 = fam(1, 0);
+
+  add_listener(16682, "127.0.0.1", NULL, &v4);
+  add_listener(16683, "*", NULL, &v4);
+  mark_listeners_closing();
+  add_listener(16682, "127.0.0.2", NULL, &v4);
+  assert_int_equal(sockets_open, 3);
+  add_listener(16683, "*", NULL, &v4);
+  add_listener(16683, "127.0.0.1", NULL, &v4);  /* both: a mistake */
+  assert_int_equal(sockets_open, 4);
+}
+
+/* A port that moves from both families to one address of IPv4, with a
+ * client on it: no socket of the old listener outlives the REHASH. */
+static void a_listener_kept_for_its_clients_has_no_sockets(void **state)
+{
+  struct ListenerFlags v4 = fam(1, 0);
+  struct Listener *old = open_v4(16684);
+
+  old->fd_v6 = 1000;            /* its IPv6 socket (none binds here) */
+  sockets_open++;
+  old->ref_count++;
+
+  mark_listeners_closing();
+  add_listener(16684, "127.0.0.1", NULL, &v4);
+  close_listeners();
+  assert_true(linked(old));
+  assert_int_equal(old->fd_v6, -1);
+  assert_int_equal(sockets_open, 1);
+  release_listener(old);
+}
+
 /* The same with no client: close_listeners() closes it. */
 static void unbindable_rehash_without_client_closes_it(void **state)
 {
@@ -177,6 +253,9 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(unbindable_rehash_with_client_keeps_listener, setup),
+    cmocka_unit_test_setup(a_moved_port_is_free_for_its_new_listener, setup),
+    cmocka_unit_test_setup(a_port_that_is_not_in_the_way_stays_open, setup),
+    cmocka_unit_test_setup(a_listener_kept_for_its_clients_has_no_sockets, setup),
     cmocka_unit_test_setup(unbindable_rehash_without_client_closes_it, setup),
     cmocka_unit_test_setup(unbindable_new_port_is_not_linked, setup),
   };

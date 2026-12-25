@@ -1039,7 +1039,7 @@ portblock: PORT '{' portitems '}' ';' {
     struct SLink *link;
     link = make_link();
     DupString(link->value.cp, "*");
-    link->flags = 0;
+    link->flags = port;                   /* and its address family */
     link->next = hosts;
     hosts = link;
   }
