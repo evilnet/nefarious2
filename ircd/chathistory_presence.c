@@ -687,26 +687,25 @@ static void record_union_close(struct presence_record *r,
   }
 }
 
-void presence_apply_close(const char *anchor, int anchor_is_session,
-                          const char *channel, int64_t start, int64_t end)
+int presence_apply_close(const char *anchor, int anchor_is_session,
+                         const char *channel, int64_t start, int64_t end)
 {
+  struct presence_record stored, before, *r = &stored;
+
   if (!anchor || !*anchor || !channel || !*channel)
-    return;
+    return 0;
 
-  if (anchor_is_session) {
-    struct presence_session_entry *e =
-        session_get_or_create(anchor, channel);
-    record_union_close(&e->record, (int64_t)start, (int64_t)end);
-    return;
-  }
-
-  {
-    struct presence_record r;
-    if (acct_load(anchor, channel, &r) != 0)
-      memset(&r, 0, sizeof(r));
-    record_union_close(&r, (int64_t)start, (int64_t)end);
-    (void)acct_store(anchor, channel, &r);
-  }
+  if (anchor_is_session)
+    r = &session_get_or_create(anchor, channel)->record;
+  else
+    (void)acct_load(anchor, channel, r);   /* none: an empty one */
+  memcpy(&before, r, sizeof(before));
+  record_union_close(r, start, end);
+  if (0 == memcmp(&before, r, sizeof(before)))
+    return 0;
+  if (!anchor_is_session)
+    (void)acct_store(anchor, channel, r);
+  return 1;
 }
 
 /** Broadcast a closed account interval to all servers (PN token).

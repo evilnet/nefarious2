@@ -228,9 +228,12 @@ extern void presence_backfill_now(void);
 extern void presence_burst_sync(struct Client *cptr);
 /** A server is leaving (exit_one_client): drop the sync to it, if any. */
 extern void presence_burst_sync_link_gone(struct Client *link);
-extern void presence_apply_close(const char *anchor, int anchor_is_session,
-                                 const char *channel, int64_t start,
-                                 int64_t end);
+/** Add a closed presence window another server told us of.
+ * @return 0 when the record is unchanged (it had the window, or does not
+ *   take it), else 1 (also when it could not be read or stored). */
+extern int presence_apply_close(const char *anchor, int anchor_is_session,
+                                const char *channel, int64_t start,
+                                int64_t end);
 /** Move @a cptr's open presence from @a old_anchor to @a new_anchor at an
  *  account-state transition: the old anchor's interval closes now, the new
  *  one opens -- at the old interval's start when @a carry (a login, a

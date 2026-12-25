@@ -498,11 +498,12 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
 
 /** ms_presencesync - Handle the S2S-only PN token: a peer replicated a
  * closed strict-presence interval for an account (#6 metadata-layer
- * replication).  Union-merge it into the local record and relay
- * butone (readmarker MR pattern).  Applied regardless of the local
- * FEAT_CHATHISTORY_STRICT_PRESENCE setting -- like readmarkers, the
- * data stays warm for a later enable; storage no-ops if the metadata
- * LMDB is unavailable.
+ * replication).  Union-merge it into the local record and, when that
+ * changed it, relay butone (readmarker MR pattern): a link's burst sends
+ * every window its server has, most of them known here.  Applied
+ * regardless of the local FEAT_CHATHISTORY_STRICT_PRESENCE setting -- like
+ * readmarkers, the data stays warm for a later enable; storage no-ops if
+ * the metadata LMDB is unavailable (every window is then news).
  *
  * Format: PN <account> <channel> <start> <end>   (presence time since
  * 2026-09-02: HLC packed as ms<<16|logical; seconds-era values from
@@ -524,10 +525,9 @@ int ms_presencesync(struct Client *cptr, struct Client *sptr, int parc,
   if (start == 0 || end == 0)
     return 0;
 
-  presence_apply_close(parv[1], /*is_session=*/0, parv[2], start, end);
-
-  sendcmdto_serv_butone_v3(sptr, CMD_PRESENCE, cptr, "%s %s %s %s",
-                           parv[1], parv[2], parv[3], parv[4]);
+  if (presence_apply_close(parv[1], /*is_session=*/0, parv[2], start, end))
+    sendcmdto_serv_butone_v3(sptr, CMD_PRESENCE, cptr, "%s %s %s %s",
+                             parv[1], parv[2], parv[3], parv[4]);
   return 0;
 }
 
