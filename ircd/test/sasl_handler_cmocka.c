@@ -809,6 +809,7 @@ const char *feature_str(enum Feature feat)
   case FEAT_KEYCLOAK_CLIENT_SECRET: return "secret";
   case FEAT_SASL_SERVER: return "*";
   case FEAT_SASL_REAUTH: return reauth_setting;
+  case FEAT_SASL_TRUSTED_AUTHZID: return "gateway";
   default: return "";
   }
 }
@@ -2285,6 +2286,36 @@ static void plain_name_no_account_can_have_is_refused(void **state)
     authenticate(c, data);
     assert_true(has_numeric(fake_of(c), ERR_SASLFAIL));
     assert_string_equal(cli_saslaccount(c), "");
+  }
+}
+
+/** A trusted gateway names the account to log in to.  A name no account can
+ * have is refused; the gateway is not logged in as itself instead.  From
+ * anybody else an authzid is ignored, whatever it holds. */
+static void trusted_authzid_must_be_an_account_name(void **state)
+{
+  static const struct { const char *raw; const char *account; } cases[] = {
+    { "ava|gateway|secret", "ava" },
+    { "ava b|gateway|secret", "" },
+    { "ava b|alice|secret", "alice" },
+  };
+  unsigned int i, j;
+
+  sasl_init_once();
+  kc_mode = KC_INLINE_OK;
+  for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct Client *c = new_client(47 + i, "ava", 1, REG_KEEPS);
+    unsigned char raw[64];
+    char data[300];
+    size_t len = strlen(cases[i].raw);
+
+    for (j = 0; j < len; j++)
+      raw[j] = cases[i].raw[j] == '|' ? 0 : cases[i].raw[j];
+    b64(raw, len, data);
+    assert_int_equal(authenticate(c, "PLAIN"), 0);
+    authenticate(c, data);
+    assert_string_equal(cli_saslaccount(c), cases[i].account);
+    assert_int_equal(has_numeric(fake_of(c), ERR_SASLFAIL), !cases[i].account[0]);
   }
 }
 
@@ -6984,6 +7015,7 @@ int main(void)
     cmocka_unit_test_setup(inline_introspection_registers_from_the_event_loop, setup),
     cmocka_unit_test_setup(a_keycloak_name_too_long_is_refused, setup),
     cmocka_unit_test_setup(plain_name_no_account_can_have_is_refused, setup),
+    cmocka_unit_test_setup(trusted_authzid_must_be_an_account_name, setup),
     cmocka_unit_test_setup(another_clients_answer_inside_the_call, setup),
     cmocka_unit_test_setup(register_reaps_pending_sasl_answer, setup),
     cmocka_unit_test_setup(authenticate_reaps_pending_register_answer, setup),

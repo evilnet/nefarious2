@@ -76,8 +76,7 @@ static const char *sasl_resolve_login_identity(struct SASLSession *session,
 {
   if (session->authzid[0]
       && 0 != ircd_strcmp(session->authzid, verified_id)
-      && csv_contains_token(feature_str(FEAT_SASL_TRUSTED_AUTHZID), verified_id)
-      && webhook_name_is_listable(session->authzid))
+      && csv_contains_token(feature_str(FEAT_SASL_TRUSTED_AUTHZID), verified_id))
     return session->authzid;
   return verified_id;
 }
@@ -1930,6 +1929,10 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
               "trusted; client %C)",
               authcid_str, authzid_str, sptr);
   }
+  if (!sasl_account_fits(sptr, sasl_resolve_login_identity(session, authcid_str))) {
+    sasl_fail_reply(sptr, ": authzid is not an account name");
+    return -1;
+  }
 
   /* The client's address: Keycloak's brute-force detector counts failures
    * by it, and the negative cache is kept per address. */
@@ -2742,7 +2745,8 @@ static int sasl_scram_client_first(struct Client *sptr,
     }
     memcpy(username, n_field + 2, ulen);
     username[ulen] = '\0';
-    if (!webhook_name_is_listable(username)) {
+    if (!webhook_name_is_listable(username)
+        || !sasl_account_fits(sptr, sasl_resolve_login_identity(session, username))) {
       sasl_fail_reply(sptr, ": invalid SCRAM username");
       return -1;
     }
