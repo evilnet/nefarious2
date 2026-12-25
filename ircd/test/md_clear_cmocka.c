@@ -16,6 +16,7 @@
  *    server kept it or not: with no store, and when the store refused
  *    it, a stamp is still all a floor is.  A CLEAR that raised nothing
  *    (a floor as high is already in force) sends none.
+ *  - The channel key history.quota is a chanop's to write, not a halfop's.
  *  - The channel key history.limit is an oper's to write, as by HISTORY
  *    SET LIMIT: a chanop's SET of it is refused, and a chanop's CLEAR
  *    leaves it and, not clearing the whole channel, raises no floor.
@@ -215,11 +216,12 @@ struct MetadataEntry *metadata_list_channel(struct Channel *chptr)
   return chptr->metadata;
 }
 
+static int halfop_only;   /* the user is a halfop, not a chanop */
 int metadata_channel_writable(struct Client *writer, struct Channel *chptr,
                               int private_key)
 {
-  (void)writer; (void)chptr; (void)private_key;
-  return 1;
+  (void)writer; (void)chptr;
+  return !(private_key && halfop_only);
 }
 
 int metadata_key_is_server_managed(const char *key)
@@ -345,6 +347,7 @@ static int setup(void **state)
 {
   (void)state;
   nevents = 0;
+  halfop_only = 0;
   hlc_minted = 0;
   floors_read = 0;
   have_store = 1;
@@ -526,6 +529,22 @@ static void set(const char *key, int allowed)
   }
 }
 
+/* HISTORY SET QUOTA is a chanop's, so a halfop writes the key no other way. */
+static void the_history_quota_is_not_a_halfops(void **state)
+{
+  (void)state;
+  halfop_only = 1;
+  set("topic.note", 1);
+  set("history.quota", 0);
+  chan->metadata = row(row(NULL, "topic.note", wall_ms - 1000, 0),
+                       "history.quota", wall_ms - 1000, 0);
+  nevents = 0;
+  refused[0] = '\0';
+  clear("#chan");
+  assert_non_null(event_of(W_DELETE, "topic.note"));
+  assert_null(event_of(W_DELETE, "history.quota"));
+}
+
 /* The user is a chanop throughout. */
 static void the_history_limit_is_set_by_an_oper(void **state)
 {
@@ -583,6 +602,8 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_clear_with_no_store_still_sends_its_floor,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_refused_floor_is_still_sent_and_one_not_raised_is_not,
+                                    setup, teardown),
+    cmocka_unit_test_setup_teardown(the_history_quota_is_not_a_halfops,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(the_history_limit_is_set_by_an_oper,
                                     setup, teardown),

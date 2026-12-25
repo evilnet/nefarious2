@@ -186,11 +186,14 @@ static int can_modify_target(struct Client *sptr, const char *target, int is_cha
 }
 
 /** Whether the channel key @a key is one @a sptr may not write: history.limit
- * is set by HISTORY SET LIMIT, which is for opers only
- * (check_history_permission()), so METADATA keeps it to them too.
- * history.quota is not: HISTORY SET QUOTA is any chanop's. */
-static int md_channel_key_refused(struct Client *sptr, const char *key)
+ * is set by HISTORY SET LIMIT, which is for opers only, and history.quota by
+ * HISTORY SET QUOTA, which is for chanops (check_history_permission()), so
+ * METADATA keeps them to the same people. */
+static int md_channel_key_refused(struct Client *sptr, struct Channel *chptr,
+                                  const char *key)
 {
+  if (ircd_strcmp(key, "history.quota") == 0)
+    return !metadata_channel_writable(sptr, chptr, 1);
   return ircd_strcmp(key, "history.limit") == 0 && !IsAnOper(sptr);
 }
 
@@ -1222,11 +1225,11 @@ static int metadata_cmd_set(struct Client *sptr, int parc, char *parv[])
   /* A channel's private keys are its chanops' to write (owner,
    * 2026-11-30): a new private key, any write of a key that is private,
    * a public key made private.  A halfop, who may view them, is refused.
-   * One key is the opers' (md_channel_key_refused()). */
+   * Two keys have a rule of their own (md_channel_key_refused()). */
   if (is_channel) {
     struct MetadataEntry *cur = metadata_get_channel(target_channel, key);
 
-    if (md_channel_key_refused(sptr, key)
+    if (md_channel_key_refused(sptr, target_channel, key)
         || !metadata_channel_writable(sptr, target_channel,
                                       (value && visibility == METADATA_VIS_PRIVATE)
                                       || (cur && cur->visibility == METADATA_VIS_PRIVATE))) {
@@ -1608,7 +1611,7 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
      * permission, not from the rows this server happens to hold, since the
      * key may be only on a peer and arrive here after the CLEAR. */
     int whole = metadata_channel_writable(sptr, target_channel, 1)
-                && !md_channel_key_refused(sptr, "history.limit");
+                && !md_channel_key_refused(sptr, target_channel, "history.limit");
 
     for (entry = metadata_list_channel(target_channel); entry; entry = entry->next)
       n++;
@@ -1619,7 +1622,7 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
         if (!metadata_channel_writable(sptr, target_channel,
                                        entry->visibility == METADATA_VIS_PRIVATE))
           continue;
-        if (md_channel_key_refused(sptr, entry->key))
+        if (md_channel_key_refused(sptr, target_channel, entry->key))
           continue;
         ircd_strncpy(keys[n].key, entry->key, sizeof(keys[n].key));
         keys[n].vis = entry->visibility;
