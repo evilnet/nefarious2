@@ -1719,9 +1719,8 @@ static void the_storeless_replay_asks_with_its_type_mask(void **state)
   strcpy(chan->chname, "#chan");
   memset(&member, 0, sizeof(member));
   member.channel = chan;
-  ctx = MyCalloc(1, sizeof(*ctx));
-  strcpy(ctx->client_yxx, "ABAAC");
-  ctx->cursor = &member;
+  requester_user.channel = &member;
+  ctx = autoreplay_context(&requester);
   ctx->limit = 10;
   ctx->type_mask = 0x5;
 
@@ -1743,6 +1742,54 @@ static void the_storeless_replay_asks_with_its_type_mask(void **state)
   timeout = 0;
   MyFree(chan);
   sends_expected = 4;
+}
+
+/** The storeless replay waits for each channel's page, and the client can
+ * leave meanwhile: a membership's storage is then another's.  A channel it
+ * left is neither shown nor asked for. */
+static void the_storeless_replay_forgets_a_channel_left(void **state)
+{
+  static struct Connection requester_con;
+  struct Channel *chan[3];
+  struct Membership member[3];
+  int i;
+
+  free_fed_request(req);
+  req = NULL;
+  cli_connect(&requester) = &requester_con;
+  federation_on = 1;
+  auto_owe = children_on = 0;
+  timeout = 9;
+  memset(member, 0, sizeof(member));
+  for (i = 0; i < 3; i++) {
+    chan[i] = MyCalloc(1, sizeof(struct Channel) + CHANNELLEN);
+    sprintf(chan[i]->chname, "#chan%d", i);
+    member[i].channel = chan[i];
+  }
+  memset(chan[0]->chname + 6, 'x', CHANNELLEN - 6);   /* the longest name */
+  member[0].next_channel = &member[1];
+  requester_user.channel = &member[0];
+
+  assert_int_equal(chathistory_auto_replay_fed(&requester, 0, 10), 0);
+  assert_int_equal(nsends, 2);                  /* #chan0, of two stores */
+
+  /* It leaves both; somebody else joins #chan2, in #chan1's storage. */
+  requester_user.channel = NULL;
+  member[1].channel = chan[2];
+  for (i = 0; i < MAX_FED_REQUESTS; i++)
+    if (fed_requests[i])
+      req = fed_requests[i];
+  assert_non_null(req);
+  assert_string_equal(req->target, chan[0]->chname);
+  r_line(&store_y, req->reqid, NULL, "P", "1700000001.000", HISTORY_PRIVMSG);
+  e_line(&hub, &store_x, req->reqid, NULL);
+  e_line(&hub, &store_y, req->reqid, NULL);
+
+  assert_int_equal(nsends, 2);
+  timeout = federation_on = 0;
+  for (i = 0; i < 3; i++)
+    MyFree(chan[i]);
+  sends_expected = 2;
 }
 
 /** The children leg's first ask, from the real start function: a page
@@ -1842,6 +1889,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_child_on_the_second_ask_is_shown_after_its_row, setup, teardown),
     cmocka_unit_test_setup_teardown(no_second_ask_that_could_not_help, setup, teardown),
     cmocka_unit_test_setup_teardown(the_storeless_replay_asks_with_its_type_mask, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_storeless_replay_forgets_a_channel_left, setup, teardown),
     cmocka_unit_test_setup_teardown(a_page_s_children_are_asked_under_each_store_s_own_id, setup, teardown),
   };
 

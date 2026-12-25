@@ -6501,16 +6501,16 @@ static void add_fed_redact(struct FedRequest *req, const struct rdx_reply *rr)
     return;
   }
   msg = (struct HistoryMessage *)MyCalloc(1, sizeof(struct HistoryMessage));
-  ircd_strncpy(msg->msgid, rr->redact_msgid, sizeof(msg->msgid) - 1);
+  ircd_strncpy(msg->msgid, rr->redact_msgid, sizeof(msg->msgid));
   history_format_ms(msg->timestamp, sizeof(msg->timestamp), rr->time_ms);
-  ircd_strncpy(msg->target, rr->v.target, sizeof(msg->target) - 1);
-  ircd_strncpy(msg->sender, rr->v.sender, sizeof(msg->sender) - 1);
-  ircd_strncpy(msg->account, rr->v.account, sizeof(msg->account) - 1);
+  ircd_strncpy(msg->target, rr->v.target, sizeof(msg->target));
+  ircd_strncpy(msg->sender, rr->v.sender, sizeof(msg->sender));
+  ircd_strncpy(msg->account, rr->v.account, sizeof(msg->account));
   msg->type = HISTORY_REDACT;
   if (rr->v.reason[0])
     ircd_snprintf(0, msg->content, sizeof(msg->content), "%s :%s", rr->v.parent_msgid, rr->v.reason);
   else
-    ircd_strncpy(msg->content, rr->v.parent_msgid, sizeof(msg->content) - 1);
+    ircd_strncpy(msg->content, rr->v.parent_msgid, sizeof(msg->content));
   msg->next = NULL;
   if (!req->leg.msgs)
     req->leg.msgs = msg;
@@ -6729,7 +6729,7 @@ static struct FedRequest *start_redact_catchup(const char *store_yxx, uint64_t s
   rc->round = round;
   rc->start_ms = (uint64_t)CurrentTime * 1000ULL;
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, "*", sizeof(req->target) - 1);
+  ircd_strncpy(req->target, "*", sizeof(req->target));
   ircd_strncpy(req->client_yxx, cli_yxx(&me), sizeof(req->client_yxx));
   req->start_time = CurrentTime;
   req->limit = 200;
@@ -8108,8 +8108,8 @@ static struct FedRequest *start_fed_query_ex(struct Client *sptr, const char *ta
   /* Create request */
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
-  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
+  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested));
   /* Store full client numeric (server + client) for safe lookup later
    * findNUser expects the full numeric like "BjAAU" not just the client part "AAU" */
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
@@ -8606,7 +8606,7 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
   /* Create federation request with custom completion */
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = NULL;
@@ -8658,8 +8658,6 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
  */
 struct AutoReplayContext {
   char client_yxx[6];              /**< Alias client numeric for safe lookup */
-  struct Channel *next_chan;        /**< Next channel to process (by channel ptr) */
-  struct Membership *cursor;       /**< Current position in client's channel list */
   int limit;                       /**< Per-channel message limit */
   int total_replayed;              /**< Running total of replayed messages */
   int chan_count;                   /**< Number of channels replayed */
@@ -8669,16 +8667,52 @@ struct AutoReplayContext {
   /** The row types this replay reads and sends, decided at its start
    * (requester_type_mask): every channel's CH Q and every page use it. */
   unsigned int type_mask;
+  const char *next;                /**< The next name in @a names */
+  char names[];                    /**< The channels, each name with its NUL;
+                                        an empty one ends them */
 };
 
+/** @a sptr's replay, over the channels it is in now.  By name: a membership
+ * can end while a channel's page is waited for. */
+static struct AutoReplayContext *autoreplay_context(struct Client *sptr)
+{
+  struct AutoReplayContext *ctx;
+  struct Membership *m;
+  size_t len = 1;
+  char *p;
+
+  for (m = cli_user(sptr)->channel; m; m = m->next_channel)
+    len += strlen(m->channel->chname) + 1;
+  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(*ctx) + len);
+  ircd_snprintf(0, ctx->client_yxx, sizeof(ctx->client_yxx), "%s%s",
+                cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
+  p = ctx->names;
+  for (m = cli_user(sptr)->channel; m; m = m->next_channel) {
+    strcpy(p, m->channel->chname);
+    p += strlen(p) + 1;
+  }
+  ctx->next = ctx->names;
+  return ctx;
+}
+
+/** Is @a sptr in channel @a name, and shown there? */
+static int autoreplay_member(struct Client *sptr, const char *name)
+{
+  struct Membership *m;
+
+  for (m = cli_user(sptr)->channel; m; m = m->next_channel)
+    if (0 == ircd_strcmp(m->channel->chname, name))
+      return !IsZombie(m) && !IsDelayedJoin(m);
+  return 0;
+}
+
 /** Process the next channel in the auto-replay chain.
- * Walks the alias's channel memberships, issuing federation queries
+ * Walks the alias's channels, issuing federation queries
  * sequentially.  When all channels are done, sends a summary NOTICE.
  */
 static void autoreplay_next_channel(struct AutoReplayContext *ctx)
 {
   struct Client *sptr;
-  struct Membership *member;
   struct FedRequest *req;
   char reqid[32];
   int i, server_count;
@@ -8693,23 +8727,16 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     return;
   }
 
-  /* Walk channel memberships from current cursor position */
-  for (member = ctx->cursor; member; member = member->next_channel) {
-    struct Channel *chptr = member->channel;
-    const char *channame;
-    char marker_ts[32];
+  while (*ctx->next) {
+    const char *channame = ctx->next;
 
-    if (IsZombie(member) || IsDelayedJoin(member))
+    ctx->next += strlen(channame) + 1;
+    if (!autoreplay_member(sptr, channame))
       continue;
-
-    channame = chptr->chname;
 
     /* NOTE: this leg used to SKIP the whole channel when the account's
      * read marker was past since_time -- same multi-device day-gap bug
      * as replay.c's marker fast-forward (see the note there). */
-
-    /* Save cursor for next iteration (after this channel completes) */
-    ctx->cursor = member->next_channel;
 
     /* No local leg: chathistory_auto_replay_fed runs only on a server
      * with no store (bouncer_session.c; a server with one replays through
@@ -8740,7 +8767,7 @@ static void autoreplay_next_channel(struct AutoReplayContext *ctx)
     /* Create federation request */
     req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
     ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-    ircd_strncpy(req->target, channame, sizeof(req->target) - 1);
+    ircd_strncpy(req->target, channame, sizeof(req->target));
     ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                   cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
     req->local_msgs = NULL;
@@ -8913,8 +8940,8 @@ static void complete_autoreplay_channel(struct FedRequest *req)
     return;
   }
 
-  /* Deliver federated results to client */
-  if (hm_leg_has_rows(&req->leg)) {
+  /* Deliver federated results to client, unless it left meanwhile */
+  if (hm_leg_has_rows(&req->leg) && autoreplay_member(sptr, req->target)) {
     struct HistoryMessage *merged = NULL;
     int total, rows;
 
@@ -9121,10 +9148,7 @@ int chathistory_auto_replay_fed(struct Client *sptr, time_t since_time, int limi
   if (!sptr || !cli_user(sptr) || !cli_user(sptr)->channel)
     return -1;
 
-  ctx = (struct AutoReplayContext *)MyCalloc(1, sizeof(struct AutoReplayContext));
-  ircd_snprintf(0, ctx->client_yxx, sizeof(ctx->client_yxx), "%s%s",
-                cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
-  ctx->cursor = cli_user(sptr)->channel;
+  ctx = autoreplay_context(sptr);
   ctx->limit = limit;
   ctx->type_mask = requester_type_mask(sptr);
   ctx->total_replayed = 0;
@@ -9817,8 +9841,8 @@ static struct FedRequest *start_fed_search(struct Client *sptr, const char *targ
                 ++fed_reqid_counter);
   req = (struct FedRequest *)MyCalloc(1, sizeof(struct FedRequest));
   ircd_strncpy(req->reqid, reqid, sizeof(req->reqid) - 1);
-  ircd_strncpy(req->target, target, sizeof(req->target) - 1);
-  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested) - 1);
+  ircd_strncpy(req->target, target, sizeof(req->target));
+  ircd_strncpy(req->requested, requested ? requested : "", sizeof(req->requested));
   ircd_snprintf(0, req->client_yxx, sizeof(req->client_yxx), "%s%s",
                 cli_yxx(cli_user(sptr)->server), cli_yxx(sptr));
   req->local_msgs = local_rows;
