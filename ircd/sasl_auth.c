@@ -232,12 +232,15 @@ static int     authcache_initialized = 0;
 
 #ifdef USE_LIBKC
 /** Compute SipHash of lowercase(username) + NUL + password, and with
- * \a addr (the negative cache's key) + NUL + addr. */
+ * \a addr (the negative cache's key) + NUL + addr.  The whole password
+ * counts: two that differ anywhere are two credentials.  One is at most
+ * what a client's decoded answer holds, under SASL_DATA_MAX bytes
+ * (sasl_continue()). */
 static uint64_t authcache_hash(const char *username, const char *password,
                                const char *addr)
 {
   /* username + NUL + password [+ NUL + address] */
-  char buf[ACCOUNTLEN + 1 + 512 + 1 + SOCKIPLEN + 1];
+  char buf[ACCOUNTLEN + 1 + SASL_DATA_MAX + 1 + SOCKIPLEN + 1];
   size_t ulen = strlen(username);
   size_t plen = strlen(password);
   size_t alen = addr ? strlen(addr) : 0;
@@ -245,8 +248,8 @@ static uint64_t authcache_hash(const char *username, const char *password,
 
   if (ulen > ACCOUNTLEN)
     ulen = ACCOUNTLEN;
-  if (plen > 512)
-    plen = 512;
+  if (plen > SASL_DATA_MAX)
+    plen = SASL_DATA_MAX;
   if (alen > SOCKIPLEN)
     alen = SOCKIPLEN;
   total = ulen + 1 + plen;
@@ -1882,6 +1885,13 @@ static int sasl_handle_plain(struct Client *sptr, const unsigned char *decoded, 
     return -1;
   }
   password_str = p + 1;
+
+  /* The password goes on as a string: one that holds a NUL is refused, not
+   * cut there (RFC 4616 allows none). */
+  if (memchr(password_str, '\0', end - password_str)) {
+    sasl_fail_reply(sptr, ": malformed PLAIN data");
+    return -1;
+  }
 
   /* Validate authcid and password are non-empty */
   if (!*authcid_str || !*password_str) {
