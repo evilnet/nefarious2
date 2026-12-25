@@ -79,7 +79,7 @@ struct webhook_state {
   int  batch_size;
   int  signature_window;                  /* 0 = libkc's default (300 s) */
   int  legacy_secret;                     /* accept the plain secret header alone (deploy window) */
-  char realm[SC_REALM_LEN];               /* "" = the Keycloak block's realm */
+  char realm[SC_REALM_LEN];               /* "" = the Keycloak realm (wh_settle_realm()) */
 };
 static struct webhook_state wh_pending;
 static struct webhook_state wh_active;
@@ -245,6 +245,9 @@ static void wh_fallback_from_features(void)
   }
 }
 
+/** Bring libkc up with the pending Keycloak settings, or change it to them:
+ * kc_keycloak_init() refuses while an earlier configuration is up, so that
+ * one is shut down first, with what the local tier holds from it. */
 static void kc_apply_now(void)
 {
   struct kc_config cfg;
@@ -256,17 +259,52 @@ static void kc_apply_now(void)
   cfg.client_id    = kc_pending.client_id;
   cfg.client_secret = kc_pending.client_secret;
 
-  /* libkc's init copies the cfg internally and reinitialises on second call. */
+  if (!first_time) {
+    sasl_local_config_changing();
+    kc_keycloak_shutdown();
+    memset(&kc_active, 0, sizeof(kc_active));   /* should init fail: retried */
+  }
+
+  /* libkc's init copies the cfg internally. */
   if (kc_keycloak_init(&cfg) != 0) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "Keycloak: kc_keycloak_init failed for realm '%s' on '%s'",
               kc_pending.realm, kc_pending.url);
     return;
   }
-  if (first_time && feature_bool(FEAT_SASL_LOCAL))
-    sasl_local_init();              /* first-time arming of local SASL */
-
   memcpy(&kc_active, &kc_pending, sizeof(kc_active));
+
+  if (!first_time) {
+    log_write(LS_SYSTEM, L_NOTICE, 0,
+              "Keycloak: settings changed; now realm '%s' on '%s'",
+              kc_active.realm, kc_active.url);
+    /* Do the new settings work?  Withdraws sasl, or offers it again. */
+    sasl_health_check();
+  }
+}
+
+/** Start the local SASL tier if it is wanted and has not started: at boot,
+ * or at the rehash that first gives it what it needs (SASL_LOCAL turned on,
+ * a client secret that was missing), whether or not that rehash changed
+ * the Keycloak settings.  Not while the settings just read are incomplete
+ * and an earlier Keycloak is still in use: passwords would be checked
+ * against one the configuration no longer names.  Once started it stays
+ * so, and sasl_local_init() does nothing. */
+static void kc_start_local_sasl(void)
+{
+  if (kc_is_configured(&kc_pending) && !kc_changed()
+      && feature_bool(FEAT_SASL_LOCAL))
+    sasl_local_init();
+}
+
+/** A Webhook block that names no realm takes the Keycloak realm in use, so
+ * that a change of that one reaches the listener too (wh_changed()).  Call
+ * once the pending Keycloak settings are known. */
+static void wh_settle_realm(void)
+{
+  if (!wh_pending.realm[0])
+    copy_str(wh_pending.realm, sizeof wh_pending.realm,
+             kc_is_configured(&kc_pending) ? kc_pending.realm : kc_active.realm);
 }
 
 static void wh_apply_now(void)
@@ -292,8 +330,7 @@ static void wh_apply_now(void)
   cfg.batch_size       = wh_pending.batch_size;
   cfg.signature_window = wh_pending.signature_window;
   cfg.legacy_secret    = wh_pending.legacy_secret;
-  cfg.realm_name       = wh_pending.realm[0] ? wh_pending.realm
-                       : (kc_pending.realm[0] ? kc_pending.realm : NULL);
+  cfg.realm_name       = wh_pending.realm[0] ? wh_pending.realm : NULL;
 
   /* A secret-only change keeps the listener and its counters: wh_changed()
    * brought us here, so if everything but the secret is as it was, only
@@ -342,6 +379,7 @@ void sasl_conf_apply(void)
     mirror_webhook_to_features();
   else
     wh_fallback_from_features();
+  wh_settle_realm();
 
   if (!sasl_conf_libkc_ready) {
     /* Boot path: parser ran before libkc init.  Defer; boot_apply will pick it up. */
@@ -351,6 +389,7 @@ void sasl_conf_apply(void)
 
   if (kc_is_configured(&kc_pending) && kc_changed())
     kc_apply_now();
+  kc_start_local_sasl();
 
   if (wh_changed())
     wh_apply_now();
@@ -369,6 +408,7 @@ void sasl_conf_boot_apply(void)
   sasl_conf_deferred_pending = 0;
   if (kc_is_configured(&kc_pending) && kc_changed())
     kc_apply_now();
+  kc_start_local_sasl();
   if (wh_changed())
     wh_apply_now();
 #endif

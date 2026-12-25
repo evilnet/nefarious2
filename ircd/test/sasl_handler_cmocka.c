@@ -95,6 +95,7 @@ time_t CurrentTime = 1000000;
 int log_inassert;
 struct Client me;
 struct Client *LocalClientArray[MAXCONNECTIONS];
+int HighestFd = MAXCONNECTIONS - 1;
 
 /** What registration does to a client once nothing holds it. */
 enum reg_outcome { REG_KEEPS, REG_EXITS };
@@ -1174,8 +1175,12 @@ int kc_user_send_verify_email(const char *id, kc_result_cb cb, void *data)
  * that made Keycloak "unreachable" makes it reachable again with it). */
 static int token_ensure_ok;
 static int token_ensure_fail;   /**< non-zero: answered with this result */
+static kc_token_cb token_cb;    /**< the last one asked with */
+static void *token_cb_data;
 int kc_token_ensure(kc_token_cb cb, void *data)
 {
+  token_cb = cb;
+  token_cb_data = data;
   if (token_ensure_ok)
     cb(KC_SUCCESS, NULL, data);
   else if (token_ensure_fail)
@@ -6781,6 +6786,139 @@ static void health_change_tells_the_difference(void **state)
   assert_int_equal(sasl_notifies, 0);
   assert_int_equal(told_tells, 2);
 }
+
+/** The Keycloak settings change (a rehash).  A password the old realm
+ * accepted is asked of the new one, not answered from the cache; so is one
+ * it refused. */
+static void config_change_empties_the_login_caches(void **state)
+{
+  struct Client *c;
+  int requests;
+
+  sasl_init_once();
+  first_login(230, "hana", "hanapw", 1);          /* both caches filled */
+  plain_answered(231, "hana", KC_FORBIDDEN);
+
+  c = new_client(232, "hana2", 0, REG_KEEPS);     /* cached, before */
+  requests = kc_requests;
+  plain_pending(c, "hana", "hanapw");
+  assert_int_equal(kc_requests, requests);
+  assert_true(has_numeric(fake_of(c), RPL_SASLSUCCESS));
+
+  sasl_local_config_changing();
+
+  first_login(233, "hana", "hanapw", 1);
+  assert_int_equal(kc_requests, requests + 1);
+  plain_answered(234, "hana", KC_FORBIDDEN);      /* fails if not asked */
+  assert_int_equal(kc_requests, requests + 2);
+}
+
+/** An exchange in progress when the settings change ends with 904, not
+ * counted as the client's failure, and registration goes on.  The old
+ * Keycloak's answer, when it comes, logs nobody in, is not cached and says
+ * nothing about the new one's health. */
+static void config_change_ends_exchanges_in_progress(void **state)
+{
+  struct Client *c;
+  struct fake *f;
+  int requests, ok;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  for (ok = 1; ok >= 0; ok--) {
+    c = new_client(236 + ok, "ivo", 0, REG_KEEPS);
+    f = fake_of(c);
+    plain_pending(c, "ivo", "ivopw");
+    assert_non_null(cli_saslsession(c));
+
+    sasl_local_config_changing();
+    assert_true(has_numeric(f, ERR_SASLFAIL));
+    assert_int_equal(cli_sasl_failures(c), 0);
+    assert_no_exchange(c);
+    f->n_numerics = 0;
+
+    if (ok)
+      pend_deliver(1);
+    else
+      pend_deliver_kind(P_TOKEN, KC_UNAVAILABLE);
+    run_event_loop();
+    assert_int_equal(f->n_numerics, 0);
+    assert_false(IsSASLComplete(c));
+    assert_true(sasl_local_available());
+    f->in_use = 0;
+    LocalClientArray[236 + ok] = NULL;
+  }
+  requests = kc_requests;
+  first_login(238, "ivo", "ivopw", 1);            /* asked, not cached */
+  assert_int_equal(kc_requests, requests + 1);
+}
+
+/** A REGISTER in progress when the settings change is given up at the old
+ * Keycloak's next answer, whichever that is: no login with an id from the
+ * old realm, and nothing further asked of the new one. */
+static void config_change_ends_a_register_in_progress(void **state)
+{
+  int stage;
+
+  sasl_init_once();
+  /* 0 the name lookup, 1 the create, 2 the verification mail, 3 the lookup
+   * of the new user's id for a login, 4 the same for the mail */
+  for (stage = 0; stage <= 4; stage++) {
+    struct Client *c = new_client(240 + stage, "rg", 0, REG_KEEPS);
+    struct fake *f = fake_of(c);
+    char acct[16];
+    int requests;
+
+    snprintf(acct, sizeof(acct), "reg%d", stage);
+    verify_email_on = (stage == 2 || stage == 4);
+    create_names_id = (stage < 3);
+    assert_int_equal(register_as(c, acct, verify_email_on ? "a@b.test" : "*",
+                                 "longpassword"), 0);
+    if (stage >= 1)
+      pend_deliver_at(0, KC_NOT_FOUND);
+    if (stage >= 2)
+      pend_deliver_at(0, KC_SUCCESS);
+    assert_string_equal(f->fail_code, "");
+    assert_true(cli_regcookie(c) != 0);
+
+    sasl_local_config_changing();
+    requests = kc_requests;
+    f->raw[0] = '\0';
+    pend_deliver_at(0, stage ? KC_SUCCESS : KC_NOT_FOUND);
+    run_event_loop();
+    assert_string_equal(f->fail_code, "TEMPORARILY_UNAVAILABLE");
+    assert_null(strstr(f->raw, "REGISTER"));
+    assert_int_equal(kc_requests, requests);
+    assert_false(has_numeric(f, RPL_LOGGEDIN));
+    assert_false(IsSASLComplete(c));
+    assert_int_equal(cli_regcookie(c), 0);        /* it may try again */
+    f->in_use = 0;
+    LocalClientArray[240 + stage] = NULL;
+  }
+  verify_email_on = 0;
+}
+
+/** A health check still unanswered when the settings change was asked of
+ * the old Keycloak: its failure does not withdraw sasl. */
+static void config_change_drops_the_old_health_check(void **state)
+{
+  kc_token_cb cb;
+  void *data;
+
+  sasl_init_once();
+  assert_true(sasl_local_available());
+  sasl_health_check();
+  cb = token_cb;
+  data = token_cb_data;
+  sasl_local_config_changing();
+  cb(KC_UNAVAILABLE, NULL, data);
+  assert_true(sasl_local_available());
+
+  sasl_health_check();                            /* the new one's counts */
+  token_cb(KC_UNAVAILABLE, NULL, token_cb_data);
+  assert_false(sasl_local_available());
+  kc_healthy_again();
+}
 #endif /* USE_LIBKC */
 
 /* ------------------------------------------------------------------ */
@@ -7009,6 +7147,10 @@ int main(void)
     cmocka_unit_test_setup(chunked_response_answered_once, setup),
     cmocka_unit_test_setup(toolong_ends_iauth_exchange, setup),
     cmocka_unit_test_setup(health_change_tells_the_difference, setup),
+    cmocka_unit_test_setup(config_change_empties_the_login_caches, setup),
+    cmocka_unit_test_setup(config_change_ends_exchanges_in_progress, setup),
+    cmocka_unit_test_setup(config_change_ends_a_register_in_progress, setup),
+    cmocka_unit_test_setup(config_change_drops_the_old_health_check, setup),
 #endif
     cmocka_unit_test_setup(held_during_webirc_check_then_replayed, setup),
     cmocka_unit_test_setup(abort_during_webirc_check_drops_held_lines, setup),
