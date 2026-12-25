@@ -111,29 +111,33 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
 {
   struct Channel *chptr;
   struct Gline *gline;
+  struct Client *asker = device ? device : sptr;   /* who is told why not */
+
+  if ((chptr = FindChannel(chan)) && find_member_link(chptr, sptr))
+    return; /* already on channel */
 
   /* BADCHANed channel */
   if ((gline = gline_find(chan, GLINE_BADCHAN | GLINE_EXACT)) &&
       GlineIsActive(gline) && !IsAnOper(sptr)) {
-    send_reply(sptr, ERR_BANNEDFROMCHAN, chan);
+    send_reply(asker, ERR_BANNEDFROMCHAN, chan);
     return;
   }
 
   /* Bouncy +L joins */
   if (level > feature_int(FEAT_MAX_BOUNCE)) {
-    sendcmdto_one(&me, CMD_NOTICE, sptr, "%C :*** Couldn't join %s ! - Redirection (+L) setting was too bouncy", sptr, chan);
+    sendcmdto_one(&me, CMD_NOTICE, asker, "%C :*** Couldn't join %s ! - Redirection (+L) setting was too bouncy", asker, chan);
     return;
   }
 
-  if (!(chptr = FindChannel(chan))) {
+  if (!chptr) {
     if (((chan[0] == '&') && !feature_bool(FEAT_LOCAL_CHANNELS))
         || strlen(chan) > IRCD_MIN(CHANNELLEN, feature_int(FEAT_CHANNELLEN))) {
-      send_reply(sptr, ERR_NOSUCHCHANNEL, chan);
+      send_reply(asker, ERR_NOSUCHCHANNEL, chan);
       return;
     }
 
     if (feature_bool(FEAT_CHANNEL_CREATE_IRCOPONLY) && !IsAnOper(sptr) && !IsChannelService(sptr)) {
-      send_reply(sptr, ERR_NOSUCHCHANNEL, chan);
+      send_reply(asker, ERR_NOSUCHCHANNEL, chan);
       return;
     }
 
@@ -152,16 +156,14 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
     /* Try to add the new channel as a recent target for the user.
      * Skip when sptr was rewritten from alias to remote primary — the
      * local alias is already rate-limited by its own connection. */
-    if (MyUser(sptr) && check_target_limit(sptr, chptr, chptr->chname, 0)) {
+    if (MyUser(sptr) && check_target_limit_for(asker, sptr, chptr, chptr->chname, 0)) {
       chptr->members = 0;
       destruct_channel(chptr);
       return;
     }
 
     joinbuf_join(create, chptr, CHFL_CHANOP | CHFL_CHANNEL_MANAGER);
-  } else if (find_member_link(chptr, sptr)) {
-    return; /* already on channel */
-  } else if (MyUser(sptr) && check_target_limit(sptr, chptr, chptr->chname, 0)) {
+  } else if (MyUser(sptr) && check_target_limit_for(asker, sptr, chptr, chptr->chname, 0)) {
     return;
   } else {
     int flags = CHFL_DEOPPED;
@@ -181,7 +183,7 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
      * One that is detached from its target -- the target's name is
      * another channel's on this server -- has nowhere to forward to. */
     if (relocated == RELOCATE_JOIN_REFUSE) {
-      send_reply(sptr, ERR_CHANNELISFULL, chptr->chname);
+      send_reply(asker, ERR_CHANNELISFULL, chptr->chname);
       return;
     }
 
@@ -192,11 +194,11 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
       if (chptr->users >= chptr->mode.limit
           || relocated == RELOCATE_JOIN_FORWARD) {
         if (IsNoLink(sptr))
-          send_reply(sptr, ERR_LINKCHAN, chptr->chname, chptr->mode.redir);
+          send_reply(asker, ERR_LINKCHAN, chptr->chname, chptr->mode.redir);
         else if (!IsChannelName(chptr->mode.redir) || !strIsIrcCh(chptr->mode.redir))
-          send_reply(sptr, ERR_NOSUCHCHANNEL, chptr->mode.redir);
+          send_reply(asker, ERR_NOSUCHCHANNEL, chptr->mode.redir);
         else {
-          send_reply(sptr, ERR_LINKSET, chptr->chname, chptr->chname, chptr->mode.redir);
+          send_reply(asker, ERR_LINKSET, chptr->chname, chptr->chname, chptr->mode.redir);
           do_join(cptr, sptr, join, create, chptr->mode.redir, key, level+1,
                   device);
         }
@@ -263,7 +265,7 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
         if (strcmp(chptr->mode.key, "OVERRIDE")
             && strcmp(chptr->mode.apass, "OVERRIDE")
             && strcmp(chptr->mode.upass, "OVERRIDE")) {
-          send_reply(sptr, ERR_DONTCHEAT, chptr->chname);
+          send_reply(asker, ERR_DONTCHEAT, chptr->chname);
           return;
         }
         break;
@@ -286,22 +288,10 @@ void do_join(struct Client *cptr, struct Client *sptr, struct JoinBuf *join,
 
     /* Is there some reason the user may not join? */
     if (err) {
-      switch(err) {
-        case ERR_NEEDREGGEDNICK:
-          send_reply(sptr,
-                     ERR_NEEDREGGEDNICK,
-                     chptr->chname,
-                     feature_str(FEAT_URLREG));
-          break;
-        case ERR_SSLONLYCHAN:
-          /* To the connection that asked: the device, for a device's
-           * JOIN, not its primary (#165). */
-          send_reply(device ? device : sptr, err, chptr->chname);
-          break;
-        default:
-          send_reply(sptr, err, chptr->chname);
-          break;
-      }
+      if (err == ERR_NEEDREGGEDNICK)
+        send_reply(asker, err, chptr->chname, feature_str(FEAT_URLREG));
+      else
+        send_reply(asker, err, chptr->chname);
       return;
     }
 
@@ -374,6 +364,7 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   char *name;
   char *keys;
   struct Client *alias_source = NULL;
+  struct Client *asker = sptr;   /* whose JOIN it is: errors go to it */
 
   /* Alias JOIN means the user is joining — rewrite to primary so
    * add_user_to_channel adds the primary (triggering bounce_sync_alias_join
@@ -385,10 +376,10 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   }
 
   if (parc < 2 || *parv[1] == '\0')
-    return need_more_params(sptr, "JOIN");
+    return need_more_params(asker, "JOIN");
 
   if (!IsAnOper(sptr) && IsRestrictJoin(sptr)) {
-    send_reply(sptr, ERR_BANNEDFROMCHAN, parv[1]);
+    send_reply(asker, ERR_BANNEDFROMCHAN, parv[1]);
     return 0;
   }
 
@@ -422,12 +413,12 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
       if (!IsChannelName(name) || !strIsIrcCh(name))
       {
         /* bad channel name */
-        send_reply(sptr, ERR_NOSUCHCHANNEL, name);
+        send_reply(asker, ERR_NOSUCHCHANNEL, name);
         continue;
       }
 
       if (feature_bool(FEAT_VALID_UTF8_CHANNELS_ONLY) && !string_character_structure_is_sane(name)) {
-          send_reply(sptr, ERR_NOSUCHCHANNEL, name);
+          send_reply(asker, ERR_NOSUCHCHANNEL, name);
           continue;
       }
 
@@ -439,13 +430,13 @@ int m_join(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
        * channel only we have: every member's line in it routed there and
        * answered 403. */
       if (alias_source && !MyConnect(sptr) && IsLocalChannel(name)) {
-        send_reply(alias_source, ERR_NOSUCHCHANNEL, name);
+        send_reply(asker, ERR_NOSUCHCHANNEL, name);
         continue;
       }
 
       if (cli_user(sptr)->joined >= get_client_maxchans(sptr)
           && !HasPriv(sptr, PRIV_CHAN_LIMIT)) {
-        send_reply(sptr, ERR_TOOMANYCHANNELS, name);
+        send_reply(asker, ERR_TOOMANYCHANNELS, name);
         break; /* no point processing the other channels */
       }
 

@@ -36,6 +36,7 @@
 #include "client.h"
 #include "destruct_event.h"
 #include "handlers.h"
+#include "gline.h"
 #include "hash.h"
 #include "history.h"
 #include "ircd.h"
@@ -1449,6 +1450,14 @@ int check_target_limit(struct Client *sptr, void *target, const char *name,
   (void)sptr; (void)target; (void)name; (void)created;
   return 0;
 }
+static struct Client *target_limit_told;   /* who it would answer */
+int check_target_limit_for(struct Client *asker, struct Client *sptr,
+                           void *target, const char *name, int created)
+{
+  (void)sptr; (void)target; (void)name; (void)created;
+  target_limit_told = asker;
+  return 0;
+}
 
 void del_invite(struct Client *cptr, struct Channel *chptr)
 {
@@ -1473,10 +1482,12 @@ unsigned int get_client_maxchans(struct Client *acptr)
   return 0;
 }
 
+static struct Gline badchan;    /* what a channel name finds, if set */
+static int badchan_set;
 struct Gline *gline_find(char *userhost, unsigned int flags)
 {
   (void)userhost; (void)flags;
-  return NULL;
+  return badchan_set ? &badchan : NULL;
 }
 
 int IsInvited(struct Client *cptr, const void *chptr)
@@ -3003,6 +3014,58 @@ static void test_join_of_a_connection_kept_out_leaves_the_profile(void **state)
   assert_ptr_equal(joined[0], hSeekChannel("#new"));
 }
 
+/* A device's JOIN is its primary's, and what refuses it is told to the
+ * device: a primary on another server never asked. */
+static void test_join_refusals_answer_the_device(void **state)
+{
+  struct Client *ac = linked("leafa.test", "AC", 1);
+  struct Client *dave = remote_user(ac, "dave", "ACAAA");
+  struct Client *phone = device_of(dave, "AAC", 5);
+  struct Channel *ch = fake_channel("#in");
+  (void)state;
+
+  add_member(ch, remote_user(ac, "erin", "ACAAB"), 0, 0);
+  ch->mode.mode = MODE_INVITEONLY;
+  SetPriv(dave, PRIV_CHAN_LIMIT);
+  deliver(m_join, phone, phone, "nochannel,#in");
+  SetRestrictJoin(dave);
+  deliver(m_join, phone, phone, "#in");
+  ClearRestrictJoin(dave);
+  ClrPriv(dave, PRIV_CHAN_LIMIT);
+  deliver(m_join, phone, phone, "#in");
+
+  assert_int_equal(njoined, 0);
+  assert_int_equal(sent_count_to(dave), 0);
+  assert_int_equal(sent_count_to(phone), 4);
+  assert_string_equal(sent_to(phone, 0), "numeric 403");
+  assert_string_equal(sent_to(phone, 1), "numeric 473");
+  assert_string_equal(sent_to(phone, 2), "numeric 474");
+  assert_string_equal(sent_to(phone, 3), "numeric 405");
+
+  /* On the channel already: what the device is shown, and no refusal. */
+  add_member(ch, dave, 0, 0);
+  SetPriv(dave, PRIV_CHAN_LIMIT);
+  badchan.gl_flags = GLINE_ACTIVE;
+  badchan_set = 1;
+  deliver(m_join, phone, phone, "#in");
+  badchan_set = 0;
+  assert_int_equal(sent_count_to(phone), 4);
+}
+
+/* The target limit counts the primary's targets and answers the device. */
+static void test_join_target_limit_answers_the_device(void **state)
+{
+  struct Client *dave = logged_in("dave", "AAB", 4);
+  struct Client *phone = device_of(dave, "AAC", 5);
+  struct Channel *ch = fake_channel("#in");
+  (void)state;
+
+  add_member(ch, logged_in("erin", "AAD", 6), 0, 0);
+  target_limit_told = NULL;
+  deliver(m_join, phone, phone, "#in");
+  assert_ptr_equal(target_limit_told, phone);
+}
+
 /* A PART shrinks the active profile of the connection it came from, when
  * that profile lists channels and no other profile of the account wants
  * the channel: the PART goes out, then the channel leaves the list. */
@@ -3675,6 +3738,8 @@ int main(void)
     T(test_join_same_ts_returns_nobody),
     T(test_join_grows_the_profile_of_a_logged_in_connection),
     T(test_join_of_a_connection_kept_out_leaves_the_profile),
+    T(test_join_refusals_answer_the_device),
+    T(test_join_target_limit_answers_the_device),
     T(test_part_shrinks_the_profile_of_a_logged_in_connection),
     T(test_part_another_profile_wants_is_suppressed),
     T(test_part_of_a_connection_kept_out_is_an_ordinary_part),

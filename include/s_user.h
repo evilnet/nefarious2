@@ -221,6 +221,8 @@ extern void send_umode(struct Client *cptr, struct Client *sptr,
 extern void send_umode_signon(struct Client *sptr);
 extern void set_snomask(struct Client *, unsigned int, int);
 extern int is_snomask(char *);
+extern int check_target_limit_for(struct Client *asker, struct Client *sptr,
+                                  void *target, const char *name, int created);
 extern int check_target_limit(struct Client *sptr, void *target, const char *name,
     int created);
 extern void add_target(struct Client *sptr, void *target);
