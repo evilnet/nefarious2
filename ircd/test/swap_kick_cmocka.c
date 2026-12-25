@@ -2049,6 +2049,48 @@ static void answer_a_announces_our_devices_again(void **state)
   assert_line(nlines - 1, &me, TOK_MODE, &far, "#sw +o AAAAB 1699990000");
 }
 
+/** A device in more channels than its BX C has room for: each is told, the
+ * first ones whole in that line and the others in a line of their own. */
+static void a_device_in_many_channels_is_told_in_each(void **state)
+{
+  static struct { struct Channel c; char room[CHANNELLEN]; } chans[20];
+  static struct Membership in[20];
+  struct Membership *rest;
+  char buf[BUFSIZE], want[BUFSIZE] = "", one[80];
+  int i, listed = 0;
+
+  followed_world(0);
+  a_session_of_dave();
+  strcpy(dave_session.hs_sessid, "sess1");
+  memset(in, 0, sizeof(in));
+  for (i = 0; i < 20; i++) {
+    sprintf(chans[i].c.chname, "#a-channel-of-a-long-name-%02d", i);
+    in[i].channel = &chans[i].c;
+    strcpy(in[i].join_msgid, "ABCDEFGHIJKLMN");
+    in[i].next_channel = i < 19 ? &in[i + 1] : NULL;
+  }
+  phone.user.channel = in;
+
+  rest = bxc_channels(buf, &dave_session, &phone.cli, "iw", "default", 0);
+  assert_non_null(rest);
+  for (; &in[listed] != rest; listed++) {
+    sprintf(one, "%s%s@ABCDEFGHIJKLMN", listed ? " " : "",
+            chans[listed].c.chname);
+    strcat(want, one);
+  }
+  assert_string_equal(buf, want);
+  assert_true(listed > 5);
+  assert_true(strlen("AB BX C AAAAB AAAAC dave sess1 +iw default :\r\n")
+              + strlen(buf) <= BUFSIZE);
+
+  nlines = 0;
+  bxc_channels_rest(&far, "AAAAC", rest, 0);
+  assert_int_equal(nlines, 20 - listed);
+  sprintf(one, "V AAAAC +%s", rest->channel->chname);
+  assert_line(0, &me, TOK_BOUNCER_TRANSFER, &far, one);
+  phone.user.channel = NULL;
+}
+
 /** Answer A naming a device of the survivor's own copy (its server moved
  * the session to another connection of its own): said naming that one,
  * through our face, which follows it now. */
@@ -2868,6 +2910,7 @@ int main(void)
     cmocka_unit_test(answer_a_naming_our_own_client_says_it_as_ours),
     cmocka_unit_test(answer_a_clears_our_new_primarys_device_flags),
     cmocka_unit_test(answer_a_announces_our_devices_again),
+    cmocka_unit_test(a_device_in_many_channels_is_told_in_each),
     cmocka_unit_test(answer_a_naming_another_servers_client_says_it_naming_that_one),
     cmocka_unit_test(a_renumbering_of_another_client_answers_nothing),
     cmocka_unit_test(the_demoted_client_leaving_says_the_channels_first),
