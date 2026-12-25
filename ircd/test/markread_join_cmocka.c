@@ -274,25 +274,6 @@ static void join_markread_is_a_reply_line(void **state)
   assert_int_equal(nevents, 0);
 }
 
-/** No marker, no store, no account: still one reply line, with `*`. */
-static void join_markread_unknown_is_star(void **state)
-{
-  struct Client *alice = local_user("alice", "alice", NULL);
-  struct Client *anon = local_user("anon", NULL, "sess-anon");
-
-  (void)state;
-  send_markread_on_join(alice, "#none");
-  store_up = 0;
-  send_markread_on_join(alice, "#none");
-  send_markread_on_join(anon, "#none");
-
-  assert_int_equal(nreplies, 3);
-  assert_string_equal(replies[0], ":irc.example MARKREAD #none *");
-  assert_string_equal(replies[1], ":irc.example MARKREAD #none *");
-  assert_string_equal(replies[2], ":irc.example MARKREAD #none *");
-  assert_int_equal(nevents, 0);
-}
-
 /** A window of presence is passed on once: not when it was known here. */
 static void a_known_presence_window_goes_no_further(void **state)
 {
@@ -313,12 +294,31 @@ static void a_known_presence_window_goes_no_further(void **state)
   assert_int_equal(nrelayed, 1);
 }
 
+/** No marker, no store, no account: still one reply line, with `*`. */
+static void join_markread_unknown_is_star(void **state)
+{
+  struct Client *alice = local_user("alice", "alice", NULL);
+  struct Client *anon = local_user("anon", NULL, "sess-anon");
+
+  (void)state;
+  send_markread_on_join(alice, "#none");
+  store_up = 0;
+  send_markread_on_join(alice, "#none");
+  send_markread_on_join(anon, "#none");
+
+  assert_int_equal(nreplies, 3);
+  assert_string_equal(replies[0], ":irc.example MARKREAD #none *");
+  assert_string_equal(replies[1], ":irc.example MARKREAD #none *");
+  assert_string_equal(replies[2], ":irc.example MARKREAD #none *");
+  assert_int_equal(nevents, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup(join_markread_is_a_reply_line, setup),
-    cmocka_unit_test_setup(join_markread_unknown_is_star, setup),
     cmocka_unit_test_setup(a_known_presence_window_goes_no_further, setup),
+    cmocka_unit_test_setup(join_markread_unknown_is_star, setup),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
