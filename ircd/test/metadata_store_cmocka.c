@@ -1962,14 +1962,15 @@ static void a_chanops_floor_leaves_the_history_limit(void **state)
 
   metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &full);
   for (restart = 0; restart < 2; restart++) {
+    if (restart) {
+      drop_chan(c);
+      c = new_chan("#chop", 1);
+      metadata_channel_load(c);
+    }
     assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
     assert_int_equal(floor.ms, chanop.ms);
     assert_int_equal(metadata_channel_floor_converts(c, "history.limit", &v, &floor), 1);
     assert_int_equal(floor.ms, full.ms);
-    drop_chan(c);
-    c = new_chan("#chop", 1);
-    metadata_channel_load(c);
-    assert_int_equal(metadata_channel_floor_get(c, MD_KEY_CHANOP_FLOOR, &floor), 1);
   }
 
   full.ms = ago(50);                              /* the oper's is the later */

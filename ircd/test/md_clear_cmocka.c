@@ -137,10 +137,11 @@ int metadata_channel_floor_raise(struct Channel *chptr, const char *floor_key,
   return 1;
 }
 
+static const char *sent_floor;   /* the last floor sent */
 void mdsync_floor_send(struct Client *one, char sigil, const char *target,
                        const char *floor_key, const struct md_stamp *st)
 {
-  (void)floor_key;
+  sent_floor = floor_key;
   char to[METADATA_KEY_LEN];
 
   assert_null(one);                       /* to every link */
@@ -566,6 +567,7 @@ static void a_chanops_clear_leaves_the_history_limit(void **state)
   assert_non_null(event_of(W_DELETE, "history.quota"));
   assert_null(event_of(W_DELETE, "history.limit"));
   assert_non_null(event_of(W_FLOOR, MD_KEY_CHANOP_FLOOR));
+  assert_string_equal(sent_floor, MD_KEY_CHANOP_FLOOR);
   assert_null(event_of(W_FLOOR, MD_KEY_CLEAR_FLOOR));
 
   nevents = 0;
@@ -573,6 +575,7 @@ static void a_chanops_clear_leaves_the_history_limit(void **state)
   clear("#chan");
   assert_non_null(event_of(W_DELETE, "history.limit"));
   assert_non_null(event_of(W_FLOOR, MD_KEY_CLEAR_FLOOR));
+  assert_string_equal(sent_floor, MD_KEY_CLEAR_FLOOR);
 }
 
 int main(void)

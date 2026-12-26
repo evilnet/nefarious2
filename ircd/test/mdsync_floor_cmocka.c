@@ -99,10 +99,12 @@ int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
   n_account_raises++;
   return account_raise_rc;
 }
+static const char *raised_floor;
 int metadata_channel_floor_raise(struct Channel *chptr, const char *floor_key,
                                  const struct md_stamp *st)
 {
-  (void)chptr; (void)floor_key; (void)st;
+  (void)chptr; (void)st;
+  raised_floor = floor_key;
   n_channel_raises++;
   return channel_raise_rc;
 }
@@ -681,6 +683,7 @@ static void a_chanops_floor_keeps_its_key(void **state)
   mdsync_floor_send(NULL, '%', "#c", MD_KEY_CHANOP_FLOOR, &st);
   assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c",
                                         MD_KEY_CHANOP_FLOOR, &st, CHAN_TS), 1);
+  assert_string_equal(raised_floor, MD_KEY_CHANOP_FLOOR);
   assert_int_equal(n_sent, 2);
   assert_int_equal(strncmp(sent[0].line, want, strlen(want)), 0);
   assert_int_equal(strncmp(sent[1].line, want, strlen(want)), 0);
