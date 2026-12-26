@@ -12,6 +12,11 @@
  * - A session's marker moves forward by its time as a number.
  * - A server's MR that carries no marker (markread_ts_usable()) is
  *   neither stored, told to clients nor relayed.
+ * - A client without an account keeps the newest 256 of its markers,
+ *   whatever order they are set in, and is told `*` for one not kept.
+ *   Its session's end drops them, and no other session's.
+ * - A marker the account store has no room for is relayed when a server
+ *   sent it, and told to no client; a client that sets one is told `*`.
  */
 #include "config.h"
 
@@ -66,6 +71,7 @@ static int nlogs;                       /* log_write() */
 static void forget(void)
 {
   nreplies = nevents = nrelays = npushes = nlogs = 0;
+  event[0] = relay[0] = '\0';
 }
 
 void send_reply_line(struct Client *to, const char *pattern, ...)
@@ -172,6 +178,8 @@ int history_iso_to_unix(const char *iso_ts, char *unix_buf, size_t unix_buflen)
     snprintf(unix_buf, unix_buflen, "1735689600.000");
   else if (strcmp(iso_ts, "1970-01-01T00:00:09.000Z") == 0)
     snprintf(unix_buf, unix_buflen, "9.000");
+  else if (strncmp(iso_ts, "0000-00-00T", 11) == 0)     /* mark_nth() */
+    snprintf(unix_buf, unix_buflen, "%lu.000", strtoul(iso_ts + 11, NULL, 10));
   else
     return -1;
   return 0;
@@ -418,6 +426,102 @@ static void a_servers_line_that_is_no_marker_is_dropped(void **state)
   CurrentTime -= 60;
 }
 
+/* ====================================================================
+ * How many markers are kept
+ * ==================================================================== */
+
+#define KEPT 256        /* SESSION_MR_MAX in m_markread.c */
+#define T0 1700000000   /* the first marker's time */
+
+/** MARKREAD #<n> timestamp=<secs> from @a c, or with @a secs 0 the get. */
+static void mark_nth(struct Client *c, unsigned int n, unsigned long secs)
+{
+  char t[32], ts[64];
+  char *parv[4] = { cli_name(c), t, NULL, NULL };
+
+  snprintf(t, sizeof(t), "#%u", n);
+  if (secs) {
+    snprintf(ts, sizeof(ts), "timestamp=0000-00-00T%010lu", secs);
+    parv[2] = ts;
+  }
+  forget();
+  m_markread(c, c, secs ? 3 : 2, parv);
+}
+
+/** Whether @a c's marker on #<n> is @a secs, or with 0 that it has none. */
+static void has(struct Client *c, unsigned int n, unsigned long secs)
+{
+  char want[64];
+
+  mark_nth(c, n, 0);
+  if (secs)
+    snprintf(want, sizeof(want), "#%u timestamp=iso(%lu.000)", n, secs);
+  else
+    snprintf(want, sizeof(want), "#%u *", n);
+  assert_string_equal(event, want);
+}
+
+/** The newest stay, by the number and not the text. */
+static void a_full_session_keeps_the_newest(void **state)
+{
+  struct Client *ann = local_user("ann", NULL, "sess-ann");
+  struct Client *bob = local_user("bob", NULL, "sess-bob");
+  unsigned int n;
+
+  (void)state;
+  mark_nth(bob, 0, T0);
+  /* Newest first, so that the order they came in is not their age, and
+   * ahead of them one that as text is the newest. */
+  mark_nth(ann, 0, 9);
+  for (n = KEPT; n > 0; n--)
+    mark_nth(ann, n, T0 + n);
+  has(ann, 0, 0);
+  for (n = 1; n <= KEPT; n++)
+    has(ann, n, T0 + n);
+
+  /* A newer one takes the oldest one's place. */
+  mark_nth(ann, 1000, T0 + 1000);
+  assert_string_equal(event, "#1000 timestamp=iso(1700001000.000)");
+  has(ann, 1000, T0 + 1000);
+  has(ann, 1, 0);
+  has(ann, 2, T0 + 2);
+
+  /* One older than all is not kept, and the client is told so. */
+  mark_nth(ann, 1001, T0 + 1);
+  assert_string_equal(event, "#1001 *");
+  has(ann, 1001, 0);
+  has(ann, 2, T0 + 2);
+
+  /* Moving a marker it has takes no room. */
+  mark_nth(ann, 3, T0 + 2000);
+  has(ann, 3, T0 + 2000);
+  has(ann, 2, T0 + 2);
+
+  readmarker_ephemeral_purge("sess-ann");
+  for (n = 1; n <= KEPT; n++)
+    has(ann, n, 0);
+  has(ann, 1000, 0);
+  has(bob, 0, T0);
+  readmarker_ephemeral_purge("sess-bob");
+}
+
+static void a_marker_a_full_account_does_not_keep(void **state)
+{
+  char cmd[] = "MR", account[] = "ann", target[] = "#c", ts[] = "1700000000.000";
+  char *parv[5] = { cmd, account, target, ts, NULL };
+  struct Client *ann = local_user("ann", "ann", NULL);
+
+  (void)state;
+  store_full = 1;
+  ms_markread(&peer, &peer, 4, parv);
+  assert_string_equal(relay, "ann #c 1700000000.000");
+  assert_string_equal(event, "");
+
+  mark_nth(ann, 7, T0);
+  assert_string_equal(event, "#7 *");
+  assert_string_equal(relay, "");
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -426,6 +530,8 @@ int main(void)
     cmocka_unit_test_setup(a_session_marker_moves_forward_by_number, setup),
     cmocka_unit_test_setup(a_servers_marker_is_taken, setup),
     cmocka_unit_test_setup(a_servers_line_that_is_no_marker_is_dropped, setup),
+    cmocka_unit_test_setup(a_full_session_keeps_the_newest, setup),
+    cmocka_unit_test_setup(a_marker_a_full_account_does_not_keep, setup),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
