@@ -99,9 +99,10 @@ int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
   n_account_raises++;
   return account_raise_rc;
 }
-int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const char *floor_key,
+                                 const struct md_stamp *st)
 {
-  (void)chptr; (void)st;
+  (void)chptr; (void)floor_key; (void)st;
   n_channel_raises++;
   return channel_raise_rc;
 }
@@ -189,9 +190,10 @@ int metadata_account_floor_get(const char *account, struct md_stamp *out)
     *out = st_floor();
   return have_floor;
 }
-int metadata_channel_floor_get(struct Channel *chptr, struct md_stamp *out)
+int metadata_channel_floor_get(struct Channel *chptr, const char *floor_key,
+                               struct md_stamp *out)
 {
-  (void)chptr;
+  (void)chptr; (void)floor_key;
   if (have_floor)
     *out = st_floor();
   return have_floor;
@@ -200,7 +202,7 @@ int metadata_floor_converts(const char *account, const char *key,
                             const struct md_version *in, struct md_stamp *floor)
 {
   (void)account;
-  if (in->tombstone || strcmp(key, "bio"))
+  if (!have_floor || in->tombstone || strcmp(key, "bio"))
     return 0;
   *floor = st_floor();
   return 1;
@@ -334,7 +336,7 @@ static void is_floor_line(int i, const char *target)
 static void a_floor_that_raises_is_relayed_on(void **state)
 {
   (void)state;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_account_raises, 1);
   assert_int_equal(n_sent, 1);
   assert_null(sent[0].to);
@@ -347,11 +349,11 @@ static void a_floor_already_here_stops(void **state)
 {
   (void)state;
   account_raise_rc = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 0);
   assert_int_equal(n_sent, 0);
   the_channel = &chan_;
   channel_raise_rc = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st, CHAN_TS), 0);
   assert_int_equal(n_sent, 0);
 }
 
@@ -360,7 +362,7 @@ static void without_a_floor_kept_here_it_is_relayed(void **state)
   (void)state;
   have_floor = 1;
   have_store = 0;                                 /* no store */
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_account_raises, 0);
   /* Nothing kept here, so nothing swept: no failed walk, no warning, no
    * retry (review finding 2). */
@@ -370,8 +372,8 @@ static void without_a_floor_kept_here_it_is_relayed(void **state)
   assert_int_equal(n_sent, 1);
   have_store = 1;
   account_raise_rc = -1;                          /* the store refused */
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st, CHAN_TS), 1);
   assert_int_equal(n_channel_raises, 0);          /* no such channel */
   assert_int_equal(n_sent, 3);
   is_floor_line(2, "%#c");
@@ -382,14 +384,14 @@ static void without_a_floor_kept_here_it_is_relayed(void **state)
 static void sending_waits_for_the_feature(void **state)
 {
   (void)state;
-  mdsync_floor_send(NULL, '=', "ann", &st);
+  mdsync_floor_send(NULL, '=', "ann", MD_KEY_CLEAR_FLOOR, &st);
   assert_int_equal(n_sent, 0);
   send_floor = 1;
-  mdsync_floor_send(NULL, '=', "ann", &st);
-  mdsync_floor_send(&link_, '%', "#c", &st);      /* no such channel here */
+  mdsync_floor_send(NULL, '=', "ann", MD_KEY_CLEAR_FLOOR, &st);
+  mdsync_floor_send(&link_, '%', "#c", MD_KEY_CLEAR_FLOOR, &st);      /* no such channel here */
   assert_int_equal(n_sent, 1);
   the_channel = &chan_;
-  mdsync_floor_send(&link_, '%', "#c", &st);
+  mdsync_floor_send(&link_, '%', "#c", MD_KEY_CLEAR_FLOOR, &st);
   assert_int_equal(n_sent, 2);
   assert_null(sent[0].to);
   assert_null(sent[0].butone);
@@ -488,7 +490,7 @@ static void a_raised_floor_sweeps_the_rows_held(void **state)
   (void)state;
   have_floor = 1;
   snprintf(want, sizeof(want), "=ann %s bio D", stamp_text);
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_merged, 1);
   assert_string_equal(merged, "bio");
   assert_int_equal(n_told, 1);
@@ -500,7 +502,7 @@ static void a_raised_floor_sweeps_the_rows_held(void **state)
   assert_ptr_equal(sent[1].from, &me);
   the_channel = &chan_;
   n_merged = n_told = n_sent = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st, CHAN_TS), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st, CHAN_TS), 1);
   assert_int_equal(n_merged, 1);
   assert_int_equal(n_told, 1);
   assert_int_equal(n_sent, 2);
@@ -510,7 +512,7 @@ static void a_raised_floor_sweeps_the_rows_held(void **state)
   account_raise_rc = 0;                           /* not raised: no sweep */
   channel_raise_rc = 0;
   n_merged = 0;
-  mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0);
+  mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0);
   assert_int_equal(n_merged, 0);
 }
 
@@ -533,7 +535,7 @@ static void a_sweeps_tombstone_goes_toward_the_floor_too(void **state)
 
   (void)state;
   have_floor = 1;                                 /* B holds bio, older */
-  assert_int_equal(mdsync_floor_receive(to_a, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(to_a, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_merged, 1);
   assert_string_equal(merged, "bio");
   assert_int_equal(n_sent, 2);
@@ -565,19 +567,19 @@ static void a_sweeps_tombstone_goes_toward_the_floor_too(void **state)
 static void a_taken_floor_moves_the_clock(void **state)
 {
   (void)state;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_hlc, 1);
   assert_int_equal(md_stamp_cmp(&hlc_seen, &st), 0);
   have_store = 0;                                 /* relayed, not kept */
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_hlc, 2);
   the_channel = &chan_;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st,
                                         CHAN_TS + 1), 0);
   assert_int_equal(n_hlc, 2);
   have_store = 1;
   account_raise_rc = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 0);
   assert_int_equal(n_hlc, 2);
 }
 
@@ -590,9 +592,9 @@ static void a_dead_floor_goes_nowhere(void **state)
   floor_alive = 0;
   send_floor = 1;
   have_floor = 1;
-  mdsync_floor_send(NULL, '=', "ann", &st);
+  mdsync_floor_send(NULL, '=', "ann", MD_KEY_CLEAR_FLOOR, &st);
   assert_int_equal(n_sent, 0);
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 0);
   assert_int_equal(n_account_raises, 0);
   assert_int_equal(n_sent, 0);
   assert_int_equal(n_hlc, 0);
@@ -607,8 +609,8 @@ static void a_local_channels_floor_stays_here(void **state)
   (void)state;
   send_floor = 1;
   the_channel = &chan_;
-  mdsync_floor_send(NULL, '%', "&c", &st);
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "&c", &st, CHAN_TS), 0);
+  mdsync_floor_send(NULL, '%', "&c", MD_KEY_CLEAR_FLOOR, &st);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "&c", MD_KEY_CLEAR_FLOOR, &st, CHAN_TS), 0);
   assert_int_equal(n_sent, 0);
   assert_int_equal(n_channel_raises, 0);
 }
@@ -623,7 +625,7 @@ static void a_higher_floor_here_goes_on_instead(void **state)
   lower.ms -= 1000;
   have_floor = 1;
   account_raise_rc = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &lower, 0), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &lower, 0), 0);
   assert_int_equal(n_sent, 1);
   assert_null(sent[0].to);
   assert_null(sent[0].butone);                    /* the sender's too */
@@ -633,13 +635,13 @@ static void a_higher_floor_here_goes_on_instead(void **state)
   snprintf(want, sizeof(want), "=ann %s $cleared D", text);
   assert_string_equal(sent[0].line, want);
   n_sent = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0), 0);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &same, 0), 0);
   assert_int_equal(n_sent, 0);
   /* A channel's too, with this incarnation's TS (round 3). */
   n_sent = 0;
   the_channel = &chan_;
   channel_raise_rc = 0;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &lower,
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &lower,
                                         CHAN_TS), 0);
   assert_int_equal(n_sent, 1);
   assert_null(sent[0].butone);
@@ -655,15 +657,33 @@ static void another_incarnations_floor_is_dropped(void **state)
   (void)state;
   have_floor = 1;
   the_channel = &chan_;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st,
                                         CHAN_TS + 1), 0);
   assert_int_equal(n_channel_raises, 0);
   assert_int_equal(n_merged, 0);
   assert_int_equal(n_sent, 0);
   channel_raise_rc = 0;                           /* nor sent on unasked */
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", &st,
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c", MD_KEY_CLEAR_FLOOR, &st,
                                         CHAN_TS - 1), 0);
   assert_int_equal(n_sent, 0);
+}
+
+/* A chanop's floor goes on, and is sent, under its own key: a server that
+ * took it for the whole channel's would delete history.limit. */
+static void a_chanops_floor_keeps_its_key(void **state)
+{
+  char want[128];
+
+  (void)state;
+  the_channel = &chan_;
+  send_floor = 1;
+  snprintf(want, sizeof(want), "%%#c %s $cleared.chanop D", stamp_text);
+  mdsync_floor_send(NULL, '%', "#c", MD_KEY_CHANOP_FLOOR, &st);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '%', "#c",
+                                        MD_KEY_CHANOP_FLOOR, &st, CHAN_TS), 1);
+  assert_int_equal(n_sent, 2);
+  assert_int_equal(strncmp(sent[0].line, want, strlen(want)), 0);
+  assert_int_equal(strncmp(sent[1].line, want, strlen(want)), 0);
 }
 
 /* M4 fix round: a sweep that failed is tried again by the next copy of
@@ -674,13 +694,13 @@ static void a_failed_sweep_is_tried_again(void **state)
   (void)state;
   have_floor = 1;
   merge_rc = -1;
-  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", &st, 0), 1);
+  assert_int_equal(mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &st, 0), 1);
   assert_int_equal(n_merged, 1);
   merge_rc = 1;
   account_raise_rc = 0;
-  mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0);
+  mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &same, 0);
   assert_int_equal(n_merged, 2);                  /* swept again */
-  mdsync_floor_receive(&link_, &origin, '=', "ann", &same, 0);
+  mdsync_floor_receive(&link_, &origin, '=', "ann", MD_KEY_CLEAR_FLOOR, &same, 0);
   assert_int_equal(n_merged, 2);                  /* done: not again */
 }
 
@@ -697,6 +717,7 @@ int main(void)
     cmocka_unit_test_setup(a_sweeps_tombstone_goes_toward_the_floor_too, setup),
     cmocka_unit_test_setup(a_local_channels_floor_stays_here, setup),
     cmocka_unit_test_setup(a_higher_floor_here_goes_on_instead, setup),
+    cmocka_unit_test_setup(a_chanops_floor_keeps_its_key, setup),
     cmocka_unit_test_setup(a_failed_sweep_is_tried_again, setup),
     cmocka_unit_test_setup(another_incarnations_floor_is_dropped, setup),
     cmocka_unit_test_setup(a_taken_floor_moves_the_clock, setup),

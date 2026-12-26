@@ -194,7 +194,7 @@ static int md_channel_key_refused(struct Client *sptr, struct Channel *chptr,
 {
   if (ircd_strcmp(key, "history.quota") == 0)
     return !metadata_channel_writable(sptr, chptr, 1);
-  return ircd_strcmp(key, "history.limit") == 0 && !IsAnOper(sptr);
+  return ircd_strcmp(key, MD_KEY_HISTORY_LIMIT) == 0 && !IsAnOper(sptr);
 }
 
 /** Check if two clients share at least one common channel. */
@@ -1533,7 +1533,8 @@ static void metadata_clear_user(struct Client *sptr, const char *display_target,
     metadata_account_clear_keys(r.account, md_clear_residue_one, &r);
   }
   if (floor_up)
-    mdsync_floor_send(NULL, '=', cli_user(target_client)->account, &tc);
+    mdsync_floor_send(NULL, '=', cli_user(target_client)->account,
+                      MD_KEY_CLEAR_FLOOR, &tc);
 }
 
 /** Handle CLEAR subcommand.
@@ -1606,12 +1607,14 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
      * owner 2026-11-30): a halfop's CLEAR leaves the private ones, and --
      * not clearing the whole channel -- raises no floor, which would turn
      * a kept private key into a tombstone when an older copy of it reaches
-     * this server.  The same for a key only an oper may write: a non-oper
-     * chanop leaves it, so it raises no floor either -- decided from the
+     * this server.  A chanop who is not an oper leaves history.limit, and
+     * raises the floor that does not cover it -- decided from the
      * permission, not from the rows this server happens to hold, since the
      * key may be only on a peer and arrive here after the CLEAR. */
-    int whole = metadata_channel_writable(sptr, target_channel, 1)
-                && !md_channel_key_refused(sptr, target_channel, "history.limit");
+    int whole = metadata_channel_writable(sptr, target_channel, 1);
+    const char *floor_key =
+      md_channel_key_refused(sptr, target_channel, MD_KEY_HISTORY_LIMIT)
+      ? MD_KEY_CHANOP_FLOOR : MD_KEY_CLEAR_FLOOR;
 
     for (entry = metadata_list_channel(target_channel); entry; entry = entry->next)
       n++;
@@ -1662,8 +1665,8 @@ static int metadata_cmd_clear(struct Client *sptr, int parc, char *parv[])
       send_reply(sptr, RPL_KEYNOTSET, target, keys[i].key);
     send_batch_end(sptr);
 
-    if (whole && metadata_channel_floor_raise(target_channel, &floor))
-      mdsync_floor_send(NULL, '%', target_channel->chname, &floor);
+    if (whole && metadata_channel_floor_raise(target_channel, floor_key, &floor))
+      mdsync_floor_send(NULL, '%', target_channel->chname, floor_key, &floor);
     if (keys)
       MyFree(keys);
   }
@@ -3477,7 +3480,8 @@ static int md_row_too_far(const struct md_stamp *st, int floor,
 }
 
 /** A CLEAR floor row (M4): "=<acct> <stamp> $cleared D", or
- * "%<#chan> <stamp> $cleared D :<creation TS>" for a channel's.
+ * "%<#chan> <stamp> $cleared D :<creation TS>" for a channel's, whose
+ * floor may be MD_KEY_CHANOP_FLOOR as well.
  * Raised and relayed by mdsync_floor_receive(), never merged as a key.
  * @return 1 when @a wire_key names the floor (the line is done with),
  * 0 for any other key. */
@@ -3490,7 +3494,8 @@ static int md_floor_line(struct Client *cptr, struct Client *sptr,
   unsigned long ts = 0;
   char *end;
 
-  if (strcmp(wire_key, MD_KEY_CLEAR_FLOOR) != 0)
+  if (strcmp(wire_key, MD_KEY_CLEAR_FLOOR) != 0
+      && (sigil != '%' || strcmp(wire_key, MD_KEY_CHANOP_FLOOR) != 0))
     return 0;
   if (!flags_tok || strcmp(flags_tok, "D") != 0
       || md_stamp_parse(stamp_text, &st) < 0)
@@ -3516,7 +3521,7 @@ static int md_floor_line(struct Client *cptr, struct Client *sptr,
     if (chptr && metadata_burst_lost(cptr, chptr))
       return 1;
   }
-  mdsync_floor_receive(cptr, sptr, sigil, target, &st, (time_t)ts);
+  mdsync_floor_receive(cptr, sptr, sigil, target, wire_key, &st, (time_t)ts);
   return 1;
 }
 

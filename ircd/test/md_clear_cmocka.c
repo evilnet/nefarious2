@@ -19,7 +19,7 @@
  *  - The channel key history.quota is a chanop's to write, not a halfop's.
  *  - The channel key history.limit is an oper's to write, as by HISTORY
  *    SET LIMIT: a chanop's SET of it is refused, and a chanop's CLEAR
- *    leaves it and, not clearing the whole channel, raises no floor.
+ *    leaves it and raises the floor that does not cover it.
  *
  * This includes the real m_metadata.c, compiled with -ffunction-sections
  * and linked with --gc-sections (as md_receive_cmocka does), with the
@@ -129,16 +129,18 @@ int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
   return raise_rc;
 }
 
-int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const char *floor_key,
+                                 const struct md_stamp *st)
 {
   (void)chptr;
-  note(W_FLOOR, NULL, st);
+  note(W_FLOOR, floor_key, st);
   return 1;
 }
 
 void mdsync_floor_send(struct Client *one, char sigil, const char *target,
-                       const struct md_stamp *st)
+                       const char *floor_key, const struct md_stamp *st)
 {
+  (void)floor_key;
   char to[METADATA_KEY_LEN];
 
   assert_null(one);                       /* to every link */
@@ -422,10 +424,6 @@ static void a_channel_clear_keeps_its_deletes_on_the_hlc(void **state)
   struct md_stamp far_row = { wall_ms + 110000, 4, 9 };
 
   (void)state;
-  /* A channel floor rises only on a whole-channel CLEAR, which a non-oper
-   * cannot do (it never clears the oper-only history.limit); this test is
-   * about the floor and delete stamps, so the requester is an oper. */
-  SetOper(&user);
   chan->metadata = row(row(NULL, "far", far_row.ms, far_row.logical),
                        "near", wall_ms - 1000, 0);
   clear("#chan");
@@ -567,27 +565,14 @@ static void a_chanops_clear_leaves_the_history_limit(void **state)
   clear("#chan");
   assert_non_null(event_of(W_DELETE, "history.quota"));
   assert_null(event_of(W_DELETE, "history.limit"));
-  assert_null(event_of(W_FLOOR, NULL));
+  assert_non_null(event_of(W_FLOOR, MD_KEY_CHANOP_FLOOR));
+  assert_null(event_of(W_FLOOR, MD_KEY_CLEAR_FLOOR));
 
   nevents = 0;
   SetOper(&user);
   clear("#chan");
   assert_non_null(event_of(W_DELETE, "history.limit"));
-  assert_non_null(event_of(W_FLOOR, NULL));
-}
-
-/* A non-oper chanop's CLEAR raises no floor even when this server holds no
- * history.limit row: the key may be only on a peer, and a floor raised here
- * would turn an older copy arriving later into a tombstone.  (An oper's
- * whole-channel CLEAR does raise it: a_chanops_clear_leaves_the_history_limit
- * covers that.) */
-static void a_non_oper_chanops_clear_raises_no_floor(void **state)
-{
-  (void)state;
-  chan->metadata = row(NULL, "topic.note", wall_ms - 1000, 0);
-  clear("#chan");
-  assert_non_null(event_of(W_DELETE, "topic.note"));
-  assert_null(event_of(W_FLOOR, NULL));
+  assert_non_null(event_of(W_FLOOR, MD_KEY_CLEAR_FLOOR));
 }
 
 int main(void)
@@ -606,8 +591,6 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_history_quota_is_not_a_halfops,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(the_history_limit_is_set_by_an_oper,
-                                    setup, teardown),
-    cmocka_unit_test_setup_teardown(a_non_oper_chanops_clear_raises_no_floor,
                                     setup, teardown),
     cmocka_unit_test_setup_teardown(a_chanops_clear_leaves_the_history_limit,
                                     setup, teardown),
