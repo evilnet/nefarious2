@@ -1966,6 +1966,9 @@ static void a_chanops_floor_leaves_the_history_limit(void **state)
       drop_chan(c);
       c = new_chan("#chop", 1);
       metadata_channel_load(c);
+      /* In memory too, where the burst takes it from. */
+      assert_int_equal(metadata_channel_floor_get(c, MD_KEY_CHANOP_FLOOR, &floor), 1);
+      assert_int_equal(floor.ms, chanop.ms);
     }
     assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
     assert_int_equal(floor.ms, chanop.ms);
