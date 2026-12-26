@@ -106,7 +106,7 @@ static int floor_sends;
 static struct md_stamp floor_sent;
 static char floor_sent_to[64];
 void mdsync_floor_send(struct Client *one, char sigil, const char *target,
-                       const struct md_stamp *st)
+                       const char *floor_key, const struct md_stamp *st)
 {
   (void)one;
   floor_sends++;
@@ -1679,12 +1679,12 @@ static void a_channel_floor_says_when_it_rose(void **state)
   struct md_stamp a = { ago(100), 0, 7 }, b = { ago(50), 0, 7 }, got;
 
   (void)state;
-  assert_int_equal(metadata_channel_floor_get(c, &got), 0);
-  assert_int_equal(metadata_channel_floor_raise(c, &a), 1);
-  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);
-  assert_int_equal(metadata_channel_floor_raise(c, &b), 1);
-  assert_int_equal(metadata_channel_floor_raise(c, &a), 0);   /* never down */
-  assert_int_equal(metadata_channel_floor_get(c, &got), 1);
+  assert_int_equal(metadata_channel_floor_get(c, MD_KEY_CLEAR_FLOOR, &got), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &a), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &a), 0);
+  assert_int_equal(metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &b), 1);
+  assert_int_equal(metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &a), 0);   /* never down */
+  assert_int_equal(metadata_channel_floor_get(c, MD_KEY_CLEAR_FLOOR, &got), 1);
   assert_int_equal(md_stamp_cmp(&got, &b), 0);
   assert_int_equal(metadata_account_floor_raise("ivy", &a), 1);
   assert_int_equal(metadata_account_floor_raise("ivy", &a), 0);
@@ -1844,7 +1844,7 @@ static void channel_memory_drop_leaves_the_store(void **state)
   v = dead_at(ago(80));
   assert_int_equal(metadata_channel_merge(c, "k3", &v, &ov), 2);
   st.ms = ago(70);
-  metadata_channel_floor_raise(c, &st);
+  metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &st);
   assert_non_null(c->metadata);
   assert_non_null(c->metadata_dead);
 
@@ -1933,7 +1933,7 @@ static void a_channel_clear_floor_converts_older_rows(void **state)
   memset(&st, 0, sizeof(st));
   st.ms = ago(100);
   st.node = 7;
-  metadata_channel_floor_raise(c, &st);
+  metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &st);
   v = live_at(ago(300), "before");
   assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
   assert_int_equal(floor.ms, ago(100));
@@ -1941,6 +1941,45 @@ static void a_channel_clear_floor_converts_older_rows(void **state)
   assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 0);
   v = live_at(ago(300), "server's");
   assert_int_equal(metadata_channel_floor_converts(c, "draft/persistence/x", &v, &floor), 0);
+  drop_chan(c);
+}
+
+/* A chanop's floor covers every key but history.limit, an oper's that one
+ * too; a key both cover gets the higher.  A +R channel's store keeps both
+ * for a restart. */
+static void a_chanops_floor_leaves_the_history_limit(void **state)
+{
+  struct Channel *c = new_chan("#chop", 1);
+  struct md_stamp chanop = { ago(100), 0, 7 }, full = { ago(200), 0, 7 }, floor;
+  struct md_version v = live_at(ago(400), "50");
+  int restart;
+
+  (void)state;
+  metadata_channel_floor_raise(c, MD_KEY_CHANOP_FLOOR, &chanop);
+  assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
+  assert_int_equal(metadata_channel_floor_converts(c, "history.limit", &v, &floor), 0);
+  assert_int_equal(metadata_channel_floor_converts(c, "HISTORY.Limit", &v, &floor), 0);
+
+  metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &full);
+  for (restart = 0; restart < 2; restart++) {
+    if (restart) {
+      drop_chan(c);
+      c = new_chan("#chop", 1);
+      metadata_channel_load(c);
+      /* In memory too, where the burst takes it from. */
+      assert_int_equal(metadata_channel_floor_get(c, MD_KEY_CHANOP_FLOOR, &floor), 1);
+      assert_int_equal(floor.ms, chanop.ms);
+    }
+    assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
+    assert_int_equal(floor.ms, chanop.ms);
+    assert_int_equal(metadata_channel_floor_converts(c, "history.limit", &v, &floor), 1);
+    assert_int_equal(floor.ms, full.ms);
+  }
+
+  full.ms = ago(50);                              /* the oper's is the later */
+  metadata_channel_floor_raise(c, MD_KEY_CLEAR_FLOOR, &full);
+  assert_int_equal(metadata_channel_floor_converts(c, "k", &v, &floor), 1);
+  assert_int_equal(floor.ms, full.ms);
   drop_chan(c);
 }
 
@@ -3051,6 +3090,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(a_loaded_channel_keeps_the_stored_stamps, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_write_here_is_the_newest, setup, teardown),
     cmocka_unit_test_setup_teardown(a_channel_clear_floor_converts_older_rows, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_chanops_floor_leaves_the_history_limit, setup, teardown),
     cmocka_unit_test_setup_teardown(a_set_after_a_clear_on_a_slower_server_is_not_converted, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_does_not_lower_the_floor_in_force, setup, teardown),
     cmocka_unit_test_setup_teardown(a_clear_before_registration_raises_its_floor_from_the_wall_clock, setup, teardown),

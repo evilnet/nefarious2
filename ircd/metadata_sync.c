@@ -1181,7 +1181,7 @@ void mdsync_answer_pull(struct Client *link, unsigned long seq, char scope,
      * well.  The rows need no floor ahead of them: this server swept its
      * own when it took the floor. */
     if (metadata_account_floor_get(accounts[i], &floor))
-      mdsync_floor_send(link, '=', accounts[i], &floor);
+      mdsync_floor_send(link, '=', accounts[i], MD_KEY_CLEAR_FLOOR, &floor);
 
     if (scope == 'A')
       mdsync_send_markers(link, accounts[i]);
@@ -1320,7 +1320,7 @@ the_floor:
    * asker would sweep its keys before the rows that settle them had
    * come; the page that ends the account carries it. */
   if (!more && metadata_account_floor_get(it->account, &floor))
-    mdsync_floor_send(link, '=', it->account, &floor);
+    mdsync_floor_send(link, '=', it->account, MD_KEY_CLEAR_FLOOR, &floor);
 
 markers:
   if (scope == 'A' && !it->after)
@@ -2025,7 +2025,7 @@ static int mdsync_sweep_retry(char sigil, const char *target, int fail)
   return 0;
 }
 
-/** The floor row: a tombstone of MD_KEY_CLEAR_FLOOR at @a st. */
+/** A tombstone at the floor @a st. */
 static struct md_version mdsync_floor_row(const struct md_stamp *st)
 {
   struct md_version t;
@@ -2041,8 +2041,8 @@ static struct md_version mdsync_floor_row(const struct md_stamp *st)
  * of that name has another TS drops it (mdsync_floor_receive()). */
 static void mdsync_floor_emit(struct Client *src, struct Client *one,
                               struct Client *butone, char sigil,
-                              const char *target, const struct md_stamp *st,
-                              time_t ts)
+                              const char *target, const char *floor_key,
+                              const struct md_stamp *st, time_t ts)
 {
   char stamp_text[MD_STAMP_BUFSIZE];
   char ts_text[24];
@@ -2053,11 +2053,11 @@ static void mdsync_floor_emit(struct Client *src, struct Client *one,
     return;
   snprintf(ts_text, sizeof(ts_text), "%lu", (unsigned long)ts);
   mdsync_send_line(src, one, butone, sigil, target, stamp_text,
-                   MD_KEY_CLEAR_FLOOR, "D", sigil == '%' ? ts_text : NULL);
+                   floor_key, "D", sigil == '%' ? ts_text : NULL);
 }
 
 void mdsync_floor_send(struct Client *one, char sigil, const char *target,
-                       const struct md_stamp *st)
+                       const char *floor_key, const struct md_stamp *st)
 {
   struct Channel *chptr = NULL;
 
@@ -2067,7 +2067,7 @@ void mdsync_floor_send(struct Client *one, char sigil, const char *target,
     return;   /* past its life here: it would only be purged again */
   if (sigil == '%' && (target[0] == '&' || !(chptr = FindChannel(target))))
     return;   /* a local channel's: its namesakes elsewhere are others */
-  mdsync_floor_emit(&me, one, NULL, sigil, target, st,
+  mdsync_floor_emit(&me, one, NULL, sigil, target, floor_key, st,
                     chptr ? chptr->creationtime : 0);
 }
 
@@ -2087,6 +2087,7 @@ static void mdsync_floor_clock(const struct md_stamp *st)
 
 int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
                          char sigil, const char *target,
+                         const char *floor_key,
                          const struct md_stamp *st, time_t ts)
 {
   struct Channel *chptr = NULL;
@@ -2109,7 +2110,7 @@ int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
     chptr = FindChannel(target);
     if (chptr && chptr->creationtime != ts)
       return 0;   /* another incarnation's: it covers nothing here */
-    raised = chptr ? metadata_channel_floor_raise(chptr, st) : -1;
+    raised = chptr ? metadata_channel_floor_raise(chptr, floor_key, st) : -1;
   }
   if (!raised) {
     /* Already here: a floor at least as high, so this one was relayed --
@@ -2119,16 +2120,16 @@ int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
      * round).  A channel's goes with this incarnation's TS, which the
      * one that came in carried too.  An equal one stops.  A sweep that
      * failed is tried again (mdsync_sweep_retry()). */
-    have = chptr ? metadata_channel_floor_get(chptr, &ours)
+    have = chptr ? metadata_channel_floor_get(chptr, floor_key, &ours)
                  : metadata_account_floor_get(target, &ours);
     if (have && md_stamp_cmp(&ours, st) > 0 && metadata_floor_alive(&ours))
-      mdsync_floor_emit(&me, NULL, NULL, sigil, target, &ours, ts);
+      mdsync_floor_emit(&me, NULL, NULL, sigil, target, floor_key, &ours, ts);
     if (mdsync_sweep_retry(sigil, target, 0))
       mdsync_floor_sweep(sigil, target);
     return 0;
   }
   mdsync_floor_clock(st);
-  mdsync_floor_emit(sptr, NULL, cptr, sigil, target, st, ts);
+  mdsync_floor_emit(sptr, NULL, cptr, sigil, target, floor_key, st, ts);
   if (raised == 1)
     mdsync_floor_sweep(sigil, target);
   return 1;
@@ -2138,6 +2139,7 @@ int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
  * is converted (a conversion changes what is walked). */
 struct mdsync_sweep_key {
   struct mdsync_sweep_key *next;
+  struct md_stamp floor;   /**< the floor that converts it */
   int vis;
   char key[1];   /* allocated to fit */
 };
@@ -2170,6 +2172,7 @@ static int mdsync_sweep_cb(const char *key, const struct md_version *v,
     return 0;
   }
   strcpy(k->key, key);
+  k->floor = floor;
   k->vis = v->vis;
   k->next = c->keys;
   c->keys = k;
@@ -2180,7 +2183,6 @@ void mdsync_floor_sweep(char sigil, const char *target)
 {
   struct mdsync_sweep_ctx c;
   struct mdsync_sweep_key *k, *next;
-  struct md_stamp floor;
 
   memset(&c, 0, sizeof(c));
   c.account = target;
@@ -2196,31 +2198,27 @@ void mdsync_floor_sweep(char sigil, const char *target)
     int rc, old_vis = k->vis;
 
     next = k->next;
-    if (c.chptr ? metadata_channel_floor_get(c.chptr, &floor)
-                  || metadata_account_floor_get(target, &floor)
-                : metadata_account_floor_get(target, &floor)) {
-      t = mdsync_floor_row(&floor);
-      t.vis = k->vis;
-      if (c.chptr) {
-        rc = metadata_channel_merge(c.chptr, k->key, &t, &old_vis);
-        if (rc == 1) {
-          metadata_notify_subscribers(c.chptr->chname, k->key, NULL, old_vis);
-          /* To every link, the floor's too: a server on that side that
-           * held no version of the key holds nothing still. */
-          metadata_emit_channel_versioned(&me, NULL, NULL, target, k->key,
-                                          &t);
-        }
-      } else {
-        rc = metadata_account_merge(target, k->key, &t);
-        if (rc == 1 || rc == 2)
-          metadata_account_apply_memory_ex(target, k->key, NULL, k->vis,
-                                           NULL, NULL, rc == 1);
-        if (rc == 1)
-          metadata_emit_versioned(&me, NULL, NULL, target, k->key, &t);
+    t = mdsync_floor_row(&k->floor);
+    t.vis = k->vis;
+    if (c.chptr) {
+      rc = metadata_channel_merge(c.chptr, k->key, &t, &old_vis);
+      if (rc == 1) {
+        metadata_notify_subscribers(c.chptr->chname, k->key, NULL, old_vis);
+        /* To every link, the floor's too: a server on that side that
+         * held no version of the key holds nothing still. */
+        metadata_emit_channel_versioned(&me, NULL, NULL, target, k->key,
+                                        &t);
       }
-      if (rc < 0)
-        c.failed = 1;
+    } else {
+      rc = metadata_account_merge(target, k->key, &t);
+      if (rc == 1 || rc == 2)
+        metadata_account_apply_memory_ex(target, k->key, NULL, k->vis,
+                                         NULL, NULL, rc == 1);
+      if (rc == 1)
+        metadata_emit_versioned(&me, NULL, NULL, target, k->key, &t);
     }
+    if (rc < 0)
+      c.failed = 1;
     MyFree(k);
   }
   if (c.failed) {

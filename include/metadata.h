@@ -411,6 +411,15 @@ extern int metadata_account_floor_get(const char *account, struct md_stamp *out)
  * "=<acct> <stamp> $cleared D" / "%<#chan> <stamp> $cleared D" (M4). */
 #define MD_KEY_CLEAR_FLOOR "$cleared"
 
+/** The floor of a channel CLEAR by a chanop who is not an oper: as
+ * MD_KEY_CLEAR_FLOOR, but it does not cover MD_KEY_HISTORY_LIMIT, which
+ * only an oper may write.  A key of its own, so a server that does not
+ * know it drops the row instead of taking it for a floor over every key. */
+#define MD_KEY_CHANOP_FLOOR "$cleared.chanop"
+
+/** The channel key HISTORY SET LIMIT writes; only an oper may. */
+#define MD_KEY_HISTORY_LIMIT "history.limit"
+
 /** Record a CLEAR of @a account at @a tc: the floor goes up to @a tc, never
  * down (md_floor_raises()).
  * @return 1 raised, 0 already there or higher (or no store), -1 when the
@@ -614,14 +623,17 @@ extern struct MetadataEntry *metadata_channel_memory_drop(struct Channel *chptr)
 /** Free a list of metadata entries (NULL-safe). */
 extern void metadata_free_entry_list(struct MetadataEntry *head);
 
-/** Raise @a chptr's CLEAR floor to @a st (memory; +R: the store too).
+/** Raise @a chptr's CLEAR floor @a floor_key (MD_KEY_CLEAR_FLOOR or
+ * MD_KEY_CHANOP_FLOOR) to @a st (memory; +R: the store too).
  * @return 1 raised, 0 already there or higher. */
 extern int metadata_channel_floor_raise(struct Channel *chptr,
+                                        const char *floor_key,
                                         const struct md_stamp *st);
 
-/** @a chptr's CLEAR floor, when it has one in memory.
+/** @a chptr's CLEAR floor @a floor_key, when it has one in memory.
  * @return 1 and @a out set when there is one. */
 extern int metadata_channel_floor_get(struct Channel *chptr,
+                                      const char *floor_key,
                                       struct md_stamp *out);
 
 /** Whether the live row @a in of @a key, written before @a chptr's CLEAR
