@@ -57,6 +57,7 @@ static int no_store;            /* this server keeps no history */
 static int fed_answer = -1;     /* start_redact_fed_query()'s answer */
 static int fed_queries;
 static int fed_chanop = -1;     /* the is_chanop the last lookup carried */
+static int fed_oper = -1;       /* ... and the is_oper */
 
 int history_is_available(void)
 {
@@ -187,8 +188,8 @@ int start_redact_fed_query(struct Client *sptr, struct Channel *chptr,
                            const char *reason, int is_chanop, int is_oper)
 {
   (void)sptr; (void)chptr; (void)target; (void)msgid; (void)reason;
-  (void)is_oper;
   fed_chanop = is_chanop;
+  fed_oper = is_oper;
   fed_queries++;
   return fed_answer;
 }
@@ -255,6 +256,7 @@ static int reset(void **state)
   lookup_fails = fails_sent = no_store = fed_queries = 0;
   fed_answer = -1;
   fed_chanop = -1;
+  fed_oper = -1;
   acting_set = 0;
   memset(&the_acting, 0, sizeof(the_acting));
   last_fail[0] = '\0';
@@ -380,6 +382,19 @@ static void local_redact_op_is_the_acting_members(void **state)
   assert_int_equal(fed_chanop, 1);
 }
 
+/* The lookup is told whether an IRC operator asks.  IsOper() is kept in an
+ * int on the way, which FLAG_OPER's own bit does not fit in. */
+static void lookup_is_told_if_an_oper_asks(void **state)
+{
+  (void)state;
+  fed_answer = 0;
+
+  local_redact(1, 0, "m1");
+  assert_int_equal(fed_oper, 1);
+  local_redact(0, 1, "m1");
+  assert_int_equal(fed_oper, 0);
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] = {
@@ -389,6 +404,7 @@ int main(void)
     cmocka_unit_test_setup(local_redact_refused_when_the_row_cannot_be_read, reset),
     cmocka_unit_test_setup(local_redact_busy_when_the_lookup_is_refused, reset),
     cmocka_unit_test_setup(local_redact_op_is_the_acting_members, reset),
+    cmocka_unit_test_setup(lookup_is_told_if_an_oper_asks, reset),
   };
 
   return cmocka_run_group_tests_name("redact_judge", tests, NULL, NULL);
