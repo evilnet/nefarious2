@@ -1713,7 +1713,7 @@ struct Client {
 /** Return non-zero if the client has set mode +O (local operator) locally. */
 #define IsLocOp(x)              (MyConnect(x) && HasFlag(x, FLAG_LOCOP))
 /** Return non-zero if the client has set mode +o (global operator). */
-#define IsOper(x)               HasFlag(x, FLAG_OPER)
+#define IsOper(x)               (HasFlag(x, FLAG_OPER) != 0)
 /** Return non-zero if the client has pending async OPER verification. */
 #define IsOperPending(x)        HasFlag(x, FLAG_OPER_PENDING)
 /** Return non-zero if the client has pending async WEBIRC verification. */
