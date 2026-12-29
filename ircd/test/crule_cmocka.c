@@ -1,8 +1,9 @@
-/* crule_cmocka.c - CMocka unit tests for connection rule parser
+/* crule_cmocka.c - CMocka unit tests for connection rules
  *
- * Tests the connection rule grammar parser used for server link rules.
- * We inline the parser functions with CR_DEBUG and CR_CHKCONF defined
- * to avoid server dependencies, but prevent the built-in main().
+ * Tests the connection rule grammar parser used for server link rules
+ * and the rule functions that do not need a live network: me() and
+ * absent().  The test includes the server's own crule.c, so it checks
+ * the parser and function table the server runs, not a copy.
  *
  * Grammar:
  *   rule:      orexpr END
@@ -23,509 +24,53 @@
 #include <stdio.h>
 #include <cmocka.h>
 
-/* Provide character classification macros */
-#include "ircd_chattr.h"
+#include "../crule.c"
 
-/* Define CR_CHKCONF to get standalone parser mode (no server deps)
- * but unlike CR_DEBUG, it doesn't include main() */
-#define CR_CHKCONF
+/* ====================================================================
+ * Globals crule.c reads (me is in test_stub.c)
+ * ==================================================================== */
 
-/* Provide MyMalloc/MyFree stubs before including crule.c */
-#define MyMalloc malloc
-#define MyFree free
+struct Client *GlobalClientList;
+time_t CurrentTime;
+int HighestFd = -1;
+struct Client *LocalClientArray[MAXCONNECTIONS];
 
-/* Provide ircd_strcmp - case-insensitive compare */
-#define ircd_strcmp strcasecmp
+/** A server or user on the fake network. */
+static struct Client net[4];
 
-/* Provide DupString macro */
-#define DupString(x,y) \
-    do { \
-        x = (char*) malloc(strlen(y)+1); \
-        strcpy(x,y); \
-    } while(0)
-
-/* === Inline the parser structures and functions from crule.c === */
-
-#define CR_MAXARGLEN 80
-#define CR_MAXARGS 3
-
-enum crule_token {
-    CR_UNKNOWN,
-    CR_END,
-    CR_AND,
-    CR_OR,
-    CR_NOT,
-    CR_OPENPAREN,
-    CR_CLOSEPAREN,
-    CR_COMMA,
-    CR_WORD
-};
-
-enum crule_errcode {
-    CR_NOERR,
-    CR_UNEXPCTTOK,
-    CR_UNKNWTOK,
-    CR_EXPCTAND,
-    CR_EXPCTOR,
-    CR_EXPCTPRIM,
-    CR_EXPCTOPEN,
-    CR_EXPCTCLOSE,
-    CR_UNKNWFUNC,
-    CR_ARGMISMAT
-};
-
-typedef int (*crule_funcptr)(int, void **);
-
-struct CRuleNode {
-    crule_funcptr funcptr;
-    int numargs;
-    void *arg[CR_MAXARGS];
-};
-
-typedef struct CRuleNode* CRuleNodePtr;
-
-/* Rule function stubs - in CHKCONF mode these return 0 */
-static int crule_connected(int numargs, void *crulearg[]) { return 0; }
-static int crule_directcon(int numargs, void *crulearg[]) { return 0; }
-static int crule_via(int numargs, void *crulearg[]) { return 0; }
-static int crule_directop(int numargs, void *crulearg[]) { return 0; }
-
-/* Forward declarations */
-static int crule__andor(int, void *[]);
-static int crule__not(int, void *[]);
-void crule_free(struct CRuleNode** elem);
-static int crule_gettoken(int* token, const char** str);
-static void crule_getword(char*, int*, size_t, const char**);
-static int crule_parseandexpr(CRuleNodePtr*, int *, const char**);
-static int crule_parseorexpr(CRuleNodePtr*, int *, const char**);
-static int crule_parseprimary(CRuleNodePtr*, int *, const char**);
-static int crule_parsefunction(CRuleNodePtr*, int *, const char**);
-static int crule_parsearglist(CRuleNodePtr, int *, const char**);
-
-char *crule_errstr[] = {
-    "Unknown error",
-    "Unexpected token",
-    "Unknown token",
-    "And expr expected",
-    "Or expr expected",
-    "Primary expected",
-    "( expected",
-    ") expected",
-    "Unknown function",
-    "Argument mismatch"
-};
-
-struct crule_funclistent {
-    char name[15];
-    int reqnumargs;
-    crule_funcptr funcptr;
-};
-
-struct crule_funclistent crule_funclist[] = {
-    {"connected", 1, crule_connected},
-    {"directcon", 1, crule_directcon},
-    {"via", 2, crule_via},
-    {"directop", 0, crule_directop},
-    {"", 0, NULL}
-};
-
-/* crule_eval */
-int crule_eval(struct CRuleNode* rule)
+/** Put this server, named \a name and started at \a started, on an
+ * otherwise empty network with an empty last-seen record. */
+static void net_reset(const char *name, time_t started)
 {
-    return (rule->funcptr(rule->numargs, rule->arg));
+    memset(&me, 0, sizeof(me));
+    memset(net, 0, sizeof(net));
+    memset(crule_seen, 0, sizeof(crule_seen));
+    ircd_strncpy(cli_name(&me), name, sizeof(cli_name(&me)));
+    cli_status(&me) = STAT_ME;
+    cli_firsttime(&me) = started;
+    GlobalClientList = &me;
+    CurrentTime = started;
 }
 
-/* crule__andor */
-static int crule__andor(int numargs, void *crulearg[])
+/** Add a client named \a name with status \a status to the network. */
+static void net_add(int i, const char *name, int status)
 {
-    int result1;
-    result1 = crule_eval(crulearg[0]);
-    if (crulearg[2])
-        return (result1 || crule_eval(crulearg[1]));
-    else
-        return (result1 && crule_eval(crulearg[1]));
+    ircd_strncpy(cli_name(&net[i]), name, sizeof(cli_name(&net[i])));
+    cli_status(&net[i]) = status;
+    cli_next(&net[i]) = GlobalClientList;
+    GlobalClientList = &net[i];
 }
 
-/* crule__not */
-static int crule__not(int numargs, void *crulearg[])
+/** Parse and evaluate \a text once. */
+static int eval_rule(const char *text)
 {
-    return (!crule_eval(crulearg[0]));
-}
+    struct CRuleNode *rule = crule_parse(text);
+    int result;
 
-/* crule_gettoken */
-static int crule_gettoken(int* next_tokp, const char** ruleptr)
-{
-    char pending = '\0';
-
-    *next_tokp = CR_UNKNOWN;
-    while (*next_tokp == CR_UNKNOWN)
-        switch (*(*ruleptr)++)
-        {
-            case ' ':
-            case '\t':
-                break;
-            case '&':
-                if (pending == '\0')
-                    pending = '&';
-                else if (pending == '&')
-                    *next_tokp = CR_AND;
-                else
-                    return (CR_UNKNWTOK);
-                break;
-            case '|':
-                if (pending == '\0')
-                    pending = '|';
-                else if (pending == '|')
-                    *next_tokp = CR_OR;
-                else
-                    return (CR_UNKNWTOK);
-                break;
-            case '!':
-                *next_tokp = CR_NOT;
-                break;
-            case '(':
-                *next_tokp = CR_OPENPAREN;
-                break;
-            case ')':
-                *next_tokp = CR_CLOSEPAREN;
-                break;
-            case ',':
-                *next_tokp = CR_COMMA;
-                break;
-            case '\0':
-                (*ruleptr)--;
-                *next_tokp = CR_END;
-                break;
-            case ':':
-                *next_tokp = CR_END;
-                break;
-            default:
-                if ((IsAlpha(*(--(*ruleptr)))) || (**ruleptr == '*') ||
-                    (**ruleptr == '?') || (**ruleptr == '.') || (**ruleptr == '-'))
-                    *next_tokp = CR_WORD;
-                else
-                    return (CR_UNKNWTOK);
-                break;
-        }
-    return CR_NOERR;
-}
-
-/* crule_getword */
-static void crule_getword(char* word, int* wordlenp, size_t maxlen, const char** ruleptr)
-{
-    char *word_ptr;
-
-    word_ptr = word;
-    while ((size_t)(word_ptr - word) < maxlen
-        && (IsAlnum(**ruleptr)
-        || **ruleptr == '*' || **ruleptr == '?'
-        || **ruleptr == '.' || **ruleptr == '-'))
-        *word_ptr++ = *(*ruleptr)++;
-    *word_ptr = '\0';
-    *wordlenp = word_ptr - word;
-}
-
-/* crule_parseorexpr */
-static int crule_parseorexpr(CRuleNodePtr * orrootp, int *next_tokp, const char** ruleptr)
-{
-    int errcode = CR_NOERR;
-    CRuleNodePtr andexpr;
-    CRuleNodePtr orptr;
-
-    *orrootp = NULL;
-    while (errcode == CR_NOERR)
-    {
-        errcode = crule_parseandexpr(&andexpr, next_tokp, ruleptr);
-        if ((errcode == CR_NOERR) && (*next_tokp == CR_OR))
-        {
-            orptr = (CRuleNodePtr) malloc(sizeof(struct CRuleNode));
-            orptr->funcptr = crule__andor;
-            orptr->numargs = 3;
-            orptr->arg[2] = (void *)1;
-            if (*orrootp != NULL)
-            {
-                (*orrootp)->arg[1] = andexpr;
-                orptr->arg[0] = *orrootp;
-            }
-            else
-                orptr->arg[0] = andexpr;
-            *orrootp = orptr;
-        }
-        else
-        {
-            if (*orrootp != NULL)
-            {
-                if (andexpr != NULL)
-                {
-                    (*orrootp)->arg[1] = andexpr;
-                    return (errcode);
-                }
-                else
-                {
-                    (*orrootp)->arg[1] = NULL;
-                    return (CR_EXPCTAND);
-                }
-            }
-            else
-            {
-                *orrootp = andexpr;
-                return (errcode);
-            }
-        }
-        if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-            return (errcode);
-    }
-    return (errcode);
-}
-
-/* crule_parseandexpr */
-static int crule_parseandexpr(CRuleNodePtr * androotp, int *next_tokp, const char** ruleptr)
-{
-    int errcode = CR_NOERR;
-    CRuleNodePtr primary;
-    CRuleNodePtr andptr;
-
-    *androotp = NULL;
-    while (errcode == CR_NOERR)
-    {
-        errcode = crule_parseprimary(&primary, next_tokp, ruleptr);
-        if ((errcode == CR_NOERR) && (*next_tokp == CR_AND))
-        {
-            andptr = (CRuleNodePtr) malloc(sizeof(struct CRuleNode));
-            andptr->funcptr = crule__andor;
-            andptr->numargs = 3;
-            andptr->arg[2] = (void *)0;
-            if (*androotp != NULL)
-            {
-                (*androotp)->arg[1] = primary;
-                andptr->arg[0] = *androotp;
-            }
-            else
-                andptr->arg[0] = primary;
-            *androotp = andptr;
-        }
-        else
-        {
-            if (*androotp != NULL)
-            {
-                if (primary != NULL)
-                {
-                    (*androotp)->arg[1] = primary;
-                    return (errcode);
-                }
-                else
-                {
-                    (*androotp)->arg[1] = NULL;
-                    return (CR_EXPCTPRIM);
-                }
-            }
-            else
-            {
-                *androotp = primary;
-                return (errcode);
-            }
-        }
-        if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-            return (errcode);
-    }
-    return (errcode);
-}
-
-/* crule_parseprimary */
-static int crule_parseprimary(CRuleNodePtr* primrootp, int *next_tokp, const char** ruleptr)
-{
-    CRuleNodePtr *insertionp;
-    int errcode = CR_NOERR;
-
-    *primrootp = NULL;
-    insertionp = primrootp;
-    while (errcode == CR_NOERR)
-    {
-        switch (*next_tokp)
-        {
-            case CR_OPENPAREN:
-                if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-                    break;
-                if ((errcode = crule_parseorexpr(insertionp, next_tokp, ruleptr)) != CR_NOERR)
-                    break;
-                if (*insertionp == NULL)
-                {
-                    errcode = CR_EXPCTAND;
-                    break;
-                }
-                if (*next_tokp != CR_CLOSEPAREN)
-                {
-                    errcode = CR_EXPCTCLOSE;
-                    break;
-                }
-                errcode = crule_gettoken(next_tokp, ruleptr);
-                break;
-            case CR_NOT:
-                *insertionp = (CRuleNodePtr) malloc(sizeof(struct CRuleNode));
-                (*insertionp)->funcptr = crule__not;
-                (*insertionp)->numargs = 1;
-                (*insertionp)->arg[0] = NULL;
-                insertionp = (CRuleNodePtr *) & ((*insertionp)->arg[0]);
-                if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-                    break;
-                continue;
-            case CR_WORD:
-                errcode = crule_parsefunction(insertionp, next_tokp, ruleptr);
-                break;
-            default:
-                if (*primrootp == NULL)
-                    errcode = CR_NOERR;
-                else
-                    errcode = CR_EXPCTPRIM;
-                break;
-        }
-        return (errcode);
-    }
-    return (errcode);
-}
-
-/* crule_parsefunction */
-static int crule_parsefunction(CRuleNodePtr* funcrootp, int* next_tokp, const char** ruleptr)
-{
-    int errcode = CR_NOERR;
-    char funcname[CR_MAXARGLEN];
-    int namelen;
-    int funcnum;
-
-    *funcrootp = NULL;
-    crule_getword(funcname, &namelen, CR_MAXARGLEN - 1, ruleptr);
-    if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-        return (errcode);
-    if (*next_tokp == CR_OPENPAREN)
-    {
-        for (funcnum = 0;; funcnum++)
-        {
-            if (0 == ircd_strcmp(crule_funclist[funcnum].name, funcname))
-                break;
-            if (crule_funclist[funcnum].name[0] == '\0')
-                return (CR_UNKNWFUNC);
-        }
-        if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-            return (errcode);
-        *funcrootp = (CRuleNodePtr) malloc(sizeof(struct CRuleNode));
-        (*funcrootp)->funcptr = NULL;
-        if ((errcode = crule_parsearglist(*funcrootp, next_tokp, ruleptr)) != CR_NOERR)
-            return (errcode);
-        if (*next_tokp != CR_CLOSEPAREN)
-            return (CR_EXPCTCLOSE);
-        if ((crule_funclist[funcnum].reqnumargs != (*funcrootp)->numargs) &&
-            (crule_funclist[funcnum].reqnumargs != -1))
-            return (CR_ARGMISMAT);
-        if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
-            return (errcode);
-        (*funcrootp)->funcptr = crule_funclist[funcnum].funcptr;
-        return (CR_NOERR);
-    }
-    else
-        return (CR_EXPCTOPEN);
-}
-
-/* crule_parsearglist */
-static int crule_parsearglist(CRuleNodePtr argrootp, int *next_tokp, const char** ruleptr)
-{
-    int errcode = CR_NOERR;
-    char *argelemp = NULL;
-    char currarg[CR_MAXARGLEN];
-    int arglen = 0;
-    char word[CR_MAXARGLEN];
-    int wordlen = 0;
-
-    argrootp->numargs = 0;
-    currarg[0] = '\0';
-    while (errcode == CR_NOERR)
-    {
-        switch (*next_tokp)
-        {
-            case CR_WORD:
-                crule_getword(word, &wordlen, CR_MAXARGLEN - 1, ruleptr);
-                if (currarg[0] != '\0')
-                {
-                    if ((arglen + wordlen) < (CR_MAXARGLEN - 1))
-                    {
-                        strcat(currarg, " ");
-                        strcat(currarg, word);
-                        arglen += wordlen + 1;
-                    }
-                }
-                else
-                {
-                    strcpy(currarg, word);
-                    arglen = wordlen;
-                }
-                errcode = crule_gettoken(next_tokp, ruleptr);
-                break;
-            default:
-                /* In CR_CHKCONF mode, skip collapse() call */
-                if (currarg[0] != '\0')
-                {
-                    DupString(argelemp, currarg);
-                    argrootp->arg[argrootp->numargs++] = (void *)argelemp;
-                }
-                if (*next_tokp != CR_COMMA)
-                    return (CR_NOERR);
-                currarg[0] = '\0';
-                errcode = crule_gettoken(next_tokp, ruleptr);
-                break;
-        }
-    }
-    return (errcode);
-}
-
-/* crule_parse */
-struct CRuleNode* crule_parse(const char *rule)
-{
-    const char* ruleptr = rule;
-    int next_tok;
-    struct CRuleNode* ruleroot = 0;
-    int errcode = CR_NOERR;
-
-    if ((errcode = crule_gettoken(&next_tok, &ruleptr)) == CR_NOERR) {
-        if ((errcode = crule_parseorexpr(&ruleroot, &next_tok, &ruleptr)) == CR_NOERR) {
-            if (ruleroot != NULL) {
-                if (next_tok == CR_END)
-                    return (ruleroot);
-                else
-                    errcode = CR_UNEXPCTTOK;
-            }
-            else
-                errcode = CR_EXPCTOR;
-        }
-    }
-    if (ruleroot != NULL)
-        crule_free(&ruleroot);
-    fprintf(stderr, "%s in rule: %s\n", crule_errstr[errcode], rule);
-    return 0;
-}
-
-/* crule_free */
-void crule_free(struct CRuleNode** elem)
-{
-    int arg, numargs;
-
-    if ((*(elem))->funcptr == crule__not)
-    {
-        if ((*(elem))->arg[0] != NULL)
-            crule_free((struct CRuleNode**) &((*(elem))->arg[0]));
-    }
-    else if ((*(elem))->funcptr == crule__andor)
-    {
-        crule_free((struct CRuleNode**) &((*(elem))->arg[0]));
-        if ((*(elem))->arg[1] != NULL)
-            crule_free((struct CRuleNode**) &((*(elem))->arg[1]));
-    }
-    else
-    {
-        numargs = (*(elem))->numargs;
-        for (arg = 0; arg < numargs; arg++)
-            free((*(elem))->arg[arg]);
-    }
-    free(*elem);
-    *elem = 0;
+    assert_non_null(rule);
+    result = crule_eval(rule);
+    crule_free(&rule);
+    return result;
 }
 
 /* ========== Basic Parsing Tests ========== */
@@ -905,7 +450,9 @@ static void test_eval_functions_return_zero(void **state)
     struct CRuleNode *rule;
     int result;
 
-    /* All rule functions return 0 in test mode */
+    /* On a network of this server alone, with no oper, every
+     * function here is false */
+    net_reset("leaf-a.example.net", 1000);
     rule = crule_parse("directop()");
     assert_non_null(rule);
     result = crule_eval(rule);
@@ -971,6 +518,286 @@ static void test_parse_via_with_wildcards(void **state)
     crule_free(&rule);
 }
 
+/* ========== me() and absent(): parsing ========== */
+
+static void test_parse_me(void **state)
+{
+    (void)state;
+    struct CRuleNode *rule;
+
+    rule = crule_parse("me(hub-*)");
+    assert_non_null(rule);
+    assert_ptr_equal(rule->funcptr, crule_me);
+    assert_int_equal(rule->numargs, 1);
+    assert_string_equal((char*)rule->arg[0], "hub-*");
+    crule_free(&rule);
+
+    rule = crule_parse("!me(hub-*) && directcon(*)");
+    assert_non_null(rule);
+    crule_free(&rule);
+}
+
+static void test_parse_absent(void **state)
+{
+    (void)state;
+    struct CRuleNode *rule;
+
+    rule = crule_parse("absent(hub-us1.*, 300)");
+    assert_non_null(rule);
+    assert_ptr_equal(rule->funcptr, crule_absent);
+    assert_int_equal(rule->numargs, 2);
+    assert_string_equal((char*)rule->arg[0], "hub-us1.*");
+    assert_string_equal((char*)rule->arg[1], "300");
+    crule_free(&rule);
+
+    rule = crule_parse("absent(hub-us1.*, 0)");
+    assert_non_null(rule);
+    crule_free(&rule);
+
+    rule = crule_parse("me(leaf-b.*) && !absent(hub-eu1.*, 300)");
+    assert_non_null(rule);
+    crule_free(&rule);
+}
+
+static void test_parse_me_absent_wrong_arg_count(void **state)
+{
+    (void)state;
+
+    assert_null(crule_parse("me()"));
+    assert_null(crule_parse("me(a.*, b.*)"));
+    assert_null(crule_parse("absent()"));
+    assert_null(crule_parse("absent(hub.*)"));
+    assert_null(crule_parse("absent(hub.*, 300, 5)"));
+}
+
+static void test_parse_absent_seconds_not_a_number(void **state)
+{
+    (void)state;
+
+    assert_null(crule_parse("absent(hub.*, abc)"));
+    assert_null(crule_parse("absent(hub.*, 30s)"));
+    assert_null(crule_parse("absent(hub.*, 5m)"));
+    assert_null(crule_parse("absent(hub.*, -1)"));
+    assert_null(crule_parse("absent(hub.*, 3.5)"));
+    assert_null(crule_parse("absent(hub.*, *)"));
+    assert_null(crule_parse("absent(hub.*, 3 00)"));
+}
+
+static void test_parse_word_may_start_with_digit(void **state)
+{
+    (void)state;
+    struct CRuleNode *rule;
+
+    rule = crule_parse("connected(4.example.net)");
+    assert_non_null(rule);
+    assert_string_equal((char*)rule->arg[0], "4.example.net");
+    crule_free(&rule);
+
+    /* A digit-led function name is still an unknown function. */
+    assert_null(crule_parse("3me(x)"));
+}
+
+/* ========== me(): evaluation ========== */
+
+static void test_eval_me(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    assert_int_equal(eval_rule("me(leaf-a.*)"), 1);
+    assert_int_equal(eval_rule("me(LEAF-A.example.NET)"), 1);
+    assert_int_equal(eval_rule("me(*)"), 1);
+    assert_int_equal(eval_rule("me(leaf-b.*)"), 0);
+    assert_int_equal(eval_rule("me(hub-*)"), 0);
+    assert_int_equal(eval_rule("!me(hub-*)"), 1);
+}
+
+/* ========== absent(): evaluation ========== */
+
+static void test_eval_absent_never_seen_counts_from_start(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    CurrentTime = 1299;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 0);
+    CurrentTime = 1300;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 1);
+    assert_int_equal(eval_rule("absent(hub-us1.*, 0)"), 1);
+}
+
+static void test_eval_absent_false_while_present(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub-us1.example.net", STAT_SERVER);
+    CurrentTime = 100000;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 0);
+    assert_int_equal(eval_rule("absent(hub-us1.*, 0)"), 0);
+    assert_int_equal(eval_rule("absent(hub-eu1.*, 300)"), 1);
+}
+
+static void test_eval_absent_ignores_users_and_me(void **state)
+{
+    (void)state;
+
+    /* A nickname matching a dotless mask is not a server. */
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub", STAT_USER);
+    CurrentTime = 1300;
+    assert_int_equal(eval_rule("absent(hub, 300)"), 1);
+    assert_int_equal(eval_rule("absent(h*, 300)"), 1);
+
+    /* This server is not "on the network" for absent(). */
+    assert_int_equal(eval_rule("absent(leaf-a.*, 300)"), 1);
+
+}
+
+/* ========== connected() and via(): servers only ========== */
+
+/** The link each fake client came in over (cli_from()). */
+static struct Connection net_conn[4];
+
+/** Make net[i] a client that came in over the link net[link]. */
+static void net_from(int i, int link)
+{
+    con_client(&net_conn[link]) = &net[link];
+    cli_connect(&net[i]) = &net_conn[link];
+}
+
+static void test_eval_connected_servers_only(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub", STAT_USER);
+    net_add(1, "hub-us1.example.net", STAT_SERVER);
+
+    /* Neither a nickname nor this server counts. */
+    assert_int_equal(eval_rule("connected(hub)"), 0);
+    assert_int_equal(eval_rule("connected(leaf-a.*)"), 0);
+    assert_int_equal(eval_rule("connected(hub-us1.*)"), 1);
+    assert_int_equal(eval_rule("connected(*)"), 1);
+}
+
+static void test_eval_via_servers_only(void **state)
+{
+    (void)state;
+
+    /* hub-us1 is our link; hub-eu1 and the user "hub" are behind it. */
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub-us1.example.net", STAT_SERVER);
+    net_add(1, "hub-eu1.example.net", STAT_SERVER);
+    net_add(2, "hub", STAT_USER);
+    net_from(0, 0);
+    net_from(1, 0);
+    net_from(2, 0);
+
+    assert_int_equal(eval_rule("via(hub-us1.*, hub-eu1.*)"), 1);
+    assert_int_equal(eval_rule("via(hub-us1.*, hub)"), 0);
+    assert_int_equal(eval_rule("via(hub-eu1.*, hub-eu1.*)"), 0);
+}
+
+static void test_eval_absent_counts_from_departure(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    crule_server_left("hub-us1.example.net", 5000);
+    CurrentTime = 5299;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 0);
+    CurrentTime = 5300;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 1);
+
+    /* Leaving again restarts the clock, in the same slot. */
+    crule_server_left("HUB-US1.example.net", 6000);
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 0);
+    CurrentTime = 6300;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 1);
+    assert_string_equal(crule_seen[0].name, "HUB-US1.example.net");
+    assert_string_equal(crule_seen[1].name, "");
+}
+
+static void test_eval_absent_latest_of_matching(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    crule_server_left("hub-us1.example.net", 5000);
+    crule_server_left("hub-us2.example.net", 5100);
+    crule_server_left("hub-eu1.example.net", 9000);
+    CurrentTime = 5399;
+    assert_int_equal(eval_rule("absent(hub-us*, 300)"), 0);
+    CurrentTime = 5400;
+    assert_int_equal(eval_rule("absent(hub-us*, 300)"), 1);
+
+    /* One matching server still up is enough to make it false. */
+    net_add(0, "hub-us2.example.net", STAT_SERVER);
+    assert_int_equal(eval_rule("absent(hub-us*, 300)"), 0);
+    assert_int_equal(eval_rule("absent(hub-us1.*, 300)"), 1);
+}
+
+static void test_eval_absent_clock_behind(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    crule_server_left("hub-us1.example.net", 5000);
+    CurrentTime = 4000;
+    assert_int_equal(eval_rule("absent(hub-us1.*, 0)"), 0);
+}
+
+static void test_eval_absent_huge_seconds(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    CurrentTime = 1000000;
+    assert_int_equal(
+        eval_rule("absent(hub.*, 99999999999999999999999999999999)"), 0);
+}
+
+static void test_seen_record_evicts_oldest(void **state)
+{
+    (void)state;
+    char name[HOSTLEN + 1];
+    int i;
+
+    net_reset("leaf-a.example.net", 1000);
+    /* Fill the record; s7 left first, at 2000. */
+    for (i = 0; i < CR_SEEN_MAX; i++) {
+        snprintf(name, sizeof(name), "s%d.example.net", i);
+        crule_server_left(name, i == 7 ? 2000 : 3000 + i);
+    }
+    crule_server_left("new.example.net", 9000);
+
+    /* s7 is gone, so it counts from the start (1000) again; the rest
+     * keep their own times. */
+    CurrentTime = 3000;
+    assert_int_equal(eval_rule("absent(s7.*, 1500)"), 1);
+    assert_int_equal(eval_rule("absent(s0.*, 1)"), 0);
+    CurrentTime = 3001;
+    assert_int_equal(eval_rule("absent(s0.*, 1)"), 1);
+    CurrentTime = 9000;
+    assert_int_equal(eval_rule("absent(new.*, 1)"), 0);
+    assert_int_equal(eval_rule("absent(s8.*, 1)"), 1);
+}
+
+static void test_seen_record_reuses_free_slot_after_own(void **state)
+{
+    (void)state;
+
+    /* A server already in the record keeps its slot even when an
+     * earlier one is free. */
+    net_reset("leaf-a.example.net", 1000);
+    strcpy(crule_seen[3].name, "hub.example.net");
+    crule_seen[3].left = 2000;
+    crule_server_left("hub.example.net", 2500);
+    assert_string_equal(crule_seen[0].name, "");
+    assert_int_equal(crule_seen[3].left, 2500);
+}
+
 /* ========== Main ========== */
 
 int main(void)
@@ -1024,6 +851,25 @@ int main(void)
         /* Complex expressions */
         cmocka_unit_test(test_parse_complex_expression),
         cmocka_unit_test(test_parse_via_with_wildcards),
+
+        /* me() and absent() */
+        cmocka_unit_test(test_parse_me),
+        cmocka_unit_test(test_parse_absent),
+        cmocka_unit_test(test_parse_me_absent_wrong_arg_count),
+        cmocka_unit_test(test_parse_absent_seconds_not_a_number),
+        cmocka_unit_test(test_parse_word_may_start_with_digit),
+        cmocka_unit_test(test_eval_me),
+        cmocka_unit_test(test_eval_absent_never_seen_counts_from_start),
+        cmocka_unit_test(test_eval_absent_false_while_present),
+        cmocka_unit_test(test_eval_absent_ignores_users_and_me),
+        cmocka_unit_test(test_eval_connected_servers_only),
+        cmocka_unit_test(test_eval_via_servers_only),
+        cmocka_unit_test(test_eval_absent_counts_from_departure),
+        cmocka_unit_test(test_eval_absent_latest_of_matching),
+        cmocka_unit_test(test_eval_absent_clock_behind),
+        cmocka_unit_test(test_eval_absent_huge_seconds),
+        cmocka_unit_test(test_seen_record_evicts_oldest),
+        cmocka_unit_test(test_seen_record_reuses_free_slot_after_own),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

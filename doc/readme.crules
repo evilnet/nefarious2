@@ -4,8 +4,8 @@ Draft 4 - Aug 19, 1994
 by Tony Vencill
 
 Rule based connects allow an admin to specify under what conditions
-a connect should not be allowed.  If no rules are specified for a
-given C and/or N line it will be allowed under any condition.
+a connect should not be allowed.  If no rule matches a Connect block's
+server name, connecting to it is allowed under any condition.
 
 A rule may consist of any legal combination of the following functions
 and operators.
@@ -23,21 +23,28 @@ via(viamask, targetmask)  - true if a server other than that processing
                             connected via a directly connected server
                             that matches the via mask
 directop()                - true if an oper is directly connected
+me(mask)                  - true if the name of the server processing
+                            the rule matches the mask
+absent(mask, seconds)     - true if no server other than that processing
+                            the rule matching the mask is on the
+                            network, and none has been for at least
+                            the given number of seconds (see below)
 
 Unary operators
 ---------------
 !    eg: !argument        - true if the argument is false
 
-Binary operartors
------------------
+Binary operators
+----------------
 &&   eg: arg1&&arg2       - true if arg1 and arg2 are both true
 ||   eg: arg1||arg2       - true if arg1, arg2, or both are true
 
 Parenthesis () are allowed for grouping arguments, but if no parenthesis
 are included, && will take precedence over ||, ! will take precedence
 over both && and ||, and the function will be evaluated from left to
-right.  White space in a rule is ignored.  Invalid characters in a rule
-will lead to the rule being ignored.
+right.  White space in a rule is ignored.  A rule that does not parse
+(an invalid character, an unknown function, the wrong number of
+arguments) is a config error; see "Checking and viewing rules".
 
 Examples
 --------
@@ -47,7 +54,7 @@ A simple example of a connect rule might be:
 connected(*eu.under*)
 
 This might be used in a US undernet server for a Europe CN pair to
-insure that a second Europe link is not allowed if one US-EU link
+ensure that a second Europe link is not allowed if one US-EU link
 already exists.  Note that on the undernet, US server names are
 city.state.us.undernet.org and Europe server names are
 city.country.eu.undernet.org.
@@ -55,7 +62,7 @@ city.country.eu.undernet.org.
 A more interesting example might be:
 
 connected(*eu.under*) && 
-  ( !direct(*eu.under*) || via(manhat*, *eu.under*) )
+  ( !directcon(*eu.under*) || via(manhat*, *eu.under*) )
 
 Imagine the Boston undernet server uses this rule on its Europe CN
 pairs.  This says that if a Europe server is already connected, a
@@ -80,47 +87,114 @@ overrideable (ie: is applied only to autoconnects as described below),
 then it will disallow Boston autoconnects to Paderborn while a Boston
 oper is online, but allow oper-initiated connects to Paderborn under any
 circumstance.  This directop() function could be used to invoke less
-prefered routes only when an oper is not present to handle routing, or
-conversly to allow use of less preferable routes only when an oper is
+preferred routes only when an oper is not present to handle routing, or
+conversely to allow use of less preferable routes only when an oper is
 present to monitor their performance.
+
+me() and absent(): one config for every server
+----------------------------------------------
+
+On a network where every server reads the same synced config (linesync
+or gitsync), every server has the same Connect and CRULE blocks.  The
+functions above describe the network, never the server evaluating the
+rule, so a shared rule cannot give servers different uplinks.  me() and
+absent() make that possible.
+
+me(mask) is true when the evaluating server's own name matches mask.
+
+absent(mask, seconds) is true when no server matching mask is on the
+network now (servers only: this server and users never count) and none
+has been for at least seconds:
+
+  - The time runs from when the last matching server left this
+    server's view: its own SQUIT, or the loss of a link in front of it.
+  - If no matching server has left since this server started, it runs
+    from this server's start.  A server that boots while its preferred
+    hub is down therefore waits the full time before using its backup.
+  - The record of when servers left survives a REHASH, not a restart.
+    It holds the 256 most recent servers; one dropped from it counts
+    from the start again, which can only make absent() true sooner.
+  - seconds must be digits only (300, not 5m); anything else is a parse
+    error.
+
+An example for three hubs and two leaves, the same on every server.
+Hub Connect blocks have autoconnect = yes and a class allowing several
+links; leaf Connect blocks have autoconnect = no.
+
+  # A server that is not a hub never dials while it has a server link.
+  CRULE { server = "*"; rule = "!me(hub-*) && directcon(*)"; };
+
+  # hub-us1: preferred uplink of hub-us2, hub-eu1 and leaf-a;
+  # backup uplink of leaf-b.
+  CRULE { server = "hub-us1.*";
+          rule = "!(me(hub-us2.*) || me(hub-eu1.*) || me(leaf-a.*) || me(leaf-b.*))"; };
+  CRULE { server = "hub-us1.*"; rule = "me(leaf-b.*) && !absent(hub-eu1.*, 300)"; };
+
+  # hub-us2: backup uplink of hub-eu1 and leaf-a, used once hub-us1
+  # has been gone 5 minutes.
+  CRULE { server = "hub-us2.*"; rule = "!(me(hub-eu1.*) || me(leaf-a.*))"; };
+  CRULE { server = "hub-us2.*"; rule = "!absent(hub-us1.*, 300)"; };
+
+  # hub-eu1: preferred uplink of leaf-b.
+  CRULE { server = "hub-eu1.*"; rule = "!me(leaf-b.*)"; };
+
+Each server dials only its preferred uplink, and hub-us1 dials nobody.
+When hub-us1 has been gone 300 seconds, hub-eu1 and leaf-a dial
+hub-us2.  Autoconnect only adds a missing link: once the backup link is
+up it stays up after hub-us1 returns.
+
+Autoconnects are tried at most every CONNECTFREQUENCY seconds (one
+attempt per check), so a backup link comes up at the first check after
+the time has passed, not at that moment.
+
+Rolling out: a server whose build does not have me() and absent()
+treats a rule that uses them as a config error.  A build with gitsync
+keeps its previous synced config and stops taking updates; an older
+build skips the block on REHASH but will not start at its next boot.
+Upgrade every server that reads the shared config before adding a rule
+that uses me() or absent().
 
 ircd.conf entries
 -----------------
 
-A rule is listed in the ircd.conf file using a D or d line (which can
-be thought of as a "disallow" line).  D lines will apply to all oper
-and server originated connects, while d lines will apply only to
-autoconnects (ie: they are overrideable by opers).  The formats are:
+A rule is listed in ircd.conf in a CRULE block (see doc/example.conf):
 
-D:targetmask::rule
-d:targetmask::rule
+  CRULE {
+    server = "*eu.under*";
+    rule = "connected(*eu.under*) || directop()";
+    all = yes;
+  };
 
-Remember that newlines are not allowed in conf lines.  Two examples
-(from above) are:
-
-D:*eu.under*::connected(*eu.under*)
-d:*eu.under*::connected(*eu.under*) || directop()
-
-Connects originating from other servers will be checked against and
-matching D lines, while matching d lines will be ignored as it will not
-be clear whether or not the connection attempt is oper initiated.
+server is a mask matched against the name of the server being
+connected to; a block may list several.  Without "all = yes" the rule
+applies to autoconnects only, so an oper's CONNECT is not checked
+against it.  With "all = yes" it also applies to oper CONNECT (local
+or remote) and to servers linking in to this one: an incoming link
+whose name matches is refused with "Disallowed by connection rule".
 
 Checking and viewing rules
 --------------------------
 
-The chkconf program that comes with the servers has been modified to
-also check your connect rules.  If running in debug mode, parsing errors
-will show up at debug level 8.  To view rules online, "/stats d" can be
-used to see all rules and "/stats D" can be used to view those rules
-which affect oper initiated connects and accepts.
+"ircd -k" checks the config file, rules included, and exits.  A rule
+that does not parse is reported as "Invalid rule '<rule>' in crule
+block" with its file and line, to opers and to the log.  At startup
+the server then refuses to start; on REHASH the rest of the config
+loads without that block (a config applied by GitSync is instead put
+back to its previous copy).  A debug build also logs the parser's
+reason, such as "Unknown function" or "Number of seconds expected".
+
+"/stats d" lists every rule and "/stats D" only those with
+"all = yes"; each line shows D for an "all = yes" rule and d for one
+that applies to autoconnects only.
 
 Processing and storage
 ----------------------
 
 The rules are parsed when the conf file is read and transformed into a
 more efficiently computed form, then all applicable rules are
-evaluated each time a connect command is given or an autoconnect is
-due.  If more than one applicable rule is given, only one need
-evaluate to true for the connect to be allowed (ie: the rules are ored
-together).  Note that conditions that exist when the connect is
+evaluated each time an autoconnect is due, an oper gives a CONNECT
+("all = yes" rules), or a server links in ("all = yes" rules).  If
+more than one rule matches the server, the connect is refused when any
+one of them is true (ie: the rules are ored together, and each one is
+a veto).  Note that conditions that exist when the connect is
 initiated might differ from conditions when the link is established.

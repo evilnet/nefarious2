@@ -53,6 +53,9 @@
  *  arglist:
  *    word
  *    word , arglist
+ *
+ * A word is letters, digits and "*?.-".  The second argument of
+ * absent() must be digits only; the parser checks that.
  */
 #include "config.h"
 
@@ -72,6 +75,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #else /* includes and defines to make the stand-alone test parser */
 
@@ -133,7 +137,8 @@ enum crule_errcode {
   CR_EXPCTOPEN,  /**< Expected an open parenthesis after function name. */
   CR_EXPCTCLOSE, /**< Expected a close parenthesis to match open parenthesis. */
   CR_UNKNWFUNC,  /**< Attempt to use an unknown function. */
-  CR_ARGMISMAT   /**< Wrong number of arguments to function. */
+  CR_ARGMISMAT,  /**< Wrong number of arguments to function. */
+  CR_EXPCTSECS   /**< Argument must be a whole number of seconds. */
 };
 
 /*
@@ -159,6 +164,8 @@ static int crule_connected(int, void *[]);
 static int crule_directcon(int, void *[]);
 static int crule_via(int, void *[]);
 static int crule_directop(int, void *[]);
+static int crule_me(int, void *[]);
+static int crule_absent(int, void *[]);
 static int crule__andor(int, void *[]);
 static int crule__not(int, void *[]);
 
@@ -194,7 +201,8 @@ char *crule_errstr[] = {
   "( expected",                 /* EXPCTOPEN */
   ") expected",                 /* EXPCTCLOSE */
   "Unknown function",           /* UNKNWFUNC */
-  "Argument mismatch"           /* ARGMISMAT */
+  "Argument mismatch",          /* ARGMISMAT */
+  "Number of seconds expected"  /* EXPCTSECS */
 };
 
 /** Connection rule function table entry. */
@@ -211,6 +219,8 @@ struct crule_funclistent crule_funclist[] = {
   {"directcon", 1, crule_directcon},
   {"via", 2, crule_via},
   {"directop", 0, crule_directop},
+  {"me", 1, crule_me},
+  {"absent", 2, crule_absent},
   {"", 0, NULL}                 /* this must be here to mark end of list */
 };
 
@@ -224,10 +234,11 @@ static int crule_connected(int numargs, void *crulearg[])
 #if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
   struct Client *acptr;
 
-  /* taken from m_links */
+  /* Servers only: IsServer() is false for me and for users, so a mask
+   * without a dot cannot match a nickname. */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr))
   {
-    if (!IsServer(acptr) && IsMe(acptr))
+    if (!IsServer(acptr))
       continue;
     if (match((char *)crulearg[0], cli_name(acptr)))
       continue;
@@ -272,10 +283,11 @@ static int crule_via(int numargs, void *crulearg[])
 #if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
   struct Client *acptr;
 
-  /* adapted from m_links */
+  /* Servers only: IsServer() is false for me and for users, so a mask
+   * without a dot cannot match a nickname. */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr))
   {
-    if (!IsServer(acptr) && IsMe(acptr))
+    if (!IsServer(acptr))
       continue;
     if (match((char *)crulearg[1], cli_name(acptr)))
       continue;
@@ -307,6 +319,132 @@ static int crule_directop(int numargs, void *crulearg[])
   }
 #endif
   return (0);
+}
+
+#if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
+/** Most server names the last-seen record holds.  When it is full the
+ * entry that left longest ago is dropped: absent() then counts from
+ * this server's start, which is earlier, so dropping an entry can only
+ * let a backup uplink be used sooner, never hold it back. */
+#define CR_SEEN_MAX 256
+
+/** When a server left this server's view. */
+struct CRuleSeen {
+  char name[HOSTLEN + 1]; /**< Server name; empty if the slot is free. */
+  time_t left;            /**< When it left. */
+};
+
+/** Last-seen record for absent().  It lives here, not in the
+ * configuration, so a REHASH keeps it; a restart does not. */
+static struct CRuleSeen crule_seen[CR_SEEN_MAX];
+
+/** Note that a server has left this server's view: its own SQUIT, or
+ * the loss of a link in front of it (exit_one_client()).
+ * @param[in] name Name of the server.
+ * @param[in] when When it left.
+ */
+void crule_server_left(const char *name, time_t when)
+{
+  struct CRuleSeen *slot = NULL;
+  int i;
+
+  for (i = 0; i < CR_SEEN_MAX; i++) {
+    if (crule_seen[i].name[0] == '\0') {
+      if (!slot || slot->name[0] != '\0')
+        slot = &crule_seen[i];          /* first free slot */
+    } else if (0 == ircd_strcmp(crule_seen[i].name, name)) {
+      slot = &crule_seen[i];            /* this server's own entry */
+      break;
+    } else if (!slot || (slot->name[0] != '\0'
+                         && crule_seen[i].left < slot->left))
+      slot = &crule_seen[i];            /* oldest so far */
+  }
+  ircd_strncpy(slot->name, name, sizeof(slot->name));
+  slot->left = when;
+}
+
+/** Find when a server matching \a mask last left this server's view.
+ * @param[in] mask Server name mask.
+ * @param[out] when The latest time any matching server left.
+ * @return Non-zero if a matching server is in the record.
+ */
+static int crule_seen_latest(const char *mask, time_t *when)
+{
+  int i, found = 0;
+
+  for (i = 0; i < CR_SEEN_MAX; i++) {
+    if (crule_seen[i].name[0] == '\0'
+        || match(mask, crule_seen[i].name))
+      continue;
+    if (!found || crule_seen[i].left > *when)
+      *when = crule_seen[i].left;
+    found = 1;
+  }
+  return found;
+}
+#endif
+
+/** Check whether this server's name matches crulearg[0].
+ * @param[in] numargs Number of valid args in \a crulearg.
+ * @param[in] crulearg Argument array.
+ * @return Non-zero if the condition is true, zero if not.
+ */
+static int crule_me(int numargs, void *crulearg[])
+{
+#if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
+  return (0 == match((char *)crulearg[0], cli_name(&me)));
+#else
+  return (0);
+#endif
+}
+
+/** Check that no server matching crulearg[0] is on the network, and
+ * that none has been for at least crulearg[1] seconds.  The time runs
+ * from when the last matching server left this server's view or, if
+ * none has since this server started, from the start.
+ * @param[in] numargs Number of valid args in \a crulearg.
+ * @param[in] crulearg Argument array.
+ * @return Non-zero if the condition is true, zero if not.
+ */
+static int crule_absent(int numargs, void *crulearg[])
+{
+#if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
+  struct Client *acptr;
+  unsigned long seconds;
+  time_t since;
+
+  /* Servers only: IsServer() is false for me and for users, so a mask
+   * without a dot cannot match a nickname. */
+  for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr))
+  {
+    if (IsServer(acptr) && 0 == match((char *)crulearg[0], cli_name(acptr)))
+      return (0);
+  }
+  if (!crule_seen_latest((char *)crulearg[0], &since))
+    since = cli_firsttime(&me);
+  if (CurrentTime < since)
+    return (0);
+  /* The parser accepted digits only; a value past ULONG_MAX reads as
+   * ULONG_MAX, which no gap reaches. */
+  seconds = strtoul((char *)crulearg[1], NULL, 10);
+  return ((unsigned long)(CurrentTime - since) >= seconds);
+#else
+  return (0);
+#endif
+}
+
+/** Check that \a word is a whole number of seconds: digits only.
+ * @param[in] word Argument text.
+ * @return Non-zero if it is.
+ */
+static int crule_isseconds(const char *word)
+{
+  if (*word == '\0')
+    return (0);
+  for (; *word; word++)
+    if (!IsDigit(*word))
+      return (0);
+  return (1);
 }
 
 /** Evaluate a connection rule.
@@ -397,7 +535,7 @@ static int crule_gettoken(int* next_tokp, const char** ruleptr)
         *next_tokp = CR_END;
         break;
       default:
-        if ((IsAlpha(*(--(*ruleptr)))) || (**ruleptr == '*') ||
+        if ((IsAlnum(*(--(*ruleptr)))) || (**ruleptr == '*') ||
             (**ruleptr == '?') || (**ruleptr == '.') || (**ruleptr == '-'))
           *next_tokp = CR_WORD;
         else
@@ -684,6 +822,9 @@ static int crule_parsefunction(CRuleNodePtr* funcrootp, int* next_tokp, const ch
     if ((crule_funclist[funcnum].reqnumargs != (*funcrootp)->numargs) &&
         (crule_funclist[funcnum].reqnumargs != -1))
       return (CR_ARGMISMAT);
+    if (crule_funclist[funcnum].funcptr == crule_absent &&
+        !crule_isseconds((char *)(*funcrootp)->arg[1]))
+      return (CR_EXPCTSECS);
     if ((errcode = crule_gettoken(next_tokp, ruleptr)) != CR_NOERR)
       return (errcode);
     (*funcrootp)->funcptr = crule_funclist[funcnum].funcptr;
