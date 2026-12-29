@@ -234,10 +234,11 @@ static int crule_connected(int numargs, void *crulearg[])
 #if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
   struct Client *acptr;
 
-  /* taken from m_links */
+  /* Servers only: IsServer() is false for me and for users, so a mask
+   * without a dot cannot match a nickname. */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr))
   {
-    if (!IsServer(acptr) && IsMe(acptr))
+    if (!IsServer(acptr))
       continue;
     if (match((char *)crulearg[0], cli_name(acptr)))
       continue;
@@ -282,10 +283,11 @@ static int crule_via(int numargs, void *crulearg[])
 #if !defined(CR_DEBUG) && !defined(CR_CHKCONF)
   struct Client *acptr;
 
-  /* adapted from m_links */
+  /* Servers only: IsServer() is false for me and for users, so a mask
+   * without a dot cannot match a nickname. */
   for (acptr = GlobalClientList; acptr; acptr = cli_next(acptr))
   {
-    if (!IsServer(acptr) && IsMe(acptr))
+    if (!IsServer(acptr))
       continue;
     if (match((char *)crulearg[1], cli_name(acptr)))
       continue;

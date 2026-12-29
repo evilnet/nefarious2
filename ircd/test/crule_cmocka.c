@@ -652,9 +652,51 @@ static void test_eval_absent_ignores_users_and_me(void **state)
     /* This server is not "on the network" for absent(). */
     assert_int_equal(eval_rule("absent(leaf-a.*, 300)"), 1);
 
-    /* The existing connected() does count the user (its loop skips
-     * only me); absent() deliberately does not copy that. */
-    assert_int_equal(eval_rule("connected(hub)"), 1);
+}
+
+/* ========== connected() and via(): servers only ========== */
+
+/** The link each fake client came in over (cli_from()). */
+static struct Connection net_conn[4];
+
+/** Make net[i] a client that came in over the link net[link]. */
+static void net_from(int i, int link)
+{
+    con_client(&net_conn[link]) = &net[link];
+    cli_connect(&net[i]) = &net_conn[link];
+}
+
+static void test_eval_connected_servers_only(void **state)
+{
+    (void)state;
+
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub", STAT_USER);
+    net_add(1, "hub-us1.example.net", STAT_SERVER);
+
+    /* Neither a nickname nor this server counts. */
+    assert_int_equal(eval_rule("connected(hub)"), 0);
+    assert_int_equal(eval_rule("connected(leaf-a.*)"), 0);
+    assert_int_equal(eval_rule("connected(hub-us1.*)"), 1);
+    assert_int_equal(eval_rule("connected(*)"), 1);
+}
+
+static void test_eval_via_servers_only(void **state)
+{
+    (void)state;
+
+    /* hub-us1 is our link; hub-eu1 and the user "hub" are behind it. */
+    net_reset("leaf-a.example.net", 1000);
+    net_add(0, "hub-us1.example.net", STAT_SERVER);
+    net_add(1, "hub-eu1.example.net", STAT_SERVER);
+    net_add(2, "hub", STAT_USER);
+    net_from(0, 0);
+    net_from(1, 0);
+    net_from(2, 0);
+
+    assert_int_equal(eval_rule("via(hub-us1.*, hub-eu1.*)"), 1);
+    assert_int_equal(eval_rule("via(hub-us1.*, hub)"), 0);
+    assert_int_equal(eval_rule("via(hub-eu1.*, hub-eu1.*)"), 0);
 }
 
 static void test_eval_absent_counts_from_departure(void **state)
@@ -820,6 +862,8 @@ int main(void)
         cmocka_unit_test(test_eval_absent_never_seen_counts_from_start),
         cmocka_unit_test(test_eval_absent_false_while_present),
         cmocka_unit_test(test_eval_absent_ignores_users_and_me),
+        cmocka_unit_test(test_eval_connected_servers_only),
+        cmocka_unit_test(test_eval_via_servers_only),
         cmocka_unit_test(test_eval_absent_counts_from_departure),
         cmocka_unit_test(test_eval_absent_latest_of_matching),
         cmocka_unit_test(test_eval_absent_clock_behind),
