@@ -23,6 +23,12 @@ via(viamask, targetmask)  - true if a server other than that processing
                             connected via a directly connected server
                             that matches the via mask
 directop()                - true if an oper is directly connected
+me(mask)                  - true if the name of the server processing
+                            the rule matches the mask
+absent(mask, seconds)     - true if no server other than that processing
+                            the rule matching the mask is on the
+                            network, and none has been for at least
+                            the given number of seconds (see below)
 
 Unary operators
 ---------------
@@ -83,6 +89,69 @@ circumstance.  This directop() function could be used to invoke less
 prefered routes only when an oper is not present to handle routing, or
 conversly to allow use of less preferable routes only when an oper is
 present to monitor their performance.
+
+me() and absent(): one config for every server
+----------------------------------------------
+
+On a network where every server reads the same synced config (linesync
+or gitsync), every server has the same Connect and CRULE blocks.  The
+functions above describe the network, never the server evaluating the
+rule, so a shared rule cannot give servers different uplinks.  me() and
+absent() make that possible.
+
+me(mask) is true when the evaluating server's own name matches mask.
+
+absent(mask, seconds) is true when no server matching mask is on the
+network now (servers only: this server and users never count) and none
+has been for at least seconds:
+
+  - The time runs from when the last matching server left this
+    server's view: its own SQUIT, or the loss of a link in front of it.
+  - If no matching server has left since this server started, it runs
+    from this server's start.  A server that boots while its preferred
+    hub is down therefore waits the full time before using its backup.
+  - The record of when servers left survives a REHASH, not a restart.
+    It holds the 256 most recent servers; one dropped from it counts
+    from the start again, which can only make absent() true sooner.
+  - seconds must be digits only (300, not 5m); anything else is a parse
+    error.
+
+An example for three hubs and two leaves, the same on every server.
+Hub Connect blocks have autoconnect = yes and a class allowing several
+links; leaf Connect blocks have autoconnect = no.
+
+  # A server that is not a hub never dials while it has a server link.
+  CRULE { server = "*"; rule = "!me(hub-*) && directcon(*)"; };
+
+  # hub-us1: preferred uplink of hub-us2, hub-eu1 and leaf-a;
+  # backup uplink of leaf-b.
+  CRULE { server = "hub-us1.*";
+          rule = "!(me(hub-us2.*) || me(hub-eu1.*) || me(leaf-a.*) || me(leaf-b.*))"; };
+  CRULE { server = "hub-us1.*"; rule = "me(leaf-b.*) && !absent(hub-eu1.*, 300)"; };
+
+  # hub-us2: backup uplink of hub-eu1 and leaf-a, used once hub-us1
+  # has been gone 5 minutes.
+  CRULE { server = "hub-us2.*"; rule = "!(me(hub-eu1.*) || me(leaf-a.*))"; };
+  CRULE { server = "hub-us2.*"; rule = "!absent(hub-us1.*, 300)"; };
+
+  # hub-eu1: preferred uplink of leaf-b.
+  CRULE { server = "hub-eu1.*"; rule = "!me(leaf-b.*)"; };
+
+Each server dials only its preferred uplink, and hub-us1 dials nobody.
+When hub-us1 has been gone 300 seconds, hub-eu1 and leaf-a dial
+hub-us2.  Autoconnect only adds a missing link: once the backup link is
+up it stays up after hub-us1 returns.
+
+Autoconnects are tried at most every CONNECTFREQUENCY seconds (one
+attempt per check), so a backup link comes up at the first check after
+the time has passed, not at that moment.
+
+Rolling out: a server whose build does not have me() and absent()
+treats a rule that uses them as a config error.  A build with gitsync
+keeps its previous synced config and stops taking updates; an older
+build skips the block on REHASH but will not start at its next boot.
+Upgrade every server that reads the shared config before adding a rule
+that uses me() or absent().
 
 ircd.conf entries
 -----------------

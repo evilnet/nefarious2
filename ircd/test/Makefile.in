@@ -484,8 +484,8 @@ IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS = ircd_crypt_concurrency_cmocka.o \
 ircd_crypt_concurrency_cmocka: $(IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) -Wl,--wrap=free $(IRCD_CRYPT_CONCURRENCY_CMOCKA_OBJS) $(CMOCKA_LIBS) $(CRYPT_LIBS) $(SSL_LIBS) -lpthread
 
-# crule tests - connection rule parser (uses CR_DEBUG mode, includes crule.c)
-CRULE_CMOCKA_OBJS = crule_cmocka.o test_stub.o ../ircd_string.o
+# crule tests - connection rules: includes the real crule.c (server mode)
+CRULE_CMOCKA_OBJS = crule_cmocka.o test_stub.o ../ircd_alloc.o ../ircd_string.o ../match.o
 crule_cmocka: $(CRULE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(CRULE_CMOCKA_OBJS) $(CMOCKA_LIBS)
 

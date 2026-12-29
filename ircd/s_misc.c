@@ -33,6 +33,7 @@
 #include "IPcheck.h"
 #include "channel.h"
 #include "client.h"
+#include "crule.h"
 #include "crdt_hlc.h"
 #include "forwarded_label.h"
 #include "hash.h"
@@ -428,6 +429,10 @@ static void exit_one_client(struct Client* bcptr, const char* comment)
     /* Renames waiting on its answer, if it is the services server they
      * asked: it will not come. */
     pending_rename_server_exit(bcptr);
+    /* When it left, for the absent() connect rule.  Every server that
+     * leaves passes here: the SQUIT one and each behind it
+     * (exit_downlinks()). */
+    crule_server_left(cli_name(bcptr), CurrentTime);
   }
   if (IsUser(bcptr)) {
     /* (A client whose registration was deferred leaves the pending queue
