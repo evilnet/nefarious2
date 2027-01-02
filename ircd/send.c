@@ -551,7 +551,8 @@ void sendcmdto_want_s2s_tags(int want)
  * parsed line, so no override outlives the line that armed it.
  *
  * The client-facing overrides (client msgid/time, the forwarded batch
- * id) are left alone: their senders clear them. */
+ * id) are left alone: their senders clear them, and client_dopacket()
+ * clears the client msgid and time after a client's line. */
 void sendcmdto_reset_s2s_overrides(void)
 {
   s2s_cptr_override = NULL;
