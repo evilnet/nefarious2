@@ -2471,11 +2471,13 @@ struct MetadataEntry *metadata_get_client(struct Client *cptr, const char *key)
       return NULL;
     }
 
-    /* Handle last_present key */
+    /* Handle last_present key: any connection of the session counts */
     if (ircd_strcmp(key, METADATA_KEY_LAST_PRESENT) == 0) {
-      if (session && session->hs_last_active > 0) {
+      time_t last = bounce_session_last_active(session);
+
+      if (last > 0) {
         ircd_snprintf(0, presence_value, sizeof(presence_value), "%lu",
-                      (unsigned long)session->hs_last_active);
+                      (unsigned long)last);
         memset(&presence_entry, 0, sizeof(presence_entry));
         ircd_strncpy(presence_entry.key, METADATA_KEY_LAST_PRESENT, METADATA_KEY_LEN);
         presence_entry.value = presence_value;

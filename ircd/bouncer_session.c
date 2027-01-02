@@ -12548,8 +12548,7 @@ static void bounce_announce_alias(struct BouncerSession *session,
    * no activity, so a receiver that already holds the device below this
    * time is raised to it.  A receiver that did not know the device filed
    * it at its own session clock and keeps that when it is later (the
-   * merge only raises): its roster clock can then be ahead of ours.  Only
-   * the promote ranking reads it; WHOIS idle and last_present do not. */
+   * merge only raises): its roster clock can then be ahead of ours. */
   if (cli_user(alias))
     bounce_emit_last_active(alias_full,
                             (time_t)bounce_la_clamp((long)cli_user(alias)->last,
@@ -18146,10 +18145,8 @@ static int bxc_mirror_primary_channels(struct Client *alias,
  * once more what only it keeps current:
  *
  * - its clock (BX U <primary> :la=), so the device's server and every
- *   other copy -- which never heard its activity while it had no device
- *   (ordinary activity of a primary with no device is not sent) -- hold
- *   the same last_present from this attach on.  A restatement at the
- *   attach, not replication of ordinary activity.  A held ghost too
+ *   other copy -- told of its activity once per quiet period only -- hold
+ *   the same last_present from this attach on.  A held ghost too
  *   (bounce_attach_restates_primary()): the session move that follows
  *   does not always promote, and when it does, this line names the
  *   ghost and the receivers only raise the same clock one line before
@@ -21731,7 +21728,7 @@ static void record_activity(struct Client *from, int forced)
            * session idle, webpush attention) reads the replicated
            * value; before this it was frozen at link-burst time. */
           if (MyConnect(from)
-              && bounce_activity_emit_due(forced, 1, (long)CurrentTime,
+              && bounce_activity_emit_due(forced, (long)CurrentTime,
                                           (long)sess->hs_aliases[i].ba_last_active_emitted,
                                           (long)bounce_activity_quiet(cli_user(from)->account))) {
             sess->hs_aliases[i].ba_last_active_emitted = CurrentTime;
@@ -21747,13 +21744,10 @@ static void record_activity(struct Client *from, int forced)
     for (sess = as->as_sessions; sess; sess = sess->hs_anext) {
       if (sess->hs_client == from) {
         sess->hs_last_active = CurrentTime;
-        /* Same transition rule as aliases; only worth a line when the
-         * session has other connections whose servers may read it --
-         * unless forced (a withheld connect's comeback: the other
-         * servers' last_present reads this clock). */
+        /* Same transition rule as aliases, with devices or without: the
+         * other servers' last_present reads this clock. */
         if (MyConnect(from) && cli_user(from) && cli_user(from)->server
-            && bounce_activity_emit_due(forced, sess->hs_alias_count > 0,
-                                        (long)CurrentTime,
+            && bounce_activity_emit_due(forced, (long)CurrentTime,
                                         (long)sess->hs_last_active_emitted,
                                         (long)bounce_activity_quiet(cli_user(from)->account))) {
           char full_numeric[6];

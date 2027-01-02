@@ -2159,11 +2159,8 @@ extern long bounce_device_first_active(int is_activity, long session_la,
 /** Is a connection's activity sent to the other servers (BX U la=)?
  * Forced -- a promotion's restatement, a device's attach, a withheld
  * connect's comeback -- always.  Otherwise once per quiet period
- * (bounce_activity_quiet()) and only when another server reads it
- * (\a readers: always for a device; for a primary, while the session has
- * a device).
+ * (bounce_activity_quiet()).
  * @param[in] forced  1 to send whatever the rest.
- * @param[in] readers 1 when another server reads this clock.
  * @param[in] now     This server's clock.
  * @param[in] emitted The value the other servers were last told of this
  *                    clock (the last la= sent; 0 never).  At a forced
@@ -2171,8 +2168,8 @@ extern long bounce_device_first_active(int is_activity, long session_la,
  *                    sending, so the next real activity goes out once
  *                    that value is a quiet period old.
  * @param[in] quiet   The quiet period (seconds). */
-extern int bounce_activity_emit_due(int forced, int readers, long now,
-                                    long emitted, long quiet);
+extern int bounce_activity_emit_due(int forced, long now, long emitted,
+                                    long quiet);
 
 /** Does a decision's line carry its winner's event (msgid and time)?  Only
  * the first time that event is shown: when its time is newer than the

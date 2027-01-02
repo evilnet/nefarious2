@@ -1161,12 +1161,9 @@ long bounce_device_first_active(int is_activity, long session_la, long now)
   return bounce_la_clamp(session_la, now);
 }
 
-int bounce_activity_emit_due(int forced, int readers, long now,
-                             long emitted, long quiet)
+int bounce_activity_emit_due(int forced, long now, long emitted, long quiet)
 {
-  if (forced)
-    return 1;
-  return readers && now - emitted >= quiet;
+  return forced || now - emitted >= quiet;
 }
 
 int bounce_away_first_showing(uint64_t winner_ms, uint64_t shown_ms)
