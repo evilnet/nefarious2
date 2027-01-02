@@ -24,7 +24,7 @@
  *  - an answer that leaves markers out logs one line that says what it
  *    left out: the rows read and the markers sent, and for a walk that
  *    stopped at its bound that it goes in target-name order;
- *  - a row the store holds that is no marker (a timestamp too long for
+ *  - a row the store holds that is no marker (a timestamp that is none, or too long for
  *    one: a server's MR line is stored as it came) counts against the
  *    walk's bound like any other, and the line says how many there were;
  *  - each of the two lines is written once per link per
@@ -125,13 +125,14 @@ void sendcmdto_one(struct Client *from, const char *cmd, const char *tok,
  * markers the case sets -- n_markers of them, target "#t<i>", at the
  * timestamp marker_ts(i).  Walked in target order, as the store does,
  * until the callback asks it to stop.  Ahead of them sort n_unreadable
- * rows that are no marker (a timestamp too long for one), handed over
+ * rows that are no marker (a timestamp that is none), handed over
  * with no target and no timestamp, as the store does. */
 static int n_markers;
 static int n_unreadable;
 /** The walk ends in a store error (-1), after the rows it handed over. */
 static int walk_fails;
 static int marker_ts_of(int i);
+static int marker_plain;         /* 1: no zeros ahead of the seconds */
 static int markers_visited;       /* the rows the walk read */
 
 int metadata_account_foreach_version(const char *account,
@@ -156,7 +157,8 @@ int metadata_readmarker_foreach(const char *account,
   }
   for (i = 0; i < n_markers; i++) {
     snprintf(target, sizeof(target), "#t%05d", i);
-    snprintf(ts, sizeof(ts), "%010d.000", marker_ts_of(i));
+    snprintf(ts, sizeof(ts), marker_plain ? "%d.000" : "%010d.000",
+             marker_ts_of(i));
     markers_visited++;
     if (cb(target, ts, arg) != 0)
       break;
@@ -290,6 +292,7 @@ static int setup(void **state)
   n_warned = 0;
   warned[0] = '\0';
   n_unreadable = 0;
+  marker_plain = 0;
   walk_fails = 0;
   return 0;
 }
@@ -492,12 +495,15 @@ static void the_sweep_notes_a_batch_as_it_goes(void **state)
 /* The answer's read-marker walk                                       */
 /* ------------------------------------------------------------------ */
 
-static int marker_order;   /* 0: rising with the target, 1: shuffled */
+static int marker_order;   /* 0: rising with the target, 1: shuffled,
+                            * 2: 1..n, rising with the target */
 
 static int marker_ts_of(int i)
 {
   if (marker_order == 0)
     return 1000000 + i;
+  if (marker_order == 2)
+    return i + 1;
   return 1000000 + (int)(((unsigned int)i * 7919u) % (unsigned int)n_markers);
 }
 
@@ -546,6 +552,27 @@ static void the_answer_sends_the_newest_markers(void **state)
     assert_string_equal(sent[i].line, line);
   }
   assert_string_equal(sent[MDSYNC_MAX_MARKERS].line, ". 7");
+}
+
+/** Newest is by the number, not the text: of the times 1 to 1000 the
+ * last 256 are sent, though "9.000" sorts after all of them as text. */
+static void the_newest_markers_are_by_number(void **state)
+{
+  char line[64];
+  int i, first = 1000 - MDSYNC_MAX_MARKERS;
+  (void)state;
+  link_up(&b);
+  marker_order = 2;
+  marker_plain = 1;
+  n_markers = 1000;
+  n_sent = 0;
+  mdsync_answer_pull(&b.cli, 7, 'A', (char *[]){ "Ann" }, 1);
+  assert_int_equal(n_sent, MDSYNC_MAX_MARKERS + 1);
+  for (i = 0; i < MDSYNC_MAX_MARKERS; i++) {
+    snprintf(line, sizeof(line), "Ann #t%05d %d.000", first + i,
+             first + i + 1);
+    assert_string_equal(sent[i].line, line);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -793,6 +820,7 @@ int main(void)
     cmocka_unit_test_setup_teardown(the_sweep_notes_a_batch_as_it_goes, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_its_visit_cap, setup, teardown),
     cmocka_unit_test_setup_teardown(the_answer_sends_the_newest_markers, setup, teardown),
+    cmocka_unit_test_setup_teardown(the_newest_markers_are_by_number, setup, teardown),
     cmocka_unit_test_setup_teardown(a_stopped_walk_says_what_it_left_out, setup, teardown),
     cmocka_unit_test_setup_teardown(a_cut_answer_says_how_many_it_read_and_sent, setup, teardown),
     cmocka_unit_test_setup_teardown(a_failed_marker_walk_is_said, setup, teardown),
