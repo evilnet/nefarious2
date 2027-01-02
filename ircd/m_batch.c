@@ -2091,9 +2091,7 @@ process_multiline_batch(struct Client *sptr)
   if (is_channel) {
     /* Named after the batch's msgid, minted above (it mints no id of
      * its own, so the time read below is still the batch's mint time). */
-    struct Membership *member = find_member_link(chptr, sptr);
-    if (member && IsDelayedJoin(member))
-      RevealDelayedJoin(member, batch_base_msgid);
+    RevealDelayedJoinIfNeeded(sptr, chptr, batch_base_msgid);
   } else {
     /* Silenced too (#227): RPL_AWAY as for any batch -- the target's away
      * state is public, so a missing 301 would tell the sender. */

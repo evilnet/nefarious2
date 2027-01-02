@@ -738,7 +738,8 @@ extern char *pretty_extmask(char *mask);
 extern void del_invite(struct Client *cptr, struct Channel *chptr);
 extern void list_set_default(void); /* this belongs elsewhere! */
 
-extern void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr);
+extern void RevealDelayedJoinIfNeeded(struct Client *sptr, struct Channel *chptr,
+                                      const char *event_msgid);
 extern int channel_show_netrider_kick(struct Channel *chptr, struct Membership *member,
                                       struct Client *victim);
 /* The KICK of a hidden (+D) member @a victim, from @a source: to the

@@ -1026,6 +1026,53 @@ static void reveal_named_after_the_line(void **state)
   reveal_reset(NULL, NULL);
 }
 
+/** A device speaks as its primary: what shows is the primary's hidden
+ * membership, whether the device is ours or another server's, and whether
+ * or not the device is in the channel itself.  A device with no primary
+ * shows nobody. */
+static void device_event_reveals_its_primary(void **state)
+{
+  const char *line = "ADAABZp6]R57Bq";
+  struct fake_client prim, dev;
+  struct Channel *ch = chan_new("#rv");
+  struct Membership *mp = hidden(ch, &prim, "prim", "AAB");
+  char want[16];
+  int member;
+
+  assert_true(msgid_derive_join(want, sizeof(want), line, "#rv", "AC", "AAB"));
+
+  /* ours, not a member: a multiline batch, named by its msgid */
+  fake_init(&dev, "prim", "dev.host", NULL, 1, 0);
+  SetFlag(&dev.cli, FLAG_BOUNCER_ALIAS);
+  dev.user.alias_primary = &prim.cli;
+  reveal_reset(NULL, NULL);
+  RevealDelayedJoinIfNeeded(&dev.cli, ch, line);
+  assert_false(IsDelayedJoin(mp));
+  assert_string_equal(reveal_id, want);
+
+  /* another server's, not a member and then one: its line's speak check */
+  fake_init(&dev, "prim", "dev.host", NULL, 0, 0);
+  SetFlag(&dev.cli, FLAG_BOUNCER_ALIAS);
+  dev.user.alias_primary = &prim.cli;
+  for (member = 0; member < 2; member++) {
+    if (member)
+      join(ch, &dev, CHFL_ALIAS);
+    mp->status |= CHFL_DELAYED;
+    reveal_reset(&uplink, line);
+    assert_int_equal(client_can_send_to_channel(&dev.cli, ch, 0), 1);
+    assert_true(IsDelayedJoin(mp));
+    assert_int_equal(client_can_send_to_channel(&dev.cli, ch, 1), 1);
+    assert_false(IsDelayedJoin(mp));
+    assert_string_equal(reveal_id, want);
+  }
+
+  mp->status |= CHFL_DELAYED;
+  dev.user.alias_primary = NULL;
+  RevealDelayedJoinIfNeeded(&dev.cli, ch, NULL);
+  assert_true(IsDelayedJoin(mp));
+  reveal_reset(NULL, NULL);
+}
+
 /** An event that starts here (or came untagged) mints its msgid after
  * the reveal: the JOIN is named after the id that mint then gets, for
  * every member the event shows. */
@@ -1411,6 +1458,7 @@ int main(void)
     cmocka_unit_test(mark_change_rechecks_bans),
     cmocka_unit_test(extended_ban_mask_needs_both_parts),
     cmocka_unit_test(reveal_named_after_the_line),
+    cmocka_unit_test(device_event_reveals_its_primary),
     cmocka_unit_test(reveal_named_after_the_event_to_come),
     cmocka_unit_test(reveal_named_after_a_given_event),
     cmocka_unit_test(reveal_before_a_line_whose_time_was_replaced),
