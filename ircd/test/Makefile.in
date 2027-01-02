@@ -1045,6 +1045,7 @@ rs_ircd_relay.o: ../ircd_relay.c
 	${CC} ${CFLAGS} -Wno-unused-function -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ../ircd_relay.c
 
 RELAY_SILENCED_CMOCKA_OBJS = relay_silenced_cmocka.o rs_ircd_relay.o \
+	../m_wallchops.o ../m_wallhops.o ../m_wallvoices.o \
 	../chathistory_ephemeral.o ../chathistory_merge.o ../ircd_alloc.o \
 	../ircd_string.o ../ircd_snprintf.o
 relay_silenced_cmocka: $(RELAY_SILENCED_CMOCKA_OBJS)
