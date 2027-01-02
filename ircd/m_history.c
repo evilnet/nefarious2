@@ -206,7 +206,8 @@ static int history_get(struct Client *sptr, struct Channel *chptr,
 
   /* Get the metadata: an entry the requester may not view is absent. */
   entry = metadata_get_channel(chptr, metadata_key);
-  if (entry && entry->value && can_view_channel_metadata(sptr, chptr, entry))
+  if (entry && entry->value
+      && metadata_channel_key_viewable(sptr, chptr, entry->visibility))
     value = entry->value;
   else
     value = default_value;
