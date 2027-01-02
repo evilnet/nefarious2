@@ -82,15 +82,17 @@ int metadata_burst_lost(struct Client *link, struct Channel *chptr)
 
 /* What reached mdsync_floor_receive(). */
 static int n_received;
-static struct { char sigil; char target[64]; struct md_stamp st; time_t ts;
+static struct { char sigil; char target[64]; char key[32]; struct md_stamp st; time_t ts;
                 struct Client *cptr, *sptr; } got;
 int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
                          char sigil, const char *target,
+                         const char *floor_key,
                          const struct md_stamp *st, time_t ts)
 {
   n_received++;
   got.sigil = sigil;
   snprintf(got.target, sizeof(got.target), "%s", target);
+  snprintf(got.key, sizeof(got.key), "%s", floor_key);
   got.st = *st;
   got.ts = ts;
   got.cptr = cptr;
@@ -133,6 +135,7 @@ static void another_key_is_not_a_floor(void **state)
   (void)state;
   assert_int_equal(line('=', "ann", stamp_now, "bio", "D", NULL), 0);
   assert_int_equal(line('%', "#c", stamp_now, "url", "*", "5"), 0);
+  assert_int_equal(line('=', "ann", stamp_now, "$cleared.chanop", "D", NULL), 0);
   assert_int_equal(n_received, 0);
 }
 
@@ -162,6 +165,10 @@ static void a_channel_floor_is_received_with_its_ts(void **state)
   the_channel = &chan_;
   assert_int_equal(line('%', "#c", stamp_now, "$cleared", "D", "1234"), 1);
   assert_int_equal(n_received, 2);
+  assert_string_equal(got.key, MD_KEY_CLEAR_FLOOR);
+  assert_int_equal(line('%', "#c", stamp_now, "$cleared.chanop", "D", "1234"), 1);
+  assert_int_equal(n_received, 3);
+  assert_string_equal(got.key, MD_KEY_CHANOP_FLOOR);
 }
 
 static void a_floor_that_is_not_a_tombstone_is_dropped(void **state)
@@ -268,6 +275,7 @@ static void the_floor_never_passes_the_key_check(void **state)
 {
   (void)state;
   assert_false(md_wire_key_valid(MD_KEY_CLEAR_FLOOR));
+  assert_false(md_wire_key_valid(MD_KEY_CHANOP_FLOOR));
   assert_true(md_wire_key_valid("bio"));
 }
 

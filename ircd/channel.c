@@ -2440,8 +2440,10 @@ void send_channel_modes(struct Client *cptr, struct Channel *chptr)
     ctx.link = cptr;
     ctx.chname = chptr->chname;
     metadata_channel_foreach_version(chptr, burst_md_row, &ctx);
-    if (metadata_channel_floor_get(chptr, &floor))
-      mdsync_floor_send(cptr, '%', chptr->chname, &floor);   /* M4 */
+    if (metadata_channel_floor_get(chptr, MD_KEY_CLEAR_FLOOR, &floor))
+      mdsync_floor_send(cptr, '%', chptr->chname, MD_KEY_CLEAR_FLOOR, &floor);   /* M4 */
+    if (metadata_channel_floor_get(chptr, MD_KEY_CHANOP_FLOOR, &floor))
+      mdsync_floor_send(cptr, '%', chptr->chname, MD_KEY_CHANOP_FLOOR, &floor);
   }
 }
 
