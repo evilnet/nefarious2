@@ -4823,6 +4823,7 @@ void sendwallto_group_butone(struct Client *from, int type, struct Client *one,
   {
     if (!(cptr = LocalClientArray[i]) ||
 	(cli_fd(cli_from(cptr)) < 0) ||
+	!IsUser(cptr) || /* a deferred login has its modes already */
 	(type == WALL_DESYNCH && !SendDebug(cptr)) ||
 	(type == WALL_WALLOPS &&
          (!SendWallops(cptr) || (his_wallops && !IsAnOper(cptr)))) ||
