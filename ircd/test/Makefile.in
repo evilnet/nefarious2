@@ -1152,7 +1152,7 @@ session_identity_cmocka.o: ${srcdir}/session_identity_cmocka.c ../bouncer_sessio
 	${CC} ${CFLAGS} -Wno-address -Wno-comment -Wno-unused -ffunction-sections -fdata-sections ${CPPFLAGS} -c -o $@ ${srcdir}/session_identity_cmocka.c
 
 session_identity_cmocka: $(SESSION_IDENTITY_CMOCKA_OBJS)
-	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections $(SESSION_IDENTITY_CMOCKA_OBJS) $(CMOCKA_LIBS)
+	${CC} -o $@ $(LDFLAGS) -Wl,--gc-sections -Wl,--wrap=hSeekChannel $(SESSION_IDENTITY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 
 # dbuf_find_line tests - a receive queue's first complete line a matcher
 # accepts, found without removing anything (the orphan hold's QUIT scan):

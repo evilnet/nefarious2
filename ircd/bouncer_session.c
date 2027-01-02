@@ -18693,6 +18693,7 @@ track_alias:
       struct Channel *chptr;
       const char *chan_msgid = NULL;
       char *at;
+      struct Membership *pmem;
       /* Per redesign F.2: each token is "<chan>" or "<chan>@<msgid>".
        * Split on '@' to separate channel name from optional msgid. */
       at = strchr(chan_name, '@');
@@ -18705,7 +18706,9 @@ track_alias:
         Debug((DEBUG_INFO, "BX C: channel '%s' not found on this server", chan_name));
         continue;
       }
-      if (!find_member_link(chptr, primary)) {
+      /* A primary that was kicked is a zombie until its server's PART: not
+       * in the channel, as bxc_mirror_primary_channels() has it. */
+      if (!(pmem = find_member_link(chptr, primary)) || IsZombie(pmem)) {
         Debug((DEBUG_INFO, "BX C: primary %s (%s) not in channel %s",
                primary_numeric, cli_name(primary), chan_name));
         continue;
@@ -18724,15 +18727,10 @@ track_alias:
       }
       /* Copy primary's channel mode flags so alias inherits op/voice status */
       {
-        struct Membership *pmem = find_member_link(chptr, primary);
         struct Membership *amem;
-        unsigned int aflags = CHFL_ALIAS;
-        unsigned short aoplevel = MAXOPLEVEL;
-        if (pmem) {
-          aflags |= (pmem->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE));
-          aoplevel = OpLevel(pmem);
-        }
-        add_user_to_channel(chptr, alias, aflags, aoplevel);
+        unsigned int aflags = CHFL_ALIAS
+          | (pmem->status & (CHFL_CHANOP | CHFL_HALFOP | CHFL_VOICE));
+        add_user_to_channel(chptr, alias, aflags, OpLevel(pmem));
         /* Single-msgid invariant: alias's Membership inherits the JOIN
          * msgid that rode along on the BX C wire (or, if absent, falls
          * back to the primary's local membership msgid). */
@@ -18741,11 +18739,11 @@ track_alias:
           if (chan_msgid && *chan_msgid) {
             ircd_strncpy(amem->join_msgid, chan_msgid,
                          sizeof(amem->join_msgid));
-          } else if (pmem && pmem->join_msgid[0]) {
+          } else if (pmem->join_msgid[0]) {
             memcpy(amem->join_msgid, pmem->join_msgid,
                    sizeof(amem->join_msgid));
           }
-          if (pmem && pmem->join_tv.tv_sec)
+          if (pmem->join_tv.tv_sec)
             amem->join_tv = pmem->join_tv;
         }
       }
