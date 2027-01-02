@@ -22,6 +22,7 @@
 #include "ircd_snprintf.h"
 #include "ircd_string.h"
 #include "list.h"
+#include "markread_wire.h"
 #include "metadata.h"
 #include "metadata_lww.h"
 #include "metadata_sync.h"
@@ -831,12 +832,13 @@ static int mdsync_row_select_cb(const char *key, const struct md_version *v, voi
 struct mdsync_marker {
   char target[CHANNELLEN + 1];
   char ts[32];
+  int64_t ms;   /**< ts as a number: what markers compare by */
 };
 
 /** Largest number of read-marker rows one pull reply's walk visits for
  * one account (M2 fix round), the rows that are no marker included
- * (mdsync_marker_cb()).  Nothing bounds how many markers an account
- * stores (MARKREAD takes any target name, and markers never expire), and
+ * (mdsync_marker_cb()).  An account stores METADATA_READMARKER_MAX, but
+ * a build from before that bound may have left it more, and
  * with every attach and every end-of-burst sweep asking scope 'A', each
  * login makes every server walk the account's markers once per direct
  * link.  The same multiple of the reply's own bound as MDSYNC_MAX_VISIT
@@ -873,17 +875,16 @@ struct mdsync_marker_arg {
 /** metadata_readmarker_foreach callback: keep the MDSYNC_MAX_MARKERS
  * newest-by-timestamp markers seen so far, via insertion into (and, once
  * full, eviction from) the ascending slot[] order above, and stop the
- * walk after MDSYNC_MAX_MARKER_VISIT rows.  Timestamps compare
- * correctly with strcmp only because they are always the same
- * "seconds.milliseconds" decimal width -- the same assumption
- * metadata_readmarker_set already makes for its own newer-than check.
+ * walk after MDSYNC_MAX_MARKER_VISIT rows.  Timestamps compare as
+ * numbers, as in metadata_readmarker_set().
  * It logs nothing: what a walk left out is known only once it has ended
  * (mdsync_marker_log()).  A row that is no marker (@a ts NULL: a stored
- * timestamp or target too long for one) is a row read like any other
+ * timestamp or target that is none) is a row read like any other
  * and counts against the bound; it is not kept. */
 static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
 {
   struct mdsync_marker_arg *a = (struct mdsync_marker_arg *)arg;
+  int64_t ms;
   int i, ps;
 
   /* Counted before anything else, so it bounds the walk however many
@@ -896,7 +897,7 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   }
   a->visited++;
 
-  if (!ts) {
+  if (!markread_ts_parse(ts, &ms)) {
     a->unsendable++;
     return 0;
   }
@@ -904,7 +905,7 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   if (a->count < MDSYNC_MAX_MARKERS) {
     ps = a->count;
     i = a->count++;
-    while (i > 0 && strcmp(a->markers[a->slot[i - 1]].ts, ts) > 0) {
+    while (i > 0 && a->markers[a->slot[i - 1]].ms > ms) {
       a->slot[i] = a->slot[i - 1];
       i--;
     }
@@ -913,12 +914,12 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
      * current oldest kept one -- either way the account has more
      * markers than MDSYNC_MAX_MARKERS and the reply is truncated
      * (the rows visited then exceed those kept: mdsync_marker_log()). */
-    if (strcmp(ts, a->markers[a->slot[0]].ts) <= 0)
+    if (ms <= a->markers[a->slot[0]].ms)
       return 0;   /* not newer than the smallest kept -- discard */
     ps = a->slot[0];   /* the evicted marker's pool slot is reused */
     i = 0;
     while (i + 1 < MDSYNC_MAX_MARKERS
-           && strcmp(a->markers[a->slot[i + 1]].ts, ts) < 0) {
+           && a->markers[a->slot[i + 1]].ms < ms) {
       a->slot[i] = a->slot[i + 1];
       i++;
     }
@@ -926,6 +927,7 @@ static int mdsync_marker_cb(const char *target, const char *ts, void *arg)
   a->slot[i] = ps;
   ircd_strncpy(a->markers[ps].target, target, sizeof(a->markers[ps].target));
   ircd_strncpy(a->markers[ps].ts, ts, sizeof(a->markers[ps].ts));
+  a->markers[ps].ms = ms;
   return 0;
 }
 
@@ -998,8 +1000,8 @@ static void mdsync_marker_log(struct Client *link, const char *account,
     log_write(LS_SYSTEM, L_WARNING, 0,
               "mdsync_answer_pull: read-marker walk for account %s pulled "
               "by %C stopped at its bound of %d rows: %d sent (the newest "
-              "of those read), %d could not be sent (a target or "
-              "timestamp too long); the walk is in target-name order, so "
+              "of those read), %d could not be sent (no valid target or "
+              "timestamp); the walk is in target-name order, so "
               "the targets sorting after those read were not looked at "
               "(%lu more such answers to this link not logged since the "
               "last such line)",
@@ -1014,8 +1016,8 @@ static void mdsync_marker_log(struct Client *link, const char *account,
   log_write(LS_SYSTEM, L_WARNING, 0,
             "mdsync_answer_pull: not every read marker of account %s was "
             "sent to %C: %d rows read%s, %d sent (the newest; an answer "
-            "carries at most %d), %d could not be sent (a target or "
-            "timestamp too long) (%lu more such answers to this link not "
+            "carries at most %d), %d could not be sent (no valid target or "
+            "timestamp) (%lu more such answers to this link not "
             "logged since the last such line)",
             account, link, a->visited,
             a->failed ? " before the store's walk failed (the rest was "

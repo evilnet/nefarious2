@@ -30,6 +30,7 @@
  *
  * P10 Protocol (Unix timestamps for S2S):
  *   MR <account> <target> <unix_timestamp>
+ *   (seconds.milliseconds; markread_ts_usable() says which are taken)
  *
  * Timestamps are stored internally as Unix (seconds.milliseconds) and
  * converted to ISO 8601 only for client-facing protocol.
@@ -44,9 +45,9 @@
 #include "hash.h"
 #include "history.h"
 #include "metadata.h"
+#include "metadata_lww.h"
 #include "ircd.h"
 #include "ircd_alloc.h"
-#include "ircd_chattr.h"
 #include "ircd_features.h"
 #include "ircd_log.h"
 #include "ircd_reply.h"
@@ -76,9 +77,12 @@
  * metadata_readmarker_* path (LMDB-persisted, S2S-broadcast via MR).
  *
  * Same shape as the chathistory_presence session store: small fixed
- * bucket array, chained collisions, FNV-1a hash.  Bounded by the
- * number of ephemeral clients currently connected times the number
- * of targets each has marked. */
+ * bucket array, chained collisions, FNV-1a hash.  A session's markers are
+ * all in one bucket, so counting and purging them reads that one alone.
+ * Bounded by SESSION_MR_MAX for each ephemeral client connected. */
+
+/** Most markers a session keeps: the newest by timestamp. */
+#define SESSION_MR_MAX 256
 
 #define SESSION_MR_HASH_BITS 10
 #define SESSION_MR_HASH_SIZE (1u << SESSION_MR_HASH_BITS)
@@ -93,24 +97,12 @@ struct session_markread_entry {
 
 static struct session_markread_entry *sm_buckets[SESSION_MR_HASH_SIZE];
 
-static unsigned int sm_hash(const char *session_id, const char *target)
+static unsigned int sm_hash(const char *session_id)
 {
   unsigned int h = 2166136261u;
   const char *p;
   for (p = session_id; *p; p++) {
     h ^= (unsigned char)*p;
-    h *= 16777619u;
-  }
-  h ^= 0;
-  h *= 16777619u;
-  /* Fold with the ircd casemapping: sm_find compares with ircd_strcmp,
-   * under which rfc1459's []\~ equal {}|^ -- an ASCII-only fold hashed
-   * such spellings to different buckets (case-fold audit 2026-09-02).
-   * ToLower() indexes its table by (c) - CHAR_MIN, so it takes the plain
-   * char: an unsigned char >= 0x80 indexes past the end where char is
-   * signed. */
-  for (p = target; *p; p++) {
-    h ^= (unsigned char)ToLower(*p);
     h *= 16777619u;
   }
   return h & SESSION_MR_HASH_MASK;
@@ -119,7 +111,7 @@ static unsigned int sm_hash(const char *session_id, const char *target)
 static struct session_markread_entry *
 sm_find(const char *session_id, const char *target)
 {
-  unsigned int b = sm_hash(session_id, target);
+  unsigned int b = sm_hash(session_id);
   struct session_markread_entry *e;
   for (e = sm_buckets[b]; e; e = e->hnext) {
     if (0 == strcmp(e->session_id, session_id)
@@ -129,20 +121,61 @@ sm_find(const char *session_id, const char *target)
   return NULL;
 }
 
+/** Whether timestamp @a a is older than @a b, both parse_timestamp_param()'s
+ *  "seconds.milliseconds": the one with fewer digits, else as text. */
+static int sm_older(const char *a, const char *b)
+{
+  size_t alen = strlen(a), blen = strlen(b);
+
+  return alen != blen ? alen < blen : strcmp(a, b) < 0;
+}
+
+/** Make room for a marker on a new target.  A session that has
+ *  SESSION_MR_MAX loses its oldest, unless the new one is no newer.
+ *  Returns 1 if there is room now, 0 if not. */
+static int sm_make_room(const char *session_id, const char *timestamp)
+{
+  struct session_markread_entry **pp, **oldest = NULL, *doomed;
+  int count = 0;
+
+  for (pp = &sm_buckets[sm_hash(session_id)]; *pp; pp = &(*pp)->hnext) {
+    if (0 != strcmp((*pp)->session_id, session_id))
+      continue;
+    count++;
+    if (!oldest || sm_older((*pp)->timestamp, (*oldest)->timestamp))
+      oldest = pp;
+  }
+  if (count < SESSION_MR_MAX)
+    return 1;
+  if (!sm_older((*oldest)->timestamp, timestamp))
+    return 0;
+  doomed = *oldest;
+  *oldest = doomed->hnext;
+  MyFree(doomed);
+  return 1;
+}
+
 /** Store @a timestamp for (session_id, target).  Returns 0 if the
  *  marker was newer than (or absent from) the existing value and was
- *  stored, 1 if the existing value was >= new and nothing changed.
+ *  stored, 1 if nothing changed: the existing value was >= new, or the
+ *  session has SESSION_MR_MAX newer markers.
  *  Mirrors metadata_readmarker_set's "only update if newer" semantics
  *  on the client-facing path. */
 static int session_markread_set(const char *session_id, const char *target,
                                  const char *timestamp)
 {
   struct session_markread_entry *e = sm_find(session_id, target);
+  int64_t ms, have;
+
   if (e) {
-    if (strcmp(timestamp, e->timestamp) <= 0)
+    /* Both are parse_timestamp_param()'s, so both parse. */
+    if (markread_ts_parse(e->timestamp, &have)
+        && (!markread_ts_parse(timestamp, &ms) || ms <= have))
       return 1;
   } else {
-    unsigned int b = sm_hash(session_id, target);
+    unsigned int b = sm_hash(session_id);
+    if (!sm_make_room(session_id, timestamp))
+      return 1;
     e = (struct session_markread_entry *)MyCalloc(1, sizeof(*e));
     ircd_strncpy(e->session_id, session_id, sizeof(e->session_id));
     ircd_strncpy(e->target, target, sizeof(e->target));
@@ -167,19 +200,17 @@ static int session_markread_get(const char *session_id, const char *target,
 
 void readmarker_ephemeral_purge(const char *session_id)
 {
-  unsigned int i;
+  struct session_markread_entry **pp;
   if (!session_id || !*session_id)
     return;
-  for (i = 0; i < SESSION_MR_HASH_SIZE; i++) {
-    struct session_markread_entry **pp = &sm_buckets[i];
-    while (*pp) {
-      if (0 == strcmp((*pp)->session_id, session_id)) {
-        struct session_markread_entry *doomed = *pp;
-        *pp = doomed->hnext;
-        MyFree(doomed);
-      } else {
-        pp = &(*pp)->hnext;
-      }
+  pp = &sm_buckets[sm_hash(session_id)];
+  while (*pp) {
+    if (0 == strcmp((*pp)->session_id, session_id)) {
+      struct session_markread_entry *doomed = *pp;
+      *pp = doomed->hnext;
+      MyFree(doomed);
+    } else {
+      pp = &(*pp)->hnext;
     }
   }
 }
@@ -426,11 +457,12 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
          * it, so the notify naturally hits just sptr. */
         notify_local_clients(account, target, timestamp, sptr);
       } else if (rc == 1) {
-        /* Not newer — echo current stored value. */
+        /* Not newer — echo current stored value; `*` when there is
+         * none, the session being full of newer markers. */
         if (session_markread_get(account, target, stored_ts) == 0)
           send_markread(sptr, target, stored_ts, 1);
         else
-          send_markread(sptr, target, timestamp, 1);
+          send_markread(sptr, target, "*", 1);
       }
     } else {
       if (!metadata_lmdb_is_available()) {
@@ -459,6 +491,9 @@ int m_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
         } else {
           send_markread(sptr, target, timestamp, 1);
         }
+      } else if (rc == 2) {
+        /* Not kept: the account is full of newer markers */
+        send_markread(sptr, target, "*", 1);
       } else {
         /* Error storing */
         send_fail(sptr, "MARKREAD", "INTERNAL_ERROR", target,
@@ -531,9 +566,16 @@ int ms_presencesync(struct Client *cptr, struct Client *sptr, int parc,
   return 0;
 }
 
+/** Least time (seconds) between two logged lines about markers refused
+ * from other servers; the ones between are counted. */
+#define MARKREAD_REFUSED_LOG_INTERVAL 60
+
 /** ms_markread - Handle MARKREAD command from server.
  *
  * P10 format: MR <account> <target> <timestamp>
+ *
+ * A timestamp that is no marker here (markread_ts_usable()) is neither
+ * stored nor relayed.
  *
  * @param[in] cptr Client that sent us the message.
  * @param[in] sptr Original source of message.
@@ -545,6 +587,7 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
   const char *account;
   const char *target;
   const char *timestamp;
+  int64_t ms;
   int rc;
 
   /* Format: MR <account> <target> <timestamp> */
@@ -563,9 +606,26 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
     return protocol_violation(cptr, "MARKREAD with an over-long account or "
                               "target from %C", sptr);
 
+  /* Logged, not a protocol violation: a server from before this check can
+   * hold such a row and sends it with every answer to a pull. */
+  if (!markread_ts_usable(timestamp, CurrentTime, &ms)) {
+    static struct md_log_throttle refused_log;
+    unsigned int held;
+
+    if (md_log_due(&refused_log, CurrentTime, MARKREAD_REFUSED_LOG_INTERVAL,
+                   &held))
+      log_write(LS_SYSTEM, L_WARNING, 0,
+                "ms_markread: marker for %s/%s from %C refused: its "
+                "timestamp is malformed or in the future (%u more refused "
+                "since the last such line)", account, target, sptr, held);
+    return 0;
+  }
+
   /* metadata_readmarker_set's own return already carries the LWW
    * decision: 0 taken (newer), 1 kept (this timestamp was not newer than
-   * what's already stored), -1 error.  With no storage configured, this
+   * what's already stored), 2 not kept (the account has
+   * METADATA_READMARKER_MAX newer ones and none for this target), -1
+   * error.  With no storage configured, this
    * server has no older value to lose by it, so it behaves as "taken" --
    * the same no-store fallback every other W4 writer uses (memory and
    * peers still get it). W4 Task 9 (1.7 fix): a pull reply can deliver a
@@ -580,6 +640,11 @@ int ms_markread(struct Client *cptr, struct Client *sptr, int parc, char *parv[]
      * relay to other v3 peers (not back to where it came from). */
     notify_local_clients(account, target, timestamp, NULL);
     webpush_notify_read(account, target, timestamp);
+    sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
+                          account, target, timestamp);
+  } else if (rc == 2) {
+    /* Not kept here, and nothing newer for this target either: a server
+     * further on may have room, so relay it and tell no one here. */
     sendcmdto_serv_butone_v3(sptr, CMD_MARKREAD, cptr, "%s %s %s",
                           account, target, timestamp);
   } else if (rc < 0) {
