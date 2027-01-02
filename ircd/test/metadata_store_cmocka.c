@@ -575,9 +575,9 @@ static int marker_walk_cb(const char *target, const char *ts, void *arg)
 }
 
 /** Ann's markers on #a and #c, and between and after them two rows that
- * are no marker: a timestamp of 40 bytes, stored the way a server's MR
- * line stores one (metadata_readmarker_set() does not look at it), and a
- * target longer than any channel or nick. */
+ * are no marker: a timestamp of 40 bytes, as a build that did not look at
+ * an MR line's could store, and a target longer than any channel or
+ * nick. */
 static void markers_with_unreadable_rows(void)
 {
   char longts[41], longtarget[CHANNELLEN + 2];
@@ -589,7 +589,7 @@ static void markers_with_unreadable_rows(void)
   longtarget[sizeof(longtarget) - 1] = '\0';
 
   assert_int_equal(metadata_readmarker_set("ann", "#a", "1700000001.000"), 0);
-  assert_int_equal(metadata_readmarker_set("ann", "#b", longts), 0);
+  put_raw("readmarkers", "ann", "#b", longts, sizeof(longts) - 1);
   assert_int_equal(metadata_readmarker_set("ann", "#c", "1700000003.000"), 0);
   put_raw("readmarkers", "ann", longtarget, "1700000004.000", 14);
   assert_int_equal(metadata_readmarker_set("anna", "#a", "1700000009.000"), 0);
@@ -612,6 +612,67 @@ static void the_marker_walk_hands_over_a_row_it_cannot_read(void **state)
   assert_string_equal(walked[2].target, "#c");
   assert_string_equal(walked[2].ts, "1700000003.000");
   assert_int_equal(walked[3].unreadable, 1);
+}
+
+/** Set @a target's marker and check what is stored after. */
+static void set_marker(const char *target, const char *ts, int rc,
+                       const char *after)
+{
+  char got[32] = "";
+
+  assert_int_equal(metadata_readmarker_set("ann", target, ts), rc);
+  if (after) {
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 0);
+    assert_string_equal(got, after);
+  } else
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 1);
+}
+
+/** A marker moves to a later time and no other, by the number: one from
+ * 1970 gives way to one from now, and does not displace it. */
+static void a_marker_moves_forward_by_number(void **state)
+{
+  (void)state;
+  set_marker("#a", "9.000", 0, "9.000");
+  set_marker("#a", "1699999999.500", 0, "1699999999.500");
+  set_marker("#a", "9.000", 1, "1699999999.500");
+  set_marker("#a", "1699999999.500", 1, "1699999999.500");
+  set_marker("#a", "1699999999.501", 0, "1699999999.501");
+}
+
+/** What is no marker is not stored, over a marker or where there is
+ * none. */
+static void a_timestamp_that_is_no_marker_is_not_stored(void **state)
+{
+  (void)state;
+  set_marker("#a", "1699999999.000", 0, "1699999999.000");
+  set_marker("#a", "zzz", -1, "1699999999.000");
+  set_marker("#a", "1700000121.000", -1, "1699999999.000");
+  set_marker("#none", "zzz", -1, NULL);
+}
+
+/** A row that is no marker, from a build that stored one, reads as no
+ * marker and gives way to the next one set. */
+static void a_stored_row_that_is_no_marker_gives_way(void **state)
+{
+  static const char *const rows[] = {
+    "", "zzz", "99999999999999999999999999999999999999.000",
+    "9999999999.000",
+  };
+  char target[8], got[32];
+  unsigned int i;
+
+  (void)state;
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    snprintf(target, sizeof(target), "#r%u", i);
+    put_raw("readmarkers", "ann", target, rows[i], strlen(rows[i]));
+    assert_int_equal(metadata_readmarker_get("ann", target, got), 1);
+    set_marker(target, "1699999999.000", 0, "1699999999.000");
+  }
+  /* What follows a NUL counts too. */
+  put_raw("readmarkers", "ann", "#nul", "1699999999.000\0junk", 19);
+  assert_int_equal(metadata_readmarker_get("ann", "#nul", got), 1);
+  set_marker("#nul", "9.000", 0, "9.000");
 }
 
 /** The walk stops when it is told to at such a row, as at any other. */
@@ -3003,6 +3064,9 @@ int main(void)
     cmocka_unit_test_setup_teardown(it_stops_at_the_first_row, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_hands_over_a_row_it_cannot_read, setup, teardown),
     cmocka_unit_test_setup_teardown(the_marker_walk_stops_at_a_row_it_cannot_read, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_marker_moves_forward_by_number, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_timestamp_that_is_no_marker_is_not_stored, setup, teardown),
+    cmocka_unit_test_setup_teardown(a_stored_row_that_is_no_marker_gives_way, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstones_are_purged_with_the_cache_expiry_off, setup, teardown),
     cmocka_unit_test_setup_teardown(tombstone_ttl_0_keeps_them, setup, teardown),
     cmocka_unit_test_setup_teardown(cache_rows_go_by_the_cache_ttl, setup, teardown),

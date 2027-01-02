@@ -817,7 +817,9 @@ feature_sasl_notify_cmocka.o: ${srcdir}/feature_sasl_notify_cmocka.c ../ircd_fea
 feature_sasl_notify_cmocka: $(FEATURE_SASL_NOTIFY_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(FEATURE_SASL_NOTIFY_CMOCKA_OBJS) $(CMOCKA_LIBS)
 # markread_wire tests - the MARKREAD parameter forms of draft/read-marker
-# (markread_arg_kind(), markread_ts_unknown(), markread_wire.h; pure)
+# (markread_arg_kind(), markread_ts_unknown()) and of the timestamps
+# servers send and store (markread_ts_parse(), markread_ts_usable()):
+# markread_wire.h; pure
 MARKREAD_WIRE_CMOCKA_OBJS = markread_wire_cmocka.o
 markread_wire_cmocka: $(MARKREAD_WIRE_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(MARKREAD_WIRE_CMOCKA_OBJS) $(CMOCKA_LIBS)
@@ -833,9 +835,11 @@ chathistory_ref_cmocka: $(CHATHISTORY_REF_CMOCKA_OBJS)
 # markread_join tests - the MARKREAD of a JOIN goes out as one of its
 # replies (send_reply_line(): tagged like the TOPIC and NAMES around it):
 # the REAL m_markread.o with the marker store and the send layer stubbed
-# in the test.  Defines its own
-# log_write()/me, so test_stub.o is not linked.
+# in the test.  Setting a marker too, by a client's MARKREAD and a
+# server's MR.  Defines its own log_write()/me, so test_stub.o is not
+# linked.
 MARKREAD_JOIN_CMOCKA_OBJS = markread_join_cmocka.o ../m_markread.o \
+	../metadata_lww.o \
 	../ircd_snprintf.o ../ircd_string.o ../ircd_alloc.o
 markread_join_cmocka: $(MARKREAD_JOIN_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(MARKREAD_JOIN_CMOCKA_OBJS) $(CMOCKA_LIBS)
