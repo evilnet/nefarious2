@@ -1490,6 +1490,90 @@ int metadata_readmarker_get(const char *account, const char *target, char *times
   return rc;
 }
 
+/** Room for a key build_readmarker_key() makes. */
+#define READMARKER_KEYLEN (ACCOUNTLEN + CHANNELLEN + 4)
+
+/** Most rows readmarker_make_room() reads: an account can have more than
+ * METADATA_READMARKER_MAX markers from a build that did not count them. */
+#define READMARKER_MAX_VISIT (4 * METADATA_READMARKER_MAX)
+
+/** A marker's timestamp as a number, for finding the oldest.
+ * @return Unix milliseconds; 0, older than any, if it is not
+ *   "seconds.milliseconds". */
+static uint64_t readmarker_age(const char *ts, size_t len)
+{
+  uint64_t v = 0;
+  size_t i;
+
+  /* 12 digits of seconds reach past year 9999. */
+  if (len < 5 || len > 16 || ts[len - 4] != '.')
+    return 0;
+  for (i = 0; i < len; i++) {
+    if (i == len - 4)
+      continue;
+    if (ts[i] < '0' || ts[i] > '9')
+      return 0;
+    v = v * 10 + (uint64_t)(ts[i] - '0');
+  }
+  return v;
+}
+
+/** Find the marker that one on a new target pushes out of an account that
+ * has METADATA_READMARKER_MAX already: the oldest, and of two with the same
+ * timestamp the one whose key sorts first, so that servers sent the same
+ * markers keep the same ones.
+ * @param[in] key The new marker's key.
+ * @param[in] keylen Its length.
+ * @param[in] prefixlen How much of it is the account's prefix.
+ * @param[in] age The new marker's readmarker_age().
+ * @param[out] oldkey The key to delete when the marker is stored.
+ * @param[out] oldlen Its length, or 0 if there is room.
+ * @return 1 to store it, 0 if the account is full of newer ones, -1 on
+ *   error. */
+static int readmarker_make_room(const char *key, size_t keylen,
+                                size_t prefixlen, uint64_t age,
+                                char oldkey[READMARKER_KEYLEN], size_t *oldlen)
+{
+  struct db_iter *it;
+  uint64_t oldest = 0;
+  int visited = 0, rc;
+
+  *oldlen = 0;
+  it = db_iter_open(metadata_db_env, readmarkers_cf, /*snap=*/NULL);
+  if (!it)
+    return -1;
+  for (rc = db_iter_seek(it, key, prefixlen);
+       rc == DB_OK && db_iter_valid(it) && visited < READMARKER_MAX_VISIT;
+       rc = db_iter_next(it)) {
+    size_t klen, vlen;
+    const char *k = db_iter_key(it, &klen);
+    const char *v = db_iter_value(it, &vlen);
+    uint64_t row_age;
+
+    if (klen < prefixlen || memcmp(k, key, prefixlen) != 0)
+      break;
+    visited++;
+    row_age = readmarker_age(v, vlen);
+    if (klen > READMARKER_KEYLEN || (*oldlen && row_age >= oldest))
+      continue;
+    oldest = row_age;
+    memcpy(oldkey, k, klen);
+    *oldlen = klen;
+  }
+  db_iter_close(it);
+  if (rc != DB_OK && rc != DB_NOTFOUND)
+    return -1;
+
+  if (visited < METADATA_READMARKER_MAX) {
+    *oldlen = 0;
+    return 1;
+  }
+  if (age != oldest)
+    return age > oldest;
+  rc = memcmp(key, oldkey, keylen < *oldlen ? keylen : *oldlen);
+  return rc ? rc > 0 : keylen > *oldlen;
+}
+
 /** Set the read marker timestamp for an account and target.
  * Only updates if the new timestamp is greater than the stored one, as a
  * number.  A stored row that is no marker (readmarker_value()) gives way
@@ -1497,8 +1581,9 @@ int metadata_readmarker_get(const char *account, const char *target, char *times
  * @param[in] account Account name.
  * @param[in] target Channel name or nick.
  * @param[in] timestamp Unix timestamp (seconds.milliseconds as string).
- * @return 0 on success (updated), 1 if not updated (older timestamp), -1 on
- *   error, a timestamp that is no marker (markread_ts_usable()) included.
+ * @return 0 on success (updated), 1 if not updated (older timestamp), 2 if the
+ *   account has METADATA_READMARKER_MAX newer ones and none for @a target,
+ *   -1 on error, a timestamp that is no marker (markread_ts_usable()) included.
  */
 int metadata_readmarker_set(const char *account, const char *target, const char *timestamp)
 {
@@ -1507,6 +1592,8 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
   char keybuf[ACCOUNTLEN + CHANNELLEN + 4];
   char existing_ts[READMARKER_TS_LEN];
   int64_t ms, existing_ms;
+  char oldkey[READMARKER_KEYLEN];
+  size_t oldlen = 0;
   int keylen;
   int rc;
 
@@ -1534,11 +1621,22 @@ int metadata_readmarker_set(const char *account, const char *target, const char 
     return -1;
   }
 
+  if (rc == DB_NOTFOUND) {
+    /* The key starts with the account's prefix, "account\0". */
+    rc = readmarker_make_room(keybuf, (size_t)keylen, strlen(account) + 1,
+                              readmarker_age(timestamp, strlen(timestamp)),
+                              oldkey, &oldlen);
+    if (rc <= 0)
+      return rc < 0 ? -1 : 2;
+  }
+
   wb = db_writebatch_new(metadata_db_env);
   if (!wb)
     return -1;
   rc = db_writebatch_put(wb, readmarkers_cf, keybuf, (size_t)keylen,
                          timestamp, strlen(timestamp));
+  if (rc == DB_OK && oldlen)
+    rc = db_writebatch_del(wb, readmarkers_cf, oldkey, oldlen);
   if (rc != DB_OK) {
     db_writebatch_destroy(wb);
     return -1;
