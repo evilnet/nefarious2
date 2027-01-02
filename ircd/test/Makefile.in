@@ -22,7 +22,7 @@ TESTPROGS = \
 #
 # @KC_CMOCKA_TESTPROGS@ is kc_url_cmocka kc_base64_cmocka kc_cache_cmocka ... webhook_subject_cmocka
 # kc_jwt_cmocka kc_cred_derive_cmocka kc_error_classify_cmocka kc_keycloak_cmocka kc_http_cmocka
-# ircd_kc_adapter_cmocka under --enable-keycloak, and empty otherwise: the
+# ircd_kc_adapter_cmocka sasl_conf_cmocka under --enable-keycloak, and empty otherwise: the
 # kc suites link ../kc/*.o (the two kc_webhook suites: ../webhook_*.o), which
 # ircd/Makefile only builds when Keycloak
 # is enabled (see configure.in's Keycloak block), and the adapter's body is
@@ -285,6 +285,7 @@ DEP_SRC = \
 	kc_keycloak_cmocka.c \
 	kc_http_cmocka.c \
 	ircd_kc_adapter_cmocka.c \
+	sasl_conf_cmocka.c \
 	websocket_cmocka.c \
 	db_casefold_cmocka.c \
 	account_id_cmocka.c \
@@ -740,6 +741,14 @@ kc_error_classify_cmocka: $(KC_ERROR_CLASSIFY_CMOCKA_OBJS)
 KC_KEYCLOAK_CMOCKA_OBJS = kc_keycloak_cmocka.o ../kc/kc_keycloak.o ../kc/kc_url.o ../kc/kc_error_classify.o ../kc/kc_jwt.o ../kc/kc_base64.o ../kc/kc_http_sync.o
 kc_keycloak_cmocka: $(KC_KEYCLOAK_CMOCKA_OBJS)
 	${CC} -o $@ $(LDFLAGS) $(KC_KEYCLOAK_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
+
+# sasl_conf tests - the Keycloak and Webhook blocks across rehashes: the real
+# sasl_conf.o drives the real kc_keycloak.o, whose kc_http_request is a fake
+# that records what is asked of which Keycloak.  The local SASL tier, the
+# webhook listener and the features are stubbed in the test.
+SASL_CONF_CMOCKA_OBJS = sasl_conf_cmocka.o ../sasl_conf.o ../kc/kc_keycloak.o ../kc/kc_url.o ../kc/kc_error_classify.o ../kc/kc_jwt.o ../kc/kc_base64.o ../kc/kc_http_sync.o ../ircd_snprintf.o ../ircd_string.o
+sasl_conf_cmocka: $(SASL_CONF_CMOCKA_OBJS)
+	${CC} -o $@ $(LDFLAGS) $(SASL_CONF_CMOCKA_OBJS) $(CMOCKA_LIBS) $(JANSSON_LIBS) $(CURL_LIBS) $(SSL_LIBS)
 
 # kc_http tests - the async and sync HTTP clients' easy-handle setup and
 # the async client's libcurl capability warnings.  The link wraps curl_easy_setopt (records each option,
