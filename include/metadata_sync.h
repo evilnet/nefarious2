@@ -326,9 +326,12 @@ extern int metadata_client_write(struct Client *src, struct Client *target,
  * row (md_wire_key_valid() refuses '$') without relaying it.  Never one
  * past its life here (metadata_floor_alive()).
  * @param[in] sigil '=' for an account, '%' for a channel.
+ * @param[in] floor_key MD_KEY_CLEAR_FLOOR, or a channel's
+ *   MD_KEY_CHANOP_FLOOR, sent in its place.
  */
 extern void mdsync_floor_send(struct Client *one, char sigil,
-                              const char *target, const struct md_stamp *st);
+                              const char *target, const char *floor_key,
+                              const struct md_stamp *st);
 
 /** A CLEAR floor row from @a cptr, attributed to @a sptr (M4): one past
  * its life here (metadata_floor_alive()) is dropped, and a channel's
@@ -345,6 +348,7 @@ extern void mdsync_floor_send(struct Client *one, char sigil,
  */
 extern int mdsync_floor_receive(struct Client *cptr, struct Client *sptr,
                                 char sigil, const char *target,
+                                const char *floor_key,
                                 const struct md_stamp *st, time_t ts);
 
 /** A floor raised from the wire (M4): the rows of @a target this server

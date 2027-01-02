@@ -3173,21 +3173,22 @@ int metadata_key_clearable(const char *key)
   return key && !metadata_key_is_server_managed(key) && md_key_replicable(key);
 }
 
-/* The account's CLEAR floor (MD_KEY_CLEAR_FLOOR): an internal key, on the
+/* The account's CLEAR floor (MD_KEY_CLEAR_FLOOR; under a channel's name
+ * MD_KEY_CHANOP_FLOOR too): an internal key, on the
  * wire only through mdsync_floor_send() (md_key_replicable() refuses '$'),
  * never listed or lazily loaded (its row is a clock-CF tombstone, no
  * value row), purged with the tombstones
  * (metadata_account_purge_old_tombstones()). */
 
-/** See include/metadata.h. */
-int metadata_account_floor_get(const char *account, struct md_stamp *out)
+static int stored_floor_get(const char *account, const char *floor_key,
+                            struct md_stamp *out)
 {
   struct md_version v;
   char valbuf[8];
 
   if (!account || !out || !metadata_lmdb_is_available())
     return 0;
-  if (metadata_account_get_version(account, MD_KEY_CLEAR_FLOOR, &v, valbuf,
+  if (metadata_account_get_version(account, floor_key, &v, valbuf,
                                    sizeof(valbuf)) != 0 || !v.tombstone)
     return 0;
   *out = v.st;
@@ -3195,23 +3196,35 @@ int metadata_account_floor_get(const char *account, struct md_stamp *out)
 }
 
 /** See include/metadata.h. */
-int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+int metadata_account_floor_get(const char *account, struct md_stamp *out)
+{
+  return stored_floor_get(account, MD_KEY_CLEAR_FLOOR, out);
+}
+
+static int stored_floor_raise(const char *account, const char *floor_key,
+                              const struct md_stamp *tc)
 {
   struct md_stamp floor;
   int have;
 
   if (!account || !tc || !metadata_lmdb_is_available())
     return 0;
-  have = metadata_account_floor_get(account, &floor);
+  have = stored_floor_get(account, floor_key, &floor);
   if (!md_floor_raises(have ? &floor : NULL, tc))
     return 0;
-  if (metadata_account_put_versioned(account, MD_KEY_CLEAR_FLOOR, NULL,
+  if (metadata_account_put_versioned(account, floor_key, NULL,
                                      METADATA_VIS_PUBLIC, tc) < 0) {
     log_write(LS_SYSTEM, L_WARNING, 0,
               "metadata: could not record the CLEAR floor of %s", account);
     return -1;
   }
   return 1;
+}
+
+/** See include/metadata.h. */
+int metadata_account_floor_raise(const char *account, const struct md_stamp *tc)
+{
+  return stored_floor_raise(account, MD_KEY_CLEAR_FLOOR, tc);
 }
 
 /** The floor's life: the tombstones' (tombstone_lifetime(); 0: forever,
@@ -3497,7 +3510,7 @@ static void prereg_clear_keys(void *arg, const struct md_stamp *st,
     c->memory_rows = 0;
   }
   if (floor_up)
-    mdsync_floor_send(NULL, '=', c->account, &c->clear_floor);
+    mdsync_floor_send(NULL, '=', c->account, MD_KEY_CLEAR_FLOOR, &c->clear_floor);
 }
 
 /** No store (b2): the session's keys are what its OTHER connections hold
@@ -3554,7 +3567,7 @@ static void nostore_clear_keys(void *arg, const struct md_stamp *st,
    * which keep theirs (M4): the floor the note kept, from the wall clock
    * when the CLEAR was accepted (@a st is the deletes'). */
   (void)st;
-  mdsync_floor_send(NULL, '=', c->account, &c->clear_floor);
+  mdsync_floor_send(NULL, '=', c->account, MD_KEY_CLEAR_FLOOR, &c->clear_floor);
 }
 
 static int prereg_no_row_is_state(void *arg, const char *key)
@@ -4214,32 +4227,43 @@ void metadata_free_entry_list(struct MetadataEntry *head)
 }
 
 /** See include/metadata.h. */
-int metadata_channel_floor_raise(struct Channel *chptr, const struct md_stamp *st)
+int metadata_channel_floor_raise(struct Channel *chptr, const char *floor_key,
+                                 const struct md_stamp *st)
 {
   struct MetadataEntry *e;
   int raised = 0;
 
   if (!chptr || !st)
     return 0;
-  e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
+  e = chan_dead_find(chptr, floor_key);
   if (md_floor_raises(e ? &e->st : NULL, st)) {
-    chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, st);
+    chan_dead_put(chptr, floor_key, st);
     raised = 1;
   }
-  if (chan_stored(chptr) && metadata_account_floor_raise(chptr->chname, st) == 1)
+  if (chan_stored(chptr) && stored_floor_raise(chptr->chname, floor_key, st) == 1)
     raised = 1;
   return raised;
 }
 
 /** See include/metadata.h. */
-int metadata_channel_floor_get(struct Channel *chptr, struct md_stamp *out)
+int metadata_channel_floor_get(struct Channel *chptr, const char *floor_key,
+                               struct md_stamp *out)
 {
   struct MetadataEntry *e;
 
-  if (!chptr || !out || !(e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
+  if (!chptr || !out || !(e = chan_dead_find(chptr, floor_key)))
     return 0;
   *out = e->st;
   return 1;
+}
+
+/** @a chptr's floor @a floor_key, from memory or else a +R channel's store. */
+static int chan_floor_get(struct Channel *chptr, const char *floor_key,
+                          struct md_stamp *out)
+{
+  return metadata_channel_floor_get(chptr, floor_key, out)
+         || (chan_stored(chptr)
+             && stored_floor_get(chptr->chname, floor_key, out));
 }
 
 /** See include/metadata.h. */
@@ -4247,11 +4271,20 @@ int metadata_channel_floor_converts(struct Channel *chptr, const char *key,
                                     const struct md_version *in,
                                     struct md_stamp *floor)
 {
+  struct md_stamp chanop;
+  int have;
+
   if (!chptr || !in || in->tombstone || !floor || !metadata_key_clearable(key))
     return 0;
-  if (!metadata_channel_floor_get(chptr, floor)
-      && (!chan_stored(chptr)
-          || !metadata_account_floor_get(chptr->chname, floor)))
+  /* The higher of the two floors that cover the key. */
+  have = chan_floor_get(chptr, MD_KEY_CLEAR_FLOOR, floor);
+  if (ircd_strcmp(key, MD_KEY_HISTORY_LIMIT) != 0
+      && chan_floor_get(chptr, MD_KEY_CHANOP_FLOOR, &chanop)
+      && md_floor_raises(have ? floor : NULL, &chanop)) {
+    *floor = chanop;
+    have = 1;
+  }
+  if (!have)
     return 0;
   return md_floor_converts(floor, in, 1, (uint64_t)CurrentTime, floor_ttl());
 }
@@ -4343,8 +4376,10 @@ static int chan_hydrate_cb(const char *key, const struct md_version *v, void *ar
 
 void metadata_channel_load(struct Channel *chptr)
 {
+  static const char *const floors[] = { MD_KEY_CLEAR_FLOOR, MD_KEY_CHANOP_FLOOR };
   struct MetadataEntry *e;
   struct md_stamp floor;
+  int i;
 
   if (!chptr || !metadata_lmdb_is_available())
     return;
@@ -4352,16 +4387,15 @@ void metadata_channel_load(struct Channel *chptr)
   /* Memory -> store: every row keeps its own stamp (a fresh one would
    * beat a peer's newer write). */
   metadata_channel_foreach_version(chptr, chan_store_cb, chptr);
-  if ((e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR)))
-    metadata_account_floor_raise(chptr->chname, &e->st);
+  for (i = 0; i < 2; i++)
+    if ((e = chan_dead_find(chptr, floors[i])))
+      stored_floor_raise(chptr->chname, floors[i], &e->st);
 
   /* Store -> memory, stamps and tombstones included. */
   metadata_account_foreach_version(chptr->chname, chan_hydrate_cb, chptr);
-  if (metadata_account_floor_get(chptr->chname, &floor)) {
-    e = chan_dead_find(chptr, MD_KEY_CLEAR_FLOOR);
-    if (md_floor_raises(e ? &e->st : NULL, &floor))
-      chan_dead_put(chptr, MD_KEY_CLEAR_FLOOR, &floor);
-  }
+  for (i = 0; i < 2; i++)
+    if (stored_floor_get(chptr->chname, floors[i], &floor))
+      metadata_channel_floor_raise(chptr, floors[i], &floor);
 }
 
 int metadata_set_channel(struct Channel *chptr, const char *key, const char *value, int visibility)
