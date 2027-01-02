@@ -150,6 +150,8 @@ struct reg_ctx {
   unsigned int cookie;             /**< cli_regcookie() at REGISTER time. */
   int stage;                       /**< 0=search, 1=create, 2=verify-email,
                                         3=the new user's id. */
+  uintptr_t config_gen;            /**< sasl_local_config_generation() at
+                                        REGISTER time. */
   int verify_email;                /**< Policy snapshot at REGISTER time. */
   char account[ACCOUNTLEN + 1];    /**< Account being created. */
   char email[201];                 /**< E-mail, or "" for none. */
@@ -269,6 +271,29 @@ static void reg_ctx_free(struct reg_ctx *ctx)
   MyFree(ctx);
 }
 
+/** Did the Keycloak settings change (a rehash) since \a ctx's REGISTER?
+ * Its answers so far are then the old Keycloak's: the account, if one was
+ * made, is there, and neither a login nor a follow-up request may mix it
+ * with the new one.  The client is told to try again, and \a ctx is freed.
+ * Call first in every Keycloak answer.
+ * @return Non-zero if so: \a ctx is gone. */
+static int reg_ctx_stale(struct reg_ctx *ctx)
+{
+  struct Client *acptr;
+
+  if (ctx->config_gen == sasl_local_config_generation())
+    return 0;
+  log_write(LS_SYSTEM, L_NOTICE, 0,
+            "REGISTER: the Keycloak settings changed while %s was being "
+            "registered (stage %d); given up", ctx->account, ctx->stage);
+  if ((acptr = reg_ctx_client(ctx)))
+    reg_answer_fail(ctx, acptr, "TEMPORARILY_UNAVAILABLE",
+                    "The account service changed during the registration; "
+                    "try again");
+  reg_ctx_free(ctx);
+  return 1;
+}
+
 /** Log the client in to the account its REGISTER created, and tell it so.
  *
  * draft/account-registration: after REGISTER SUCCESS the client "is
@@ -356,7 +381,11 @@ static void register_complete_success(struct Client *acptr,
 static void reg_email_cb(int result, void *data)
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
-  struct Client *acptr = reg_ctx_client(ctx);
+  struct Client *acptr;
+
+  if (reg_ctx_stale(ctx))
+    return;
+  acptr = reg_ctx_client(ctx);
 
   if (result != KC_SUCCESS)
     log_write(LS_SYSTEM, L_WARNING, 0,
@@ -398,6 +427,9 @@ static void reg_verify_lookup_cb(int result, const struct kc_user *user,
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
 
+  if (reg_ctx_stale(ctx))
+    return;
+
   if (result != KC_SUCCESS || !user || !reg_uuid_or_null(user->id)) {
     if (result == KC_SUCCESS && user)
       log_write(LS_SYSTEM, L_WARNING, 0,
@@ -423,8 +455,12 @@ static void reg_id_lookup_cb(int result, const struct kc_user *user,
                              void *data)
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
-  struct Client *acptr = reg_ctx_client(ctx);
+  struct Client *acptr;
   const char *id = NULL;
+
+  if (reg_ctx_stale(ctx))
+    return;
+  acptr = reg_ctx_client(ctx);
 
   if (result != KC_SUCCESS || !user)
     log_write(LS_SYSTEM, L_WARNING, 0,
@@ -455,7 +491,11 @@ static void reg_id_lookup_cb(int result, const struct kc_user *user,
 static void reg_create_cb(int result, const char *id, void *data)
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
-  struct Client *acptr = reg_ctx_client(ctx);
+  struct Client *acptr;
+
+  if (reg_ctx_stale(ctx))
+    return;
+  acptr = reg_ctx_client(ctx);
 
   if (result != KC_SUCCESS) {
     /* A refusal of what was sent is the client's to fix, and says what:
@@ -546,7 +586,7 @@ static void reg_create_cb(int result, const char *id, void *data)
 static void reg_search_cb(int result, const struct kc_user *user, void *data)
 {
   struct reg_ctx *ctx = (struct reg_ctx *)data;
-  struct Client *acptr = reg_ctx_client(ctx);
+  struct Client *acptr;
   struct kc_user_create_req req;
   static const char *const keys[4] = {
     "scram_sha256_salt", "scram_sha256_iterations",
@@ -554,6 +594,10 @@ static void reg_search_cb(int result, const struct kc_user *user, void *data)
   };
   const char *vals[4];
   char iterbuf[16];
+
+  if (reg_ctx_stale(ctx))
+    return;
+  acptr = reg_ctx_client(ctx);
 
   if (result == KC_SUCCESS && user) {           /* name taken */
     if (acptr)
@@ -811,6 +855,7 @@ int m_register(struct Client *cptr, struct Client *sptr, int parc, char *parv[])
   memset(ctx, 0, sizeof(*ctx));
   ctx->fd = cli_fd(cptr);
   ctx->cookie = cli_regcookie(cptr);
+  ctx->config_gen = sasl_local_config_generation();
   ctx->verify_email = feature_bool(FEAT_REGISTER_VERIFY_EMAIL);
   /* ircd_strncpy() takes the buffer SIZE (strlcpy semantics), so pass
    * sizeof() -- sizeof()-1 would clip the last character of a full-length
