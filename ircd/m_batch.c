@@ -2120,21 +2120,13 @@ process_multiline_batch(struct Client *sptr)
    * The paste secret is captured for later atomic storage in history_store_multiline.
    */
   char batch_paste_secret[12] = "";
-  const char *batch_paste_url = NULL;
-  static char batch_paste_url_buf[256];
-  {
-    /* Silenced: no URL.  Its content is stored with the history row in
-     * the store, which a silenced batch does not have (its row is
-     * remembered in memory, for the sending connection alone), so a URL
-     * given to the sender's own legacy devices would be a dead link. */
-    const char *url = silenced ? NULL
-        : generate_paste_url(batch_base_msgid,
-                             batch_paste_secret, sizeof(batch_paste_secret));
-    if (url) {
-      ircd_strncpy(batch_paste_url_buf, url, sizeof(batch_paste_url_buf) - 1);
-      batch_paste_url = batch_paste_url_buf;
-    }
-  }
+  /* Silenced: no URL.  Its content is stored with the history row in
+   * the store, which a silenced batch does not have (its row is
+   * remembered in memory, for the sending connection alone), so a URL
+   * given to the sender's own legacy devices would be a dead link. */
+  const char *batch_paste_url = silenced ? NULL
+      : generate_paste_url(batch_base_msgid,
+                           batch_paste_secret, sizeof(batch_paste_secret));
 
   /* Deliver to recipients */
   if (is_channel) {
@@ -3479,7 +3471,7 @@ struct S2SMultilineBatch {
   unsigned int total_bytes;     /**< Cumulative bytes accumulated (for network_max enforcement) */
   int is_notice;                /**< 1 if NOTICE batch, 0 if PRIVMSG */
   time_t start_time;            /**< When batch started */
-  char paste_url[256];          /**< Forwarded paste URL from originating server */
+  char paste_url[PASTE_URL_MAX]; /**< Forwarded paste URL from originating server */
   char client_tags[512];        /**< Client-only tags from batch opener */
   char msgid[64];               /**< Base msgid from originating server */
   uint64_t time_ms;             /**< Timestamp (ms) from originating server */
@@ -3815,18 +3807,9 @@ deliver_s2s_multiline_batch(struct S2SMultilineBatch *batch, struct Client *cptr
   /* Pre-compute paste URL for fallback paths.
    * Prefer forwarded URL from originating server, fall back to local generation. */
   char s2s_paste_secret[12] = "";
-  const char *s2s_paste_url = NULL;
-  static char s2s_paste_url_buf[256];
-  if (batch->paste_url[0]) {
-    s2s_paste_url = batch->paste_url;
-  } else {
-    const char *url = generate_paste_url(batch_base_msgid,
-                                         s2s_paste_secret, sizeof(s2s_paste_secret));
-    if (url) {
-      ircd_strncpy(s2s_paste_url_buf, url, sizeof(s2s_paste_url_buf) - 1);
-      s2s_paste_url = s2s_paste_url_buf;
-    }
-  }
+  const char *s2s_paste_url = batch->paste_url[0] ? batch->paste_url
+      : generate_paste_url(batch_base_msgid,
+                           s2s_paste_secret, sizeof(s2s_paste_secret));
 
   is_channel = IsChannelName(batch->target);
 

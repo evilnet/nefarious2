@@ -49,6 +49,9 @@ int paste_listener_port(void);
 struct Listener;
 void paste_accept_connection(struct Listener *listener, int fd);
 
+/** Room for a paste URL and its NUL: PASTE_URL_BASE sets its length. */
+#define PASTE_URL_MAX 512
+
 /**
  * Generate a paste URL from a paste_id.
  * @param[in] paste_id The paste identifier.
