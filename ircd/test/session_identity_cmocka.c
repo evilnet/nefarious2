@@ -2858,6 +2858,31 @@ static void a_device_filed_from_elsewhere_is_answered_with_the_figures(void **st
   assert_int_equal(line_count(ta), 1);
 }
 
+/** A session restored after a restart has its server notice mask but not
+ * the stamp of its last change, so its server states it under stamp 0.  Our
+ * device, which has heard of no change yet, takes it; a later line under
+ * that stamp and a higher numeric does not replace it. */
+static void a_restored_sessions_notice_mask_reaches_a_new_device(void **state)
+{
+  struct Client *dave;
+  struct BouncerSession *s = copy_of_daves_session(&dave, "");
+  struct Client *phone = local_user("phone", 5, "xavier");
+  char line[LINELEN];
+
+  make_device(s, phone, dave);
+  session_stubs_allow = 1;
+
+  snprintf(line, sizeof(line), "K %s 5 0 AC", numeric_of(phone));
+  deliver_bx(far, line);
+  assert_int_equal(s->hs_snomask, 5);
+  assert_int_equal(cli_snomask(phone), 5);
+  assert_true(HasFlag(phone, FLAG_SERVNOTICE));
+
+  snprintf(line, sizeof(line), "K %s 9 0 AE", numeric_of(phone));
+  deliver_bx(far, line);
+  assert_int_equal(s->hs_snomask, 5);
+}
+
 /** The same filing on a server that is not the primary's says nothing:
  * the figures and the clock are the primary's server's to restate. */
 static void a_device_filed_under_another_servers_primary_says_nothing(void **state)
@@ -7224,6 +7249,7 @@ int main(void)
     T(a_stored_snapshot_gives_no_marks),
     T(a_bx_p_to_our_device_states_the_stretch_it_opens),
     T(a_device_filed_from_elsewhere_is_answered_with_the_figures),
+    T(a_restored_sessions_notice_mask_reaches_a_new_device),
     T(a_device_filed_under_another_servers_primary_says_nothing),
     T(a_demote_says_this_sides_figures_under_the_new_primary),
     T(a_held_copy_that_yields_states_its_own_figures),
