@@ -826,10 +826,10 @@ feature_notify_cap_sts(void)
               "sts: capability enabled (%s), sent CAP NEW to cap-notify clients",
               valbuf);
   } else {
-    /* Cap disabled - send CAP DEL */
-    send_cap_notify("sts", 0, NULL);
-    log_write(LS_SYSTEM, L_INFO, 0,
-              "sts: capability disabled, sent CAP DEL to cap-notify clients");
+    /* The sts specification forbids a CAP DEL of it: a client keeps its
+     * policy until its duration ends, or until sts is offered with a
+     * duration of 0 (STS_DURATION): that goes before switching it off. */
+    log_write(LS_SYSTEM, L_INFO, 0, "sts: capability not offered");
   }
 }
 
