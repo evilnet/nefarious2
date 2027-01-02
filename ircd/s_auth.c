@@ -3943,7 +3943,8 @@ static struct ConfItem *auth_find_class_conf(const char *class_name)
  *   is no such class.
  * @param[out] attached If not NULL, the conf attached (or NULL).
  * @return CPTR_KILLED if the client was exited (its class is full, or it
- *   needs SASL that is not available), else zero.
+ *   needs SASL that is not available), one if it is in the class now, or
+ *   zero if it is not.
  */
 static int auth_assign_class(struct Client *cli, const char *name,
                              const char *who, struct ConfItem **attached)
@@ -3961,11 +3962,11 @@ static int auth_assign_class(struct Client *cli, const char *name,
       /* There should maybe be some way to set FLAG_DOID here.. */
       if (attached)
         *attached = aconf;
-      break;
+      return 1;
     case ACR_ALREADY_AUTHORIZED:
       /* Already in that class (IAuth and the native DNSBL named the same
        * one): nothing to do. */
-      break;
+      return 1;
     case ACR_TOO_MANY_IN_CLASS:
       ++ServerStats->is_ref;
       return exit_client(cli, cli, &me,
@@ -4034,9 +4035,12 @@ static int iauth_cmd_done_client(struct IAuth *iauth, struct Client *cli,
 
   /* If a connection class was specified (and usable), assign the client to it. */
   if (!EmptyString(params[0])) {
-    if (auth_assign_class(cli, params[0], "iauth", NULL) == CPTR_KILLED)
+    int assigned = auth_assign_class(cli, params[0], "iauth", NULL);
+
+    if (assigned == CPTR_KILLED)
       return CPTR_KILLED;
-    FlagSet(&cli_auth(cli)->flags, AR_IAUTH_CLASS);
+    if (assigned)
+      FlagSet(&cli_auth(cli)->flags, AR_IAUTH_CLASS);
   }
 
   return 1;
