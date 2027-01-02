@@ -205,7 +205,7 @@ int paste_listener_port(void)
 
 const char *paste_url(const char *paste_id)
 {
-  static char url_buf[512];
+  static char url_buf[PASTE_URL_MAX];
   const char *url_base = feature_str(FEAT_PASTE_URL_BASE);
   int port = paste_listener_port();
 

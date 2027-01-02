@@ -88,6 +88,7 @@
 #include "s_user.h"
 #include "sasl_auth.h"
 #include "msgq.h"
+#include "paste_listener.h"
 #include "struct.h"
 #include "motd.h"
 #include "version.h"
@@ -20100,7 +20101,7 @@ struct S2SBxmBatch {
   uint64_t time_ms;             /**< the batch's time (the region's, else
                                  *   the msgid's); 0 = unknown */
   int  is_notice;               /**< 1 if NOTICE batch, 0 if PRIVMSG */
-  char paste_url[256];          /**< from -end token */
+  char paste_url[PASTE_URL_MAX]; /**< from -end token */
   struct SLink *messages;       /**< SLink<concat-flag-byte + text> */
   int  msg_count;
   unsigned int total_bytes;
